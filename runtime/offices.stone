@@ -1,0 +1,1655 @@
+// ============================================================================
+// Stone 0.2.0 — Pure-Stone Freestanding Offices Runtime (`runtime/offices.stone`)
+//
+// Zero C source files: compiled with `--no-runtime`, uses only scalars & Ptr.*.
+// Implements all 50 Office functions (Stdio, Fs + MemFs sandbox, Env,
+// Clock + FixedClock, Process, Random, Tape) plus `stone_ll_memfs_resolve`.
+// All non-@export helpers are prefixed `of_`, constants `OF_`, slots `"of_..."`.
+// ============================================================================
+
+use ffi
+
+// --- Linux x86-64 OS Constants (verified against host ABI) ---
+const OF_O_RDONLY: i32           = 0
+const OF_O_WR_CR_TR: i32         = 577    // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512)
+const OF_O_WR_CR_AP: i32         = 1089   // O_WRONLY (1) | O_CREAT (64) | O_APPEND (1024)
+const OF_FILE_MODE: i32          = 420    // 0o644
+const OF_DIR_MODE: i32           = 493    // 0o755
+
+const OF_PROT_READ: i32          = 1
+const OF_PROT_RW: i32            = 3      // PROT_READ | PROT_WRITE
+const OF_MAP_PRIVATE: i32        = 2
+const OF_MMAP_THRESHOLD: i64     = 65536
+
+const OF_STAT_SIZE: i64          = 144
+const OF_STAT_MODE_OFF: i64      = 24
+const OF_STAT_SIZE_OFF: i64      = 48
+const OF_STAT_MTIM_SEC_OFF: i64  = 88
+const OF_STAT_MTIM_NSEC_OFF: i64 = 96
+const OF_S_IFMT: i64             = 0xF000
+const OF_S_IFDIR: i64            = 0x4000
+const OF_S_IFREG: i64            = 0x8000
+const OF_DIRENT_NAME_OFF: i64    = 19
+
+const OF_CLOCK_REALTIME: i32     = 0
+const OF_CLOCK_MONOTONIC: i32    = 1
+
+const OF_FIXED_CLOCK_MAX_DEPTH: i64 = 32
+const OF_MEMFS_MAX_DEPTH: i64       = 32
+const OF_MEMFS_ROOT_CAP: i64        = 512
+
+const OF_I64_MAX: i64            = 9223372036854775807
+const OF_I64_MIN: i64            = -9223372036854775807 - 1
+const OF_RNG_DEFAULT_SEED: u64   = 0x243f6a8885a308d3u64
+const OF_SPLITMIX_GAMMA: u64     = 0x9e3779b97f4a7c15u64
+const OF_SPLITMIX_M1: u64        = 0xbf58476d1ce4e5b9u64
+const OF_SPLITMIX_M2: u64        = 0x94d049bb133111ebu64
+
+// --- TLS Slot Accessors (centralized so name & byte size are unique) ---
+
+fn of_fixed_clock_ms_slot() -> ptr {
+    Ptr.tls_slot("of_fixed_clock_ms", 256)
+}
+
+fn of_fixed_clock_depth_slot() -> ptr {
+    Ptr.tls_slot("of_fixed_clock_depth", 8)
+}
+
+fn of_memfs_roots_slot() -> ptr {
+    Ptr.tls_slot("of_memfs_roots", 16384)
+}
+
+fn of_memfs_depth_slot() -> ptr {
+    Ptr.tls_slot("of_memfs_depth", 8)
+}
+
+fn of_rng_slot() -> ptr {
+    Ptr.tls_slot("of_rng_state", 16)
+}
+
+// --- Shared Low-Level Office Helpers ---
+
+fn of_throw_cstr(msg: ptr) {
+    let err = Ptr.stack_buf(16)
+    stone_ll_str_new(err, msg, rt_cstrlen(msg))
+    stone_ll_throw(err)
+}
+
+fn of_val_as_str(v: ptr, tmp_slot: ptr) -> ptr {
+    if Ptr.is_null(v) {
+        rt_val_set_i64(tmp_slot, SV_UNIT, 0)
+        stone_ll_to_str(tmp_slot, tmp_slot)
+        return tmp_slot
+    }
+    if rt_val_tag(v) == SV_STR {
+        return v
+    }
+    rt_val_set_i64(tmp_slot, SV_UNIT, 0)
+    stone_ll_to_str(tmp_slot, v)
+    tmp_slot
+}
+
+fn of_val_to_cstr(v: ptr, tmp_slot: ptr) -> ptr {
+    if Ptr.is_null(v) {
+        return Ptr.cstr("")
+    }
+    let sv = of_val_as_str(v, tmp_slot)
+    rt_str_data(sv)
+}
+
+fn of_val_as_u64(v: ptr) -> u64 {
+    if Ptr.is_null(v) { return 0u64 }
+    let tag = rt_val_tag(v)
+    if tag == SV_UINT || tag == SV_INT || tag == SV_CHAR {
+        return rt_val_i64(v) as u64
+    }
+    if tag == SV_BOOL {
+        return if Ptr.read_u8(v, VAL_OFF_AS) != 0 { 1u64 } else { 0u64 }
+    }
+    if tag == SV_FLOAT {
+        return (rt_val_f64(v) as i64) as u64
+    }
+    0u64
+}
+
+fn of_splitmix_mix(s: u64) -> u64 {
+    let mut z: u64 = s
+    z = (z ^ (z >> 30u64)) * OF_SPLITMIX_M1
+    z = (z ^ (z >> 27u64)) * OF_SPLITMIX_M2
+    z ^ (z >> 31u64)
+}
+
+fn of_fmt_i64(buf: ptr, x: i64) -> i64 {
+    let tmp = Ptr.stack_buf(32)
+    let mut pos: i64 = 32
+    let neg = x < 0
+    let mut u: u64 = if neg { 0u64 - (x as u64) } else { x as u64 }
+    if u == 0u64 {
+        pos -= 1
+        Ptr.write_u8(tmp, pos, 48)
+    } else {
+        while u > 0u64 {
+            let rem: u64 = u % 10u64
+            u = u / 10u64
+            pos -= 1
+            Ptr.write_u8(tmp, pos, 48 + (rem as i64))
+        }
+    }
+    if neg {
+        pos -= 1
+        Ptr.write_u8(tmp, pos, 45)
+    }
+    let n = 32 - pos
+    Ptr.memcpy(buf, Ptr.add(tmp, pos), n)
+    Ptr.write_u8(buf, n, 0)
+    n
+}
+
+fn of_is_sep(ch: i64) -> bool {
+    if ch == 47 { return true }
+    if Ptr.target_os() == OS_WINDOWS && ch == 92 { return true }
+    false
+}
+
+fn of_is_dir_cstr(path: ptr) -> bool {
+    if Ptr.is_null(path) { return false }
+    let info = Ptr.stack_buf(24)
+    if !os_stat_info(path, info) { return false }
+    (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR
+}
+
+fn of_mkdir_all_cstr(path: ptr) -> bool {
+    if Ptr.is_null(path) || Ptr.read_u8(path, 0) == 0 {
+        return true
+    }
+    let len = rt_cstrlen(path)
+    let tmp = rt_alloc(len + 1)
+    Ptr.memcpy(tmp, path, len + 1)
+    let mut i: i64 = 1
+    while i < len {
+        let ch = Ptr.read_u8(tmp, i)
+        if of_is_sep(ch) {
+            if !(Ptr.target_os() == OS_WINDOWS && i == 2 && Ptr.read_u8(tmp, 1) == 58) {
+                Ptr.write_u8(tmp, i, 0)
+                if Ptr.read_u8(tmp, 0) != 0 {
+                    let _ = os_mkdir(tmp)
+                }
+                Ptr.write_u8(tmp, i, ch)
+            }
+        }
+        i += 1
+    }
+    let ok = (os_mkdir(tmp) == 0) || of_is_dir_cstr(tmp)
+    free(tmp)
+    ok
+}
+
+fn of_ensure_parent(path: ptr) {
+    if Ptr.is_null(path) { return }
+    let len = rt_cstrlen(path)
+    let mut last: i64 = -1
+    let mut i = len - 1
+    while i >= 0 {
+        if of_is_sep(Ptr.read_u8(path, i)) {
+            last = i
+            break
+        }
+        i -= 1
+    }
+    if last > 0 {
+        let dir = rt_alloc(last + 1)
+        Ptr.memcpy(dir, path, last)
+        Ptr.write_u8(dir, last, 0)
+        let _ = of_mkdir_all_cstr(dir)
+        free(dir)
+    }
+}
+
+fn of_read_fd_exact(fd: i32, dst: ptr, want: i64) -> i64 {
+    let mut got: i64 = 0
+    let mut retries: i64 = 0
+    while got < want {
+        let r = os_read(fd, Ptr.add(dst, got), want - got)
+        if r > 0 {
+            got += r
+            retries = 0
+        } else if r == 0 {
+            break
+        } else {
+            retries += 1
+            if retries >= 4 { break }
+        }
+    }
+    got
+}
+
+fn of_write_val(fd: i32, v: ptr, nl: bool) {
+    let tmp_slot = Ptr.stack_buf(16)
+    let wbuf = Ptr.stack_buf(4096)
+    let sv = of_val_as_str(v, tmp_slot)
+    let data = rt_str_data(sv)
+    let len = rt_str_len(sv)
+    if nl {
+        if len < 4095 {
+            if len > 0 {
+                Ptr.memcpy(wbuf, data, len)
+            }
+            Ptr.write_u8(wbuf, len, 10)
+            let _ = rt_write_all(fd, wbuf, len + 1)
+        } else {
+            if len > 0 {
+                let _ = rt_write_all(fd, data, len)
+            }
+            Ptr.write_u8(wbuf, 0, 10)
+            let _ = rt_write_all(fd, wbuf, 1)
+        }
+    } else if len > 0 {
+        let _ = rt_write_all(fd, data, len)
+    }
+}
+
+fn of_is_dot_or_dotdot(name: ptr) -> bool {
+    let c0 = Ptr.read_u8(name, 0)
+    if c0 != 46 { return false }
+    let c1 = Ptr.read_u8(name, 1)
+    if c1 == 0 { return true }
+    if c1 == 46 && Ptr.read_u8(name, 2) == 0 { return true }
+    false
+}
+
+fn of_posix_readdir(d: ptr) -> ptr {
+    if Ptr.target_os() == OS_WINDOWS {
+        return Ptr.null()
+    }
+    if Ptr.target_os() == OS_MACOS && Ptr.target_arch() == ARCH_X86_64 {
+        return darwin_readdir64(d)
+    }
+    readdir(d)
+}
+
+fn of_posix_dname_off() -> i64 {
+    if Ptr.target_os() == OS_MACOS { return 21 }
+    OF_DIRENT_NAME_OFF
+}
+
+fn of_rm_rf_cstr(path: ptr) -> bool {
+    if Ptr.is_null(path) || Ptr.read_u8(path, 0) == 0 {
+        return false
+    }
+    if Ptr.target_os() != OS_WINDOWS {
+        let lbuf = Ptr.stack_buf(8)
+        if readlink(path, lbuf, 1) >= 0 {
+            return os_unlink(path) == 0
+        }
+    }
+    let info = Ptr.stack_buf(24)
+    if !os_stat_info(path, info) {
+        return false
+    }
+    if (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR {
+        let pl = rt_cstrlen(path)
+        if Ptr.target_os() == OS_WINDOWS {
+            let pat = rt_alloc(pl + 4)
+            Ptr.memcpy(pat, path, pl)
+            Ptr.write_u8(pat, pl, 92)
+            Ptr.write_u8(pat, pl + 1, 42)
+            Ptr.write_u8(pat, pl + 2, 0)
+            let fdata = Ptr.stack_buf(336)
+            let h = FindFirstFileA(pat, fdata)
+            free(pat)
+            if Ptr.to_i64(h) != -1 {
+                let mut more = true
+                while more {
+                    let dname = Ptr.add(fdata, 44)
+                    if !of_is_dot_or_dotdot(dname) {
+                        let nl = rt_cstrlen(dname)
+                        let sub = rt_alloc(pl + nl + 2)
+                        Ptr.memcpy(sub, path, pl)
+                        Ptr.write_u8(sub, pl, 92)
+                        Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
+                        let _ = of_rm_rf_cstr(sub)
+                        free(sub)
+                    }
+                    more = FindNextFileA(h, fdata) != 0
+                }
+                let _ = FindClose(h)
+            }
+            return os_rmdir(path) == 0
+        }
+        let d = opendir(path)
+        if !Ptr.is_null(d) {
+            let d_off = of_posix_dname_off()
+            while true {
+                let ent = of_posix_readdir(d)
+                if Ptr.is_null(ent) { break }
+                let dname = Ptr.add(ent, d_off)
+                if of_is_dot_or_dotdot(dname) { continue }
+                let nl = rt_cstrlen(dname)
+                let sub = rt_alloc(pl + nl + 2)
+                Ptr.memcpy(sub, path, pl)
+                Ptr.write_u8(sub, pl, 47)
+                Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
+                let _ = of_rm_rf_cstr(sub)
+                free(sub)
+            }
+            let _ = closedir(d)
+        }
+        return os_rmdir(path) == 0
+    }
+    os_unlink(path) == 0
+}
+
+fn of_build_argv(cmd_c: ptr, args_vec: ptr, out_argc_ptr: ptr) -> ptr {
+    let mut n: i64 = 0
+    let mut vdata = Ptr.null()
+    if !Ptr.is_null(args_vec) && rt_val_tag(args_vec) == SV_VEC {
+        let vobj = rt_val_ptr(args_vec)
+        if !Ptr.is_null(vobj) {
+            n = Ptr.read_i64(vobj, BUF_LEN)
+            vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        }
+    }
+    let argv = rt_alloc_zero((n + 2) * 8)
+    let clen = rt_cstrlen(cmd_c)
+    let a0 = rt_alloc(clen + 1)
+    Ptr.memcpy(a0, cmd_c, clen + 1)
+    Ptr.write_ptr(argv, 0, a0)
+
+    let tmp_slot = Ptr.stack_buf(16)
+    let mut i: i64 = 0
+    while i < n {
+        let elem = Ptr.add(vdata, i * VAL_SIZE)
+        let sv = of_val_as_str(elem, tmp_slot)
+        let sdata = rt_str_data(sv)
+        let slen = rt_str_len(sv)
+        let sbuf = rt_alloc(slen + 1)
+        if slen > 0 {
+            Ptr.memcpy(sbuf, sdata, slen)
+        }
+        Ptr.write_u8(sbuf, slen, 0)
+        Ptr.write_ptr(argv, (i + 1) * 8, sbuf)
+        i += 1
+    }
+    Ptr.write_ptr(argv, (n + 1) * 8, Ptr.null())
+    Ptr.write_i64(out_argc_ptr, 0, n + 1)
+    argv
+}
+
+fn of_free_argv(argv: ptr, argc: i64) {
+    if Ptr.is_null(argv) { return }
+    let mut i: i64 = 0
+    while i < argc {
+        let p = Ptr.read_ptr(argv, i * 8)
+        if !Ptr.is_null(p) {
+            free(p)
+        }
+        i += 1
+    }
+    free(argv)
+}
+
+fn of_wait_exit_code(pid: i32) -> i64 {
+    if Ptr.target_os() == OS_WINDOWS {
+        return -1
+    }
+    let status_buf = Ptr.stack_buf(8)
+    Ptr.write_i32(status_buf, 0, 0)
+    let mut wr: i32 = -1
+    let mut retries: i64 = 0
+    while retries < 64 {
+        wr = waitpid(pid, status_buf, 0)
+        if wr >= 0 { break }
+        retries += 1
+    }
+    if wr != pid {
+        return -1
+    }
+    let st = Ptr.read_i32(status_buf, 0)
+    let sig = st & 127
+    if sig == 0 {
+        return (st >> 8) & 255
+    }
+    if sig != 127 {
+        return 128 + sig
+    }
+    -1
+}
+
+fn of_fixed_clock_current_ms() -> i64 {
+    let depth = Ptr.read_i64(of_fixed_clock_depth_slot(), 0)
+    let mut idx = depth - 1
+    if idx < 0 { return 0 }
+    if idx >= OF_FIXED_CLOCK_MAX_DEPTH {
+        idx = OF_FIXED_CLOCK_MAX_DEPTH - 1
+    }
+    Ptr.read_i64(of_fixed_clock_ms_slot(), idx * 8)
+}
+
+fn of_fixed_clock_advance_ms(delta_ms: i64) {
+    let depth = Ptr.read_i64(of_fixed_clock_depth_slot(), 0)
+    if depth <= 0 { return }
+    let mut idx = depth - 1
+    if idx >= OF_FIXED_CLOCK_MAX_DEPTH {
+        idx = OF_FIXED_CLOCK_MAX_DEPTH - 1
+    }
+    let slot = of_fixed_clock_ms_slot()
+    let cur = Ptr.read_i64(slot, idx * 8)
+    let next = if delta_ms > 0 && cur > OF_I64_MAX - delta_ms {
+        OF_I64_MAX
+    } else if delta_ms < 0 && cur < OF_I64_MIN - delta_ms {
+        OF_I64_MIN
+    } else {
+        cur + delta_ms
+    }
+    Ptr.write_i64(slot, idx * 8, next)
+}
+
+// ============================================================================
+// Extra Exported Helper: MemFs Sandbox Path Resolver (shared with net_media)
+// ============================================================================
+
+@export fn stone_ll_memfs_resolve(raw_path: ptr, out_buf: ptr, out_cap: i64) -> ptr {
+    let depth = Ptr.read_i64(of_memfs_depth_slot(), 0)
+    if depth <= 0 || Ptr.is_null(raw_path) || Ptr.is_null(out_buf) || out_cap <= 0 {
+        return raw_path
+    }
+    let mut top_idx = depth - 1
+    if top_idx >= OF_MEMFS_MAX_DEPTH {
+        top_idx = OF_MEMFS_MAX_DEPTH - 1
+    }
+    let root = Ptr.add(of_memfs_roots_slot(), top_idx * OF_MEMFS_ROOT_CAP)
+    if Ptr.read_u8(root, 0) == 0 {
+        return raw_path
+    }
+
+    let root_len = rt_cstrlen(root)
+    if root_len >= out_cap {
+        let n = out_cap - 1
+        if n > 0 {
+            Ptr.memcpy(out_buf, root, n)
+        }
+        Ptr.write_u8(out_buf, n, 0)
+        return out_buf
+    }
+
+    Ptr.memcpy(out_buf, root, root_len)
+    let base_pos = root_len
+    let mut pos = root_len
+    let mut pi: i64 = 0
+
+    while true {
+        while Ptr.read_u8(raw_path, pi) == 47 {
+            pi += 1
+        }
+        if Ptr.read_u8(raw_path, pi) == 0 {
+            break
+        }
+        let seg_start = pi
+        while true {
+            let ch = Ptr.read_u8(raw_path, pi)
+            if ch == 0 || ch == 47 { break }
+            pi += 1
+        }
+        let slen = pi - seg_start
+        if slen == 1 && Ptr.read_u8(raw_path, seg_start) == 46 {
+            continue
+        }
+        if slen == 2 && Ptr.read_u8(raw_path, seg_start) == 46 && Ptr.read_u8(raw_path, seg_start + 1) == 46 {
+            if pos > base_pos {
+                while pos > base_pos && Ptr.read_u8(out_buf, pos - 1) != 47 {
+                    pos -= 1
+                }
+                if pos > base_pos && Ptr.read_u8(out_buf, pos - 1) == 47 {
+                    pos -= 1
+                }
+            }
+            continue
+        }
+        let need_sep = pos > 0 && Ptr.read_u8(out_buf, pos - 1) != 47
+        let add_len = slen + (if need_sep { 1 } else { 0 })
+        if pos + add_len >= out_cap {
+            break
+        }
+        if need_sep {
+            Ptr.write_u8(out_buf, pos, 47)
+            pos += 1
+        }
+        Ptr.memcpy(Ptr.add(out_buf, pos), Ptr.add(raw_path, seg_start), slen)
+        pos += slen
+    }
+    Ptr.write_u8(out_buf, pos, 0)
+    out_buf
+}
+
+// ============================================================================
+// 1. Stdio Office (7 functions)
+// ============================================================================
+
+@export fn stone_ll_println(v: ptr) {
+    of_write_val(1, v, true)
+}
+
+@export fn stone_ll_print(v: ptr) {
+    of_write_val(1, v, false)
+}
+
+@export fn stone_ll_eprintln(v: ptr) {
+    of_write_val(2, v, true)
+}
+
+@export fn stone_ll_eprint(v: ptr) {
+    of_write_val(2, v, false)
+}
+
+@export fn stone_ll_read_line(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let ch = Ptr.stack_buf(8)
+    let mut cap: i64 = 256
+    let mut len: i64 = 0
+    let mut buf = rt_alloc(cap)
+    let mut got_any = false
+    let mut retries: i64 = 0
+    while true {
+        let r = os_read(0, ch, 1)
+        if r == 1 {
+            got_any = true
+            retries = 0
+            let b = Ptr.read_u8(ch, 0)
+            if len + 1 >= cap {
+                cap = cap * 2
+                buf = rt_realloc(buf, cap)
+            }
+            Ptr.write_u8(buf, len, b)
+            len += 1
+            if b == 10 { break }
+        } else if r == 0 {
+            break
+        } else {
+            retries += 1
+            if retries >= 4 { break }
+        }
+    }
+    if got_any {
+        while len > 0 {
+            let last = Ptr.read_u8(buf, len - 1)
+            if last == 10 || last == 13 {
+                len -= 1
+            } else {
+                break
+            }
+        }
+    }
+    Ptr.write_u8(buf, len, 0)
+    stone_ll_str_new(out, buf, len)
+    free(buf)
+}
+
+@export fn stone_ll_stdio_flush() {
+    let _ = fflush(Ptr.null())
+}
+
+@export fn stone_ll_stdio_read_exact(out: ptr, n: i64) {
+    if Ptr.is_null(out) { return }
+    if n <= 0 {
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    let buf = rt_alloc(n + 1)
+    let got = of_read_fd_exact(0, buf, n)
+    Ptr.write_u8(buf, got, 0)
+    stone_ll_str_new(out, buf, got)
+    free(buf)
+}
+
+// ============================================================================
+// 2. Fs + MemFs Sandbox Office (16 functions)
+// ============================================================================
+
+@export fn stone_ll_fs_read_text(out: ptr, path: ptr) {
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let info = Ptr.stack_buf(16)
+    let chunk = Ptr.stack_buf(4096)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    let fd = os_open_ro(rp)
+    if fd < 0 {
+        of_throw_cstr(Ptr.cstr("Fs.read_text: unable to open file"))
+        return
+    }
+    if os_fstat_info(fd, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG {
+        let fsize = Ptr.read_i64(info, 8)
+        if fsize >= 0 {
+            if Ptr.is_null(out) {
+                let _ = os_close(fd)
+                return
+            }
+            if fsize == 0 {
+                let _ = os_close(fd)
+                stone_ll_str_new(out, Ptr.cstr(""), 0)
+                return
+            }
+            stone_ll_str_with_cap(out, fsize + 1)
+            let sobj = rt_val_ptr(out)
+            let sdata = if Ptr.is_null(sobj) { Ptr.null() } else { Ptr.read_ptr(sobj, BUF_DATA) }
+            let scap = if Ptr.is_null(sobj) { 0 } else { Ptr.read_i64(sobj, BUF_CAP) }
+            if !Ptr.is_null(sdata) && scap > fsize {
+                let got = of_read_fd_exact(fd, sdata, fsize)
+                Ptr.write_i64(sobj, BUF_LEN, got)
+                Ptr.write_u8(sdata, got, 0)
+                let _ = os_close(fd)
+                return
+            }
+            let buf = rt_alloc(fsize + 1)
+            let got = of_read_fd_exact(fd, buf, fsize)
+            Ptr.write_u8(buf, got, 0)
+            let _ = os_close(fd)
+            stone_ll_str_new(out, buf, got)
+            free(buf)
+            return
+        }
+    }
+    let mut cap: i64 = 4096
+    let mut len: i64 = 0
+    let mut buf = rt_alloc(cap)
+    let mut retries: i64 = 0
+    while true {
+        let r = os_read(fd, chunk, 4096)
+        if r > 0 {
+            retries = 0
+            if len + r + 1 > cap {
+                let mut nc = cap * 2
+                while nc < len + r + 1 { nc = nc * 2 }
+                buf = rt_realloc(buf, nc)
+                cap = nc
+            }
+            Ptr.memcpy(Ptr.add(buf, len), chunk, r)
+            len += r
+        } else if r == 0 {
+            break
+        } else {
+            retries += 1
+            if retries >= 4 { break }
+        }
+    }
+    let _ = os_close(fd)
+    Ptr.write_u8(buf, len, 0)
+    if !Ptr.is_null(out) {
+        stone_ll_str_new(out, buf, len)
+    }
+    free(buf)
+}
+
+@export fn stone_ll_fs_write_text(out: ptr, path: ptr, text: ptr) {
+    let tmp_p = Ptr.stack_buf(16)
+    let tmp_c = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    let csv = if Ptr.is_null(text) {
+        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+        tmp_c
+    } else {
+        of_val_as_str(text, tmp_c)
+    }
+    let data = rt_str_data(csv)
+    let len = rt_str_len(csv)
+    of_ensure_parent(rp)
+    let fd = os_open_wtrunc(rp)
+    if fd < 0 {
+        if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+        return
+    }
+    let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
+    let c_ok = os_close(fd) == 0
+    if !Ptr.is_null(out) {
+        stone_ll_bool(out, ok && c_ok)
+    }
+}
+
+@export fn stone_ll_fs_append_text(out: ptr, path: ptr, text: ptr) {
+    let tmp_p = Ptr.stack_buf(16)
+    let tmp_c = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    let csv = if Ptr.is_null(text) {
+        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+        tmp_c
+    } else {
+        of_val_as_str(text, tmp_c)
+    }
+    let data = rt_str_data(csv)
+    let len = rt_str_len(csv)
+    of_ensure_parent(rp)
+    let fd = os_open_wapp(rp)
+    if fd < 0 {
+        if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+        return
+    }
+    let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
+    let c_ok = os_close(fd) == 0
+    if !Ptr.is_null(out) {
+        stone_ll_bool(out, ok && c_ok)
+    }
+}
+
+@export fn stone_ll_fs_read_bytes(out: ptr, path: ptr) {
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let info = Ptr.stack_buf(16)
+    let chunk = Ptr.stack_buf(4096)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    let fd = os_open_ro(rp)
+    if fd < 0 {
+        of_throw_cstr(Ptr.cstr("Fs.read_bytes: unable to open file"))
+        return
+    }
+    if os_fstat_info(fd, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG {
+        let fsize = Ptr.read_i64(info, 8)
+        if fsize >= 0 {
+            if Ptr.target_os() != OS_WINDOWS {
+                if fsize >= OF_MMAP_THRESHOLD {
+                    let mut mapped = mmap(Ptr.null(), fsize, OF_PROT_RW, OF_MAP_PRIVATE, fd, 0)
+                    if Ptr.to_i64(mapped) == -1 {
+                        mapped = mmap(Ptr.null(), fsize, OF_PROT_READ, OF_MAP_PRIVATE, fd, 0)
+                    }
+                    if Ptr.to_i64(mapped) != -1 {
+                        let _ = os_close(fd)
+                        if !Ptr.is_null(out) {
+                            stone_ll_bytes_from_mmap(out, mapped, fsize)
+                        } else {
+                            let _ = munmap(mapped, fsize)
+                        }
+                        return
+                    }
+                }
+            }
+            if Ptr.is_null(out) {
+                let _ = os_close(fd)
+                return
+            }
+            if fsize == 0 {
+                let _ = os_close(fd)
+                stone_ll_bytes_zeros(out, 0)
+                return
+            }
+            stone_ll_bytes_with_cap(out, fsize)
+            let bobj = rt_val_ptr(out)
+            let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+            let bcap = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_CAP) }
+            if !Ptr.is_null(bdata) && bcap >= fsize {
+                let got = of_read_fd_exact(fd, bdata, fsize)
+                Ptr.write_i64(bobj, BUF_LEN, got)
+                let _ = os_close(fd)
+                return
+            }
+            let buf = rt_alloc(fsize)
+            let got = of_read_fd_exact(fd, buf, fsize)
+            let _ = os_close(fd)
+            stone_ll_bytes_with_cap(out, if got > 0 { got } else { 1 })
+            let bobj2 = rt_val_ptr(out)
+            let bdata2 = Ptr.read_ptr(bobj2, BUF_DATA)
+            if got > 0 && !Ptr.is_null(bdata2) {
+                Ptr.memcpy(bdata2, buf, got)
+            }
+            Ptr.write_i64(bobj2, BUF_LEN, got)
+            free(buf)
+            return
+        }
+    }
+    let mut cap: i64 = 4096
+    let mut len: i64 = 0
+    let mut buf = rt_alloc(cap)
+    let mut retries: i64 = 0
+    while true {
+        let r = os_read(fd, chunk, 4096)
+        if r > 0 {
+            retries = 0
+            if len + r > cap {
+                let mut nc = cap * 2
+                while nc < len + r { nc = nc * 2 }
+                buf = rt_realloc(buf, nc)
+                cap = nc
+            }
+            Ptr.memcpy(Ptr.add(buf, len), chunk, r)
+            len += r
+        } else if r == 0 {
+            break
+        } else {
+            retries += 1
+            if retries >= 4 { break }
+        }
+    }
+    let _ = os_close(fd)
+    if !Ptr.is_null(out) {
+        stone_ll_bytes_with_cap(out, if len > 0 { len } else { 1 })
+        let bobj = rt_val_ptr(out)
+        let bdata = Ptr.read_ptr(bobj, BUF_DATA)
+        if len > 0 && !Ptr.is_null(bdata) {
+            Ptr.memcpy(bdata, buf, len)
+        }
+        Ptr.write_i64(bobj, BUF_LEN, len)
+    }
+    free(buf)
+}
+
+@export fn stone_ll_fs_write_bytes(out: ptr, path: ptr, bytes: ptr) {
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let pbuf = Ptr.stack_buf(4096)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    of_ensure_parent(rp)
+    let fd = os_open_wtrunc(rp)
+    if fd < 0 {
+        if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+        return
+    }
+    let mut ok = false
+    if Ptr.is_null(bytes) {
+        ok = true
+    } else {
+        let tag = rt_val_tag(bytes)
+        if tag == SV_BYTES {
+            let bobj = rt_val_ptr(bytes)
+            let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+            let blen = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_LEN) }
+            ok = if blen > 0 && !Ptr.is_null(bdata) { rt_write_all(fd, bdata, blen) } else { true }
+        } else if tag == SV_STR {
+            let sdata = rt_str_data(bytes)
+            let slen = rt_str_len(bytes)
+            ok = if slen > 0 { rt_write_all(fd, sdata, slen) } else { true }
+        } else if tag == SV_I64VEC {
+            let vobj = rt_val_ptr(bytes)
+            let vdata = if Ptr.is_null(vobj) { Ptr.null() } else { Ptr.read_ptr(vobj, BUF_DATA) }
+            let vlen = if Ptr.is_null(vobj) { 0 } else { Ptr.read_i64(vobj, BUF_LEN) }
+            ok = true
+            let mut i: i64 = 0
+            while ok && i < vlen {
+                let mut batch: i64 = 0
+                while batch < 4096 && i < vlen {
+                    Ptr.write_u8(pbuf, batch, Ptr.read_i64(vdata, i * 8) & 255)
+                    batch += 1
+                    i += 1
+                }
+                if !rt_write_all(fd, pbuf, batch) { ok = false }
+            }
+        } else if tag == SV_VEC {
+            let vobj = rt_val_ptr(bytes)
+            let vdata = if Ptr.is_null(vobj) { Ptr.null() } else { Ptr.read_ptr(vobj, BUF_DATA) }
+            let vlen = if Ptr.is_null(vobj) { 0 } else { Ptr.read_i64(vobj, BUF_LEN) }
+            ok = true
+            let mut i: i64 = 0
+            while ok && i < vlen {
+                let mut batch: i64 = 0
+                while batch < 4096 && i < vlen {
+                    let elem = Ptr.add(vdata, i * VAL_SIZE)
+                    Ptr.write_u8(pbuf, batch, stone_ll_as_i64(elem) & 255)
+                    batch += 1
+                    i += 1
+                }
+                if !rt_write_all(fd, pbuf, batch) { ok = false }
+            }
+        }
+    }
+    let c_ok = os_close(fd) == 0
+    if !Ptr.is_null(out) {
+        stone_ll_bool(out, ok && c_ok)
+    }
+}
+
+@export fn stone_ll_fs_exists(path: ptr) -> bool {
+    if Ptr.is_null(path) { return false }
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let info = Ptr.stack_buf(24)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    os_stat_info(rp, info)
+}
+
+@export fn stone_ll_fs_is_dir(path: ptr) -> bool {
+    if Ptr.is_null(path) { return false }
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let info = Ptr.stack_buf(24)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    os_stat_info(rp, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR
+}
+
+@export fn stone_ll_fs_is_file(path: ptr) -> bool {
+    if Ptr.is_null(path) { return false }
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let info = Ptr.stack_buf(24)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    os_stat_info(rp, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG
+}
+
+@export fn stone_ll_fs_mkdir_all(out: ptr, path: ptr) {
+    let mut ok = false
+    if !Ptr.is_null(path) {
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+        ok = of_mkdir_all_cstr(rp)
+    }
+    if !Ptr.is_null(out) {
+        stone_ll_bool(out, ok)
+    }
+}
+
+@export fn stone_ll_fs_remove(out: ptr, path: ptr) {
+    let mut ok = false
+    if !Ptr.is_null(path) {
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+        ok = (os_unlink(rp) == 0) || (os_rmdir(rp) == 0)
+    }
+    if !Ptr.is_null(out) {
+        stone_ll_bool(out, ok)
+    }
+}
+
+@export fn stone_ll_fs_remove_all(path: ptr) -> bool {
+    if Ptr.is_null(path) { return false }
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    of_rm_rf_cstr(rp)
+}
+
+@export fn stone_ll_fs_rename(oldp: ptr, newp: ptr) -> bool {
+    if Ptr.is_null(oldp) || Ptr.is_null(newp) { return false }
+    let tmp_o = Ptr.stack_buf(16)
+    let tmp_n = Ptr.stack_buf(16)
+    let obuf = Ptr.stack_buf(4096)
+    let nbuf = Ptr.stack_buf(4096)
+    let rop = stone_ll_memfs_resolve(of_val_to_cstr(oldp, tmp_o), obuf, 4096)
+    let rnp = stone_ll_memfs_resolve(of_val_to_cstr(newp, tmp_n), nbuf, 4096)
+    of_ensure_parent(rnp)
+    os_rename(rop, rnp)
+}
+
+@export fn stone_ll_fs_list_dir(out: ptr, path: ptr) {
+    if Ptr.is_null(out) { return }
+    stone_ll_vec_new(out)
+    if Ptr.is_null(path) { return }
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let elem = Ptr.stack_buf(16)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    if Ptr.target_os() == OS_WINDOWS {
+        let pl = rt_cstrlen(rp)
+        let pat = rt_alloc(pl + 4)
+        Ptr.memcpy(pat, rp, pl)
+        Ptr.write_u8(pat, pl, 92)
+        Ptr.write_u8(pat, pl + 1, 42)
+        Ptr.write_u8(pat, pl + 2, 0)
+        let fdata = Ptr.stack_buf(336)
+        let h = FindFirstFileA(pat, fdata)
+        free(pat)
+        if Ptr.to_i64(h) != -1 {
+            let mut more = true
+            while more {
+                let dname = Ptr.add(fdata, 44)
+                if !of_is_dot_or_dotdot(dname) {
+                    stone_ll_str_new(elem, dname, rt_cstrlen(dname))
+                    stone_ll_push(out, elem)
+                }
+                more = FindNextFileA(h, fdata) != 0
+            }
+            let _ = FindClose(h)
+        }
+        stone_ll_vec_sort(out)
+        return
+    }
+    let d = opendir(rp)
+    if Ptr.is_null(d) { return }
+    let d_off = of_posix_dname_off()
+    while true {
+        let ent = of_posix_readdir(d)
+        if Ptr.is_null(ent) { break }
+        let dname = Ptr.add(ent, d_off)
+        if of_is_dot_or_dotdot(dname) { continue }
+        stone_ll_str_new(elem, dname, rt_cstrlen(dname))
+        stone_ll_push(out, elem)
+    }
+    let _ = closedir(d)
+    stone_ll_vec_sort(out)
+}
+
+@export fn stone_ll_fs_mtime_ns(path: ptr) -> i64 {
+    if Ptr.is_null(path) { return -1 }
+    let tmp_p = Ptr.stack_buf(16)
+    let rbuf = Ptr.stack_buf(4096)
+    let info = Ptr.stack_buf(24)
+    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
+    if !os_stat_info(rp, info) { return -1 }
+    Ptr.read_i64(info, 16)
+}
+
+@export fn stone_ll_memfs_push(root_cstr: ptr) {
+    let depth_slot = of_memfs_depth_slot()
+    let roots_slot = of_memfs_roots_slot()
+    let slot = Ptr.read_i64(depth_slot, 0)
+    Ptr.write_i64(depth_slot, 0, slot + 1)
+    if slot < 0 || slot >= OF_MEMFS_MAX_DEPTH { return }
+    let dst = Ptr.add(roots_slot, slot * OF_MEMFS_ROOT_CAP)
+    if Ptr.is_null(root_cstr) || Ptr.read_u8(root_cstr, 0) == 0 {
+        if slot > 0 {
+            Ptr.memcpy(dst, Ptr.add(roots_slot, (slot - 1) * OF_MEMFS_ROOT_CAP), OF_MEMFS_ROOT_CAP)
+        } else {
+            Ptr.write_u8(dst, 0, 0)
+        }
+        return
+    }
+    let mut len = rt_cstrlen(root_cstr)
+    while len > 1 && Ptr.read_u8(root_cstr, len - 1) == 47 {
+        len -= 1
+    }
+    if len >= OF_MEMFS_ROOT_CAP {
+        len = OF_MEMFS_ROOT_CAP - 1
+    }
+    Ptr.memcpy(dst, root_cstr, len)
+    Ptr.write_u8(dst, len, 0)
+    let _ = of_mkdir_all_cstr(dst)
+}
+
+@export fn stone_ll_memfs_pop() {
+    let depth_slot = of_memfs_depth_slot()
+    let depth = Ptr.read_i64(depth_slot, 0)
+    if depth > 0 {
+        let nd = depth - 1
+        Ptr.write_i64(depth_slot, 0, nd)
+        if nd < OF_MEMFS_MAX_DEPTH {
+            Ptr.write_u8(Ptr.add(of_memfs_roots_slot(), nd * OF_MEMFS_ROOT_CAP), 0, 0)
+        }
+    }
+}
+
+// ============================================================================
+// 3. Env Office (5 functions)
+// ============================================================================
+
+@export fn stone_ll_env_args(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let argc = stone_ll_get_argc()
+    let argv = stone_ll_get_argv()
+    let cap = if argc > 0 { argc } else { 1 }
+    stone_ll_vec_with_cap(out, cap)
+    let elem = Ptr.stack_buf(16)
+    if argc > 0 && !Ptr.is_null(argv) {
+        let mut i: i64 = 0
+        while i < argc {
+            let argp = Ptr.read_ptr(argv, i * 8)
+            if !Ptr.is_null(argp) {
+                stone_ll_str_new(elem, argp, rt_cstrlen(argp))
+            } else {
+                stone_ll_str_new(elem, Ptr.cstr(""), 0)
+            }
+            stone_ll_push(out, elem)
+            i += 1
+        }
+    }
+}
+
+@export fn stone_ll_env_var(out: ptr, name: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(name) {
+        stone_ll_none(out)
+        return
+    }
+    let tmp_k = Ptr.stack_buf(16)
+    let sval = Ptr.stack_buf(16)
+    let k = of_val_to_cstr(name, tmp_k)
+    let v = getenv(k)
+    if Ptr.is_null(v) {
+        stone_ll_none(out)
+    } else {
+        stone_ll_str_new(sval, v, rt_cstrlen(v))
+        stone_ll_some(out, sval)
+    }
+}
+
+@export fn stone_ll_env_set(name: ptr, val: ptr) {
+    if Ptr.is_null(name) || Ptr.is_null(val) { return }
+    let tmp_k = Ptr.stack_buf(16)
+    let tmp_v = Ptr.stack_buf(16)
+    let k = of_val_to_cstr(name, tmp_k)
+    let v = of_val_to_cstr(val, tmp_v)
+    os_setenv(k, v)
+}
+
+@export fn stone_ll_env_cwd(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let buf = Ptr.stack_buf(4096)
+    let p = os_getcwd(buf, 4096)
+    if !Ptr.is_null(p) {
+        stone_ll_str_new(out, buf, rt_cstrlen(buf))
+    } else {
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+    }
+}
+
+@export fn stone_ll_env_exe_path(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let buf = Ptr.stack_buf(4096)
+    if Ptr.target_os() == OS_WINDOWS {
+        let n = GetModuleFileNameA(Ptr.null(), buf, 4095) as i64
+        if n > 0 {
+            Ptr.write_u8(buf, n, 0)
+            stone_ll_str_new(out, buf, n)
+            return
+        }
+    } else if Ptr.target_os() == OS_MACOS {
+        let sz_slot = Ptr.stack_buf(4)
+        Ptr.write_i32(sz_slot, 0, 4095)
+        if _NSGetExecutablePath(buf, sz_slot) == 0 {
+            stone_ll_str_new(out, buf, rt_cstrlen(buf))
+            return
+        }
+    } else {
+        let n = readlink(Ptr.cstr("/proc/self/exe"), buf, 4095)
+        if n > 0 {
+            Ptr.write_u8(buf, n, 0)
+            stone_ll_str_new(out, buf, n)
+            return
+        }
+    }
+    let argc = stone_ll_get_argc()
+    let argv = stone_ll_get_argv()
+    if argc > 0 && !Ptr.is_null(argv) {
+        let a0 = Ptr.read_ptr(argv, 0)
+        if !Ptr.is_null(a0) {
+            stone_ll_str_new(out, a0, rt_cstrlen(a0))
+            return
+        }
+    }
+    stone_ll_str_new(out, Ptr.cstr(""), 0)
+}
+
+// ============================================================================
+// 4. Clock + FixedClock Office (5 functions)
+// ============================================================================
+
+@export fn stone_ll_clock_monotonic_ns() -> i64 {
+    if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
+        let ms = of_fixed_clock_current_ms()
+        if ms > (OF_I64_MAX / 1000000) { return OF_I64_MAX }
+        if ms < (OF_I64_MIN / 1000000) { return OF_I64_MIN }
+        return ms * 1000000
+    }
+    os_clock_mono_ns()
+}
+
+@export fn stone_ll_clock_unix_ms() -> i64 {
+    if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
+        return of_fixed_clock_current_ms()
+    }
+    os_clock_unix_ms()
+}
+
+@export fn stone_ll_clock_sleep_ms(ms: i64) {
+    if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
+        if ms > 0 {
+            of_fixed_clock_advance_ms(ms)
+        }
+        return
+    }
+    os_sleep_ms(ms)
+}
+
+@export fn stone_ll_clock_push_fixed(ms: i64) {
+    let depth_slot = of_fixed_clock_depth_slot()
+    let slot = Ptr.read_i64(depth_slot, 0)
+    Ptr.write_i64(depth_slot, 0, slot + 1)
+    if slot >= 0 && slot < OF_FIXED_CLOCK_MAX_DEPTH {
+        Ptr.write_i64(of_fixed_clock_ms_slot(), slot * 8, ms)
+    }
+}
+
+@export fn stone_ll_clock_pop_fixed() {
+    let depth_slot = of_fixed_clock_depth_slot()
+    let depth = Ptr.read_i64(depth_slot, 0)
+    if depth > 0 {
+        Ptr.write_i64(depth_slot, 0, depth - 1)
+    }
+}
+
+// ============================================================================
+// 5. Process Office (4 functions)
+// ============================================================================
+
+@export fn stone_ll_process_exit(code: i64) {
+    exit(code as i32)
+}
+
+fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
+    let mut cap: i64 = 256
+    let mut len: i64 = 0
+    let mut buf = rt_alloc(cap)
+    let mut i: i64 = 0
+    while i < argc {
+        let a = Ptr.read_ptr(argv, i * 8)
+        let alen = if Ptr.is_null(a) { 0 } else { rt_cstrlen(a) }
+        let mut need_q = alen == 0
+        let mut j: i64 = 0
+        while !need_q && j < alen {
+            let c = Ptr.read_u8(a, j)
+            if c == 32 || c == 9 || c == 34 { need_q = true }
+            j += 1
+        }
+        let need_space = len + alen * 2 + 8
+        if need_space > cap {
+            while cap < need_space { cap = cap * 2 }
+            buf = rt_realloc(buf, cap)
+        }
+        if i > 0 {
+            Ptr.write_u8(buf, len, 32)
+            len += 1
+        }
+        if need_q {
+            Ptr.write_u8(buf, len, 34)
+            len += 1
+        }
+        j = 0
+        while j < alen {
+            let c = Ptr.read_u8(a, j)
+            if c == 34 {
+                Ptr.write_u8(buf, len, 92)
+                len += 1
+            }
+            Ptr.write_u8(buf, len, c)
+            len += 1
+            j += 1
+        }
+        if need_q {
+            Ptr.write_u8(buf, len, 34)
+            len += 1
+        }
+        i += 1
+    }
+    Ptr.write_u8(buf, len, 0)
+    buf
+}
+
+@export fn stone_ll_process_run(cmd: ptr, args_vec: ptr) -> i64 {
+    let tmp_c = Ptr.stack_buf(16)
+    let argc_slot = Ptr.stack_buf(8)
+    let csv = if Ptr.is_null(cmd) {
+        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+        tmp_c
+    } else {
+        of_val_as_str(cmd, tmp_c)
+    }
+    let cdata = rt_str_data(csv)
+    let clen = rt_str_len(csv)
+    let cmd_c = rt_alloc(clen + 1)
+    if clen > 0 {
+        Ptr.memcpy(cmd_c, cdata, clen)
+    }
+    Ptr.write_u8(cmd_c, clen, 0)
+
+    let argv = of_build_argv(cmd_c, args_vec, argc_slot)
+    let argc = Ptr.read_i64(argc_slot, 0)
+    let mut rc: i64 = -1
+
+    let _ = fflush(Ptr.null())
+    if Ptr.target_os() == OS_WINDOWS {
+        let cmdline = of_win_build_cmdline(argv, argc)
+        let si = Ptr.stack_buf(112)
+        let pi = Ptr.stack_buf(32)
+        Ptr.memset(si, 0, 112)
+        Ptr.memset(pi, 0, 32)
+        Ptr.write_i32(si, 0, 104)
+        if CreateProcessA(Ptr.null(), cmdline, Ptr.null(), Ptr.null(), 0, 0, Ptr.null(), Ptr.null(), si, pi) != 0 {
+            let hproc = Ptr.read_ptr(pi, 0)
+            let hthr = Ptr.read_ptr(pi, 8)
+            let _ = WaitForSingleObject(hproc, -1)
+            let ec_slot = Ptr.stack_buf(4)
+            Ptr.write_i32(ec_slot, 0, -1)
+            if GetExitCodeProcess(hproc, ec_slot) != 0 {
+                rc = Ptr.read_u32(ec_slot, 0)
+            }
+            let _ = CloseHandle(hthr)
+            let _ = CloseHandle(hproc)
+        }
+        free(cmdline)
+    } else {
+        let pid = fork()
+        if pid == 0 {
+            let _ = execvp(cmd_c, argv)
+            exit(127)
+        } else if pid > 0 {
+            rc = of_wait_exit_code(pid)
+        }
+    }
+
+    of_free_argv(argv, argc)
+    free(cmd_c)
+    rc
+}
+
+@export fn stone_ll_process_capture(out: ptr, cmd: ptr, args_vec: ptr) {
+    if Ptr.is_null(out) { return }
+    let tmp_c = Ptr.stack_buf(16)
+    let argc_slot = Ptr.stack_buf(8)
+    let pipefd = Ptr.stack_buf(8)
+    let hdr = Ptr.stack_buf(64)
+
+    let csv = if Ptr.is_null(cmd) {
+        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+        tmp_c
+    } else {
+        of_val_as_str(cmd, tmp_c)
+    }
+    let cdata = rt_str_data(csv)
+    let clen = rt_str_len(csv)
+    let cmd_c = rt_alloc(clen + 1)
+    if clen > 0 {
+        Ptr.memcpy(cmd_c, cdata, clen)
+    }
+    Ptr.write_u8(cmd_c, clen, 0)
+
+    let argv = of_build_argv(cmd_c, args_vec, argc_slot)
+    let argc = Ptr.read_i64(argc_slot, 0)
+
+    let mut cap: i64 = 4096
+    let mut len: i64 = 0
+    let mut buf = rt_alloc(cap)
+    let mut rc: i64 = -1
+
+    if Ptr.target_os() == OS_WINDOWS {
+        let sa = Ptr.stack_buf(24)
+        Ptr.memset(sa, 0, 24)
+        Ptr.write_i32(sa, 0, 24)
+        Ptr.write_i32(sa, 16, 1)
+        let hr_slot = Ptr.stack_buf(8)
+        let hw_slot = Ptr.stack_buf(8)
+        if CreatePipe(hr_slot, hw_slot, sa, 0) != 0 {
+            let hread = Ptr.read_ptr(hr_slot, 0)
+            let hwrite = Ptr.read_ptr(hw_slot, 0)
+            let _ = SetHandleInformation(hread, 1, 0)
+            let si = Ptr.stack_buf(112)
+            let pi = Ptr.stack_buf(32)
+            Ptr.memset(si, 0, 112)
+            Ptr.memset(pi, 0, 32)
+            Ptr.write_i32(si, 0, 104)
+            Ptr.write_i32(si, 60, 256)
+            Ptr.write_ptr(si, 80, GetStdHandle(-10))
+            Ptr.write_ptr(si, 88, hwrite)
+            Ptr.write_ptr(si, 96, hwrite)
+            let cmdline = of_win_build_cmdline(argv, argc)
+            let _ = fflush(Ptr.null())
+            let ok_cp = CreateProcessA(Ptr.null(), cmdline, Ptr.null(), Ptr.null(), 1, 0, Ptr.null(), Ptr.null(), si, pi) != 0
+            let _ = CloseHandle(hwrite)
+            if ok_cp {
+                let hproc = Ptr.read_ptr(pi, 0)
+                let hthr = Ptr.read_ptr(pi, 8)
+                let got_slot = Ptr.stack_buf(4)
+                while true {
+                    if len + 4096 > cap {
+                        cap = cap * 2
+                        buf = rt_realloc(buf, cap)
+                    }
+                    Ptr.write_i32(got_slot, 0, 0)
+                    let ok_r = ReadFile(hread, Ptr.add(buf, len), (cap - len - 1) as i32, got_slot, Ptr.null())
+                    let n = Ptr.read_u32(got_slot, 0)
+                    if ok_r == 0 || n == 0 { break }
+                    len += n
+                }
+                let _ = WaitForSingleObject(hproc, -1)
+                let ec_slot = Ptr.stack_buf(4)
+                Ptr.write_i32(ec_slot, 0, -1)
+                if GetExitCodeProcess(hproc, ec_slot) != 0 {
+                    rc = Ptr.read_u32(ec_slot, 0)
+                }
+                let _ = CloseHandle(hthr)
+                let _ = CloseHandle(hproc)
+            }
+            free(cmdline)
+            let _ = CloseHandle(hread)
+        }
+    } else {
+        if pipe(pipefd) == 0 {
+            let rfd = Ptr.read_i32(pipefd, 0) as i32
+            let wfd = Ptr.read_i32(pipefd, 4) as i32
+            let _ = fflush(Ptr.null())
+            let pid = fork()
+            if pid == 0 {
+                let _ = close(rfd)
+                let _ = dup2(wfd, 1)
+                let _ = dup2(wfd, 2)
+                let _ = close(wfd)
+                let _ = execvp(cmd_c, argv)
+                exit(127)
+            } else if pid > 0 {
+                let _ = close(wfd)
+                let mut retries: i64 = 0
+                while true {
+                    if len + 4096 > cap {
+                        cap = cap * 2
+                        buf = rt_realloc(buf, cap)
+                    }
+                    let n = read(rfd, Ptr.add(buf, len), cap - len - 1)
+                    if n > 0 {
+                        len += n
+                        retries = 0
+                    } else if n == 0 {
+                        break
+                    } else {
+                        retries += 1
+                        if retries >= 4 { break }
+                    }
+                }
+                let _ = close(rfd)
+                rc = of_wait_exit_code(pid)
+            } else {
+                let _ = close(rfd)
+                let _ = close(wfd)
+            }
+        }
+    }
+
+    let mut hlen = of_fmt_i64(hdr, rc)
+    Ptr.write_u8(hdr, hlen, 10)
+    hlen += 1
+    let total = hlen + len
+    let res = rt_alloc(total + 1)
+    Ptr.memcpy(res, hdr, hlen)
+    if len > 0 {
+        Ptr.memcpy(Ptr.add(res, hlen), buf, len)
+    }
+    Ptr.write_u8(res, total, 0)
+    stone_ll_str_new(out, res, total)
+
+    free(res)
+    free(buf)
+    of_free_argv(argv, argc)
+    free(cmd_c)
+}
+
+@export fn stone_ll_getpid() -> i64 {
+    os_getpid() as i64
+}
+
+// ============================================================================
+// 6. Random Office (2 functions)
+// ============================================================================
+
+@export fn stone_ll_rand_seed_new(seed: i64) -> i64 {
+    let slot = of_rng_slot()
+    let s: u64 = if seed != 0 { seed as u64 } else { OF_RNG_DEFAULT_SEED }
+    Ptr.write_u64(slot, 0, s)
+    Ptr.write_i64(slot, 8, 1)
+    seed
+}
+
+@export fn stone_ll_rand_next_u64() -> i64 {
+    let slot = of_rng_slot()
+    if Ptr.read_i64(slot, 8) == 0 {
+        Ptr.write_u64(slot, 0, OF_RNG_DEFAULT_SEED)
+        Ptr.write_i64(slot, 8, 1)
+    }
+    let s: u64 = Ptr.read_u64(slot, 0) + OF_SPLITMIX_GAMMA
+    Ptr.write_u64(slot, 0, s)
+    of_splitmix_mix(s) as i64
+}
+
+// ============================================================================
+// 7. Property Testing Tape Office (11 functions)
+// ============================================================================
+
+@export fn stone_ll_tape_new(out: ptr, seed: i64) {
+    if Ptr.is_null(out) { return }
+    let fnames = Ptr.stack_buf(16)
+    let fvals = Ptr.stack_buf(32)
+    Ptr.write_ptr(fnames, 0, Ptr.cstr("state"))
+    Ptr.write_ptr(fnames, 8, Ptr.cstr("seed"))
+    let init_state: u64 = if seed != 0 { seed as u64 } else { OF_RNG_DEFAULT_SEED }
+    rt_val_set_i64(fvals, SV_UINT, init_state as i64)
+    rt_val_set_i64(Ptr.add(fvals, VAL_SIZE), SV_UINT, seed)
+    stone_ll_struct_new(out, Ptr.cstr("Tape"), fnames, fvals, 2)
+}
+
+@export fn stone_ll_tape_next_u64(t: ptr) -> i64 {
+    if Ptr.is_null(t) { return 0 }
+    if rt_val_tag(t) == SV_STRUCT {
+        let st = rt_val_ptr(t)
+        if !Ptr.is_null(st) && Ptr.read_i64(st, STRUCT_FCOUNT) >= 1 {
+            let fields = Ptr.read_ptr(st, STRUCT_FIELDS)
+            if !Ptr.is_null(fields) {
+                let s: u64 = of_val_as_u64(fields) + OF_SPLITMIX_GAMMA
+                rt_val_set_i64(fields, SV_UINT, s as i64)
+                return of_splitmix_mix(s) as i64
+            }
+        }
+    }
+    stone_ll_rand_next_u64()
+}
+
+@export fn stone_ll_tape_next_f64(t: ptr) -> f64 {
+    if Ptr.is_null(t) { return 0.0 }
+    let r: u64 = stone_ll_tape_next_u64(t) as u64
+    ((r >> 11u64) as f64) * (1.0 / 9007199254740992.0)
+}
+
+@export fn stone_ll_tape_range_i64(t: ptr, lo: i64, hi: i64) -> i64 {
+    if Ptr.is_null(t) || hi <= lo { return lo }
+    let span: u64 = (hi as u64) - (lo as u64)
+    let r: u64 = stone_ll_tape_next_u64(t) as u64
+    ((lo as u64) + (r % span)) as i64
+}
+
+@export fn stone_ll_tape_range_inclusive(t: ptr, lo: i64, hi: i64) -> i64 {
+    if Ptr.is_null(t) || hi <= lo { return lo }
+    let diff: u64 = (hi as u64) - (lo as u64)
+    let r: u64 = stone_ll_tape_next_u64(t) as u64
+    if diff == 0xFFFFFFFFFFFFFFFFu64 {
+        return r as i64
+    }
+    ((lo as u64) + (r % (diff + 1u64))) as i64
+}
+
+@export fn stone_ll_tape_range_u64(t: ptr, lo: i64, hi: i64) -> i64 {
+    let ulo: u64 = lo as u64
+    let uhi: u64 = hi as u64
+    if Ptr.is_null(t) || uhi <= ulo { return lo }
+    let span: u64 = uhi - ulo
+    let r: u64 = stone_ll_tape_next_u64(t) as u64
+    (ulo + (r % span)) as i64
+}
+
+@export fn stone_ll_tape_choose_index(t: ptr, n: i64) -> i64 {
+    if Ptr.is_null(t) || n <= 1 { return 0 }
+    let r: u64 = stone_ll_tape_next_u64(t) as u64
+    (r % (n as u64)) as i64
+}
+
+@export fn stone_ll_tape_choose(out: ptr, t: ptr, vec: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(t) || Ptr.is_null(vec) {
+        stone_ll_unit(out)
+        return
+    }
+    let tag = rt_val_tag(vec)
+    let obj = rt_val_ptr(vec)
+    let is_vec = tag == SV_VEC || tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC
+    if !is_vec || Ptr.is_null(obj) {
+        rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on non-array\n"))
+        exit(1)
+    }
+    let len = if tag == SV_PODVEC {
+        Ptr.read_i64(obj, POD_LEN)
+    } else {
+        Ptr.read_i64(obj, BUF_LEN)
+    }
+    if len <= 0 {
+        rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on empty array\n"))
+        exit(1)
+    }
+    let idx: i64 = ((stone_ll_tape_next_u64(t) as u64) % (len as u64)) as i64
+    stone_ll_vec_get_checked(out, vec, idx)
+}
+
+@export fn stone_ll_tape_seed(t: ptr) -> i64 {
+    if !Ptr.is_null(t) && rt_val_tag(t) == SV_STRUCT {
+        let st = rt_val_ptr(t)
+        if !Ptr.is_null(st) && Ptr.read_i64(st, STRUCT_FCOUNT) >= 2 {
+            let fields = Ptr.read_ptr(st, STRUCT_FIELDS)
+            if !Ptr.is_null(fields) {
+                return of_val_as_u64(Ptr.add(fields, VAL_SIZE)) as i64
+            }
+        }
+    }
+    0
+}
+
+@export fn stone_ll_tape_bytes(out: ptr, t: ptr, n: i64) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(t) {
+        stone_ll_bytes_zeros(out, 0)
+        return
+    }
+    let len = if n > 0 { n } else { 0 }
+    stone_ll_bytes_with_cap(out, if len > 0 { len } else { 16 })
+    let bobj = rt_val_ptr(out)
+    let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+    let mut i: i64 = 0
+    while i < len {
+        let r = stone_ll_tape_next_u64(t)
+        Ptr.write_u8(bdata, i, r & 255)
+        i += 1
+    }
+    if !Ptr.is_null(bobj) {
+        Ptr.write_i64(bobj, BUF_LEN, len)
+    }
+}
+
+@export fn stone_ll_tape_str(out: ptr, t: ptr, n: i64) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(t) {
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    let cap = if n > 0 { n } else { 0 }
+    let len: i64 = if cap > 0 {
+        ((stone_ll_tape_next_u64(t) as u64) % ((cap + 1) as u64)) as i64
+    } else {
+        0
+    }
+    if len <= 0 {
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    let alpha = Ptr.cstr("abcdefghijklmnopqrstuvwxyz0123456789_-")
+    let alen: u64 = 38u64
+    let buf = rt_alloc(len + 1)
+    let mut i: i64 = 0
+    while i < len {
+        let idx = ((stone_ll_tape_next_u64(t) as u64) % alen) as i64
+        Ptr.write_u8(buf, i, Ptr.read_u8(alpha, idx))
+        i += 1
+    }
+    Ptr.write_u8(buf, len, 0)
+    stone_ll_str_new(out, buf, len)
+    free(buf)
+}

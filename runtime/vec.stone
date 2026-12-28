@@ -1,0 +1,2342 @@
+// ============================================================================
+// Stone 0.2.0 — Pure-Stone Freestanding Vector, Packed Typed Vec & Bytes Runtime
+// (`runtime/vec.stone`)
+//
+// Zero C source files: compiled with `--no-runtime`, uses only scalars & Ptr.*.
+// All non-@export helpers are prefixed `vc_` (constants `VC_`) for
+// collision-free merging into `runtime/rt.stone`.
+// ============================================================================
+
+use ffi
+
+const VC_MIN_CAP: i64      = 4
+const VC_DEF_CAP: i64      = 8
+const VC_BYTES_DEF: i64    = 16
+const VC_SORT_RUN: i64     = 16
+const VC_HALF_MAX_I64: i64 = 4611686018427387903
+const VC_POD_SBUF: i64     = 256
+
+// --- Internal Helpers (vc_ prefixed) ---
+
+fn vc_is_any_vec(tag: i64) -> bool {
+    tag == SV_VEC || tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC
+}
+
+fn vc_pod_box(pv: ptr, out_val: ptr, elem: ptr) {
+    let bf = Ptr.read_ptr(pv, POD_BOX)
+    if Ptr.is_null(bf) {
+        rt_val_set_i64(out_val, SV_UNIT, 0)
+        return
+    }
+    rt_val_set_i64(out_val, SV_UNIT, 0)
+    Ptr.call_v_pp(bf, out_val, elem)
+}
+
+fn vc_pod_unbox(pv: ptr, val: ptr, out_elem: ptr) {
+    let uf = Ptr.read_ptr(pv, POD_UNBOX)
+    if Ptr.is_null(uf) { return }
+    Ptr.call_v_pp(uf, val, out_elem)
+}
+
+fn vc_vec_grow(vec: ptr, need: i64) {
+    let cap = Ptr.read_i64(vec, BUF_CAP)
+    if need <= cap { return }
+    let mut nc = if cap > 0 { cap * 2 } else { VC_DEF_CAP }
+    while nc < need {
+        nc = if nc > VC_HALF_MAX_I64 { need } else { nc * 2 }
+    }
+    let old_data = Ptr.read_ptr(vec, BUF_DATA)
+    let new_data = rt_realloc(old_data, nc * VAL_SIZE)
+    Ptr.write_ptr(vec, BUF_DATA, new_data)
+    Ptr.write_i64(vec, BUF_CAP, nc)
+}
+
+fn vc_i64vec_grow(vec: ptr, need: i64) {
+    let cap = Ptr.read_i64(vec, BUF_CAP)
+    if need <= cap { return }
+    let mut nc = if cap > 0 { cap * 2 } else { VC_DEF_CAP }
+    while nc < need {
+        nc = if nc > VC_HALF_MAX_I64 { need } else { nc * 2 }
+    }
+    let old_data = Ptr.read_ptr(vec, BUF_DATA)
+    let new_data = rt_realloc(old_data, nc * 8)
+    Ptr.write_ptr(vec, BUF_DATA, new_data)
+    Ptr.write_i64(vec, BUF_CAP, nc)
+}
+
+fn vc_f64vec_grow(vec: ptr, need: i64) {
+    let cap = Ptr.read_i64(vec, BUF_CAP)
+    if need <= cap { return }
+    let mut nc = if cap > 0 { cap * 2 } else { VC_DEF_CAP }
+    while nc < need {
+        nc = if nc > VC_HALF_MAX_I64 { need } else { nc * 2 }
+    }
+    let old_data = Ptr.read_ptr(vec, BUF_DATA)
+    let new_data = rt_realloc(old_data, nc * 8)
+    Ptr.write_ptr(vec, BUF_DATA, new_data)
+    Ptr.write_i64(vec, BUF_CAP, nc)
+}
+
+fn vc_podvec_grow(pv: ptr, need: i64) {
+    let cap = Ptr.read_i64(pv, POD_CAP)
+    if need <= cap { return }
+    let es = Ptr.read_i64(pv, POD_ESIZE)
+    let mut nc = if cap > 0 { cap * 2 } else { VC_DEF_CAP }
+    while nc < need {
+        nc = if nc > VC_HALF_MAX_I64 { need } else { nc * 2 }
+    }
+    let old_data = Ptr.read_ptr(pv, POD_DATA)
+    let new_data = rt_realloc(old_data, nc * es)
+    Ptr.write_ptr(pv, POD_DATA, new_data)
+    Ptr.write_i64(pv, POD_CAP, nc)
+}
+
+fn vc_bytes_grow(b: ptr, new_cap: i64) {
+    let old_data = Ptr.read_ptr(b, BUF_DATA)
+    let old_cap = Ptr.read_i64(b, BUF_CAP)
+    let len = Ptr.read_i64(b, BUF_LEN)
+    if Ptr.read_u8(b, BYTES_MMAP) != 0 {
+        let nb = rt_alloc(new_cap)
+        if len > 0 && !Ptr.is_null(old_data) {
+            Ptr.memcpy(nb, old_data, len)
+        }
+        if !Ptr.is_null(old_data) && old_cap > 0 {
+            if Ptr.target_os() != OS_WINDOWS {
+                let _ = munmap(old_data, old_cap)
+            }
+        }
+        Ptr.write_ptr(b, BUF_DATA, nb)
+        Ptr.write_u8(b, BYTES_MMAP, 0)
+    } else {
+        Ptr.write_ptr(b, BUF_DATA, rt_realloc(old_data, new_cap))
+    }
+    Ptr.write_i64(b, BUF_CAP, new_cap)
+}
+
+fn vc_bytes_reserve(b: ptr, extra: i64) {
+    if extra <= 0 { return }
+    let len = Ptr.read_i64(b, BUF_LEN)
+    let cap = Ptr.read_i64(b, BUF_CAP)
+    if extra > cap - len {
+        let need = len + extra
+        let mut nc = if cap > 0 { cap } else { VC_BYTES_DEF }
+        while nc < need {
+            nc = if nc > VC_HALF_MAX_I64 { need } else { nc * 2 }
+        }
+        vc_bytes_grow(b, nc)
+    }
+}
+
+fn vc_bytes_push_u8(b: ptr, byte_val: i64) {
+    let len = Ptr.read_i64(b, BUF_LEN)
+    let cap = Ptr.read_i64(b, BUF_CAP)
+    if len >= cap {
+        let nc = if cap > 0 { cap * 2 } else { VC_BYTES_DEF }
+        vc_bytes_grow(b, nc)
+    }
+    let data = Ptr.read_ptr(b, BUF_DATA)
+    Ptr.write_u8(data, len, byte_val & 255)
+    Ptr.write_i64(b, BUF_LEN, len + 1)
+}
+
+fn vc_any_vec_get_val(out: ptr, v: ptr, idx: i64) {
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    if tag == SV_VEC {
+        rt_val_copy(out, Ptr.add(Ptr.read_ptr(obj, BUF_DATA), idx * VAL_SIZE))
+        return
+    }
+    if tag == SV_I64VEC {
+        rt_val_set_i64(out, SV_INT, Ptr.read_i64(Ptr.read_ptr(obj, BUF_DATA), idx * 8))
+        return
+    }
+    if tag == SV_F64VEC {
+        rt_val_set_f64(out, Ptr.read_f64(Ptr.read_ptr(obj, BUF_DATA), idx * 8))
+        return
+    }
+    if tag == SV_PODVEC {
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        vc_pod_box(obj, out, Ptr.add(Ptr.read_ptr(obj, POD_DATA), idx * es))
+        return
+    }
+    rt_val_set_i64(out, SV_UNIT, 0)
+}
+
+fn vc_f64_is_nan(x: f64) -> bool {
+    let bits = Ptr.f64_to_bits(x)
+    let exp_mask: i64 = 0x7FF0000000000000
+    let frac_mask: i64 = 0x000FFFFFFFFFFFFF
+    (bits & exp_mask) == exp_mask && (bits & frac_mask) != 0
+}
+
+fn vc_f64_gt(a: f64, b: f64) -> bool {
+    let na = vc_f64_is_nan(a)
+    let nb = vc_f64_is_nan(b)
+    if na && nb { return false }
+    if na { return true }
+    if nb { return false }
+    a > b
+}
+
+fn vc_cmp_take_right(cv: ptr) -> bool {
+    let tag = rt_val_tag(cv)
+    if tag == SV_INT {
+        return rt_val_i64(cv) > 0
+    }
+    if tag == SV_BOOL {
+        return rt_val_i64(cv) == 0
+    }
+    false
+}
+
+fn vc_sort_i64(data: ptr, n: i64) {
+    if n <= 1 { return }
+    let mut start: i64 = 0
+    while start < n {
+        let mut end = start + VC_SORT_RUN
+        if end > n { end = n }
+        let mut i = start + 1
+        while i < end {
+            let key = Ptr.read_i64(data, i * 8)
+            let mut j = i - 1
+            while j >= start && Ptr.read_i64(data, j * 8) > key {
+                Ptr.write_i64(data, (j + 1) * 8, Ptr.read_i64(data, j * 8))
+                j -= 1
+            }
+            Ptr.write_i64(data, (j + 1) * 8, key)
+            i += 1
+        }
+        start += VC_SORT_RUN
+    }
+    if n <= VC_SORT_RUN { return }
+
+    let tmp = rt_alloc(n * 8)
+    let mut src = data
+    let mut dst = tmp
+    let mut width: i64 = VC_SORT_RUN
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                let vi = Ptr.read_i64(src, i * 8)
+                let vj = Ptr.read_i64(src, j * 8)
+                if vi > vj {
+                    Ptr.write_i64(dst, k * 8, vj)
+                    j += 1
+                } else {
+                    Ptr.write_i64(dst, k * 8, vi)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, i * 8), (mid - i) * 8)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, j * 8), (right - j) * 8)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    if src != data {
+        Ptr.memcpy(data, src, n * 8)
+    }
+    free(tmp)
+}
+
+fn vc_sort_f64(data: ptr, n: i64) {
+    if n <= 1 { return }
+    let mut start: i64 = 0
+    while start < n {
+        let mut end = start + VC_SORT_RUN
+        if end > n { end = n }
+        let mut i = start + 1
+        while i < end {
+            let key = Ptr.read_f64(data, i * 8)
+            let mut j = i - 1
+            while j >= start && vc_f64_gt(Ptr.read_f64(data, j * 8), key) {
+                Ptr.write_f64(data, (j + 1) * 8, Ptr.read_f64(data, j * 8))
+                j -= 1
+            }
+            Ptr.write_f64(data, (j + 1) * 8, key)
+            i += 1
+        }
+        start += VC_SORT_RUN
+    }
+    if n <= VC_SORT_RUN { return }
+
+    let tmp = rt_alloc(n * 8)
+    let mut src = data
+    let mut dst = tmp
+    let mut width: i64 = VC_SORT_RUN
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                let vi = Ptr.read_f64(src, i * 8)
+                let vj = Ptr.read_f64(src, j * 8)
+                if vc_f64_gt(vi, vj) {
+                    Ptr.write_f64(dst, k * 8, vj)
+                    j += 1
+                } else {
+                    Ptr.write_f64(dst, k * 8, vi)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, i * 8), (mid - i) * 8)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, j * 8), (right - j) * 8)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    if src != data {
+        Ptr.memcpy(data, src, n * 8)
+    }
+    free(tmp)
+}
+
+fn vc_sort_val(data: ptr, n: i64) {
+    if n <= 1 { return }
+    let key_slot = Ptr.stack_buf(VAL_SIZE)
+    let mut start: i64 = 0
+    while start < n {
+        let mut end = start + VC_SORT_RUN
+        if end > n { end = n }
+        let mut i = start + 1
+        while i < end {
+            rt_val_copy(key_slot, Ptr.add(data, i * VAL_SIZE))
+            let mut j = i - 1
+            while j >= start && stone_ll_cmp(Ptr.add(data, j * VAL_SIZE), key_slot) > 0 {
+                rt_val_copy(Ptr.add(data, (j + 1) * VAL_SIZE), Ptr.add(data, j * VAL_SIZE))
+                j -= 1
+            }
+            rt_val_copy(Ptr.add(data, (j + 1) * VAL_SIZE), key_slot)
+            i += 1
+        }
+        start += VC_SORT_RUN
+    }
+    if n <= VC_SORT_RUN { return }
+
+    let tmp = rt_alloc(n * VAL_SIZE)
+    let mut src = data
+    let mut dst = tmp
+    let mut width: i64 = VC_SORT_RUN
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                let pi = Ptr.add(src, i * VAL_SIZE)
+                let pj = Ptr.add(src, j * VAL_SIZE)
+                if stone_ll_cmp(pi, pj) > 0 {
+                    rt_val_copy(Ptr.add(dst, k * VAL_SIZE), pj)
+                    j += 1
+                } else {
+                    rt_val_copy(Ptr.add(dst, k * VAL_SIZE), pi)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * VAL_SIZE), Ptr.add(src, i * VAL_SIZE), (mid - i) * VAL_SIZE)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * VAL_SIZE), Ptr.add(src, j * VAL_SIZE), (right - j) * VAL_SIZE)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    if src != data {
+        Ptr.memcpy(data, src, n * VAL_SIZE)
+    }
+    free(tmp)
+}
+
+fn vc_sort_by_f64(vec: ptr, cl: ptr) {
+    let n = Ptr.read_i64(vec, BUF_LEN)
+    if n <= 1 { return }
+    let args = Ptr.stack_buf(32)
+    let cv = Ptr.stack_buf(VAL_SIZE)
+    let b1 = rt_alloc(n * 8)
+    let b2 = rt_alloc(n * 8)
+    let data = Ptr.read_ptr(vec, BUF_DATA)
+    Ptr.memcpy(b1, data, n * 8)
+    let mut src = b1
+    let mut dst = b2
+    let mut width: i64 = 1
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                stone_ll_gc_maybe()
+                let vi = Ptr.read_f64(src, i * 8)
+                let vj = Ptr.read_f64(src, j * 8)
+                rt_val_set_f64(args, vi)
+                rt_val_set_f64(Ptr.add(args, VAL_SIZE), vj)
+                stone_ll_closure_call(cv, cl, args, 2)
+                if vc_cmp_take_right(cv) {
+                    Ptr.write_f64(dst, k * 8, vj)
+                    j += 1
+                } else {
+                    Ptr.write_f64(dst, k * 8, vi)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, i * 8), (mid - i) * 8)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, j * 8), (right - j) * 8)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    Ptr.memcpy(Ptr.read_ptr(vec, BUF_DATA), src, n * 8)
+    free(b1)
+    free(b2)
+}
+
+fn vc_sort_by_i64(vec: ptr, cl: ptr) {
+    let n = Ptr.read_i64(vec, BUF_LEN)
+    if n <= 1 { return }
+    let args = Ptr.stack_buf(32)
+    let cv = Ptr.stack_buf(VAL_SIZE)
+    let b1 = rt_alloc(n * 8)
+    let b2 = rt_alloc(n * 8)
+    let data = Ptr.read_ptr(vec, BUF_DATA)
+    Ptr.memcpy(b1, data, n * 8)
+    let mut src = b1
+    let mut dst = b2
+    let mut width: i64 = 1
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                stone_ll_gc_maybe()
+                let vi = Ptr.read_i64(src, i * 8)
+                let vj = Ptr.read_i64(src, j * 8)
+                rt_val_set_i64(args, SV_INT, vi)
+                rt_val_set_i64(Ptr.add(args, VAL_SIZE), SV_INT, vj)
+                stone_ll_closure_call(cv, cl, args, 2)
+                if vc_cmp_take_right(cv) {
+                    Ptr.write_i64(dst, k * 8, vj)
+                    j += 1
+                } else {
+                    Ptr.write_i64(dst, k * 8, vi)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, i * 8), (mid - i) * 8)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * 8), Ptr.add(src, j * 8), (right - j) * 8)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    Ptr.memcpy(Ptr.read_ptr(vec, BUF_DATA), src, n * 8)
+    free(b1)
+    free(b2)
+}
+
+fn vc_sort_by_pod(pv: ptr, cl: ptr) {
+    let n = Ptr.read_i64(pv, POD_LEN)
+    if n <= 1 { return }
+    let es = Ptr.read_i64(pv, POD_ESIZE)
+    let args = Ptr.stack_buf(32)
+    let cv = Ptr.stack_buf(VAL_SIZE)
+    let b1 = rt_alloc(n * es)
+    let b2 = rt_alloc(n * es)
+    let data = Ptr.read_ptr(pv, POD_DATA)
+    Ptr.memcpy(b1, data, n * es)
+    let mut src = b1
+    let mut dst = b2
+    let mut width: i64 = 1
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                stone_ll_gc_maybe()
+                vc_pod_box(pv, args, Ptr.add(src, i * es))
+                vc_pod_box(pv, Ptr.add(args, VAL_SIZE), Ptr.add(src, j * es))
+                stone_ll_closure_call(cv, cl, args, 2)
+                if vc_cmp_take_right(cv) {
+                    Ptr.memcpy(Ptr.add(dst, k * es), Ptr.add(src, j * es), es)
+                    j += 1
+                } else {
+                    Ptr.memcpy(Ptr.add(dst, k * es), Ptr.add(src, i * es), es)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * es), Ptr.add(src, i * es), (mid - i) * es)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * es), Ptr.add(src, j * es), (right - j) * es)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    Ptr.memcpy(Ptr.read_ptr(pv, POD_DATA), src, n * es)
+    free(b1)
+    free(b2)
+}
+
+fn vc_sort_by_val(vec: ptr, cl: ptr) {
+    let n = Ptr.read_i64(vec, BUF_LEN)
+    if n <= 1 { return }
+    let args = Ptr.stack_buf(32)
+    let cv = Ptr.stack_buf(VAL_SIZE)
+    let b1 = rt_alloc(n * VAL_SIZE)
+    let b2 = rt_alloc(n * VAL_SIZE)
+    let data = Ptr.read_ptr(vec, BUF_DATA)
+    Ptr.memcpy(b1, data, n * VAL_SIZE)
+    let mut src = b1
+    let mut dst = b2
+    let mut width: i64 = 1
+    while width < n {
+        let mut left: i64 = 0
+        while left < n {
+            let mut mid = left + width
+            if mid > n { mid = n }
+            let mut right = left + width * 2
+            if right > n { right = n }
+            let mut i = left
+            let mut j = mid
+            let mut k = left
+            while i < mid && j < right {
+                stone_ll_gc_maybe()
+                let pi = Ptr.add(src, i * VAL_SIZE)
+                let pj = Ptr.add(src, j * VAL_SIZE)
+                rt_val_copy(args, pi)
+                rt_val_copy(Ptr.add(args, VAL_SIZE), pj)
+                stone_ll_closure_call(cv, cl, args, 2)
+                if vc_cmp_take_right(cv) {
+                    rt_val_copy(Ptr.add(dst, k * VAL_SIZE), pj)
+                    j += 1
+                } else {
+                    rt_val_copy(Ptr.add(dst, k * VAL_SIZE), pi)
+                    i += 1
+                }
+                k += 1
+            }
+            if i < mid {
+                Ptr.memcpy(Ptr.add(dst, k * VAL_SIZE), Ptr.add(src, i * VAL_SIZE), (mid - i) * VAL_SIZE)
+                k += mid - i
+            }
+            if j < right {
+                Ptr.memcpy(Ptr.add(dst, k * VAL_SIZE), Ptr.add(src, j * VAL_SIZE), (right - j) * VAL_SIZE)
+            }
+            left += width * 2
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = width * 2
+    }
+    Ptr.memcpy(Ptr.read_ptr(vec, BUF_DATA), src, n * VAL_SIZE)
+    free(b1)
+    free(b2)
+}
+
+fn vc_reverse_vec_inplace(v: ptr) {
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let tmp = Ptr.stack_buf(VAL_SIZE)
+        let half = len / 2
+        let mut i: i64 = 0
+        while i < half {
+            let a = Ptr.add(data, i * VAL_SIZE)
+            let b = Ptr.add(data, (len - 1 - i) * VAL_SIZE)
+            rt_val_copy(tmp, a)
+            rt_val_copy(a, b)
+            rt_val_copy(b, tmp)
+            i += 1
+        }
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let half = len / 2
+        let mut i: i64 = 0
+        while i < half {
+            let j = len - 1 - i
+            let a = Ptr.read_i64(data, i * 8)
+            let b = Ptr.read_i64(data, j * 8)
+            Ptr.write_i64(data, i * 8, b)
+            Ptr.write_i64(data, j * 8, a)
+            i += 1
+        }
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let half = len / 2
+        let mut i: i64 = 0
+        while i < half {
+            let j = len - 1 - i
+            let a = Ptr.read_f64(data, i * 8)
+            let b = Ptr.read_f64(data, j * 8)
+            Ptr.write_f64(data, i * 8, b)
+            Ptr.write_f64(data, j * 8, a)
+            i += 1
+        }
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if len <= 1 { return }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        let data = Ptr.read_ptr(obj, POD_DATA)
+        let sbuf = Ptr.stack_buf(256)
+        let tmp = if es <= VC_POD_SBUF { sbuf } else { rt_alloc(es) }
+        let half = len / 2
+        let mut i: i64 = 0
+        while i < half {
+            let a = Ptr.add(data, i * es)
+            let b = Ptr.add(data, (len - 1 - i) * es)
+            Ptr.memcpy(tmp, a, es)
+            Ptr.memcpy(a, b, es)
+            Ptr.memcpy(b, tmp, es)
+            i += 1
+        }
+        if es > VC_POD_SBUF { free(tmp) }
+        return
+    }
+    if tag == SV_BYTES {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let half = len / 2
+        let mut i: i64 = 0
+        while i < half {
+            let j = len - 1 - i
+            let a = Ptr.read_u8(data, i)
+            let b = Ptr.read_u8(data, j)
+            Ptr.write_u8(data, i, b)
+            Ptr.write_u8(data, j, a)
+            i += 1
+        }
+    }
+}
+
+fn vc_reverse_str(out: ptr, v: ptr) {
+    let sdata = rt_str_data(v)
+    let slen = rt_str_len(v)
+    if slen <= 0 {
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    let buf = rt_alloc(slen + 1)
+    let mut pos: i64 = 0
+    let mut dst_end: i64 = slen
+    while pos < slen {
+        let b0 = Ptr.read_u8(sdata, pos)
+        let mut step: i64 = 1
+        if b0 < 128 {
+            step = 1
+        } else if (b0 & 0xE0) == 0xC0 && pos + 1 < slen {
+            step = 2
+        } else if (b0 & 0xF0) == 0xE0 && pos + 2 < slen {
+            step = 3
+        } else if (b0 & 0xF8) == 0xF0 && pos + 3 < slen {
+            step = 4
+        }
+        dst_end -= step
+        Ptr.memcpy(Ptr.add(buf, dst_end), Ptr.add(sdata, pos), step)
+        pos += step
+    }
+    Ptr.write_u8(buf, slen, 0)
+    stone_ll_str_new(out, buf, slen)
+    free(buf)
+}
+
+// ============================================================================
+// Exported Runtime ABI Functions (61 @export symbols)
+// ============================================================================
+
+@export fn stone_ll_bytes_from_mmap(out: ptr, addr: ptr, len: i64) {
+    if Ptr.is_null(out) { return }
+    let n = if len > 0 { len } else { 0 }
+    let obj = stone_ll_alloc_obj(BYTES_SIZE, GC_BYTES)
+    Ptr.write_ptr(obj, BUF_DATA, addr)
+    Ptr.write_i64(obj, BUF_LEN, n)
+    Ptr.write_i64(obj, BUF_CAP, n)
+    Ptr.write_u8(obj, BYTES_MMAP, 1)
+    rt_val_set_ptr(out, SV_BYTES, obj)
+}
+
+@export fn stone_ll_vec_with_cap(out: ptr, cap: i64) {
+    if Ptr.is_null(out) { return }
+    let c = if cap < VC_MIN_CAP { VC_MIN_CAP } else { cap }
+    let obj = stone_ll_alloc_obj(BUF_SIZE, GC_VEC)
+    let data = rt_alloc(c * VAL_SIZE)
+    Ptr.write_ptr(obj, BUF_DATA, data)
+    Ptr.write_i64(obj, BUF_LEN, 0)
+    Ptr.write_i64(obj, BUF_CAP, c)
+    rt_val_set_ptr(out, SV_VEC, obj)
+}
+
+@export fn stone_ll_vec_new(out: ptr) {
+    stone_ll_vec_with_cap(out, VC_DEF_CAP)
+}
+
+@export fn stone_ll_i64vec_with_cap(out: ptr, cap: i64) {
+    if Ptr.is_null(out) { return }
+    let c = if cap < VC_MIN_CAP { VC_MIN_CAP } else { cap }
+    let obj = stone_ll_alloc_obj(BUF_SIZE, GC_I64VEC)
+    let data = rt_alloc(c * 8)
+    Ptr.write_ptr(obj, BUF_DATA, data)
+    Ptr.write_i64(obj, BUF_LEN, 0)
+    Ptr.write_i64(obj, BUF_CAP, c)
+    rt_val_set_ptr(out, SV_I64VEC, obj)
+}
+
+@export fn stone_ll_i64vec_new(out: ptr) {
+    stone_ll_i64vec_with_cap(out, VC_DEF_CAP)
+}
+
+@export fn stone_ll_f64vec_with_cap(out: ptr, cap: i64) {
+    if Ptr.is_null(out) { return }
+    let c = if cap < VC_MIN_CAP { VC_MIN_CAP } else { cap }
+    let obj = stone_ll_alloc_obj(BUF_SIZE, GC_F64VEC)
+    let data = rt_alloc(c * 8)
+    Ptr.write_ptr(obj, BUF_DATA, data)
+    Ptr.write_i64(obj, BUF_LEN, 0)
+    Ptr.write_i64(obj, BUF_CAP, c)
+    rt_val_set_ptr(out, SV_F64VEC, obj)
+}
+
+@export fn stone_ll_f64vec_new(out: ptr) {
+    stone_ll_f64vec_with_cap(out, VC_DEF_CAP)
+}
+
+@export fn stone_ll_podvec_new(out: ptr, tname: ptr, esize: i64, cap: i64, box_fn: ptr, unbox_fn: ptr) {
+    if Ptr.is_null(out) { return }
+    let es = if esize > 0 { esize } else { 1 }
+    let c0 = if cap > 0 { cap } else { VC_DEF_CAP }
+    let c = if c0 < VC_MIN_CAP { VC_MIN_CAP } else { c0 }
+    let tn = if Ptr.is_null(tname) { Ptr.cstr("Pod") } else { tname }
+    let obj = stone_ll_alloc_obj(POD_SIZE, GC_PODVEC)
+    let data = rt_alloc(es * c)
+    Ptr.write_ptr(obj, POD_TNAME, tn)
+    Ptr.write_i64(obj, POD_ESIZE, es)
+    Ptr.write_ptr(obj, POD_BOX, box_fn)
+    Ptr.write_ptr(obj, POD_UNBOX, unbox_fn)
+    Ptr.write_ptr(obj, POD_DATA, data)
+    Ptr.write_i64(obj, POD_LEN, 0)
+    Ptr.write_i64(obj, POD_CAP, c)
+    rt_val_set_ptr(out, SV_PODVEC, obj)
+}
+
+@export fn stone_ll_bytes_with_cap(out: ptr, cap: i64) {
+    if Ptr.is_null(out) { return }
+    let c = if cap > 0 { cap } else { VC_BYTES_DEF }
+    let obj = stone_ll_alloc_obj(BYTES_SIZE, GC_BYTES)
+    let data = rt_alloc(c)
+    Ptr.write_ptr(obj, BUF_DATA, data)
+    Ptr.write_i64(obj, BUF_LEN, 0)
+    Ptr.write_i64(obj, BUF_CAP, c)
+    Ptr.write_u8(obj, BYTES_MMAP, 0)
+    rt_val_set_ptr(out, SV_BYTES, obj)
+}
+
+@export fn stone_ll_bytes_new(out: ptr) {
+    stone_ll_bytes_with_cap(out, VC_BYTES_DEF)
+}
+
+@export fn stone_ll_bytes_zeros(out: ptr, n: i64) {
+    if Ptr.is_null(out) { return }
+    let len = if n > 0 { n } else { 0 }
+    let cap = if len > VC_BYTES_DEF { len } else { VC_BYTES_DEF }
+    let obj = stone_ll_alloc_obj(BYTES_SIZE, GC_BYTES)
+    let data = rt_alloc_zero(cap)
+    Ptr.write_ptr(obj, BUF_DATA, data)
+    Ptr.write_i64(obj, BUF_LEN, len)
+    Ptr.write_i64(obj, BUF_CAP, cap)
+    Ptr.write_u8(obj, BYTES_MMAP, 0)
+    rt_val_set_ptr(out, SV_BYTES, obj)
+}
+
+@export fn stone_ll_len(v: ptr) -> i64 {
+    if Ptr.is_null(v) { return 0 }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return 0 }
+    if tag == SV_STR || tag == SV_VEC || tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_BYTES {
+        return Ptr.read_i64(obj, BUF_LEN)
+    }
+    if tag == SV_PODVEC {
+        return Ptr.read_i64(obj, POD_LEN)
+    }
+    if tag == SV_MAP || tag == SV_SET {
+        return Ptr.read_i64(obj, MAP_LEN)
+    }
+    if tag == SV_TUPLE {
+        return Ptr.read_i64(obj, TUP_LEN)
+    }
+    if tag == SV_RANGE {
+        let s = Ptr.read_i64(obj, RNG_START)
+        let e = Ptr.read_i64(obj, RNG_END)
+        let incl = Ptr.read_u8(obj, RNG_INCL)
+        let d = e - s + (if incl != 0 { 1 } else { 0 })
+        return if d > 0 { d } else { 0 }
+    }
+    0
+}
+
+@export fn stone_ll_is_empty(v: ptr) -> bool {
+    stone_ll_len(v) == 0
+}
+
+@export fn stone_ll_push(v: ptr, elem: ptr) {
+    if Ptr.is_null(v) || Ptr.is_null(elem) { return }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len >= Ptr.read_i64(obj, BUF_CAP) {
+            vc_vec_grow(obj, len + 1)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        stone_ll_retain(elem)
+        rt_val_copy(Ptr.add(data, len * VAL_SIZE), elem)
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len >= Ptr.read_i64(obj, BUF_CAP) {
+            vc_i64vec_grow(obj, len + 1)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        Ptr.write_i64(data, len * 8, stone_ll_as_i64(elem))
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len >= Ptr.read_i64(obj, BUF_CAP) {
+            vc_f64vec_grow(obj, len + 1)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        Ptr.write_f64(data, len * 8, stone_ll_as_f64(elem))
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if len >= Ptr.read_i64(obj, POD_CAP) {
+            vc_podvec_grow(obj, len + 1)
+        }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        let data = Ptr.read_ptr(obj, POD_DATA)
+        vc_pod_unbox(obj, elem, Ptr.add(data, len * es))
+        Ptr.write_i64(obj, POD_LEN, len + 1)
+        return
+    }
+    if tag == SV_BYTES {
+        vc_bytes_push_u8(obj, stone_ll_as_i64(elem) & 255)
+        return
+    }
+    if tag == SV_STR {
+        stone_ll_str_append_val(v, elem)
+    }
+}
+
+@export fn stone_ll_i64vec_push(v: ptr, x: i64) {
+    if Ptr.is_null(v) { return }
+    if rt_val_tag(v) == SV_I64VEC {
+        let obj = rt_val_ptr(v)
+        if Ptr.is_null(obj) { return }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len >= Ptr.read_i64(obj, BUF_CAP) {
+            vc_i64vec_grow(obj, len + 1)
+        }
+        Ptr.write_i64(Ptr.read_ptr(obj, BUF_DATA), len * 8, x)
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+        return
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    rt_val_set_i64(tmp, SV_INT, x)
+    stone_ll_push(v, tmp)
+}
+
+@export fn stone_ll_f64vec_push(v: ptr, x: f64) {
+    if Ptr.is_null(v) { return }
+    if rt_val_tag(v) == SV_F64VEC {
+        let obj = rt_val_ptr(v)
+        if Ptr.is_null(obj) { return }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len >= Ptr.read_i64(obj, BUF_CAP) {
+            vc_f64vec_grow(obj, len + 1)
+        }
+        Ptr.write_f64(Ptr.read_ptr(obj, BUF_DATA), len * 8, x)
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+        return
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    rt_val_set_f64(tmp, x)
+    stone_ll_push(v, tmp)
+}
+
+@export fn stone_ll_podvec_push(v: ptr, elem_ptr: ptr) {
+    if Ptr.is_null(v) || Ptr.is_null(elem_ptr) { return }
+    if rt_val_tag(v) != SV_PODVEC { return }
+    let pv = rt_val_ptr(v)
+    if Ptr.is_null(pv) { return }
+    let len = Ptr.read_i64(pv, POD_LEN)
+    if len >= Ptr.read_i64(pv, POD_CAP) {
+        vc_podvec_grow(pv, len + 1)
+    }
+    let es = Ptr.read_i64(pv, POD_ESIZE)
+    let data = Ptr.read_ptr(pv, POD_DATA)
+    Ptr.memcpy(Ptr.add(data, len * es), elem_ptr, es)
+    Ptr.write_i64(pv, POD_LEN, len + 1)
+}
+
+@export fn stone_ll_bytes_push(v: ptr, b: i64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    vc_bytes_push_u8(obj, b & 255)
+}
+
+@export fn stone_ll_bytes_as_ptr(v: ptr) -> i64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return 0 }
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return 0 }
+    Ptr.to_i64(Ptr.read_ptr(obj, BUF_DATA))
+}
+
+@export fn stone_ll_bytes_clear(v: ptr) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    Ptr.write_i64(obj, BUF_LEN, 0)
+}
+
+@export fn stone_ll_bytes_push_f32_le(v: ptr, x: f64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    vc_bytes_reserve(bs, 4)
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    let data = Ptr.read_ptr(bs, BUF_DATA)
+    Ptr.write_f32(data, len, x)
+    Ptr.write_i64(bs, BUF_LEN, len + 4)
+}
+
+@export fn stone_ll_bytes_push_f32x4(v: ptr, a: f64, b: f64, c: f64, d: f64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    vc_bytes_reserve(bs, 16)
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    let data = Ptr.read_ptr(bs, BUF_DATA)
+    Ptr.write_f32(data, len, a)
+    Ptr.write_f32(data, len + 4, b)
+    Ptr.write_f32(data, len + 8, c)
+    Ptr.write_f32(data, len + 12, d)
+    Ptr.write_i64(bs, BUF_LEN, len + 16)
+}
+
+@export fn stone_ll_bytes_push_f32x8(
+    v: ptr,
+    a0: f64, a1: f64, a2: f64, a3: f64,
+    a4: f64, a5: f64, a6: f64, a7: f64
+) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    vc_bytes_reserve(bs, 32)
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    let data = Ptr.read_ptr(bs, BUF_DATA)
+    Ptr.write_f32(data, len, a0)
+    Ptr.write_f32(data, len + 4, a1)
+    Ptr.write_f32(data, len + 8, a2)
+    Ptr.write_f32(data, len + 12, a3)
+    Ptr.write_f32(data, len + 16, a4)
+    Ptr.write_f32(data, len + 20, a5)
+    Ptr.write_f32(data, len + 24, a6)
+    Ptr.write_f32(data, len + 28, a7)
+    Ptr.write_i64(bs, BUF_LEN, len + 32)
+}
+
+@export fn stone_ll_bytes_push_i32_le(v: ptr, x: i64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    vc_bytes_reserve(bs, 4)
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    let data = Ptr.read_ptr(bs, BUF_DATA)
+    Ptr.write_i32(data, len, x)
+    Ptr.write_i64(bs, BUF_LEN, len + 4)
+}
+
+@export fn stone_ll_bytes_push_i64_le(v: ptr, x: i64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    vc_bytes_reserve(bs, 8)
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    let data = Ptr.read_ptr(bs, BUF_DATA)
+    Ptr.write_i64(data, len, x)
+    Ptr.write_i64(bs, BUF_LEN, len + 8)
+}
+
+@export fn stone_ll_bytes_write_i32_le(v: ptr, off: i64, x: i64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 4 { return }
+    Ptr.write_i32(Ptr.read_ptr(bs, BUF_DATA), off, x)
+}
+
+@export fn stone_ll_bytes_write_i64_le(v: ptr, off: i64, x: i64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 8 { return }
+    Ptr.write_i64(Ptr.read_ptr(bs, BUF_DATA), off, x)
+}
+
+@export fn stone_ll_bytes_write_f32_le(v: ptr, off: i64, x: f64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 4 { return }
+    Ptr.write_f32(Ptr.read_ptr(bs, BUF_DATA), off, x)
+}
+
+@export fn stone_ll_bytes_read_i32_le(v: ptr, off: i64) -> i64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return 0 }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return 0 }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 4 { return 0 }
+    Ptr.read_i32(Ptr.read_ptr(bs, BUF_DATA), off)
+}
+
+@export fn stone_ll_bytes_read_u32_le(v: ptr, off: i64) -> i64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return 0 }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return 0 }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 4 { return 0 }
+    Ptr.read_u32(Ptr.read_ptr(bs, BUF_DATA), off)
+}
+
+@export fn stone_ll_bytes_read_i64_le(v: ptr, off: i64) -> i64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return 0 }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return 0 }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 8 { return 0 }
+    Ptr.read_i64(Ptr.read_ptr(bs, BUF_DATA), off)
+}
+
+@export fn stone_ll_bytes_read_f32_le(v: ptr, off: i64) -> f64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return 0.0 }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return 0.0 }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 4 { return 0.0 }
+    Ptr.read_f32(Ptr.read_ptr(bs, BUF_DATA), off)
+}
+
+@export fn stone_ll_bytes_read_f64_le(v: ptr, off: i64) -> f64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES || off < 0 { return 0.0 }
+    let bs = rt_val_ptr(v)
+    if Ptr.is_null(bs) { return 0.0 }
+    let len = Ptr.read_i64(bs, BUF_LEN)
+    if off > len || len - off < 8 { return 0.0 }
+    Ptr.read_f64(Ptr.read_ptr(bs, BUF_DATA), off)
+}
+
+@export fn stone_ll_pop(out: ptr, v: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) {
+        stone_ll_none(out)
+        return
+    }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) {
+        stone_ll_none(out)
+        return
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len <= 0 {
+            stone_ll_none(out)
+            return
+        }
+        let nlen = len - 1
+        Ptr.write_i64(obj, BUF_LEN, nlen)
+        rt_val_copy(tmp, Ptr.add(Ptr.read_ptr(obj, BUF_DATA), nlen * VAL_SIZE))
+        stone_ll_some(out, tmp)
+        stone_ll_release(tmp)
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len <= 0 {
+            stone_ll_none(out)
+            return
+        }
+        let nlen = len - 1
+        Ptr.write_i64(obj, BUF_LEN, nlen)
+        rt_val_set_f64(tmp, Ptr.read_f64(Ptr.read_ptr(obj, BUF_DATA), nlen * 8))
+        stone_ll_some(out, tmp)
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len <= 0 {
+            stone_ll_none(out)
+            return
+        }
+        let nlen = len - 1
+        Ptr.write_i64(obj, BUF_LEN, nlen)
+        rt_val_set_i64(tmp, SV_INT, Ptr.read_i64(Ptr.read_ptr(obj, BUF_DATA), nlen * 8))
+        stone_ll_some(out, tmp)
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if len <= 0 {
+            stone_ll_none(out)
+            return
+        }
+        let nlen = len - 1
+        Ptr.write_i64(obj, POD_LEN, nlen)
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        vc_pod_box(obj, tmp, Ptr.add(Ptr.read_ptr(obj, POD_DATA), nlen * es))
+        stone_ll_some(out, tmp)
+        return
+    }
+    if tag == SV_BYTES {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if len <= 0 {
+            stone_ll_none(out)
+            return
+        }
+        let nlen = len - 1
+        Ptr.write_i64(obj, BUF_LEN, nlen)
+        rt_val_set_i64(tmp, SV_INT, Ptr.read_u8(Ptr.read_ptr(obj, BUF_DATA), nlen))
+        stone_ll_some(out, tmp)
+        return
+    }
+    stone_ll_none(out)
+}
+
+@export fn stone_ll_clear(v: ptr) {
+    if Ptr.is_null(v) { return }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < len {
+            stone_ll_release(Ptr.add(data, i * VAL_SIZE))
+            i += 1
+        }
+        Ptr.write_i64(obj, BUF_LEN, 0)
+        return
+    }
+    if tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_BYTES {
+        Ptr.write_i64(obj, BUF_LEN, 0)
+        return
+    }
+    if tag == SV_PODVEC {
+        Ptr.write_i64(obj, POD_LEN, 0)
+        return
+    }
+    if tag == SV_MAP || tag == SV_SET {
+        let ilen = Ptr.read_i64(obj, MAP_ILEN)
+        let items = Ptr.read_ptr(obj, MAP_ITEMS)
+        let mut i: i64 = 0
+        while i < ilen {
+            let it = Ptr.add(items, i * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                stone_ll_release(Ptr.add(it, MITEM_KEY))
+                stone_ll_release(Ptr.add(it, MITEM_VAL))
+                Ptr.write_u8(it, MITEM_ALIVE, 0)
+            }
+            i += 1
+        }
+        let bcap = Ptr.read_i64(obj, MAP_BCAP)
+        let buckets = Ptr.read_ptr(obj, MAP_BUCKETS)
+        if !Ptr.is_null(buckets) && bcap > 0 {
+            Ptr.memset(buckets, 0, bcap * 8)
+        }
+        Ptr.write_i64(obj, MAP_ILEN, 0)
+        Ptr.write_i64(obj, MAP_LEN, 0)
+        Ptr.write_i64(obj, MAP_FILLED, 0)
+    }
+}
+
+@export fn stone_ll_reverse(out: ptr, v: ptr) {
+    if Ptr.is_null(v) {
+        if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+        return
+    }
+    let tag = rt_val_tag(v)
+    if vc_is_any_vec(tag) || tag == SV_BYTES {
+        vc_reverse_vec_inplace(v)
+        if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+        return
+    }
+    if tag == SV_STR {
+        if !Ptr.is_null(out) {
+            vc_reverse_str(out, v)
+        }
+        return
+    }
+    if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+}
+
+@export fn stone_ll_extend(dst: ptr, src: ptr) {
+    if Ptr.is_null(dst) || Ptr.is_null(src) { return }
+    let dtag = rt_val_tag(dst)
+    let stag = rt_val_tag(src)
+    let dobj = rt_val_ptr(dst)
+    let sobj = rt_val_ptr(src)
+    if Ptr.is_null(dobj) || Ptr.is_null(sobj) { return }
+
+    if dtag == SV_F64VEC && stag == SV_F64VEC {
+        let slen = Ptr.read_i64(sobj, BUF_LEN)
+        if slen <= 0 { return }
+        let dlen = Ptr.read_i64(dobj, BUF_LEN)
+        let need = dlen + slen
+        if need > Ptr.read_i64(dobj, BUF_CAP) {
+            vc_f64vec_grow(dobj, need)
+        }
+        let ddata = Ptr.read_ptr(dobj, BUF_DATA)
+        let sdata = Ptr.read_ptr(sobj, BUF_DATA)
+        Ptr.memcpy(Ptr.add(ddata, dlen * 8), sdata, slen * 8)
+        Ptr.write_i64(dobj, BUF_LEN, need)
+        return
+    }
+    if dtag == SV_I64VEC && stag == SV_I64VEC {
+        let slen = Ptr.read_i64(sobj, BUF_LEN)
+        if slen <= 0 { return }
+        let dlen = Ptr.read_i64(dobj, BUF_LEN)
+        let need = dlen + slen
+        if need > Ptr.read_i64(dobj, BUF_CAP) {
+            vc_i64vec_grow(dobj, need)
+        }
+        let ddata = Ptr.read_ptr(dobj, BUF_DATA)
+        let sdata = Ptr.read_ptr(sobj, BUF_DATA)
+        Ptr.memcpy(Ptr.add(ddata, dlen * 8), sdata, slen * 8)
+        Ptr.write_i64(dobj, BUF_LEN, need)
+        return
+    }
+    if dtag == SV_PODVEC && stag == SV_PODVEC {
+        let slen = Ptr.read_i64(sobj, POD_LEN)
+        if slen <= 0 { return }
+        let des = Ptr.read_i64(dobj, POD_ESIZE)
+        let ses = Ptr.read_i64(sobj, POD_ESIZE)
+        if des == ses && rt_cstreq(Ptr.read_ptr(dobj, POD_TNAME), Ptr.read_ptr(sobj, POD_TNAME)) {
+            let dlen = Ptr.read_i64(dobj, POD_LEN)
+            let need = dlen + slen
+            if need > Ptr.read_i64(dobj, POD_CAP) {
+                vc_podvec_grow(dobj, need)
+            }
+            let ddata = Ptr.read_ptr(dobj, POD_DATA)
+            let sdata = Ptr.read_ptr(sobj, POD_DATA)
+            Ptr.memcpy(Ptr.add(ddata, dlen * des), sdata, slen * des)
+            Ptr.write_i64(dobj, POD_LEN, need)
+            return
+        }
+    }
+    if dtag == SV_VEC && stag == SV_VEC {
+        let slen = Ptr.read_i64(sobj, BUF_LEN)
+        if slen <= 0 { return }
+        let dlen = Ptr.read_i64(dobj, BUF_LEN)
+        let need = dlen + slen
+        if need > Ptr.read_i64(dobj, BUF_CAP) {
+            vc_vec_grow(dobj, need)
+        }
+        let ddata = Ptr.read_ptr(dobj, BUF_DATA)
+        let sdata = Ptr.read_ptr(sobj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < slen {
+            let el = Ptr.add(sdata, i * VAL_SIZE)
+            stone_ll_retain(el)
+            rt_val_copy(Ptr.add(ddata, (dlen + i) * VAL_SIZE), el)
+            i += 1
+        }
+        Ptr.write_i64(dobj, BUF_LEN, need)
+        return
+    }
+    if vc_is_any_vec(dtag) && vc_is_any_vec(stag) {
+        let slen = stone_ll_len(src)
+        let tmp = Ptr.stack_buf(VAL_SIZE)
+        let mut i: i64 = 0
+        while i < slen {
+            vc_any_vec_get_val(tmp, src, i)
+            stone_ll_push(dst, tmp)
+            i += 1
+        }
+        return
+    }
+    if dtag == SV_BYTES {
+        if stag == SV_BYTES {
+            let slen = Ptr.read_i64(sobj, BUF_LEN)
+            if slen <= 0 { return }
+            let dlen = Ptr.read_i64(dobj, BUF_LEN)
+            vc_bytes_reserve(dobj, slen)
+            let ddata = Ptr.read_ptr(dobj, BUF_DATA)
+            let sdata = Ptr.read_ptr(sobj, BUF_DATA)
+            Ptr.memcpy(Ptr.add(ddata, dlen), sdata, slen)
+            Ptr.write_i64(dobj, BUF_LEN, dlen + slen)
+            return
+        }
+        if stag == SV_I64VEC {
+            let slen = Ptr.read_i64(sobj, BUF_LEN)
+            if slen <= 0 { return }
+            vc_bytes_reserve(dobj, slen)
+            let dlen = Ptr.read_i64(dobj, BUF_LEN)
+            let ddata = Ptr.read_ptr(dobj, BUF_DATA)
+            let sdata = Ptr.read_ptr(sobj, BUF_DATA)
+            let mut i: i64 = 0
+            while i < slen {
+                Ptr.write_u8(ddata, dlen + i, Ptr.read_i64(sdata, i * 8) & 255)
+                i += 1
+            }
+            Ptr.write_i64(dobj, BUF_LEN, dlen + slen)
+            return
+        }
+        if stag == SV_VEC {
+            let slen = Ptr.read_i64(sobj, BUF_LEN)
+            if slen <= 0 { return }
+            vc_bytes_reserve(dobj, slen)
+            let dlen = Ptr.read_i64(dobj, BUF_LEN)
+            let ddata = Ptr.read_ptr(dobj, BUF_DATA)
+            let sdata = Ptr.read_ptr(sobj, BUF_DATA)
+            let mut i: i64 = 0
+            while i < slen {
+                Ptr.write_u8(ddata, dlen + i, stone_ll_as_i64(Ptr.add(sdata, i * VAL_SIZE)) & 255)
+                i += 1
+            }
+            Ptr.write_i64(dobj, BUF_LEN, dlen + slen)
+        }
+    }
+}
+
+@export fn stone_ll_vec_resize(v: ptr, new_len: i64, fill: ptr) {
+    if Ptr.is_null(v) || Ptr.is_null(fill) { return }
+    let nn = if new_len > 0 { new_len } else { 0 }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if nn <= len {
+            let data = Ptr.read_ptr(obj, BUF_DATA)
+            let mut i = nn
+            while i < len {
+                stone_ll_release(Ptr.add(data, i * VAL_SIZE))
+                i += 1
+            }
+            Ptr.write_i64(obj, BUF_LEN, nn)
+            return
+        }
+        if nn > Ptr.read_i64(obj, BUF_CAP) {
+            let nd = rt_realloc(Ptr.read_ptr(obj, BUF_DATA), nn * VAL_SIZE)
+            Ptr.write_ptr(obj, BUF_DATA, nd)
+            Ptr.write_i64(obj, BUF_CAP, nn)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let mut i = len
+        while i < nn {
+            stone_ll_retain(fill)
+            rt_val_copy(Ptr.add(data, i * VAL_SIZE), fill)
+            i += 1
+        }
+        Ptr.write_i64(obj, BUF_LEN, nn)
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if nn <= len {
+            Ptr.write_i64(obj, BUF_LEN, nn)
+            return
+        }
+        if nn > Ptr.read_i64(obj, BUF_CAP) {
+            let nd = rt_realloc(Ptr.read_ptr(obj, BUF_DATA), nn * 8)
+            Ptr.write_ptr(obj, BUF_DATA, nd)
+            Ptr.write_i64(obj, BUF_CAP, nn)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let fv = stone_ll_as_f64(fill)
+        let mut i = len
+        while i < nn {
+            Ptr.write_f64(data, i * 8, fv)
+            i += 1
+        }
+        Ptr.write_i64(obj, BUF_LEN, nn)
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if nn <= len {
+            Ptr.write_i64(obj, BUF_LEN, nn)
+            return
+        }
+        if nn > Ptr.read_i64(obj, BUF_CAP) {
+            let nd = rt_realloc(Ptr.read_ptr(obj, BUF_DATA), nn * 8)
+            Ptr.write_ptr(obj, BUF_DATA, nd)
+            Ptr.write_i64(obj, BUF_CAP, nn)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let iv = stone_ll_as_i64(fill)
+        let mut i = len
+        while i < nn {
+            Ptr.write_i64(data, i * 8, iv)
+            i += 1
+        }
+        Ptr.write_i64(obj, BUF_LEN, nn)
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if nn <= len {
+            Ptr.write_i64(obj, POD_LEN, nn)
+            return
+        }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        if nn > Ptr.read_i64(obj, POD_CAP) {
+            let nd = rt_realloc(Ptr.read_ptr(obj, POD_DATA), nn * es)
+            Ptr.write_ptr(obj, POD_DATA, nd)
+            Ptr.write_i64(obj, POD_CAP, nn)
+        }
+        let sbuf = Ptr.stack_buf(256)
+        let fbuf = if es <= VC_POD_SBUF { sbuf } else { rt_alloc(es) }
+        vc_pod_unbox(obj, fill, fbuf)
+        let data = Ptr.read_ptr(obj, POD_DATA)
+        let mut i = len
+        while i < nn {
+            Ptr.memcpy(Ptr.add(data, i * es), fbuf, es)
+            i += 1
+        }
+        if es > VC_POD_SBUF { free(fbuf) }
+        Ptr.write_i64(obj, POD_LEN, nn)
+        return
+    }
+    if tag == SV_BYTES {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if nn <= len {
+            Ptr.write_i64(obj, BUF_LEN, nn)
+            return
+        }
+        if nn > Ptr.read_i64(obj, BUF_CAP) {
+            vc_bytes_grow(obj, nn)
+        }
+        let b = stone_ll_as_i64(fill) & 255
+        Ptr.memset(Ptr.add(Ptr.read_ptr(obj, BUF_DATA), len), b, nn - len)
+        Ptr.write_i64(obj, BUF_LEN, nn)
+    }
+}
+
+@export fn stone_ll_vec_truncate(v: ptr, new_len: i64) {
+    if Ptr.is_null(v) { return }
+    let nn = if new_len > 0 { new_len } else { 0 }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if nn < len {
+            let data = Ptr.read_ptr(obj, BUF_DATA)
+            let mut i = nn
+            while i < len {
+                stone_ll_release(Ptr.add(data, i * VAL_SIZE))
+                i += 1
+            }
+            Ptr.write_i64(obj, BUF_LEN, nn)
+        }
+        return
+    }
+    if tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_BYTES {
+        if nn < Ptr.read_i64(obj, BUF_LEN) {
+            Ptr.write_i64(obj, BUF_LEN, nn)
+        }
+        return
+    }
+    if tag == SV_PODVEC {
+        if nn < Ptr.read_i64(obj, POD_LEN) {
+            Ptr.write_i64(obj, POD_LEN, nn)
+        }
+    }
+}
+
+@export fn stone_ll_vec_get_checked(out: ptr, v: ptr, idx: i64) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec"), idx, len)
+        }
+        rt_val_copy(out, Ptr.add(Ptr.read_ptr(obj, BUF_DATA), idx * VAL_SIZE))
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<f64>"), idx, len)
+        }
+        rt_val_set_f64(out, Ptr.read_f64(Ptr.read_ptr(obj, BUF_DATA), idx * 8))
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<i64>"), idx, len)
+        }
+        rt_val_set_i64(out, SV_INT, Ptr.read_i64(Ptr.read_ptr(obj, BUF_DATA), idx * 8))
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<Pod>"), idx, len)
+        }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        vc_pod_box(obj, out, Ptr.add(Ptr.read_ptr(obj, POD_DATA), idx * es))
+        return
+    }
+    if tag == SV_BYTES {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Bytes"), idx, len)
+        }
+        rt_val_set_i64(out, SV_INT, Ptr.read_u8(Ptr.read_ptr(obj, BUF_DATA), idx))
+        return
+    }
+    if tag == SV_STR {
+        stone_ll_str_char_at(out, v, idx)
+        return
+    }
+    if tag == SV_TUPLE {
+        let len = Ptr.read_i64(obj, TUP_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Tuple"), idx, len)
+        }
+        stone_ll_tuple_get(out, v, idx)
+        return
+    }
+    if tag == SV_MAP {
+        let kslot = Ptr.stack_buf(VAL_SIZE)
+        rt_val_set_i64(kslot, SV_INT, idx)
+        stone_ll_index_get(out, v, kslot)
+        return
+    }
+    rt_val_set_i64(out, SV_UNIT, 0)
+}
+
+@export fn stone_ll_vec_set_checked(v: ptr, idx: i64, val: ptr) {
+    if Ptr.is_null(v) || Ptr.is_null(val) { return }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec"), idx, len)
+        }
+        stone_ll_assign(Ptr.add(Ptr.read_ptr(obj, BUF_DATA), idx * VAL_SIZE), val)
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<f64>"), idx, len)
+        }
+        Ptr.write_f64(Ptr.read_ptr(obj, BUF_DATA), idx * 8, stone_ll_as_f64(val))
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<i64>"), idx, len)
+        }
+        Ptr.write_i64(Ptr.read_ptr(obj, BUF_DATA), idx * 8, stone_ll_as_i64(val))
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<Pod>"), idx, len)
+        }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        vc_pod_unbox(obj, val, Ptr.add(Ptr.read_ptr(obj, POD_DATA), idx * es))
+        return
+    }
+    if tag == SV_BYTES {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Bytes"), idx, len)
+        }
+        Ptr.write_u8(Ptr.read_ptr(obj, BUF_DATA), idx, stone_ll_as_i64(val) & 255)
+        return
+    }
+    if tag == SV_TUPLE {
+        let len = Ptr.read_i64(obj, TUP_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Tuple"), idx, len)
+        }
+        stone_ll_tuple_set(v, idx, val)
+        return
+    }
+    if tag == SV_MAP {
+        let kslot = Ptr.stack_buf(VAL_SIZE)
+        rt_val_set_i64(kslot, SV_INT, idx)
+        stone_ll_map_insert(Ptr.null(), v, kslot, val)
+    }
+}
+
+@export fn stone_ll_i64vec_get_checked(v: ptr, idx: i64) -> i64 {
+    if Ptr.is_null(v) { return 0 }
+    if rt_val_tag(v) == SV_I64VEC {
+        let obj = rt_val_ptr(v)
+        if Ptr.is_null(obj) { return 0 }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<i64>"), idx, len)
+        }
+        return Ptr.read_i64(Ptr.read_ptr(obj, BUF_DATA), idx * 8)
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    stone_ll_vec_get_checked(tmp, v, idx)
+    stone_ll_as_i64(tmp)
+}
+
+@export fn stone_ll_i64vec_set_checked(v: ptr, idx: i64, x: i64) {
+    if Ptr.is_null(v) { return }
+    if rt_val_tag(v) == SV_I64VEC {
+        let obj = rt_val_ptr(v)
+        if Ptr.is_null(obj) { return }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<i64>"), idx, len)
+        }
+        Ptr.write_i64(Ptr.read_ptr(obj, BUF_DATA), idx * 8, x)
+        return
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    rt_val_set_i64(tmp, SV_INT, x)
+    stone_ll_vec_set_checked(v, idx, tmp)
+}
+
+@export fn stone_ll_f64vec_get_checked(v: ptr, idx: i64) -> f64 {
+    if Ptr.is_null(v) { return 0.0 }
+    if rt_val_tag(v) == SV_F64VEC {
+        let obj = rt_val_ptr(v)
+        if Ptr.is_null(obj) { return 0.0 }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<f64>"), idx, len)
+        }
+        return Ptr.read_f64(Ptr.read_ptr(obj, BUF_DATA), idx * 8)
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    stone_ll_vec_get_checked(tmp, v, idx)
+    stone_ll_as_f64(tmp)
+}
+
+@export fn stone_ll_f64vec_set_checked(v: ptr, idx: i64, x: f64) {
+    if Ptr.is_null(v) { return }
+    if rt_val_tag(v) == SV_F64VEC {
+        let obj = rt_val_ptr(v)
+        if Ptr.is_null(obj) { return }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec<f64>"), idx, len)
+        }
+        Ptr.write_f64(Ptr.read_ptr(obj, BUF_DATA), idx * 8, x)
+        return
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    rt_val_set_f64(tmp, x)
+    stone_ll_vec_set_checked(v, idx, tmp)
+}
+
+@export fn stone_ll_podvec_ptr_checked(v: ptr, idx: i64) -> ptr {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_PODVEC || Ptr.is_null(rt_val_ptr(v)) {
+        stone_ll_panic(Ptr.cstr("expected PodVec"))
+    }
+    let pv = rt_val_ptr(v)
+    let len = Ptr.read_i64(pv, POD_LEN)
+    if idx < 0 || idx >= len {
+        stone_ll_bounds_fail(Ptr.cstr("Vec<Pod>"), idx, len)
+    }
+    let es = Ptr.read_i64(pv, POD_ESIZE)
+    Ptr.add(Ptr.read_ptr(pv, POD_DATA), idx * es)
+}
+
+@export fn stone_ll_podvec_set_checked(v: ptr, idx: i64, val: ptr) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_PODVEC || Ptr.is_null(rt_val_ptr(v)) || Ptr.is_null(val) {
+        stone_ll_panic(Ptr.cstr("expected PodVec"))
+    }
+    let pv = rt_val_ptr(v)
+    let len = Ptr.read_i64(pv, POD_LEN)
+    if idx < 0 || idx >= len {
+        stone_ll_bounds_fail(Ptr.cstr("Vec<Pod>"), idx, len)
+    }
+    let es = Ptr.read_i64(pv, POD_ESIZE)
+    Ptr.memcpy(Ptr.add(Ptr.read_ptr(pv, POD_DATA), idx * es), val, es)
+}
+
+@export fn stone_ll_bytes_get_checked(v: ptr, idx: i64) -> i64 {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return 0 }
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return 0 }
+    let len = Ptr.read_i64(obj, BUF_LEN)
+    if idx < 0 || idx >= len {
+        stone_ll_bounds_fail(Ptr.cstr("Bytes"), idx, len)
+    }
+    Ptr.read_u8(Ptr.read_ptr(obj, BUF_DATA), idx)
+}
+
+@export fn stone_ll_bytes_set_checked(v: ptr, idx: i64, x: i64) {
+    if Ptr.is_null(v) || rt_val_tag(v) != SV_BYTES { return }
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    let len = Ptr.read_i64(obj, BUF_LEN)
+    if idx < 0 || idx >= len {
+        stone_ll_bounds_fail(Ptr.cstr("Bytes"), idx, len)
+    }
+    Ptr.write_u8(Ptr.read_ptr(obj, BUF_DATA), idx, x & 255)
+}
+
+@export fn stone_ll_vec_slice(out: ptr, v: ptr, lo: i64, hi: i64) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let tag = rt_val_tag(v)
+    if tag == SV_STR {
+        stone_ll_str_slice(out, v, lo, hi)
+        return
+    }
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    let n = stone_ll_len(v)
+    let mut s = if lo < 0 { 0 } else { lo }
+    let mut e = if hi < 0 || hi > n { n } else { hi }
+    if s > e { s = e }
+    let len = e - s
+    if tag == SV_VEC {
+        stone_ll_vec_with_cap(out, len)
+        let oobj = rt_val_ptr(out)
+        let ddata = Ptr.read_ptr(oobj, BUF_DATA)
+        let sdata = Ptr.read_ptr(obj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < len {
+            let el = Ptr.add(sdata, (s + i) * VAL_SIZE)
+            stone_ll_retain(el)
+            rt_val_copy(Ptr.add(ddata, i * VAL_SIZE), el)
+            i += 1
+        }
+        Ptr.write_i64(oobj, BUF_LEN, len)
+        return
+    }
+    if tag == SV_F64VEC {
+        stone_ll_f64vec_with_cap(out, len)
+        let oobj = rt_val_ptr(out)
+        if len > 0 {
+            Ptr.memcpy(Ptr.read_ptr(oobj, BUF_DATA), Ptr.add(Ptr.read_ptr(obj, BUF_DATA), s * 8), len * 8)
+        }
+        Ptr.write_i64(oobj, BUF_LEN, len)
+        return
+    }
+    if tag == SV_I64VEC {
+        stone_ll_i64vec_with_cap(out, len)
+        let oobj = rt_val_ptr(out)
+        if len > 0 {
+            Ptr.memcpy(Ptr.read_ptr(oobj, BUF_DATA), Ptr.add(Ptr.read_ptr(obj, BUF_DATA), s * 8), len * 8)
+        }
+        Ptr.write_i64(oobj, BUF_LEN, len)
+        return
+    }
+    if tag == SV_PODVEC {
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        let cap = if len > VC_MIN_CAP { len } else { VC_MIN_CAP }
+        stone_ll_podvec_new(
+            out,
+            Ptr.read_ptr(obj, POD_TNAME),
+            es,
+            cap,
+            Ptr.read_ptr(obj, POD_BOX),
+            Ptr.read_ptr(obj, POD_UNBOX)
+        )
+        let oobj = rt_val_ptr(out)
+        if len > 0 {
+            Ptr.memcpy(Ptr.read_ptr(oobj, POD_DATA), Ptr.add(Ptr.read_ptr(obj, POD_DATA), s * es), len * es)
+        }
+        Ptr.write_i64(oobj, POD_LEN, len)
+        return
+    }
+    if tag == SV_BYTES {
+        let cap = if len > VC_BYTES_DEF { len } else { VC_BYTES_DEF }
+        stone_ll_bytes_with_cap(out, cap)
+        let oobj = rt_val_ptr(out)
+        if len > 0 {
+            Ptr.memcpy(Ptr.read_ptr(oobj, BUF_DATA), Ptr.add(Ptr.read_ptr(obj, BUF_DATA), s), len)
+        }
+        Ptr.write_i64(oobj, BUF_LEN, len)
+        return
+    }
+    rt_val_set_i64(out, SV_UNIT, 0)
+}
+
+@export fn stone_ll_vec_sort(v: ptr) {
+    if Ptr.is_null(v) { return }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_I64VEC {
+        vc_sort_i64(Ptr.read_ptr(obj, BUF_DATA), Ptr.read_i64(obj, BUF_LEN))
+        return
+    }
+    if tag == SV_F64VEC {
+        vc_sort_f64(Ptr.read_ptr(obj, BUF_DATA), Ptr.read_i64(obj, BUF_LEN))
+        return
+    }
+    if tag == SV_VEC {
+        vc_sort_val(Ptr.read_ptr(obj, BUF_DATA), Ptr.read_i64(obj, BUF_LEN))
+    }
+}
+
+@export fn stone_ll_vec_sort_by(v: ptr, cl: ptr) {
+    if Ptr.is_null(v) || Ptr.is_null(cl) { return }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return }
+    if tag == SV_F64VEC {
+        vc_sort_by_f64(obj, cl)
+        return
+    }
+    if tag == SV_I64VEC {
+        vc_sort_by_i64(obj, cl)
+        return
+    }
+    if tag == SV_PODVEC {
+        vc_sort_by_pod(obj, cl)
+        return
+    }
+    if tag == SV_VEC {
+        vc_sort_by_val(obj, cl)
+    }
+}
+
+@export fn stone_ll_vec_map(out: ptr, v: ptr, cl: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) || Ptr.is_null(cl) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let tag = rt_val_tag(v)
+    let arg_slot = Ptr.stack_buf(VAL_SIZE)
+    let res_slot = Ptr.stack_buf(VAL_SIZE)
+    if tag == SV_ENUM {
+        let en = rt_val_ptr(v)
+        if Ptr.is_null(en) {
+            rt_val_copy(out, v)
+            return
+        }
+        let vname = Ptr.read_ptr(en, ENUM_VNAME)
+        if rt_cstreq(vname, Ptr.cstr("Some")) {
+            let ac = Ptr.read_i64(en, ENUM_ACOUNT)
+            if ac > 0 {
+                rt_val_copy(arg_slot, Ptr.read_ptr(en, ENUM_ARGS))
+            } else {
+                rt_val_set_i64(arg_slot, SV_UNIT, 0)
+            }
+            stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+            stone_ll_some(out, res_slot)
+            return
+        }
+        if rt_cstreq(vname, Ptr.cstr("Ok")) {
+            let ac = Ptr.read_i64(en, ENUM_ACOUNT)
+            if ac > 0 {
+                rt_val_copy(arg_slot, Ptr.read_ptr(en, ENUM_ARGS))
+            } else {
+                rt_val_set_i64(arg_slot, SV_UNIT, 0)
+            }
+            stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+            stone_ll_ok(out, res_slot)
+            return
+        }
+        rt_val_copy(out, v)
+        return
+    }
+    if !vc_is_any_vec(tag) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let n = stone_ll_len(v)
+    stone_ll_vec_with_cap(out, n)
+    let mut i: i64 = 0
+    while i < n {
+        stone_ll_gc_maybe()
+        vc_any_vec_get_val(arg_slot, v, i)
+        stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+        stone_ll_push(out, res_slot)
+        i += 1
+    }
+}
+
+@export fn stone_ll_vec_filter(out: ptr, v: ptr, cl: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) || Ptr.is_null(cl) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let arg_slot = Ptr.stack_buf(VAL_SIZE)
+    let res_slot = Ptr.stack_buf(VAL_SIZE)
+    if tag == SV_F64VEC {
+        stone_ll_f64vec_new(out)
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let mut i: i64 = 0
+        while i < len {
+            stone_ll_gc_maybe()
+            let val = Ptr.read_f64(Ptr.read_ptr(obj, BUF_DATA), i * 8)
+            rt_val_set_f64(arg_slot, val)
+            stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+            if stone_ll_as_bool(res_slot) {
+                stone_ll_f64vec_push(out, val)
+            }
+            i += 1
+        }
+        return
+    }
+    if tag == SV_I64VEC {
+        stone_ll_i64vec_new(out)
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let mut i: i64 = 0
+        while i < len {
+            stone_ll_gc_maybe()
+            let val = Ptr.read_i64(Ptr.read_ptr(obj, BUF_DATA), i * 8)
+            rt_val_set_i64(arg_slot, SV_INT, val)
+            stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+            if stone_ll_as_bool(res_slot) {
+                stone_ll_i64vec_push(out, val)
+            }
+            i += 1
+        }
+        return
+    }
+    if tag == SV_PODVEC {
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        stone_ll_podvec_new(
+            out,
+            Ptr.read_ptr(obj, POD_TNAME),
+            es,
+            VC_DEF_CAP,
+            Ptr.read_ptr(obj, POD_BOX),
+            Ptr.read_ptr(obj, POD_UNBOX)
+        )
+        let len = Ptr.read_i64(obj, POD_LEN)
+        let mut i: i64 = 0
+        while i < len {
+            stone_ll_gc_maybe()
+            let elem_raw = Ptr.add(Ptr.read_ptr(obj, POD_DATA), i * es)
+            vc_pod_box(obj, arg_slot, elem_raw)
+            stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+            if stone_ll_as_bool(res_slot) {
+                stone_ll_podvec_push(out, Ptr.add(Ptr.read_ptr(obj, POD_DATA), i * es))
+            }
+            i += 1
+        }
+        return
+    }
+    stone_ll_vec_new(out)
+    if tag != SV_VEC { return }
+    let len = Ptr.read_i64(obj, BUF_LEN)
+    let mut i: i64 = 0
+    while i < len {
+        stone_ll_gc_maybe()
+        rt_val_copy(arg_slot, Ptr.add(Ptr.read_ptr(obj, BUF_DATA), i * VAL_SIZE))
+        stone_ll_closure_call(res_slot, cl, arg_slot, 1)
+        if stone_ll_as_bool(res_slot) {
+            stone_ll_push(out, arg_slot)
+        }
+        i += 1
+    }
+}
+
+@export fn stone_ll_vec_fold(out: ptr, v: ptr, init: ptr, cl: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) || Ptr.is_null(init) || Ptr.is_null(cl) {
+        if !Ptr.is_null(init) {
+            rt_val_copy(out, init)
+        } else {
+            rt_val_set_i64(out, SV_UNIT, 0)
+        }
+        return
+    }
+    if !vc_is_any_vec(rt_val_tag(v)) {
+        rt_val_copy(out, init)
+        return
+    }
+    let acc = Ptr.stack_buf(VAL_SIZE)
+    let args = Ptr.stack_buf(32)
+    let next = Ptr.stack_buf(VAL_SIZE)
+    rt_val_copy(acc, init)
+    stone_ll_retain(acc)
+    let n = stone_ll_len(v)
+    let mut i: i64 = 0
+    while i < n {
+        stone_ll_gc_maybe()
+        rt_val_copy(args, acc)
+        vc_any_vec_get_val(Ptr.add(args, VAL_SIZE), v, i)
+        stone_ll_closure_call(next, cl, args, 2)
+        stone_ll_assign(acc, next)
+        i += 1
+    }
+    rt_val_copy(out, acc)
+    stone_ll_tmp_push(out)
+}
+
+@export fn stone_ll_vec_contains(v: ptr, needle: ptr) -> bool {
+    if Ptr.is_null(v) || Ptr.is_null(needle) { return false }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) { return false }
+    if tag == SV_MAP {
+        return stone_ll_map_contains_key(v, needle)
+    }
+    if tag == SV_SET {
+        return stone_ll_set_contains(v, needle)
+    }
+    if tag == SV_STR {
+        return stone_ll_str_contains(v, needle)
+    }
+    let tmp = Ptr.stack_buf(VAL_SIZE)
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let ntag = rt_val_tag(needle)
+        if ntag == SV_INT || ntag == SV_CHAR {
+            let x = rt_val_i64(needle)
+            let mut i: i64 = 0
+            while i < len {
+                if Ptr.read_i64(data, i * 8) == x { return true }
+                i += 1
+            }
+            return false
+        }
+        let mut i: i64 = 0
+        while i < len {
+            rt_val_set_i64(tmp, SV_INT, Ptr.read_i64(data, i * 8))
+            if stone_ll_eq(tmp, needle) { return true }
+            i += 1
+        }
+        return false
+    }
+    if tag == SV_F64VEC {
+        let ntag = rt_val_tag(needle)
+        if ntag != SV_FLOAT && ntag != SV_INT && ntag != SV_UINT {
+            return false
+        }
+        let x = stone_ll_as_f64(needle)
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < len {
+            if Ptr.read_f64(data, i * 8) == x { return true }
+            i += 1
+        }
+        return false
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        let data = Ptr.read_ptr(obj, POD_DATA)
+        let mut i: i64 = 0
+        while i < len {
+            vc_pod_box(obj, tmp, Ptr.add(data, i * es))
+            if stone_ll_eq(tmp, needle) { return true }
+            i += 1
+        }
+        return false
+    }
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < len {
+            if stone_ll_eq(Ptr.add(data, i * VAL_SIZE), needle) { return true }
+            i += 1
+        }
+        return false
+    }
+    if tag == SV_BYTES {
+        let ntag = rt_val_tag(needle)
+        if ntag != SV_INT && ntag != SV_UINT && ntag != SV_CHAR { return false }
+        let x = stone_ll_as_i64(needle)
+        if x < 0 || x > 255 { return false }
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < len {
+            if Ptr.read_u8(data, i) == x { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+@export fn stone_ll_index_get(out: ptr, container: ptr, key: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(container) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    let tag = rt_val_tag(container)
+    if tag == SV_MAP {
+        if Ptr.is_null(key) || !stone_ll_map_contains_key(container, key) {
+            stone_ll_panic(Ptr.cstr("Stone runtime error: missing Map key"))
+        }
+        let def_slot = Ptr.stack_buf(VAL_SIZE)
+        rt_val_set_i64(def_slot, SV_UNIT, 0)
+        stone_ll_map_get_or(out, container, key, def_slot)
+        return
+    }
+    let idx = if Ptr.is_null(key) { 0 } else { stone_ll_as_i64(key) }
+    stone_ll_vec_get_checked(out, container, idx)
+}
+
+@export fn stone_ll_index_set(container: ptr, key: ptr, val: ptr) {
+    if Ptr.is_null(container) || Ptr.is_null(key) || Ptr.is_null(val) { return }
+    let tag = rt_val_tag(container)
+    if tag == SV_MAP {
+        stone_ll_map_insert(Ptr.null(), container, key, val)
+        return
+    }
+    let idx = stone_ll_as_i64(key)
+    stone_ll_vec_set_checked(container, idx, val)
+}
+
+@export fn stone_ll_range_new(out: ptr, start: i64, end: i64, inclusive: bool) {
+    if Ptr.is_null(out) { return }
+    let obj = stone_ll_alloc_obj(RNG_SIZE, GC_RANGE)
+    Ptr.write_i64(obj, RNG_START, start)
+    Ptr.write_i64(obj, RNG_END, end)
+    Ptr.write_u8(obj, RNG_INCL, if inclusive { 1 } else { 0 })
+    rt_val_set_ptr(out, SV_RANGE, obj)
+}
+
+@export fn stone_ll_iter_len(v: ptr) -> i64 {
+    if Ptr.is_null(v) { return 0 }
+    if rt_val_tag(v) == SV_STR {
+        return stone_ll_str_char_count(v)
+    }
+    stone_ll_len(v)
+}
+
+@export fn stone_ll_iter_get(out: ptr, v: ptr, idx: i64) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(v) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    let tag = rt_val_tag(v)
+    let obj = rt_val_ptr(v)
+    if Ptr.is_null(obj) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    if tag == SV_VEC {
+        rt_val_copy(out, Ptr.add(Ptr.read_ptr(obj, BUF_DATA), idx * VAL_SIZE))
+        return
+    }
+    if tag == SV_F64VEC {
+        rt_val_set_f64(out, Ptr.read_f64(Ptr.read_ptr(obj, BUF_DATA), idx * 8))
+        return
+    }
+    if tag == SV_I64VEC {
+        rt_val_set_i64(out, SV_INT, Ptr.read_i64(Ptr.read_ptr(obj, BUF_DATA), idx * 8))
+        return
+    }
+    if tag == SV_PODVEC {
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        vc_pod_box(obj, out, Ptr.add(Ptr.read_ptr(obj, POD_DATA), idx * es))
+        return
+    }
+    if tag == SV_RANGE {
+        rt_val_set_i64(out, SV_INT, Ptr.read_i64(obj, RNG_START) + idx)
+        return
+    }
+    if tag == SV_STR {
+        stone_ll_str_char_at(out, v, idx)
+        return
+    }
+    if tag == SV_BYTES {
+        rt_val_set_i64(out, SV_INT, Ptr.read_u8(Ptr.read_ptr(obj, BUF_DATA), idx))
+        return
+    }
+    if tag == SV_TUPLE {
+        stone_ll_tuple_get(out, v, idx)
+        return
+    }
+    if tag == SV_SET {
+        let ilen = Ptr.read_i64(obj, MAP_ILEN)
+        let items = Ptr.read_ptr(obj, MAP_ITEMS)
+        let mut seen: i64 = 0
+        let mut i: i64 = 0
+        while i < ilen {
+            let it = Ptr.add(items, i * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                if seen == idx {
+                    rt_val_copy(out, Ptr.add(it, MITEM_KEY))
+                    return
+                }
+                seen += 1
+            }
+            i += 1
+        }
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    if tag == SV_MAP {
+        let pair_buf = Ptr.stack_buf(32)
+        let ilen = Ptr.read_i64(obj, MAP_ILEN)
+        let items = Ptr.read_ptr(obj, MAP_ITEMS)
+        let mut seen: i64 = 0
+        let mut i: i64 = 0
+        while i < ilen {
+            let it = Ptr.add(items, i * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                if seen == idx {
+                    rt_val_copy(pair_buf, Ptr.add(it, MITEM_KEY))
+                    rt_val_copy(Ptr.add(pair_buf, VAL_SIZE), Ptr.add(it, MITEM_VAL))
+                    stone_ll_tuple_new(out, pair_buf, 2)
+                    return
+                }
+                seen += 1
+            }
+            i += 1
+        }
+    }
+    rt_val_set_i64(out, SV_UNIT, 0)
+}

@@ -4,7 +4,7 @@
 /// Implements:
 ///   1. `DriverBuildOpts` build configuration
 ///   2. Overflow-free standard 64-bit FNV-1a hex hashing (`driver_fnv1a_hex`)
-///   3. Multi-location `runtime/stone_rt.c` locator (`driver_find_runtime_c`)
+///   3. Multi-location `runtime/rt.stone` locator (`driver_find_runtime_stone`)
 ///   4. Cached LLVM runtime bitcode (`.bc`) & object (`.o`) builder (`driver_ensure_runtime`)
 ///   5. Full native LLVM 23 pipeline (`llvm-as`, `llvm-link`, `opt`, `llc`, `llvm-ar`,
 ///      `wasm-ld`, `clang`) in `driver_compile_llvm_ir`
@@ -28,12 +28,14 @@ pub struct DriverBuildOpts {
     pub uses_compress: bool,
     pub target: str,
     pub sanitizers: Vec<str>,
+    pub link_args: Vec<str>,
     pub json_mode: bool,
 }
 
 @sanctuary
 pub fn driver_default_opts() -> DriverBuildOpts {
     let empty_sans: Vec<str> = Vec.new()
+    let empty_links: Vec<str> = Vec.new()
     DriverBuildOpts {
         emit: "exe",
         opt_level: "0",
@@ -45,6 +47,7 @@ pub fn driver_default_opts() -> DriverBuildOpts {
         uses_compress: false,
         target: "",
         sanitizers: empty_sans,
+        link_args: empty_links,
         json_mode: false,
     }
 }
@@ -335,6 +338,63 @@ pub fn driver_target_is_macos(target: str) -> bool {
     lower.contains("apple") || lower.contains("darwin")
 }
 
+/// Detects the native host target triple (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+/// `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), honoring `STONE_TARGET` when set.
+pub fn driver_host_triple() -> str {
+    entrust { Host } {
+        let ov = Env.var("STONE_TARGET")
+        match ov {
+            Some(t) => {
+                if !t.is_empty() {
+                    return t
+                }
+            },
+            None => {},
+        }
+        let wos = Env.var("OS")
+        match wos {
+            Some(v) => {
+                if v.to_lower().contains("windows") {
+                    return "x86_64-pc-windows-msvc"
+                }
+            },
+            None => {},
+        }
+        if Fs.exists("/System/Library/CoreServices/SystemVersion.plist") {
+            let mut margs: Vec<str> = Vec.new()
+            margs.push("-m")
+            let cap = Process.capture("uname", margs)
+            if capture_out(cap).contains("arm64") {
+                return "aarch64-apple-darwin"
+            }
+            return "x86_64-apple-darwin"
+        }
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// Returns a writable OS temporary directory (`TEMP`/`TMP` on Windows, `/tmp` on POSIX).
+pub fn driver_temp_dir() -> str {
+    entrust { Host } {
+        let t1 = Env.var("TMPDIR")
+        match t1 {
+            Some(v) => { if !v.is_empty() { return v } },
+            None => {},
+        }
+        let t2 = Env.var("TEMP")
+        match t2 {
+            Some(v) => { if !v.is_empty() { return v } },
+            None => {},
+        }
+        let t3 = Env.var("TMP")
+        match t3 {
+            Some(v) => { if !v.is_empty() { return v } },
+            None => {},
+        }
+        "/tmp"
+    }
+}
+
 /// Returns the parent directory of `path` (supports both `/` and `\`).
 /// Returns `""` for bare filenames without directory separators, and `"/"` for root paths.
 @sanctuary
@@ -397,6 +457,7 @@ pub fn driver_runtime_cache_key(rt_size: i64, rt_mtime: i64, opts: DriverBuildOp
     key_src.push_str(if opts.no_cycle_gc { "|nogc=1" } else { "|nogc=0" })
     key_src.push_str(if opts.uses_pqc { "|pqc=1" } else { "|pqc=0" })
     key_src.push_str(if opts.uses_compress { "|cmp=1" } else { "|cmp=0" })
+    key_src.push_str(if opts.release && opts.target.is_empty() { "|rel=1" } else { "|rel=0" })
     key_src.push_str("|tgt=")
     key_src.push_str(if opts.target.is_empty() { "host" } else { opts.target.clone() })
     key_src.push_str("|san=")
@@ -471,82 +532,95 @@ pub fn driver_remove_all_quiet(path: str) {
     }
 }
 
-/// Locates `runtime/stone_rt.c` in deterministic priority order:
-///   1. `STONE_RUNTIME_C` env var (if non-empty and `Fs.is_file`)
-///   2. `STONE_HOME` + `/runtime/stone_rt.c`
-///   3. Relative to `Env.exe_path()`: `<exe_dir>/../runtime/stone_rt.c`,
-///      `<exe_dir>/../../runtime/stone_rt.c`, `<exe_dir>/runtime/stone_rt.c`
-///   4. Relative to `Env.cwd()`: `runtime/stone_rt.c`, `../runtime/stone_rt.c`,
-///      `../../runtime/stone_rt.c`
-pub fn driver_find_runtime_c() -> str {
+/// Locates a file inside `runtime/` (e.g. `runtime/rt.stone` or `runtime/stone_rt.c`)
+/// in deterministic priority order: env override -> STONE_HOME -> relative to exe -> relative to cwd.
+pub fn driver_find_runtime_file(env_override: str, rel_path: str) -> str {
     entrust { Host } {
-        // 1. Explicit STONE_RUNTIME_C override
-        let env_rt = driver_env_var("STONE_RUNTIME_C")
-        if !env_rt.is_empty() && Fs.is_file(env_rt) {
-            return env_rt
+        if !env_override.is_empty() {
+            let env_rt = driver_env_var(env_override)
+            if !env_rt.is_empty() && Fs.is_file(env_rt) {
+                return env_rt
+            }
         }
 
-        // 2. STONE_HOME/runtime/stone_rt.c
         let env_home = driver_env_var("STONE_HOME")
         if !env_home.is_empty() {
-            let p_home = driver_path_join(env_home, "runtime/stone_rt.c")
+            let p_home = driver_path_join(env_home, rel_path)
             if Fs.is_file(p_home) {
                 return p_home
             }
         }
 
-        // 3. Relative to executable directory
         let exe_path = Env.exe_path()
         if !exe_path.is_empty() {
             let exe_dir = driver_path_dirname(exe_path)
             if !exe_dir.is_empty() {
-                let p_up1 = driver_path_join(exe_dir, "../runtime/stone_rt.c")
-                if Fs.is_file(p_up1) {
-                    return p_up1
-                }
-                let p_up2 = driver_path_join(exe_dir, "../../runtime/stone_rt.c")
-                if Fs.is_file(p_up2) {
-                    return p_up2
-                }
-                let p_same = driver_path_join(exe_dir, "runtime/stone_rt.c")
-                if Fs.is_file(p_same) {
-                    return p_same
-                }
+                let p_up1 = driver_path_join(exe_dir, "../" + rel_path)
+                if Fs.is_file(p_up1) { return p_up1 }
+                let p_up2 = driver_path_join(exe_dir, "../../" + rel_path)
+                if Fs.is_file(p_up2) { return p_up2 }
+                let p_same = driver_path_join(exe_dir, rel_path)
+                if Fs.is_file(p_same) { return p_same }
             }
         }
 
-        // 4. Relative to current working directory
         let cwd = try {
             Env.cwd()
         } catch {
             IoError => ""
         }
         if !cwd.is_empty() {
-            let c0 = driver_path_join(cwd, "runtime/stone_rt.c")
-            if Fs.is_file(c0) {
-                return c0
-            }
-            let c1 = driver_path_join(cwd, "../runtime/stone_rt.c")
-            if Fs.is_file(c1) {
-                return c1
-            }
-            let c2 = driver_path_join(cwd, "../../runtime/stone_rt.c")
-            if Fs.is_file(c2) {
-                return c2
-            }
+            let c0 = driver_path_join(cwd, rel_path)
+            if Fs.is_file(c0) { return c0 }
+            let c1 = driver_path_join(cwd, "../" + rel_path)
+            if Fs.is_file(c1) { return c1 }
+            let c2 = driver_path_join(cwd, "../../" + rel_path)
+            if Fs.is_file(c2) { return c2 }
         } else {
-            if Fs.is_file("runtime/stone_rt.c") {
-                return "runtime/stone_rt.c"
-            }
-            if Fs.is_file("../runtime/stone_rt.c") {
-                return "../runtime/stone_rt.c"
-            }
-            if Fs.is_file("../../runtime/stone_rt.c") {
-                return "../../runtime/stone_rt.c"
-            }
+            if Fs.is_file(rel_path) { return rel_path }
+            if Fs.is_file("../" + rel_path) { return "../" + rel_path }
+            if Fs.is_file("../../" + rel_path) { return "../../" + rel_path }
         }
 
         ""
+    }
+}
+
+pub fn driver_find_runtime_stone() -> str {
+    driver_find_runtime_file("STONE_RUNTIME_STONE", "runtime/rt.stone")
+}
+
+/// Computes a deterministic fingerprint (total size + max mtime) across all `.stone` files
+/// in the same directory as `rt_stone`.
+pub fn driver_stone_rt_fingerprint(rt_stone: str) -> str {
+    entrust { Host } {
+        let rt_dir = driver_path_dirname(rt_stone)
+        let dir = if rt_dir.is_empty() { "." } else { rt_dir }
+        let entries = try {
+            Fs.list_dir(dir)
+        } catch {
+            IoError => Vec.new()
+        }
+        let mut total_sz: i64 = 0
+        let mut max_mt: i64 = 0
+        let ne = entries.len().to_i64()
+        let mut i: i64 = 0
+        while i < ne invariant { i >= 0 && i <= ne } {
+            let name = entries[i]
+            if name.ends_with(".stone") {
+                let full = driver_path_join(dir, name)
+                let mt = Fs.mtime_ns(full)
+                if mt > max_mt { max_mt = mt }
+                let txt = try {
+                    Fs.read_text(full)
+                } catch {
+                    IoError => ""
+                }
+                total_sz += txt.len().to_i64()
+            }
+            i += 1
+        }
+        total_sz.to_str() + ":" + max_mt.to_str()
     }
 }
 
@@ -579,31 +653,27 @@ pub fn driver_exec(cmd: str, args: Vec<str>) -> i64 {
     }
 }
 
-/// Ensures the cached LLVM runtime bitcode (`stone_rt_ll_<key>.bc`, when `need_bc == true`)
+/// Ensures the cached pure-Stone LLVM runtime bitcode (`stone_rt_ll_<key>.bc`, when `need_bc == true`)
 /// or native object (`stone_rt_ll_<key>.o`, when `need_bc == false`) exists in
-/// `.stone/cache/llvm_rt`, compiling via `clang` only on cache miss.
+/// `.stone/cache/llvm_rt`, compiling `runtime/rt.stone` via `stone emit-llvm --no-runtime` + `llvm-as`
+/// (ZERO C files, ZERO `clang -c`!) only on cache miss.
 /// Writes to a unique `<target>.<pid>.tmp` file and atomically renames into place.
 /// Returns the artifact path on success, or `""` on error.
 pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
     entrust { Host } {
-        let rt_c = driver_find_runtime_c()
-        if rt_c.is_empty() {
-            Stdio.eprintln("stone driver error: unable to locate runtime/stone_rt.c (set STONE_RUNTIME_C or STONE_HOME)")
+        let rt_stone = driver_find_runtime_stone()
+        if rt_stone.is_empty() {
+            Stdio.eprintln("stone driver error: unable to locate runtime/rt.stone (set STONE_RUNTIME_STONE or STONE_HOME)")
             return ""
         }
 
-        let rt_mtime = Fs.mtime_ns(rt_c)
-        let rt_src = try {
-            Fs.read_text(rt_c)
-        } catch {
-            IoError => ""
-        }
-        let rt_size = rt_src.len().to_i64()
-        let key = driver_runtime_cache_key(rt_size, rt_mtime, opts)
+        let base_key = driver_runtime_cache_key(0, 0, opts)
+        let st_fp = driver_stone_rt_fingerprint(rt_stone)
+        let key = driver_fnv1a_hex(base_key + "|st=" + st_fp)
 
         let mut cache_dir = ".stone/cache/llvm_rt"
         if !driver_mkdir_all(cache_dir) {
-            cache_dir = "/tmp/stone_llvm_rt_cache"
+            cache_dir = driver_path_join(driver_temp_dir(), "stone_llvm_rt_cache")
             if !driver_mkdir_all(cache_dir) {
                 Stdio.eprintln("stone driver error: failed to create runtime cache directory: " + cache_dir)
                 return ""
@@ -618,66 +688,68 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
 
         let pid = Process.pid()
         let tmp_path = target_path + "." + pid.to_str() + ".tmp"
+        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+        let is_win = driver_target_is_windows(eff_target)
+        let is_wasm = driver_target_is_wasm(eff_target)
 
-        let is_win = driver_target_is_windows(opts.target)
-        let is_wasm = driver_target_is_wasm(opts.target)
-
-        let mut args: Vec<str> = Vec.new()
-        args.push("-std=c11")
-        args.push("-O3")
-        if !is_win && !is_wasm {
-            args.push("-fPIC")
-        }
-        args.push("-Wno-unused-function")
-        args.push("-Wno-unused-parameter")
-        args.push("-Wno-unused-variable")
-        args.push("-Wno-unused-but-set-variable")
-
-        if opts.uses_parallel {
-            args.push("-DSTONE_THREADS=1")
-        }
-        if opts.no_cycle_gc {
-            args.push("-DSTONE_NO_CYCLE_GC=1")
-        }
-        if opts.uses_pqc {
-            args.push("-DSTONE_USE_PQC=1")
-        }
-        if opts.uses_compress {
-            args.push("-DSTONE_USE_COMPRESS=1")
-        }
-
-        let sorted_sans = driver_sort_dedup_sanitizers(opts.sanitizers)
-        let ns = sorted_sans.len().to_i64()
-        let mut si: i64 = 0
-        while si < ns invariant { si >= 0 && si <= ns } {
-            let san = sorted_sans[si]
-            args.push("-fsanitize=" + san)
-            if san == "address" {
-                args.push("-fno-omit-frame-pointer")
-            }
-            si += 1
-        }
-
-        if !opts.target.is_empty() {
-            args.push("--target")
-            args.push(opts.target.clone())
-        }
-
-        if need_bc {
-            args.push("-emit-llvm")
-            args.push("-c")
-        } else {
-            args.push("-c")
-        }
-        args.push(rt_c.clone())
-        args.push("-o")
-        args.push(tmp_path.clone())
-
-        let label = if need_bc { "clang -emit-llvm (stone_rt.bc)" } else { "clang -c (stone_rt.o)" }
-        let rc = driver_run_tool(label, "clang", args)
-        if rc != 0 {
-            driver_remove_file_quiet(tmp_path)
+        // Pure-Stone runtime (`runtime/rt.stone`) -> `.ll` -> `.bc` via self-hosted `stone emit-llvm --no-runtime`
+        let tmp_st_ll = tmp_path + ".st.ll"
+        let tmp_st_bc = if need_bc { tmp_path.clone() } else { tmp_path + ".st.bc" }
+        let self_exe_raw = Env.exe_path()
+        let self_exe = if self_exe_raw.is_empty() { "stone" } else { self_exe_raw }
+        let mut em_args: Vec<str> = Vec.new()
+        em_args.push("emit-llvm")
+        em_args.push("--no-runtime")
+        em_args.push("--target")
+        em_args.push(eff_target.clone())
+        em_args.push(rt_stone.clone())
+        em_args.push(tmp_st_ll.clone())
+        let rc_em = driver_run_tool("stone emit-llvm --no-runtime (rt.stone)", self_exe, em_args)
+        if rc_em != 0 {
+            driver_remove_file_quiet(tmp_st_ll)
             return ""
+        }
+        let mut as_args: Vec<str> = Vec.new()
+        as_args.push(tmp_st_ll.clone())
+        as_args.push("-o")
+        as_args.push(tmp_st_bc.clone())
+        let rc_as = driver_run_tool("llvm-as (rt.stone)", "llvm-as", as_args)
+        driver_remove_file_quiet(tmp_st_ll)
+        if rc_as != 0 {
+            driver_remove_file_quiet(tmp_st_bc)
+            return ""
+        }
+
+        if !need_bc {
+            let opt_bc = tmp_path + ".opt.bc"
+            let mut o_args: Vec<str> = Vec.new()
+            o_args.push("-O3")
+            if opts.release && opts.target.is_empty() { o_args.push("-mcpu=native") }
+            o_args.push(tmp_st_bc.clone())
+            o_args.push("-o")
+            o_args.push(opt_bc.clone())
+            let rc_o = driver_run_tool("opt (stone_rt)", "opt", o_args)
+            driver_remove_file_quiet(tmp_st_bc)
+            if rc_o != 0 {
+                driver_remove_file_quiet(opt_bc)
+                return ""
+            }
+            let mut l_args: Vec<str> = Vec.new()
+            l_args.push("-O3")
+            l_args.push("-filetype=obj")
+            if !is_win && !is_wasm { l_args.push("-relocation-model=pic") }
+            if !opts.target.is_empty() {
+                l_args.push("-mtriple=" + opts.target)
+            }
+            l_args.push(opt_bc.clone())
+            l_args.push("-o")
+            l_args.push(tmp_path.clone())
+            let rc_l = driver_run_tool("llc (stone_rt.o)", "llc", l_args)
+            driver_remove_file_quiet(opt_bc)
+            if rc_l != 0 {
+                driver_remove_file_quiet(tmp_path)
+                return ""
+            }
         }
 
         let _rn = try {
@@ -713,9 +785,10 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
 // ============================================================================
 
 pub fn driver_append_link_flags(mut args: Vec<str>, opts: DriverBuildOpts) {
-    let is_win = driver_target_is_windows(opts.target)
-    let is_wasm = driver_target_is_wasm(opts.target)
-    let is_macos = driver_target_is_macos(opts.target)
+    let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+    let is_win = driver_target_is_windows(eff_target)
+    let is_wasm = driver_target_is_wasm(eff_target)
+    let is_macos = driver_target_is_macos(eff_target)
 
     if !opts.target.is_empty() {
         args.push("--target")
@@ -736,6 +809,15 @@ pub fn driver_append_link_flags(mut args: Vec<str>, opts: DriverBuildOpts) {
     while si < ns invariant { si >= 0 && si <= ns } {
         args.push("-fsanitize=" + sorted_sans[si])
         si += 1
+    }
+    let nl = opts.link_args.len().to_i64()
+    let mut li: i64 = 0
+    while li < nl invariant { li >= 0 && li <= nl } {
+        let la = opts.link_args[li]
+        if !la.is_empty() {
+            args.push(la.clone())
+        }
+        li += 1
     }
 }
 
@@ -786,7 +868,7 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
 
         let pid = Process.pid()
         let clk = Clock.now_ms()
-        let work_dir = "/tmp/stone_drv_" + pid.to_str() + "_" + clk.to_str()
+        let work_dir = driver_path_join(driver_temp_dir(), "stone_drv_" + pid.to_str() + "_" + clk.to_str())
         if !driver_mkdir_all(work_dir) {
             Stdio.eprintln("stone driver error: failed to create temp directory: " + work_dir)
             return 1
@@ -874,6 +956,9 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
             if rc == 0 {
                 let mut opt_args: Vec<str> = Vec.new()
                 opt_args.push(opt_flag.clone())
+                if opts.target.is_empty() && opts.release {
+                    opt_args.push("-mcpu=native")
+                }
                 opt_args.push(linked_bc.clone())
                 opt_args.push("-o")
                 opt_args.push(opt_bc.clone())
@@ -923,6 +1008,9 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
             if opt_flag != "-O0" {
                 let mut opt_args: Vec<str> = Vec.new()
                 opt_args.push(opt_flag.clone())
+                if opts.target.is_empty() && opts.release {
+                    opt_args.push("-mcpu=native")
+                }
                 opt_args.push(user_bc.clone())
                 opt_args.push("-o")
                 opt_args.push(opt_bc.clone())
@@ -1146,7 +1234,7 @@ test "path dirname, join, sanitizer normalization, and runtime cache keys" {
     assert driver_path_join("/usr/bin", "stone") == "/usr/bin/stone"
     assert driver_path_join("/usr/bin/", "stone") == "/usr/bin/stone"
     assert driver_path_join("/", "tmp") == "/tmp"
-    assert driver_path_join("", "runtime/stone_rt.c") == "runtime/stone_rt.c"
+    assert driver_path_join("", "runtime/rt.stone") == "runtime/rt.stone"
     assert driver_path_join("a/b", "") == "a/b"
 
     assert driver_normalize_sanitizer("asan") == "address"
@@ -1176,4 +1264,15 @@ test "path dirname, join, sanitizer normalization, and runtime cache keys" {
     assert k1.len().to_i64() == 16
     assert k1 != k2
     assert check_cache_path(k1) == ".stone/cache/check/" + k1 + ".cache"
+
+    let mut o3 = driver_default_opts()
+    assert o3.link_args.is_empty()
+    o3.link_args.push("-lglfw")
+    o3.link_args.push("/usr/lib64/libGL.so.1")
+    let mut largs: Vec<str> = Vec.new()
+    driver_append_link_flags(mut largs, o3)
+    let nla = largs.len().to_i64()
+    assert nla >= 2
+    assert largs[nla - 2] == "-lglfw"
+    assert largs[nla - 1] == "/usr/lib64/libGL.so.1"
 }

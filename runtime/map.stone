@@ -1,0 +1,1154 @@
+// ============================================================================
+// Stone 0.2.0 — Pure-Stone Freestanding Map, Set & SipHash-1-3 Runtime
+// (`runtime/map.stone`)
+//
+// Zero C source files: compiled with `--no-runtime`, uses only scalars & Ptr.*.
+// All non-@export helpers are prefixed `mp_` (constants `MP_`) for
+// collision-free merging into `runtime/rt.stone`.
+// ============================================================================
+
+use ffi
+
+const MP_INIT_BCAP: i64    = 16
+const MP_TOMB: i64         = -1
+const MP_STK_INIT_CAP: i64 = 64
+const MP_STK_SBUF_SZ: i64  = 1024  // 64 * VAL_SIZE (16)
+
+// --- Keyed SipHash-1-3 & Iterative Structural Value Hashing ---
+
+fn mp_rotl64(x: u64, n: u64) -> u64 {
+    (x << n) | (x >> (64u64 - n))
+}
+
+fn mp_siphash13(k0: u64, k1: u64, data: ptr, inlen: i64) -> u64 {
+    let mut v0: u64 = 0x736f6d6570736575u64 ^ k0
+    let mut v1: u64 = 0x646f72616e646f6du64 ^ k1
+    let mut v2: u64 = 0x6c7967656e657261u64 ^ k0
+    let mut v3: u64 = 0x7465646279746573u64 ^ k1
+    let len: i64 = if inlen > 0 && !Ptr.is_null(data) { inlen } else { 0 }
+    let left: i64 = len & 7
+    let end: i64 = len - left
+    let mut off: i64 = 0
+    while off < end {
+        let m: u64 = Ptr.read_u64(data, off)
+        v3 = v3 ^ m
+        v0 = v0 + v1
+        v1 = mp_rotl64(v1, 13u64) ^ v0
+        v0 = mp_rotl64(v0, 32u64)
+        v2 = v2 + v3
+        v3 = mp_rotl64(v3, 16u64) ^ v2
+        v0 = v0 + v3
+        v3 = mp_rotl64(v3, 21u64) ^ v0
+        v2 = v2 + v1
+        v1 = mp_rotl64(v1, 17u64) ^ v2
+        v2 = mp_rotl64(v2, 32u64)
+        v0 = v0 ^ m
+        off += 8
+    }
+    let mut b: u64 = ((len as u64) & 0xFFu64) << 56u64
+    if left >= 7 { b = b | ((Ptr.read_u8(data, end + 6) as u64) << 48u64) }
+    if left >= 6 { b = b | ((Ptr.read_u8(data, end + 5) as u64) << 40u64) }
+    if left >= 5 { b = b | ((Ptr.read_u8(data, end + 4) as u64) << 32u64) }
+    if left >= 4 { b = b | ((Ptr.read_u8(data, end + 3) as u64) << 24u64) }
+    if left >= 3 { b = b | ((Ptr.read_u8(data, end + 2) as u64) << 16u64) }
+    if left >= 2 { b = b | ((Ptr.read_u8(data, end + 1) as u64) << 8u64) }
+    if left >= 1 { b = b | (Ptr.read_u8(data, end) as u64) }
+
+    v3 = v3 ^ b
+    v0 = v0 + v1
+    v1 = mp_rotl64(v1, 13u64) ^ v0
+    v0 = mp_rotl64(v0, 32u64)
+    v2 = v2 + v3
+    v3 = mp_rotl64(v3, 16u64) ^ v2
+    v0 = v0 + v3
+    v3 = mp_rotl64(v3, 21u64) ^ v0
+    v2 = v2 + v1
+    v1 = mp_rotl64(v1, 17u64) ^ v2
+    v2 = mp_rotl64(v2, 32u64)
+    v0 = v0 ^ b
+
+    v2 = v2 ^ 0xFFu64
+    let mut r: i64 = 0
+    while r < 3 {
+        v0 = v0 + v1
+        v1 = mp_rotl64(v1, 13u64) ^ v0
+        v0 = mp_rotl64(v0, 32u64)
+        v2 = v2 + v3
+        v3 = mp_rotl64(v3, 16u64) ^ v2
+        v0 = v0 + v3
+        v3 = mp_rotl64(v3, 21u64) ^ v0
+        v2 = v2 + v1
+        v1 = mp_rotl64(v1, 17u64) ^ v2
+        v2 = mp_rotl64(v2, 32u64)
+        r += 1
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn mp_siphash13_u64(k0: u64, k1: u64, x: u64) -> u64 {
+    let mut v0: u64 = 0x736f6d6570736575u64 ^ k0
+    let mut v1: u64 = 0x646f72616e646f6du64 ^ k1
+    let mut v2: u64 = 0x6c7967656e657261u64 ^ k0
+    let mut v3: u64 = 0x7465646279746573u64 ^ k1
+
+    v3 = v3 ^ x
+    v0 = v0 + v1
+    v1 = mp_rotl64(v1, 13u64) ^ v0
+    v0 = mp_rotl64(v0, 32u64)
+    v2 = v2 + v3
+    v3 = mp_rotl64(v3, 16u64) ^ v2
+    v0 = v0 + v3
+    v3 = mp_rotl64(v3, 21u64) ^ v0
+    v2 = v2 + v1
+    v1 = mp_rotl64(v1, 17u64) ^ v2
+    v2 = mp_rotl64(v2, 32u64)
+    v0 = v0 ^ x
+
+    let b: u64 = 8u64 << 56u64
+    v3 = v3 ^ b
+    v0 = v0 + v1
+    v1 = mp_rotl64(v1, 13u64) ^ v0
+    v0 = mp_rotl64(v0, 32u64)
+    v2 = v2 + v3
+    v3 = mp_rotl64(v3, 16u64) ^ v2
+    v0 = v0 + v3
+    v3 = mp_rotl64(v3, 21u64) ^ v0
+    v2 = v2 + v1
+    v1 = mp_rotl64(v1, 17u64) ^ v2
+    v2 = mp_rotl64(v2, 32u64)
+    v0 = v0 ^ b
+
+    v2 = v2 ^ 0xFFu64
+    let mut r: i64 = 0
+    while r < 3 {
+        v0 = v0 + v1
+        v1 = mp_rotl64(v1, 13u64) ^ v0
+        v0 = mp_rotl64(v0, 32u64)
+        v2 = v2 + v3
+        v3 = mp_rotl64(v3, 16u64) ^ v2
+        v0 = v0 + v3
+        v3 = mp_rotl64(v3, 21u64) ^ v0
+        v2 = v2 + v1
+        v1 = mp_rotl64(v1, 17u64) ^ v2
+        v2 = mp_rotl64(v2, 32u64)
+        r += 1
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn mp_siphash13_u8(k0: u64, k1: u64, bv: u64) -> u64 {
+    let mut v0: u64 = 0x736f6d6570736575u64 ^ k0
+    let mut v1: u64 = 0x646f72616e646f6du64 ^ k1
+    let mut v2: u64 = 0x6c7967656e657261u64 ^ k0
+    let mut v3: u64 = 0x7465646279746573u64 ^ k1
+
+    let b: u64 = (1u64 << 56u64) | (bv & 0xFFu64)
+    v3 = v3 ^ b
+    v0 = v0 + v1
+    v1 = mp_rotl64(v1, 13u64) ^ v0
+    v0 = mp_rotl64(v0, 32u64)
+    v2 = v2 + v3
+    v3 = mp_rotl64(v3, 16u64) ^ v2
+    v0 = v0 + v3
+    v3 = mp_rotl64(v3, 21u64) ^ v0
+    v2 = v2 + v1
+    v1 = mp_rotl64(v1, 17u64) ^ v2
+    v2 = mp_rotl64(v2, 32u64)
+    v0 = v0 ^ b
+
+    v2 = v2 ^ 0xFFu64
+    let mut r: i64 = 0
+    while r < 3 {
+        v0 = v0 + v1
+        v1 = mp_rotl64(v1, 13u64) ^ v0
+        v0 = mp_rotl64(v0, 32u64)
+        v2 = v2 + v3
+        v3 = mp_rotl64(v3, 16u64) ^ v2
+        v0 = v0 + v3
+        v3 = mp_rotl64(v3, 21u64) ^ v0
+        v2 = v2 + v1
+        v1 = mp_rotl64(v1, 17u64) ^ v2
+        v2 = mp_rotl64(v2, 32u64)
+        r += 1
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+fn mp_hash_mix(acc_in: u64, x: u64) -> u64 {
+    let mut acc: u64 = acc_in ^ (x + 0x9e3779b97f4a7c15u64 + (acc_in << 6u64) + (acc_in >> 2u64))
+    acc = (acc ^ (acc >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    acc = (acc ^ (acc >> 27u64)) * 0x94d049bb133111ebu64
+    acc ^ (acc >> 31u64)
+}
+
+fn mp_is_any_vec(tag: i64) -> bool {
+    tag == SV_VEC || tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC
+}
+
+fn mp_siphash_val(k0: u64, k1: u64, root: ptr) -> u64 {
+    let rtag = rt_val_tag(root)
+    if rtag == SV_STR {
+        return mp_siphash13(k0, k1, rt_str_data(root), rt_str_len(root))
+    }
+    if rtag == SV_BYTES {
+        return mp_siphash13(k0, k1, rt_bytes_data(root), rt_bytes_len(root))
+    }
+    if rtag == SV_INT || rtag == SV_CHAR {
+        return mp_siphash13_u64(k0, k1, rt_val_i64(root) as u64)
+    }
+    if rtag == SV_UINT {
+        return mp_siphash13_u64(k0, k1, Ptr.read_u64(root, VAL_OFF_AS))
+    }
+    if rtag == SV_FLOAT {
+        let f = rt_val_f64(root)
+        let fc = if f == 0.0 { 0.0 } else { f }
+        return mp_siphash13_u64(k0, k1, Ptr.f64_to_bits(fc) as u64)
+    }
+    if rtag == SV_BOOL {
+        let bv: u64 = if rt_val_i64(root) != 0 { 1u64 } else { 0u64 }
+        return mp_siphash13_u8(k0, k1, bv)
+    }
+    if rtag == SV_UNIT {
+        return mp_siphash13_u8(k0, k1, 0u64)
+    }
+
+    // Iterative worklist for compound keys (matches stone_rt.c BE-P1-5)
+    let sbuf = Ptr.stack_buf(1024)
+    let cur_slot = Ptr.stack_buf(VAL_SIZE)
+    let ev_slot = Ptr.stack_buf(VAL_SIZE)
+    let mut stk = sbuf
+    let mut cap: i64 = MP_STK_INIT_CAP
+    let mut sp: i64 = 1
+    rt_val_copy(stk, root)
+
+    let norm_rtag: u64 = (if mp_is_any_vec(rtag) { SV_VEC } else { rtag }) as u64
+    let mut acc: u64 = mp_siphash13_u8(k0, k1, norm_rtag)
+
+    while sp > 0 {
+        sp -= 1
+        rt_val_copy(cur_slot, Ptr.add(stk, sp * VAL_SIZE))
+        let tag = rt_val_tag(cur_slot)
+        if tag == SV_STR {
+            acc = mp_hash_mix(acc, mp_siphash13(k0, k1, rt_str_data(cur_slot), rt_str_len(cur_slot)))
+        } else if tag == SV_BYTES {
+            acc = mp_hash_mix(acc, mp_siphash13(k0, k1, rt_bytes_data(cur_slot), rt_bytes_len(cur_slot)))
+        } else if tag == SV_INT || tag == SV_CHAR {
+            acc = mp_hash_mix(acc, mp_siphash13_u64(k0, k1, rt_val_i64(cur_slot) as u64))
+        } else if tag == SV_UINT {
+            acc = mp_hash_mix(acc, mp_siphash13_u64(k0, k1, Ptr.read_u64(cur_slot, VAL_OFF_AS)))
+        } else if tag == SV_FLOAT {
+            let f = rt_val_f64(cur_slot)
+            let fc = if f == 0.0 { 0.0 } else { f }
+            acc = mp_hash_mix(acc, mp_siphash13_u64(k0, k1, Ptr.f64_to_bits(fc) as u64))
+        } else if tag == SV_BOOL {
+            let bv: u64 = if rt_val_i64(cur_slot) != 0 { 1u64 } else { 0u64 }
+            acc = mp_hash_mix(acc, mp_siphash13_u8(k0, k1, bv))
+        } else if tag == SV_UNIT {
+            acc = mp_hash_mix(acc, 0x517cc1b727220a95u64)
+        } else if tag == SV_TUPLE {
+            let obj = rt_val_ptr(cur_slot)
+            let len = if Ptr.is_null(obj) { 0 } else { Ptr.read_i64(obj, TUP_LEN) }
+            acc = mp_hash_mix(acc, ((SV_TUPLE as u64) << 56u64) ^ (len as u64))
+            if len > 0 {
+                if sp + len > cap {
+                    let mut ncap = cap * 2
+                    while ncap < sp + len { ncap = ncap * 2 }
+                    let ns = rt_alloc(ncap * VAL_SIZE)
+                    if sp > 0 { Ptr.memcpy(ns, stk, sp * VAL_SIZE) }
+                    if stk != sbuf { free(stk) }
+                    stk = ns
+                    cap = ncap
+                }
+                let items = Ptr.read_ptr(obj, TUP_ITEMS)
+                let mut i = len
+                while i > 0 {
+                    i -= 1
+                    rt_val_copy(Ptr.add(stk, sp * VAL_SIZE), Ptr.add(items, i * VAL_SIZE))
+                    sp += 1
+                }
+            }
+        } else if tag == SV_VEC {
+            let obj = rt_val_ptr(cur_slot)
+            let len = if Ptr.is_null(obj) { 0 } else { Ptr.read_i64(obj, BUF_LEN) }
+            acc = mp_hash_mix(acc, ((SV_VEC as u64) << 56u64) ^ (len as u64))
+            if len > 0 {
+                if sp + len > cap {
+                    let mut ncap = cap * 2
+                    while ncap < sp + len { ncap = ncap * 2 }
+                    let ns = rt_alloc(ncap * VAL_SIZE)
+                    if sp > 0 { Ptr.memcpy(ns, stk, sp * VAL_SIZE) }
+                    if stk != sbuf { free(stk) }
+                    stk = ns
+                    cap = ncap
+                }
+                let data = Ptr.read_ptr(obj, BUF_DATA)
+                let mut i = len
+                while i > 0 {
+                    i -= 1
+                    rt_val_copy(Ptr.add(stk, sp * VAL_SIZE), Ptr.add(data, i * VAL_SIZE))
+                    sp += 1
+                }
+            }
+        } else if tag == SV_I64VEC {
+            let obj = rt_val_ptr(cur_slot)
+            let len = if Ptr.is_null(obj) { 0 } else { Ptr.read_i64(obj, BUF_LEN) }
+            acc = mp_hash_mix(acc, ((SV_VEC as u64) << 56u64) ^ (len as u64))
+            if len > 0 {
+                let data = Ptr.read_ptr(obj, BUF_DATA)
+                let mut i: i64 = 0
+                while i < len {
+                    let x: u64 = Ptr.read_i64(data, i * 8) as u64
+                    acc = mp_hash_mix(acc, mp_siphash13_u64(k0, k1, x))
+                    i += 1
+                }
+            }
+        } else if tag == SV_F64VEC {
+            let obj = rt_val_ptr(cur_slot)
+            let len = if Ptr.is_null(obj) { 0 } else { Ptr.read_i64(obj, BUF_LEN) }
+            acc = mp_hash_mix(acc, ((SV_VEC as u64) << 56u64) ^ (len as u64))
+            if len > 0 {
+                let data = Ptr.read_ptr(obj, BUF_DATA)
+                let mut i: i64 = 0
+                while i < len {
+                    let f = Ptr.read_f64(data, i * 8)
+                    let fc = if f == 0.0 { 0.0 } else { f }
+                    acc = mp_hash_mix(acc, mp_siphash13_u64(k0, k1, Ptr.f64_to_bits(fc) as u64))
+                    i += 1
+                }
+            }
+        } else if tag == SV_PODVEC {
+            let obj = rt_val_ptr(cur_slot)
+            let len = if Ptr.is_null(obj) { 0 } else { Ptr.read_i64(obj, POD_LEN) }
+            acc = mp_hash_mix(acc, ((SV_VEC as u64) << 56u64) ^ (len as u64))
+            if len > 0 {
+                let es = Ptr.read_i64(obj, POD_ESIZE)
+                let data = Ptr.read_ptr(obj, POD_DATA)
+                let bf = Ptr.read_ptr(obj, POD_BOX)
+                let mut i: i64 = 0
+                while i < len {
+                    rt_val_set_i64(ev_slot, SV_UNIT, 0)
+                    if !Ptr.is_null(bf) {
+                        Ptr.call_v_pp(bf, ev_slot, Ptr.add(data, i * es))
+                    }
+                    acc = mp_hash_mix(acc, mp_siphash_val(k0, k1, ev_slot))
+                    i += 1
+                }
+            }
+        } else if tag == SV_STRUCT {
+            let obj = rt_val_ptr(cur_slot)
+            if !Ptr.is_null(obj) {
+                let tn = Ptr.read_ptr(obj, STRUCT_TNAME)
+                let fc = Ptr.read_i64(obj, STRUCT_FCOUNT)
+                let th = mp_siphash13(k0, k1, tn, rt_cstrlen(tn))
+                acc = mp_hash_mix(acc, th ^ (fc as u64))
+                if fc > 0 {
+                    if sp + fc > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + fc { ncap = ncap * 2 }
+                        let ns = rt_alloc(ncap * VAL_SIZE)
+                        if sp > 0 { Ptr.memcpy(ns, stk, sp * VAL_SIZE) }
+                        if stk != sbuf { free(stk) }
+                        stk = ns
+                        cap = ncap
+                    }
+                    let fields = Ptr.read_ptr(obj, STRUCT_FIELDS)
+                    let mut i = fc
+                    while i > 0 {
+                        i -= 1
+                        rt_val_copy(Ptr.add(stk, sp * VAL_SIZE), Ptr.add(fields, i * VAL_SIZE))
+                        sp += 1
+                    }
+                }
+            }
+        } else if tag == SV_ENUM {
+            let obj = rt_val_ptr(cur_slot)
+            if !Ptr.is_null(obj) {
+                let vn = Ptr.read_ptr(obj, ENUM_VNAME)
+                let ac = Ptr.read_i64(obj, ENUM_ACOUNT)
+                let vh = mp_siphash13(k0, k1, vn, rt_cstrlen(vn))
+                acc = mp_hash_mix(acc, vh ^ (ac as u64))
+                if ac > 0 {
+                    if sp + ac > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + ac { ncap = ncap * 2 }
+                        let ns = rt_alloc(ncap * VAL_SIZE)
+                        if sp > 0 { Ptr.memcpy(ns, stk, sp * VAL_SIZE) }
+                        if stk != sbuf { free(stk) }
+                        stk = ns
+                        cap = ncap
+                    }
+                    let args = Ptr.read_ptr(obj, ENUM_ARGS)
+                    let mut i = ac
+                    while i > 0 {
+                        i -= 1
+                        rt_val_copy(Ptr.add(stk, sp * VAL_SIZE), Ptr.add(args, i * VAL_SIZE))
+                        sp += 1
+                    }
+                }
+            }
+        } else if tag == SV_MAP {
+            let obj = rt_val_ptr(cur_slot)
+            if !Ptr.is_null(obj) {
+                let ilen = Ptr.read_i64(obj, MAP_ILEN)
+                let items = Ptr.read_ptr(obj, MAP_ITEMS)
+                let mut mh: u64 = 0u64
+                let mut i: i64 = 0
+                while i < ilen {
+                    let it = Ptr.add(items, i * MITEM_SIZE)
+                    if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                        let kh = mp_siphash_val(k0, k1, Ptr.add(it, MITEM_KEY))
+                        let vh = mp_siphash_val(k0 ^ 0x5a5a5a5a5a5a5a5au64, k1, Ptr.add(it, MITEM_VAL))
+                        mh = mh ^ mp_hash_mix(kh, vh)
+                    }
+                    i += 1
+                }
+                acc = mp_hash_mix(acc, mh ^ (Ptr.read_i64(obj, MAP_LEN) as u64))
+            }
+        } else if tag == SV_SET {
+            let obj = rt_val_ptr(cur_slot)
+            if !Ptr.is_null(obj) {
+                let ilen = Ptr.read_i64(obj, MAP_ILEN)
+                let items = Ptr.read_ptr(obj, MAP_ITEMS)
+                let mut sh: u64 = 0u64
+                let mut i: i64 = 0
+                while i < ilen {
+                    let it = Ptr.add(items, i * MITEM_SIZE)
+                    if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                        sh = sh ^ mp_siphash_val(k0, k1, Ptr.add(it, MITEM_KEY))
+                    }
+                    i += 1
+                }
+                acc = mp_hash_mix(acc, sh ^ (Ptr.read_i64(obj, MAP_LEN) as u64))
+            }
+        } else if tag == SV_RANGE {
+            let obj = rt_val_ptr(cur_slot)
+            if !Ptr.is_null(obj) {
+                let rs = Ptr.read_i64(obj, RNG_START) as u64
+                let re = Ptr.read_i64(obj, RNG_END) as u64
+                let ri: u64 = if Ptr.read_u8(obj, RNG_INCL) != 0 { 1u64 } else { 0u64 }
+                acc = mp_hash_mix(acc, rs)
+                acc = mp_hash_mix(acc, re ^ ri)
+            }
+        } else {
+            let p = Ptr.to_i64(rt_val_ptr(cur_slot)) as u64
+            acc = mp_hash_mix(acc, p)
+        }
+    }
+
+    if stk != sbuf { free(stk) }
+    acc
+}
+
+fn mp_init_sip_keys(m: ptr) {
+    let st = Ptr.global_slot("mp_sip_master_state", 32)
+    let ent = Ptr.stack_buf(16)
+    if Ptr.atomic_load_i64(st) == 0 {
+        let _ = rt_random_bytes(ent, 16)
+        Ptr.write_u64(st, 8, Ptr.read_u64(ent, 0))
+        Ptr.write_u64(st, 16, Ptr.read_u64(ent, 8))
+        Ptr.atomic_store_i64(st, 1)
+    }
+    let ctr_prev = Ptr.atomic_add_i64(Ptr.add(st, 24), 1)
+    let ctr: u64 = (ctr_prev as u64) + 1u64 + 0x9e3779b97f4a7c15u64
+    let mk0 = Ptr.read_u64(st, 8)
+    let mk1 = Ptr.read_u64(st, 16)
+    let s0: u64 = mk0 ^ (ctr * 0x9e3779b97f4a7c15u64)
+    let s1: u64 = mk1 ^ (ctr * 0xbf58476d1ce4e5b9u64)
+    let k0 = mp_siphash13_u64(s0, s1, s0)
+    let k1 = mp_siphash13_u64(s1, s0, s1)
+    Ptr.write_u64(m, MAP_K0, k0)
+    Ptr.write_u64(m, MAP_K1, k1)
+}
+
+// --- Open-Addressing Ordered Hash Table Core ---
+
+fn mp_alloc(cap: i64) -> ptr {
+    let m = stone_ll_alloc_obj(MAP_SIZE, GC_MAP)
+    let mut bcap: i64 = MP_INIT_BCAP
+    while bcap < cap {
+        bcap = bcap * 2
+    }
+    let icap = bcap / 2
+    let buckets = rt_alloc_zero(bcap * 8)
+    let items = rt_alloc(icap * MITEM_SIZE)
+    Ptr.write_ptr(m, MAP_ITEMS, items)
+    Ptr.write_i64(m, MAP_ILEN, 0)
+    Ptr.write_i64(m, MAP_ICAP, icap)
+    Ptr.write_ptr(m, MAP_BUCKETS, buckets)
+    Ptr.write_i64(m, MAP_BCAP, bcap)
+    Ptr.write_i64(m, MAP_LEN, 0)
+    Ptr.write_i64(m, MAP_FILLED, 0)
+    mp_init_sip_keys(m)
+    m
+}
+
+fn mp_rehash(m: ptr, new_bcap: i64) {
+    let mut items = Ptr.read_ptr(m, MAP_ITEMS)
+    let ilen = Ptr.read_i64(m, MAP_ILEN)
+    let mut w: i64 = 0
+    let mut i: i64 = 0
+    while i < ilen {
+        let src_it = Ptr.add(items, i * MITEM_SIZE)
+        if Ptr.read_u8(src_it, MITEM_ALIVE) != 0 {
+            if w != i {
+                Ptr.memcpy(Ptr.add(items, w * MITEM_SIZE), src_it, MITEM_SIZE)
+            }
+            w += 1
+        }
+        i += 1
+    }
+    Ptr.write_i64(m, MAP_ILEN, w)
+
+    let icap = Ptr.read_i64(m, MAP_ICAP)
+    if icap > 32 && w * 4 < icap {
+        let mut shrink_cap: i64 = 16
+        while shrink_cap < w * 2 {
+            shrink_cap = shrink_cap * 2
+        }
+        if shrink_cap < icap {
+            let ni = realloc(items, shrink_cap * MITEM_SIZE)
+            if !Ptr.is_null(ni) {
+                items = ni
+                Ptr.write_ptr(m, MAP_ITEMS, ni)
+                Ptr.write_i64(m, MAP_ICAP, shrink_cap)
+            }
+        }
+    }
+
+    let old_bcap = Ptr.read_i64(m, MAP_BCAP)
+    let mut buckets = Ptr.read_ptr(m, MAP_BUCKETS)
+    if new_bcap == old_bcap {
+        Ptr.memset(buckets, 0, new_bcap * 8)
+    } else {
+        free(buckets)
+        buckets = rt_alloc_zero(new_bcap * 8)
+        Ptr.write_ptr(m, MAP_BUCKETS, buckets)
+        Ptr.write_i64(m, MAP_BCAP, new_bcap)
+    }
+
+    let mask: u64 = (new_bcap - 1) as u64
+    let mut filled: i64 = 0
+    let mut j: i64 = 0
+    while j < w {
+        let h = Ptr.read_u64(Ptr.add(items, j * MITEM_SIZE), MITEM_HASH)
+        let mut idx: i64 = (h & mask) as i64
+        while Ptr.read_i64(buckets, idx * 8) != 0 {
+            idx = (((idx + 1) as u64) & mask) as i64
+        }
+        Ptr.write_i64(buckets, idx * 8, j + 1)
+        filled += 1
+        j += 1
+    }
+    Ptr.write_i64(m, MAP_FILLED, filled)
+}
+
+fn mp_find(m: ptr, key: ptr) -> ptr {
+    if Ptr.is_null(m) || Ptr.is_null(key) { return Ptr.null() }
+    let bcap = Ptr.read_i64(m, MAP_BCAP)
+    if bcap <= 0 { return Ptr.null() }
+    let k0 = Ptr.read_u64(m, MAP_K0)
+    let k1 = Ptr.read_u64(m, MAP_K1)
+    let h = mp_siphash_val(k0, k1, key)
+    let mask: u64 = (bcap - 1) as u64
+    let buckets = Ptr.read_ptr(m, MAP_BUCKETS)
+    let items = Ptr.read_ptr(m, MAP_ITEMS)
+    let mut idx: i64 = (h & mask) as i64
+    let mut probe: i64 = 0
+    while probe < bcap {
+        let b = Ptr.read_i64(buckets, idx * 8)
+        if b == 0 { return Ptr.null() }
+        if b != MP_TOMB {
+            let it = Ptr.add(items, (b - 1) * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 && Ptr.read_u64(it, MITEM_HASH) == h {
+                if stone_ll_eq(Ptr.add(it, MITEM_KEY), key) {
+                    return it
+                }
+            }
+        }
+        idx = (((idx + 1) as u64) & mask) as i64
+        probe += 1
+    }
+    Ptr.null()
+}
+
+// Returns true if key was newly inserted, false if an existing key was replaced.
+// If `out` is non-null, writes `Some(prev)` on replace or `None` on new insert.
+fn mp_insert_raw(m: ptr, key: ptr, val: ptr, out: ptr) -> bool {
+    let prev_slot = Ptr.stack_buf(VAL_SIZE)
+    let filled = Ptr.read_i64(m, MAP_FILLED)
+    let bcap0 = Ptr.read_i64(m, MAP_BCAP)
+    if (filled + 1) * 10 >= bcap0 * 7 {
+        let cur_len = Ptr.read_i64(m, MAP_LEN)
+        let next_bcap = if cur_len * 10 >= bcap0 * 4 { bcap0 * 2 } else { bcap0 }
+        mp_rehash(m, next_bcap)
+    }
+
+    let k0 = Ptr.read_u64(m, MAP_K0)
+    let k1 = Ptr.read_u64(m, MAP_K1)
+    let h = mp_siphash_val(k0, k1, key)
+    let bcap = Ptr.read_i64(m, MAP_BCAP)
+    let mask: u64 = (bcap - 1) as u64
+    let buckets = Ptr.read_ptr(m, MAP_BUCKETS)
+    let mut items = Ptr.read_ptr(m, MAP_ITEMS)
+    let mut idx: i64 = (h & mask) as i64
+    let mut first_tomb: i64 = -1
+
+    while true {
+        let b = Ptr.read_i64(buckets, idx * 8)
+        if b == 0 {
+            let ilen = Ptr.read_i64(m, MAP_ILEN)
+            let icap = Ptr.read_i64(m, MAP_ICAP)
+            if ilen >= icap {
+                let ncap = if icap > 0 { icap * 2 } else { 8 }
+                items = rt_realloc(items, ncap * MITEM_SIZE)
+                Ptr.write_ptr(m, MAP_ITEMS, items)
+                Ptr.write_i64(m, MAP_ICAP, ncap)
+            }
+            let slot = ilen
+            Ptr.write_i64(m, MAP_ILEN, ilen + 1)
+            let dst_it = Ptr.add(items, slot * MITEM_SIZE)
+            Ptr.write_u8(dst_it, MITEM_ALIVE, 1)
+            Ptr.write_u64(dst_it, MITEM_HASH, h)
+            stone_ll_retain(key)
+            stone_ll_retain(val)
+            rt_val_copy(Ptr.add(dst_it, MITEM_KEY), key)
+            rt_val_copy(Ptr.add(dst_it, MITEM_VAL), val)
+            let target = if first_tomb >= 0 { first_tomb } else { idx }
+            if Ptr.read_i64(buckets, target * 8) == 0 {
+                Ptr.write_i64(m, MAP_FILLED, Ptr.read_i64(m, MAP_FILLED) + 1)
+            }
+            Ptr.write_i64(buckets, target * 8, slot + 1)
+            Ptr.write_i64(m, MAP_LEN, Ptr.read_i64(m, MAP_LEN) + 1)
+            if !Ptr.is_null(out) {
+                stone_ll_none(out)
+            }
+            return true
+        }
+        if b == MP_TOMB {
+            if first_tomb < 0 { first_tomb = idx }
+        } else {
+            let it = Ptr.add(items, (b - 1) * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 && Ptr.read_u64(it, MITEM_HASH) == h {
+                if stone_ll_eq(Ptr.add(it, MITEM_KEY), key) {
+                    let vfield = Ptr.add(it, MITEM_VAL)
+                    rt_val_copy(prev_slot, vfield)
+                    stone_ll_retain(val)
+                    rt_val_copy(vfield, val)
+                    if !Ptr.is_null(out) {
+                        stone_ll_some(out, prev_slot)
+                    }
+                    stone_ll_release(prev_slot)
+                    return false
+                }
+            }
+        }
+        idx = (((idx + 1) as u64) & mask) as i64
+    }
+    false
+}
+
+// Removes key from map. If `out_val` is non-null, transfers ownership of the
+// removed value into `out_val` (caller must release it); otherwise releases it.
+fn mp_remove_raw(m: ptr, key: ptr, out_val: ptr) -> bool {
+    if Ptr.is_null(m) || Ptr.is_null(key) { return false }
+    let bcap = Ptr.read_i64(m, MAP_BCAP)
+    if bcap <= 0 { return false }
+    let old_key = Ptr.stack_buf(VAL_SIZE)
+    let old_val = Ptr.stack_buf(VAL_SIZE)
+    let k0 = Ptr.read_u64(m, MAP_K0)
+    let k1 = Ptr.read_u64(m, MAP_K1)
+    let h = mp_siphash_val(k0, k1, key)
+    let mask: u64 = (bcap - 1) as u64
+    let buckets = Ptr.read_ptr(m, MAP_BUCKETS)
+    let items = Ptr.read_ptr(m, MAP_ITEMS)
+    let mut idx: i64 = (h & mask) as i64
+    let mut probe: i64 = 0
+    while probe < bcap {
+        let b = Ptr.read_i64(buckets, idx * 8)
+        if b == 0 { return false }
+        if b != MP_TOMB {
+            let it = Ptr.add(items, (b - 1) * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 && Ptr.read_u64(it, MITEM_HASH) == h {
+                if stone_ll_eq(Ptr.add(it, MITEM_KEY), key) {
+                    let kfield = Ptr.add(it, MITEM_KEY)
+                    let vfield = Ptr.add(it, MITEM_VAL)
+                    rt_val_copy(old_key, kfield)
+                    rt_val_copy(old_val, vfield)
+                    rt_val_set_i64(kfield, SV_UNIT, 0)
+                    rt_val_set_i64(vfield, SV_UNIT, 0)
+                    Ptr.write_u8(it, MITEM_ALIVE, 0)
+                    Ptr.write_i64(buckets, idx * 8, MP_TOMB)
+                    Ptr.write_i64(m, MAP_LEN, Ptr.read_i64(m, MAP_LEN) - 1)
+                    stone_ll_release(old_key)
+                    if !Ptr.is_null(out_val) {
+                        rt_val_copy(out_val, old_val)
+                    } else {
+                        stone_ll_release(old_val)
+                    }
+                    return true
+                }
+            }
+        }
+        idx = (((idx + 1) as u64) & mask) as i64
+        probe += 1
+    }
+    false
+}
+
+// Polymorphic Vec.insert(idx, val) fallback used when `stone_ll_map_insert` is called on a Vec
+fn mp_vec_insert_at(col: ptr, key: ptr, val: ptr, out: ptr) {
+    let tag = rt_val_tag(col)
+    let obj = rt_val_ptr(col)
+    if Ptr.is_null(obj) {
+        if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+        return
+    }
+    let idx = stone_ll_as_i64(key)
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx > len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.insert"), idx, len)
+        }
+        let cap = Ptr.read_i64(obj, BUF_CAP)
+        if len >= cap {
+            let nc = if cap > 0 { cap * 2 } else { 8 }
+            let nd = rt_realloc(Ptr.read_ptr(obj, BUF_DATA), nc * VAL_SIZE)
+            Ptr.write_ptr(obj, BUF_DATA, nd)
+            Ptr.write_i64(obj, BUF_CAP, nc)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        if idx < len {
+            Ptr.memmove(Ptr.add(data, (idx + 1) * VAL_SIZE), Ptr.add(data, idx * VAL_SIZE), (len - idx) * VAL_SIZE)
+        }
+        stone_ll_retain(val)
+        rt_val_copy(Ptr.add(data, idx * VAL_SIZE), val)
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+    } else if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx > len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.insert"), idx, len)
+        }
+        let cap = Ptr.read_i64(obj, BUF_CAP)
+        if len >= cap {
+            let nc = if cap > 0 { cap * 2 } else { 8 }
+            let nd = rt_realloc(Ptr.read_ptr(obj, BUF_DATA), nc * 8)
+            Ptr.write_ptr(obj, BUF_DATA, nd)
+            Ptr.write_i64(obj, BUF_CAP, nc)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        if idx < len {
+            Ptr.memmove(Ptr.add(data, (idx + 1) * 8), Ptr.add(data, idx * 8), (len - idx) * 8)
+        }
+        Ptr.write_f64(data, idx * 8, stone_ll_as_f64(val))
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+    } else if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx > len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.insert"), idx, len)
+        }
+        let cap = Ptr.read_i64(obj, BUF_CAP)
+        if len >= cap {
+            let nc = if cap > 0 { cap * 2 } else { 8 }
+            let nd = rt_realloc(Ptr.read_ptr(obj, BUF_DATA), nc * 8)
+            Ptr.write_ptr(obj, BUF_DATA, nd)
+            Ptr.write_i64(obj, BUF_CAP, nc)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        if idx < len {
+            Ptr.memmove(Ptr.add(data, (idx + 1) * 8), Ptr.add(data, idx * 8), (len - idx) * 8)
+        }
+        Ptr.write_i64(data, idx * 8, stone_ll_as_i64(val))
+        Ptr.write_i64(obj, BUF_LEN, len + 1)
+    } else if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if idx < 0 || idx > len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.insert"), idx, len)
+        }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        let cap = Ptr.read_i64(obj, POD_CAP)
+        if len >= cap {
+            let nc = if cap > 0 { cap * 2 } else { 8 }
+            let nd = rt_realloc(Ptr.read_ptr(obj, POD_DATA), nc * es)
+            Ptr.write_ptr(obj, POD_DATA, nd)
+            Ptr.write_i64(obj, POD_CAP, nc)
+        }
+        let data = Ptr.read_ptr(obj, POD_DATA)
+        if idx < len {
+            Ptr.memmove(Ptr.add(data, (idx + 1) * es), Ptr.add(data, idx * es), (len - idx) * es)
+        }
+        let uf = Ptr.read_ptr(obj, POD_UNBOX)
+        if !Ptr.is_null(uf) {
+            Ptr.call_v_pp(uf, val, Ptr.add(data, idx * es))
+        }
+        Ptr.write_i64(obj, POD_LEN, len + 1)
+    }
+    if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+}
+
+// Polymorphic Vec.remove(idx) fallback used when `stone_ll_map_remove` is called on a Vec
+fn mp_vec_remove_at(col: ptr, key: ptr, out: ptr) {
+    let tag = rt_val_tag(col)
+    let obj = rt_val_ptr(col)
+    if Ptr.is_null(obj) {
+        if !Ptr.is_null(out) { stone_ll_none(out) }
+        return
+    }
+    let idx = stone_ll_as_i64(key)
+    let removed_slot = Ptr.stack_buf(VAL_SIZE)
+    if tag == SV_VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.remove"), idx, len)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        rt_val_copy(removed_slot, Ptr.add(data, idx * VAL_SIZE))
+        if idx + 1 < len {
+            Ptr.memmove(Ptr.add(data, idx * VAL_SIZE), Ptr.add(data, (idx + 1) * VAL_SIZE), (len - idx - 1) * VAL_SIZE)
+        }
+        Ptr.write_i64(obj, BUF_LEN, len - 1)
+        if !Ptr.is_null(out) {
+            rt_val_copy(out, removed_slot)
+            stone_ll_tmp_push(out)
+        } else {
+            stone_ll_release(removed_slot)
+        }
+        return
+    }
+    if tag == SV_F64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.remove"), idx, len)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let rv = Ptr.read_f64(data, idx * 8)
+        if idx + 1 < len {
+            Ptr.memmove(Ptr.add(data, idx * 8), Ptr.add(data, (idx + 1) * 8), (len - idx - 1) * 8)
+        }
+        Ptr.write_i64(obj, BUF_LEN, len - 1)
+        if !Ptr.is_null(out) { rt_val_set_f64(out, rv) }
+        return
+    }
+    if tag == SV_I64VEC {
+        let len = Ptr.read_i64(obj, BUF_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.remove"), idx, len)
+        }
+        let data = Ptr.read_ptr(obj, BUF_DATA)
+        let rv = Ptr.read_i64(data, idx * 8)
+        if idx + 1 < len {
+            Ptr.memmove(Ptr.add(data, idx * 8), Ptr.add(data, (idx + 1) * 8), (len - idx - 1) * 8)
+        }
+        Ptr.write_i64(obj, BUF_LEN, len - 1)
+        if !Ptr.is_null(out) { rt_val_set_i64(out, SV_INT, rv) }
+        return
+    }
+    if tag == SV_PODVEC {
+        let len = Ptr.read_i64(obj, POD_LEN)
+        if idx < 0 || idx >= len {
+            stone_ll_bounds_fail(Ptr.cstr("Vec.remove"), idx, len)
+        }
+        let es = Ptr.read_i64(obj, POD_ESIZE)
+        let data = Ptr.read_ptr(obj, POD_DATA)
+        if !Ptr.is_null(out) {
+            rt_val_set_i64(out, SV_UNIT, 0)
+            let bf = Ptr.read_ptr(obj, POD_BOX)
+            if !Ptr.is_null(bf) {
+                Ptr.call_v_pp(bf, out, Ptr.add(data, idx * es))
+            }
+        }
+        if idx + 1 < len {
+            Ptr.memmove(Ptr.add(data, idx * es), Ptr.add(data, (idx + 1) * es), (len - idx - 1) * es)
+        }
+        Ptr.write_i64(obj, POD_LEN, len - 1)
+        return
+    }
+    if !Ptr.is_null(out) { stone_ll_none(out) }
+}
+
+// ============================================================================
+// Exported Runtime ABI Functions (14 @export symbols)
+// ============================================================================
+
+@export fn stone_ll_map_new(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let m = mp_alloc(MP_INIT_BCAP)
+    rt_val_set_ptr(out, SV_MAP, m)
+}
+
+@export fn stone_ll_set_new(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let m = mp_alloc(MP_INIT_BCAP)
+    rt_val_set_ptr(out, SV_SET, m)
+}
+
+@export fn stone_ll_map_clone(out: ptr, m: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(m) {
+        rt_val_set_i64(out, SV_UNIT, 0)
+        return
+    }
+    let tag = rt_val_tag(m)
+    let src = rt_val_ptr(m)
+    let k_clone = Ptr.stack_buf(VAL_SIZE)
+    let v_clone = Ptr.stack_buf(VAL_SIZE)
+    if tag == SV_SET {
+        stone_ll_set_new(out)
+        if Ptr.is_null(src) { return }
+        let ilen = Ptr.read_i64(src, MAP_ILEN)
+        let items = Ptr.read_ptr(src, MAP_ITEMS)
+        let mut i: i64 = 0
+        while i < ilen {
+            let it = Ptr.add(items, i * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                stone_ll_clone(k_clone, Ptr.add(it, MITEM_KEY))
+                let _ = stone_ll_set_insert(out, k_clone)
+            }
+            i += 1
+        }
+        return
+    }
+    if tag == SV_MAP {
+        stone_ll_map_new(out)
+        if Ptr.is_null(src) { return }
+        let dst = rt_val_ptr(out)
+        let ilen = Ptr.read_i64(src, MAP_ILEN)
+        let items = Ptr.read_ptr(src, MAP_ITEMS)
+        let mut i: i64 = 0
+        while i < ilen {
+            let it = Ptr.add(items, i * MITEM_SIZE)
+            if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                stone_ll_clone(k_clone, Ptr.add(it, MITEM_KEY))
+                stone_ll_clone(v_clone, Ptr.add(it, MITEM_VAL))
+                let _ = mp_insert_raw(dst, k_clone, v_clone, Ptr.null())
+            }
+            i += 1
+        }
+        return
+    }
+    rt_val_copy(out, m)
+}
+
+@export fn stone_ll_map_insert(out: ptr, map: ptr, key: ptr, val: ptr) {
+    if Ptr.is_null(map) || Ptr.is_null(key) || Ptr.is_null(val) {
+        if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+        return
+    }
+    let tag = rt_val_tag(map)
+    if tag == SV_MAP {
+        let obj = rt_val_ptr(map)
+        if Ptr.is_null(obj) {
+            if !Ptr.is_null(out) { stone_ll_none(out) }
+            return
+        }
+        let _ = mp_insert_raw(obj, key, val, out)
+        return
+    }
+    if mp_is_any_vec(tag) {
+        mp_vec_insert_at(map, key, val, out)
+        return
+    }
+    if !Ptr.is_null(out) { rt_val_set_i64(out, SV_UNIT, 0) }
+}
+
+@export fn stone_ll_map_get(out: ptr, map: ptr, key: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(map) || Ptr.is_null(key) {
+        stone_ll_none(out)
+        return
+    }
+    let tag = rt_val_tag(map)
+    if tag == SV_MAP {
+        let obj = rt_val_ptr(map)
+        let e = mp_find(obj, key)
+        if !Ptr.is_null(e) {
+            stone_ll_some(out, Ptr.add(e, MITEM_VAL))
+            return
+        }
+        stone_ll_none(out)
+        return
+    }
+    if mp_is_any_vec(tag) || tag == SV_BYTES {
+        let idx = stone_ll_as_i64(key)
+        let n = stone_ll_len(map)
+        if idx >= 0 && idx < n {
+            let tmp = Ptr.stack_buf(VAL_SIZE)
+            stone_ll_vec_get_checked(tmp, map, idx)
+            stone_ll_some(out, tmp)
+            return
+        }
+    }
+    stone_ll_none(out)
+}
+
+@export fn stone_ll_map_get_or(out: ptr, map: ptr, key: ptr, def: ptr) {
+    if Ptr.is_null(out) { return }
+    if !Ptr.is_null(map) && !Ptr.is_null(key) && rt_val_tag(map) == SV_MAP {
+        let e = mp_find(rt_val_ptr(map), key)
+        if !Ptr.is_null(e) {
+            rt_val_copy(out, Ptr.add(e, MITEM_VAL))
+            return
+        }
+    }
+    if !Ptr.is_null(def) {
+        rt_val_copy(out, def)
+    } else {
+        rt_val_set_i64(out, SV_UNIT, 0)
+    }
+}
+
+@export fn stone_ll_map_contains_key(map: ptr, key: ptr) -> bool {
+    if Ptr.is_null(map) || Ptr.is_null(key) { return false }
+    let tag = rt_val_tag(map)
+    if tag != SV_MAP && tag != SV_SET { return false }
+    !Ptr.is_null(mp_find(rt_val_ptr(map), key))
+}
+
+@export fn stone_ll_map_remove(out: ptr, map: ptr, key: ptr) {
+    if Ptr.is_null(map) || Ptr.is_null(key) {
+        if !Ptr.is_null(out) { stone_ll_none(out) }
+        return
+    }
+    let tag = rt_val_tag(map)
+    if tag == SV_MAP {
+        let old_val = Ptr.stack_buf(VAL_SIZE)
+        if mp_remove_raw(rt_val_ptr(map), key, old_val) {
+            if !Ptr.is_null(out) {
+                stone_ll_some(out, old_val)
+            }
+            stone_ll_release(old_val)
+            return
+        }
+        if !Ptr.is_null(out) { stone_ll_none(out) }
+        return
+    }
+    if tag == SV_SET {
+        let ok = mp_remove_raw(rt_val_ptr(map), key, Ptr.null())
+        if !Ptr.is_null(out) {
+            rt_val_set_i64(out, SV_BOOL, if ok { 1 } else { 0 })
+        }
+        return
+    }
+    if mp_is_any_vec(tag) {
+        mp_vec_remove_at(map, key, out)
+        return
+    }
+    if !Ptr.is_null(out) { stone_ll_none(out) }
+}
+
+@export fn stone_ll_map_keys(out: ptr, map: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(map) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let tag = rt_val_tag(map)
+    if tag != SV_MAP && tag != SV_SET {
+        stone_ll_vec_new(out)
+        return
+    }
+    let obj = rt_val_ptr(map)
+    if Ptr.is_null(obj) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let len = Ptr.read_i64(obj, MAP_LEN)
+    stone_ll_vec_with_cap(out, len)
+    let ilen = Ptr.read_i64(obj, MAP_ILEN)
+    let items = Ptr.read_ptr(obj, MAP_ITEMS)
+    let mut i: i64 = 0
+    while i < ilen {
+        let it = Ptr.add(items, i * MITEM_SIZE)
+        if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+            stone_ll_push(out, Ptr.add(it, MITEM_KEY))
+        }
+        i += 1
+    }
+}
+
+@export fn stone_ll_map_values(out: ptr, map: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(map) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let tag = rt_val_tag(map)
+    if tag == SV_SET {
+        stone_ll_map_keys(out, map)
+        return
+    }
+    if tag != SV_MAP {
+        stone_ll_vec_new(out)
+        return
+    }
+    let obj = rt_val_ptr(map)
+    if Ptr.is_null(obj) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let len = Ptr.read_i64(obj, MAP_LEN)
+    stone_ll_vec_with_cap(out, len)
+    let ilen = Ptr.read_i64(obj, MAP_ILEN)
+    let items = Ptr.read_ptr(obj, MAP_ITEMS)
+    let mut i: i64 = 0
+    while i < ilen {
+        let it = Ptr.add(items, i * MITEM_SIZE)
+        if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+            stone_ll_push(out, Ptr.add(it, MITEM_VAL))
+        }
+        i += 1
+    }
+}
+
+@export fn stone_ll_map_entries(out: ptr, map: ptr) {
+    if Ptr.is_null(out) { return }
+    if Ptr.is_null(map) || rt_val_tag(map) != SV_MAP {
+        stone_ll_vec_new(out)
+        return
+    }
+    let obj = rt_val_ptr(map)
+    if Ptr.is_null(obj) {
+        stone_ll_vec_new(out)
+        return
+    }
+    let len = Ptr.read_i64(obj, MAP_LEN)
+    stone_ll_vec_with_cap(out, len)
+    let pair_buf = Ptr.stack_buf(32)
+    let tup_slot = Ptr.stack_buf(VAL_SIZE)
+    let ilen = Ptr.read_i64(obj, MAP_ILEN)
+    let items = Ptr.read_ptr(obj, MAP_ITEMS)
+    let mut i: i64 = 0
+    while i < ilen {
+        let it = Ptr.add(items, i * MITEM_SIZE)
+        if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+            rt_val_copy(pair_buf, Ptr.add(it, MITEM_KEY))
+            rt_val_copy(Ptr.add(pair_buf, VAL_SIZE), Ptr.add(it, MITEM_VAL))
+            stone_ll_tuple_new(tup_slot, pair_buf, 2)
+            stone_ll_push(out, tup_slot)
+        }
+        i += 1
+    }
+}
+
+@export fn stone_ll_set_insert(set: ptr, key: ptr) -> bool {
+    if Ptr.is_null(set) || Ptr.is_null(key) { return false }
+    let tag = rt_val_tag(set)
+    if tag != SV_SET && tag != SV_MAP { return false }
+    let obj = rt_val_ptr(set)
+    if Ptr.is_null(obj) { return false }
+    let bv = Ptr.stack_buf(VAL_SIZE)
+    rt_val_set_i64(bv, SV_BOOL, 1)
+    mp_insert_raw(obj, key, bv, Ptr.null())
+}
+
+@export fn stone_ll_set_contains(set: ptr, key: ptr) -> bool {
+    if Ptr.is_null(set) || Ptr.is_null(key) { return false }
+    let tag = rt_val_tag(set)
+    if tag != SV_SET && tag != SV_MAP { return false }
+    !Ptr.is_null(mp_find(rt_val_ptr(set), key))
+}
+
+@export fn stone_ll_set_remove(set: ptr, key: ptr) -> bool {
+    if Ptr.is_null(set) || Ptr.is_null(key) { return false }
+    if rt_val_tag(set) != SV_SET { return false }
+    mp_remove_raw(rt_val_ptr(set), key, Ptr.null())
+}

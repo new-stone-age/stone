@@ -8,6 +8,9 @@ extern "C" {
     fn strlen(s: str) -> i64
     fn getpid() -> i32
     fn abs(x: i32) -> i32
+    fn memcpy(dst: ptr, src: ptr, n: i64) -> ptr
+    fn memchr(s: ptr, c: i32, n: i64) -> ptr
+    fn strstr(haystack: str, needle: str) -> str
 }
 
 extern "C" fn floor(x: f64) -> f64
@@ -52,4 +55,107 @@ test "extern C direct calls to libc (strlen, getpid, abs)" {
     assert abs(0) == 0
     assert abs(42) == 42
     assert main() == 0
+}
+
+test "Bytes raw buffer helpers, str.as_ptr(), ptr roundtrip via memcpy/memchr, and extern C str return" {
+    // 1. Bytes.zeros + write/read LE helpers
+    let mut z = Bytes.zeros(24)
+    assert z.len().to_i64() == 24
+    assert z.as_ptr() != 0
+    z.write_i32_le(0, -123456)
+    z.write_i32_le(4, -1)
+    z.write_i64_le(8, 0x1122334455667788)
+    z.write_f32_le(16, 3.25)
+    assert z.read_i32_le(0) == -123456
+    assert z.read_i32_le(4) == -1
+    assert z.read_u32_le(4) == 4294967295
+    assert z.read_i64_le(8) == 0x1122334455667788
+    assert (z.read_f32_le(16) - 3.25).abs() < 1.0e-6
+
+    // 2. Bytes.with_capacity + push_f32x8 + push_f32x4 + push_f32_le + push_i32_le + push_i64_le + clear
+    let mut b = Bytes.with_capacity(64)
+    b.push_f32x8(1.0, -2.5, 3.5, 4.25, 5.0, 6.5, 7.75, 8.0)
+    assert b.len().to_i64() == 32
+    assert (b.read_f32_le(0) - 1.0).abs() < 1.0e-6
+    assert (b.read_f32_le(4) - (-2.5)).abs() < 1.0e-6
+    assert (b.read_f32_le(12) - 4.25).abs() < 1.0e-6
+    assert (b.read_f32_le(24) - 7.75).abs() < 1.0e-6
+    assert (b.read_f32_le(28) - 8.0).abs() < 1.0e-6
+
+    b.push_f32x4(9.0, 10.5, 11.25, 12.0)
+    b.push_f32_le(13.5)
+    b.push_i32_le(-98765)
+    b.push_i64_le(0x0102030405060708)
+    assert b.len().to_i64() == 64
+    assert (b.read_f32_le(36) - 10.5).abs() < 1.0e-6
+    assert (b.read_f32_le(48) - 13.5).abs() < 1.0e-6
+    assert b.read_i32_le(52) == -98765
+    assert b.read_i64_le(56) == 0x0102030405060708
+
+    // 3. Raw ptr roundtrip via libc memcpy + memchr + str.as_ptr()
+    let mut dst = Bytes.zeros(64)
+    let ret_p = memcpy(dst.as_ptr(), b.as_ptr(), 64)
+    assert ret_p == dst.as_ptr()
+    assert (dst.read_f32_le(24) - 7.75).abs() < 1.0e-6
+    assert dst.read_i32_le(52) == -98765
+    assert dst.read_i64_le(56) == 0x0102030405060708
+
+    // Copy an IEEE-754 f64 bit-pattern (0x400921FB54442D18 = pi ~ 3.141592653589793) and read_f64_le
+    let mut f64_buf = Bytes.zeros(8)
+    f64_buf.write_i64_le(0, 4614256656552045848)
+    assert (f64_buf.read_f64_le(0) - 3.141592653589793).abs() < 1.0e-12
+
+    // str.as_ptr() + memchr pointer arithmetic roundtrip
+    let s = "hello, stone ffi!"
+    let sp = s.as_ptr()
+    assert sp != 0
+    let hit = memchr(sp, 115, s.len().to_i64()) // 's' at index 7
+    assert hit != 0
+    assert hit - sp == 7
+    let miss = memchr(sp, 90, s.len().to_i64()) // 'Z' not found -> NULL (0)
+    assert miss == 0
+
+    // extern "C" returning str (both non-NULL and NULL-safe)
+    assert strstr("OpenGL 3.3 Core", "3.3") == "3.3 Core"
+    assert strstr("OpenGL 3.3 Core", "Vulkan") == ""
+
+    // Zero-alloc reuse via Bytes.clear()
+    b.clear()
+    assert b.len().to_i64() == 0
+    b.push_i32_le(777)
+    assert b.len().to_i64() == 4
+    assert b.read_i32_le(0) == 777
+}
+
+test "Fs.write_ppm_flipped writes top-down P6 PPM from bottom-up RGB buffer" {
+    entrust { Host } {
+        // 2x2 image: bottom row (y=0 in OpenGL) = Red, Green; top row (y=1 in OpenGL) = Blue, White
+        let mut rgb = Bytes.with_capacity(12)
+        rgb.push(255); rgb.push(0); rgb.push(0)
+        rgb.push(0); rgb.push(255); rgb.push(0)
+        rgb.push(0); rgb.push(0); rgb.push(255)
+        rgb.push(255); rgb.push(255); rgb.push(255)
+        let pid = Process.pid()
+        let path = "/tmp/stone_test_ppm_flip_" + pid.to_str() + ".ppm"
+        let ok = Fs.write_ppm_flipped(path, 2, 2, rgb)
+        assert ok
+        let raw = try { Fs.read_bytes(path) } catch { IoError => Bytes.new() }
+        let _rm = try { Fs.remove(path); true } catch { IoError => false }
+        // Header: "P6\n2 2\n255\n" (11 bytes) + 12 RGB bytes = 23 bytes
+        assert raw.len().to_i64() == 23
+        // First written row (top of PPM) must be row y=1 (Blue, White)
+        assert raw[11].to_i64() == 0
+        assert raw[12].to_i64() == 0
+        assert raw[13].to_i64() == 255
+        assert raw[14].to_i64() == 255
+        assert raw[15].to_i64() == 255
+        assert raw[16].to_i64() == 255
+        // Second written row (bottom of PPM) must be row y=0 (Red, Green)
+        assert raw[17].to_i64() == 255
+        assert raw[18].to_i64() == 0
+        assert raw[19].to_i64() == 0
+        assert raw[20].to_i64() == 0
+        assert raw[21].to_i64() == 255
+        assert raw[22].to_i64() == 0
+    }
 }

@@ -1,20 +1,14 @@
 #!/usr/bin/env bash
-# Reproducible 8-Stage Pure Self-Hosted Zero-Rust LLVM 23 & Multi-Backend Bootstrap
-# for the pure-Stone compiler (`compiler-stone/main.stone` v0.2.0).
+# Reproducible 8-Stage Pure Self-Hosted Zero-Rust, Zero-C LLVM 23 & Multi-Backend Bootstrap
+# for the pure-Stone compiler (`compiler-stone/main.stone`) AND pure-Stone runtime (`runtime/rt.stone`).
 #
-# ZERO Rust, ZERO Cargo, ZERO C11 emitted for Stone code!
-# Proves:
-#   - Seed LLVM 23 IR -> Stage 1 -> Stage 2 -> Stage 3 3-way bit-for-bit fixed point
-#     (`seed.ll == stage2.ll == stage3.ll`, 0 bytes diff)
-#   - Stage 2 pure-Stone compiler passes ALL compiler & core regression test suites
-#   - Stage 2 compiles 10-module `ports/stone-kicad` (CLI + FFI `.so` + C header)
-#   - Stage 2 direct LLVM 23 -> WebAssembly (< 1 KB `.wasm`)
-#   - Stage 2 direct zero-LLVM x86-64 ELF64 / PE32+ / Mach-O machine-code emission
+# ZERO Rust, ZERO Cargo, ZERO `.c` files in compiler or runtime!
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SEED_GZ="$ROOT_DIR/bootstrap/stonec_seed.ll.gz"
-RT_C="$ROOT_DIR/runtime/stone_rt.c"
+RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed.ll.gz"
+RT_SRC="$ROOT_DIR/runtime/rt.stone"
 SRC="$ROOT_DIR/compiler-stone/main.stone"
 EXAMPLE="$ROOT_DIR/compiler-stone/examples/hello_cathedral.stone"
 WASM_EXAMPLE="$ROOT_DIR/compiler-stone/examples/wasm_math.stone"
@@ -32,41 +26,44 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/stone-bootstrap.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 link_llvm_exe() {
-    local ll_file="$1" rt_bc="$2" out_bin="$3"
+    local ll_file="$1" rt_ll="$2" out_bin="$3"
     local base="${out_bin}.tmp"
     "$LLVM_AS" "$ll_file" -o "${base}.bc"
-    "$LLVM_LINK" "${base}.bc" "$rt_bc" -o "${base}.linked.bc"
+    "$LLVM_AS" "$rt_ll" -o "${base}.rt.bc"
+    "$LLVM_LINK" "${base}.bc" "${base}.rt.bc" -o "${base}.linked.bc"
     "$OPT" -O3 "${base}.linked.bc" -o "${base}.opt.bc"
     "$LLC" -O3 -filetype=obj -relocation-model=pic "${base}.opt.bc" -o "${base}.o"
     "$CC" -O3 "${base}.o" -lm -pthread -o "$out_bin"
-    rm -f "${base}.bc" "${base}.linked.bc" "${base}.opt.bc" "${base}.o"
+    rm -f "${base}.bc" "${base}.rt.bc" "${base}.linked.bc" "${base}.opt.bc" "${base}.o"
 }
 
-echo "=== [1/8] Pure LLVM 23 Seed -> Stage 1 (ZERO Rust, ZERO Cargo!) ==="
+echo "=== [1/8] Pure LLVM 23 Seeds -> Stage 1 (ZERO Rust, ZERO C!) ==="
 gzip -dc "$SEED_GZ" > "$TMP_DIR/seed.ll"
-"$CC" -std=c11 -O3 -fPIC -DSTONE_THREADS=1 -DSTONE_NO_CYCLE_GC=1 \
-    -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-unused-but-set-variable \
-    -emit-llvm -c "$RT_C" -o "$TMP_DIR/stone_rt.bc"
-link_llvm_exe "$TMP_DIR/seed.ll" "$TMP_DIR/stone_rt.bc" "$TMP_DIR/stone-stage1"
+gzip -dc "$RT_SEED_GZ" > "$TMP_DIR/rt_seed.ll"
+link_llvm_exe "$TMP_DIR/seed.ll" "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stone-stage1"
 "$TMP_DIR/stone-stage1" version
 "$TMP_DIR/stone-stage1"
 
 echo ""
-echo "=== [2/8] Stage 1 -> Stage 2 (Pure Self-Hosted LLVM 23 IR) ==="
+echo "=== [2/8] Stage 1 -> Stage 2 (Pure Self-Hosted Compiler + Runtime LLVM 23 IR) ==="
 "$TMP_DIR/stone-stage1" check --no-cache "$SRC"
+"$TMP_DIR/stone-stage1" emit-llvm --no-runtime "$RT_SRC" "$TMP_DIR/stage2_rt.ll"
 "$TMP_DIR/stone-stage1" emit-llvm "$SRC" "$TMP_DIR/stage2.ll"
-link_llvm_exe "$TMP_DIR/stage2.ll" "$TMP_DIR/stone_rt.bc" "$TMP_DIR/stone-stage2"
+link_llvm_exe "$TMP_DIR/stage2.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stone-stage2"
 "$TMP_DIR/stone-stage2" version
 "$TMP_DIR/stone-stage2"
 
 echo ""
-echo "=== [3/8] Stage 2 -> Stage 3 3-Way Bit-for-Bit LLVM 23 IR Fixed-Point Proof ==="
+echo "=== [3/8] Stage 2 -> Stage 3 DOUBLE 3-Way Bit-for-Bit LLVM 23 IR Fixed-Point Proof ==="
 "$TMP_DIR/stone-stage2" check --no-cache "$SRC"
+"$TMP_DIR/stone-stage2" emit-llvm --no-runtime "$RT_SRC" "$TMP_DIR/stage3_rt.ll"
 "$TMP_DIR/stone-stage2" emit-llvm "$SRC" "$TMP_DIR/stage3.ll"
 diff -u "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll"
 diff -u "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll"
-sha256sum "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll"
-echo "3-WAY PURE LLVM 23 FIXED-POINT VERIFIED: seed.ll == stage2.ll == stage3.ll (0 bytes diff)!"
+diff -u "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll"
+diff -u "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stage2_rt.ll"
+sha256sum "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll" "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll"
+echo "DOUBLE 3-WAY PURE LLVM 23 FIXED-POINT VERIFIED (0 bytes diff)!"
 
 echo ""
 echo "=== [4/8] Stage 2 Pure-Stone Compiler & Core Regression Tests ==="
@@ -80,7 +77,10 @@ for t in \
     "$ROOT_DIR/tests/stone/core_language.stone" \
     "$ROOT_DIR/tests/stone/algebraic_effects.stone" \
     "$ROOT_DIR/tests/stone/crypto_tls_zstd.stone" \
+    "$ROOT_DIR/tests/stone/extern_c_ffi.stone" \
+    "$ROOT_DIR/tests/stone/freestanding_ptr.stone" \
     "$ROOT_DIR/tests/stone/memory_and_perf.stone" \
+    "$ROOT_DIR/tests/stone/simd_bitops_inline.stone" \
     "$ROOT_DIR/tests/stone/verify_models.stone"; do
     "$TMP_DIR/stone-stage2" test "$t"
 done
@@ -144,5 +144,5 @@ print(f"SELF-HOSTED FFI VERIFIED: libstone_kicad_selfhosted.so (abi={abi}, 1T={v
 PY
 
 echo ""
-echo "=== Pure Zero-Rust Bootstrap Complete (All 8 Stages Passed!) ==="
-ls -lh "$TMP_DIR/stone-stage1" "$TMP_DIR/stone-stage2" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll" "$TMP_DIR/stone-kicad-selfhosted" "$TMP_DIR/libstone_kicad_selfhosted.so" "$TMP_DIR/wasm_math.wasm" "$TMP_DIR/native_hello.elf"
+echo "=== Pure Zero-Rust, Zero-C Bootstrap Complete (All 8 Stages Passed!) ==="
+ls -lh "$TMP_DIR/stone-stage1" "$TMP_DIR/stone-stage2" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll" "$TMP_DIR/stone-kicad-selfhosted" "$TMP_DIR/libstone_kicad_selfhosted.so" "$TMP_DIR/wasm_math.wasm" "$TMP_DIR/native_hello.elf"

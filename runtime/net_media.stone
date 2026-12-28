@@ -1,0 +1,592 @@
+// ============================================================================
+// Stone 0.2.0 — Pure-Stone Freestanding Net & Media Runtime (`runtime/net_media.stone`)
+//
+// Zero C source files: compiled with `--no-runtime`, uses only scalars & Ptr.*.
+// All non-@export helpers are prefixed `nm_` for collision-free merging into
+// `runtime/rt.stone`.
+// ============================================================================
+
+use ffi
+
+// Linux x86-64 POSIX socket & file constants
+const NM_AF_INET: i32       = 2
+const NM_SOCK_STREAM: i32   = 1
+const NM_SOL_SOCKET: i32    = 1
+const NM_SO_REUSEADDR: i32  = 2
+const NM_O_WR_CR_TR: i32    = 577   // O_WRONLY (1) | O_CREAT (64) | O_TRUNC (512)
+const NM_FILE_MODE: i32     = 420   // 0o644
+const NM_DIR_MODE: i32      = 493   // 0o755
+
+// --- Shared Low-Level Net & Media Helpers ---
+
+fn nm_str_val(v: ptr, tmp_slot: ptr) -> ptr {
+    if Ptr.is_null(v) {
+        stone_ll_str_new(tmp_slot, Ptr.cstr(""), 0)
+        return tmp_slot
+    }
+    if rt_val_tag(v) == SV_STR {
+        return v
+    }
+    rt_val_set_i64(tmp_slot, SV_UNIT, 0)
+    stone_ll_to_str(tmp_slot, v)
+    tmp_slot
+}
+
+fn nm_fmt_i64(buf: ptr, x: i64) -> i64 {
+    let tmp = Ptr.stack_buf(32)
+    let mut pos: i64 = 32
+    let neg = x < 0
+    let mut u: u64 = if neg { 0u64 - (x as u64) } else { x as u64 }
+    if u == 0u64 {
+        pos -= 1
+        Ptr.write_u8(tmp, pos, 48)
+    } else {
+        while u > 0u64 {
+            let rem: u64 = u % 10u64
+            u = u / 10u64
+            pos -= 1
+            Ptr.write_u8(tmp, pos, 48 + (rem as i64))
+        }
+    }
+    if neg {
+        pos -= 1
+        Ptr.write_u8(tmp, pos, 45)
+    }
+    let n = 32 - pos
+    Ptr.memcpy(buf, Ptr.add(tmp, pos), n)
+    Ptr.write_u8(buf, n, 0)
+    n
+}
+
+fn nm_find_last_byte(data: ptr, len: i64, needle: i64) -> i64 {
+    let mut i = len - 1
+    while i >= 0 {
+        if Ptr.read_u8(data, i) == needle {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+fn nm_find_byte_in(data: ptr, start: i64, end_pos: i64, needle: i64) -> i64 {
+    let mut i = start
+    while i < end_pos {
+        if Ptr.read_u8(data, i) == needle {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn nm_send_all(fd: i64, buf: ptr, len: i64) -> i64 {
+    let mut sent: i64 = 0
+    while sent < len {
+        let r = os_sock_send(fd, Ptr.add(buf, sent), len - sent, false)
+        if r <= 0 {
+            return if sent > 0 { sent } else { r }
+        }
+        sent += r
+    }
+    sent
+}
+
+fn nm_f64_to_i64(x: f64) -> i64 {
+    if x != x { return 0 }
+    if x <= -9223372036854775808.0 { return -9223372036854775807 - 1 }
+    if x >= 9223372036854775808.0 { return 9223372036854775807 }
+    x as i64
+}
+
+fn nm_val_as_i64(v: ptr) -> i64 {
+    let tag = rt_val_tag(v)
+    if tag == SV_INT || tag == SV_CHAR { return rt_val_i64(v) }
+    if tag == SV_UINT { return rt_val_i64(v) }
+    if tag == SV_FLOAT { return nm_f64_to_i64(rt_val_f64(v)) }
+    if tag == SV_BOOL { return if Ptr.read_u8(v, VAL_OFF_AS) != 0 { 1 } else { 0 } }
+    0
+}
+
+fn nm_f64_to_pcm16(x: f64) -> i64 {
+    if x != x { return 0 }
+    let mut c = x
+    if c > 1.0 { c = 1.0 }
+    if c < -1.0 { c = -1.0 }
+    let scaled = c * 32767.0
+    let mut s16: i64 = if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        (scaled - 0.5) as i64
+    }
+    if s16 > 32767 { s16 = 32767 }
+    if s16 < -32768 { s16 = -32768 }
+    s16
+}
+
+fn nm_fs_ensure_parent(path: ptr) {
+    if Ptr.is_null(path) { return }
+    let len = rt_cstrlen(path)
+    let slash = nm_find_last_byte(path, len, 47)
+    if slash <= 0 { return }
+    let dir = rt_alloc(slash + 1)
+    Ptr.memcpy(dir, path, slash)
+    Ptr.write_u8(dir, slash, 0)
+    let mut i: i64 = 1
+    while i < slash {
+        let ch = Ptr.read_u8(dir, i)
+        if ch == 47 || (Ptr.target_os() == OS_WINDOWS && ch == 92) {
+            Ptr.write_u8(dir, i, 0)
+            if Ptr.read_u8(dir, 0) != 0 {
+                let _ = os_mkdir(dir)
+            }
+            Ptr.write_u8(dir, i, ch)
+        }
+        i += 1
+    }
+    let _ = os_mkdir(dir)
+    free(dir)
+}
+
+fn nm_write_file_bytes(path: ptr, data: ptr, len: i64) -> bool {
+    let tmp_p = Ptr.stack_buf(16)
+    let pval = nm_str_val(path, tmp_p)
+    let raw_pdata = rt_str_data(pval)
+    if Ptr.is_null(raw_pdata) || Ptr.read_u8(raw_pdata, 0) == 0 {
+        return false
+    }
+    let mfs_buf = Ptr.stack_buf(4096)
+    let pdata = stone_ll_memfs_resolve(raw_pdata, mfs_buf, 4096)
+    nm_fs_ensure_parent(pdata)
+    let fd = os_open_wtrunc(pdata)
+    if fd < 0 { return false }
+    let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
+    let cr = os_close(fd)
+    ok && cr == 0
+}
+
+fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
+    let nbuf = Ptr.stack_buf(32)
+    let mut pos: i64 = 0
+    Ptr.memcpy(buf, Ptr.cstr("P6\n"), 3)
+    pos += 3
+    let wn = nm_fmt_i64(nbuf, w)
+    Ptr.memcpy(Ptr.add(buf, pos), nbuf, wn)
+    pos += wn
+    Ptr.write_u8(buf, pos, 32)
+    pos += 1
+    let hn = nm_fmt_i64(nbuf, h)
+    Ptr.memcpy(Ptr.add(buf, pos), nbuf, hn)
+    pos += hn
+    Ptr.memcpy(Ptr.add(buf, pos), Ptr.cstr("\n255\n"), 5)
+    pos += 5
+    pos
+}
+
+// === TCP & HTTP Net Office ===
+
+@export fn stone_ll_net_tcp_connect(host: ptr, port: i64) -> i64 {
+    os_sock_ensure_init()
+    let tmp_h = Ptr.stack_buf(16)
+    let port_s = Ptr.stack_buf(32)
+    let hints = Ptr.stack_buf(48)
+    let res_slot = Ptr.stack_buf(8)
+
+    let hval = nm_str_val(host, tmp_h)
+    let hdata = rt_str_data(hval)
+    let _ = nm_fmt_i64(port_s, port)
+
+    Ptr.memset(hints, 0, 48)
+    Ptr.write_i32(hints, 4, NM_AF_INET as i64)
+    Ptr.write_i32(hints, 8, NM_SOCK_STREAM as i64)
+    Ptr.write_ptr(res_slot, 0, Ptr.null())
+
+    let gai = getaddrinfo(hdata, port_s, hints, res_slot)
+    let res = Ptr.read_ptr(res_slot, 0)
+    if gai != 0 || Ptr.is_null(res) {
+        if !Ptr.is_null(res) { freeaddrinfo(res) }
+        return -1
+    }
+
+    let fam = Ptr.read_i32(res, 4) as i32
+    let stype = Ptr.read_i32(res, 8) as i32
+    let proto = Ptr.read_i32(res, 12) as i32
+    let addrlen = Ptr.read_u32(res, 16) as i32
+    let ai_addr = Ptr.read_ptr(res, os_sock_ai_addr_off())
+
+    let fd = os_sock_socket(fam, stype, proto)
+    if fd < 0 {
+        freeaddrinfo(res)
+        return -1
+    }
+    if os_sock_connect(fd, ai_addr, addrlen) != 0 {
+        os_sock_close(fd)
+        freeaddrinfo(res)
+        return -1
+    }
+    freeaddrinfo(res)
+    fd
+}
+
+@export fn stone_ll_net_tcp_connect_addr(addr: ptr) -> i64 {
+    let tmp_a = Ptr.stack_buf(16)
+    let host_val = Ptr.stack_buf(16)
+    let aval = nm_str_val(addr, tmp_a)
+    let adata = rt_str_data(aval)
+    let alen = rt_str_len(aval)
+    let colon = nm_find_last_byte(adata, alen, 58)
+    if colon < 0 { return -1 }
+    stone_ll_str_new(host_val, adata, colon)
+    let port = strtoll(Ptr.add(adata, colon + 1), Ptr.null(), 10)
+    stone_ll_net_tcp_connect(host_val, port)
+}
+
+@export fn stone_ll_net_tcp_listen(host: ptr, port: i64) -> i64 {
+    os_sock_ensure_init()
+    let tmp_h = Ptr.stack_buf(16)
+    let saddr = Ptr.stack_buf(16)
+
+    let hval = nm_str_val(host, tmp_h)
+    let hdata = rt_str_data(hval)
+    let hlen = rt_str_len(hval)
+
+    let fd = os_sock_socket(NM_AF_INET, NM_SOCK_STREAM, 0)
+    if fd < 0 { return -1 }
+
+    os_sock_set_reuseaddr(fd)
+    os_sock_fill_ipv4(saddr, port)
+    if hlen == 0 || rt_cstreq(hdata, Ptr.cstr("0.0.0.0")) {
+        Ptr.write_i32(saddr, 4, 0)
+    } else {
+        let _ = inet_pton(NM_AF_INET, hdata, Ptr.add(saddr, 4))
+    }
+
+    if os_sock_bind(fd, saddr, 16) != 0 || os_sock_listen(fd, 16) != 0 {
+        os_sock_close(fd)
+        return -1
+    }
+    fd
+}
+
+@export fn stone_ll_net_tcp_listen_addr(addr: ptr) -> i64 {
+    let tmp_a = Ptr.stack_buf(16)
+    let host_val = Ptr.stack_buf(16)
+    let aval = nm_str_val(addr, tmp_a)
+    let adata = rt_str_data(aval)
+    let alen = rt_str_len(aval)
+    let colon = nm_find_last_byte(adata, alen, 58)
+    if colon < 0 { return -1 }
+    stone_ll_str_new(host_val, adata, colon)
+    let port = strtoll(Ptr.add(adata, colon + 1), Ptr.null(), 10)
+    stone_ll_net_tcp_listen(host_val, port)
+}
+
+@export fn stone_ll_net_tcp_accept(fd: i64) -> i64 {
+    if fd < 0 { return -1 }
+    os_sock_accept(fd)
+}
+
+@export fn stone_ll_net_tcp_send(fd: i64, data: ptr) -> i64 {
+    let tmp_s = Ptr.stack_buf(16)
+    if fd < 0 { return -1 }
+    if !Ptr.is_null(data) && rt_val_tag(data) == SV_BYTES {
+        let bdata = rt_bytes_data(data)
+        let blen = rt_bytes_len(data)
+        if blen <= 0 || Ptr.is_null(bdata) {
+            return os_sock_send(fd, Ptr.cstr(""), 0, false)
+        }
+        return os_sock_send(fd, bdata, blen, false)
+    }
+    let sv = nm_str_val(data, tmp_s)
+    os_sock_send(fd, rt_str_data(sv), rt_str_len(sv), false)
+}
+
+@export fn stone_ll_net_tcp_recv(out: ptr, fd: i64, max_bytes: i64) {
+    if Ptr.is_null(out) { return }
+    if fd < 0 {
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    let n = if max_bytes > 0 { max_bytes } else { 4096 }
+    let buf = rt_alloc(n + 1)
+    let got = os_sock_recv(fd, buf, n)
+    if got <= 0 {
+        free(buf)
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    stone_ll_str_new(out, buf, got)
+    free(buf)
+}
+
+@export fn stone_ll_net_tcp_close(fd: i64) {
+    os_sock_close(fd)
+}
+
+@export fn stone_ll_net_http_get(out: ptr, host: ptr, port: i64, path: ptr) {
+    if Ptr.is_null(out) { return }
+    let err_slot = Ptr.stack_buf(16)
+    let tmp_h = Ptr.stack_buf(16)
+    let tmp_p = Ptr.stack_buf(16)
+    let chunk = Ptr.stack_buf(4096)
+
+    let fd = stone_ll_net_tcp_connect(host, port)
+    if fd < 0 {
+        let emsg = Ptr.cstr("Net.http_get: connection failed")
+        stone_ll_str_new(err_slot, emsg, rt_cstrlen(emsg))
+        stone_ll_throw(err_slot)
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+
+    let hval = nm_str_val(host, tmp_h)
+    let pval = nm_str_val(path, tmp_p)
+    let hdata = rt_str_data(hval)
+    let hlen = rt_str_len(hval)
+    let pdata = rt_str_data(pval)
+    let plen = rt_str_len(pval)
+
+    let pfx = Ptr.cstr("GET ")
+    let mid = Ptr.cstr(" HTTP/1.0\r\nHost: ")
+    let sfx = Ptr.cstr("\r\nConnection: close\r\n\r\n")
+    let pfx_len = rt_cstrlen(pfx)
+    let mid_len = rt_cstrlen(mid)
+    let sfx_len = rt_cstrlen(sfx)
+    let req_len = pfx_len + plen + mid_len + hlen + sfx_len
+    let req = rt_alloc(req_len + 1)
+
+    let mut off: i64 = 0
+    Ptr.memcpy(Ptr.add(req, off), pfx, pfx_len)
+    off += pfx_len
+    if plen > 0 {
+        Ptr.memcpy(Ptr.add(req, off), pdata, plen)
+        off += plen
+    }
+    Ptr.memcpy(Ptr.add(req, off), mid, mid_len)
+    off += mid_len
+    if hlen > 0 {
+        Ptr.memcpy(Ptr.add(req, off), hdata, hlen)
+        off += hlen
+    }
+    Ptr.memcpy(Ptr.add(req, off), sfx, sfx_len)
+    off += sfx_len
+    Ptr.write_u8(req, off, 0)
+
+    let _ = nm_send_all(fd, req, req_len)
+    free(req)
+
+    stone_ll_str_with_cap(out, 4096)
+    while true {
+        let r = os_sock_recv(fd, chunk, 4096)
+        if r <= 0 { break }
+        stone_ll_str_append_raw(out, chunk, r)
+    }
+    os_sock_close(fd)
+}
+
+@export fn stone_ll_net_http_get_url(out: ptr, url: ptr) {
+    if Ptr.is_null(out) { return }
+    let tmp_u = Ptr.stack_buf(16)
+    let host_val = Ptr.stack_buf(16)
+    let path_val = Ptr.stack_buf(16)
+
+    let uval = nm_str_val(url, tmp_u)
+    let udata = rt_str_data(uval)
+    let ulen = rt_str_len(uval)
+    let mut off: i64 = 0
+    if ulen >= 7 && rt_memcmp(udata, Ptr.cstr("http://"), 7) == 0 {
+        off = 7
+    }
+    let slash = nm_find_byte_in(udata, off, ulen, 47)
+    let host_end = if slash >= 0 { slash } else { ulen }
+    let colon = nm_find_byte_in(udata, off, host_end, 58)
+    let host_len = (if colon >= 0 { colon } else { host_end }) - off
+    stone_ll_str_new(host_val, Ptr.add(udata, off), host_len)
+    let port: i64 = if colon >= 0 {
+        strtoll(Ptr.add(udata, colon + 1), Ptr.null(), 10)
+    } else {
+        80
+    }
+    if slash >= 0 {
+        stone_ll_str_new(path_val, Ptr.add(udata, slash), ulen - slash)
+    } else {
+        stone_ll_str_new(path_val, Ptr.cstr("/"), 1)
+    }
+    stone_ll_net_http_get(out, host_val, port, path_val)
+}
+
+// === Media Writers: PPM (P6) and WAV (16-bit PCM Mono) ===
+
+@export fn stone_ll_write_ppm(path: ptr, w: i64, h: i64, pixels: ptr) -> bool {
+    let hdr = Ptr.stack_buf(96)
+    if Ptr.is_null(path) { return false }
+    let hlen = nm_format_ppm_header(hdr, w, h)
+
+    let tag = rt_val_tag(pixels)
+    let mut plen: i64 = 0
+    if tag == SV_BYTES {
+        plen = rt_bytes_len(pixels)
+    } else if tag == SV_I64VEC || tag == SV_VEC {
+        let vobj = rt_val_ptr(pixels)
+        if !Ptr.is_null(vobj) {
+            plen = Ptr.read_i64(vobj, BUF_LEN)
+        }
+    }
+    if plen < 0 { plen = 0 }
+
+    let total = hlen + plen
+    let out_buf = rt_alloc(total)
+    Ptr.memcpy(out_buf, hdr, hlen)
+
+    if tag == SV_BYTES && plen > 0 {
+        let bdata = rt_bytes_data(pixels)
+        if !Ptr.is_null(bdata) {
+            Ptr.memcpy(Ptr.add(out_buf, hlen), bdata, plen)
+        }
+    } else if tag == SV_I64VEC && plen > 0 {
+        let vobj = rt_val_ptr(pixels)
+        let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < plen {
+            let mut c = Ptr.read_i64(vdata, i * 8)
+            if c < 0 { c = 0 }
+            if c > 255 { c = 255 }
+            Ptr.write_u8(out_buf, hlen + i, c)
+            i += 1
+        }
+    } else if tag == SV_VEC && plen > 0 {
+        let vobj = rt_val_ptr(pixels)
+        let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < plen {
+            let mut c = nm_val_as_i64(Ptr.add(vdata, i * VAL_SIZE))
+            if c < 0 { c = 0 }
+            if c > 255 { c = 255 }
+            Ptr.write_u8(out_buf, hlen + i, c)
+            i += 1
+        }
+    }
+
+    let ok = nm_write_file_bytes(path, out_buf, total)
+    free(out_buf)
+    ok
+}
+
+@export fn stone_ll_write_wav(path: ptr, sample_rate: i64, samples: ptr) -> bool {
+    if Ptr.is_null(path) { return false }
+    let tag = rt_val_tag(samples)
+    let mut n: i64 = 0
+    if tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_VEC {
+        let vobj = rt_val_ptr(samples)
+        if !Ptr.is_null(vobj) {
+            n = Ptr.read_i64(vobj, BUF_LEN)
+        }
+    }
+    if n < 0 { n = 0 }
+
+    let data_bytes = n * 2
+    let riff_size = 36 + data_bytes
+    let sr = if sample_rate > 0 { sample_rate } else { 44100 }
+    let byte_rate = sr * 2
+    let total = 44 + data_bytes
+
+    let out_buf = rt_alloc(total)
+    // 44-byte little-endian RIFF/WAVE PCM16 mono header
+    Ptr.memcpy(out_buf, Ptr.cstr("RIFF"), 4)
+    Ptr.write_i32(out_buf, 4, riff_size)
+    Ptr.memcpy(Ptr.add(out_buf, 8), Ptr.cstr("WAVE"), 4)
+    Ptr.memcpy(Ptr.add(out_buf, 12), Ptr.cstr("fmt "), 4)
+    Ptr.write_i32(out_buf, 16, 16)
+    Ptr.write_u16(out_buf, 20, 1)
+    Ptr.write_u16(out_buf, 22, 1)
+    Ptr.write_i32(out_buf, 24, sr)
+    Ptr.write_i32(out_buf, 28, byte_rate)
+    Ptr.write_u16(out_buf, 32, 2)
+    Ptr.write_u16(out_buf, 34, 16)
+    Ptr.memcpy(Ptr.add(out_buf, 36), Ptr.cstr("data"), 4)
+    Ptr.write_i32(out_buf, 40, data_bytes)
+
+    if tag == SV_F64VEC && n > 0 {
+        let vobj = rt_val_ptr(samples)
+        let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < n {
+            let s16 = nm_f64_to_pcm16(Ptr.read_f64(vdata, i * 8))
+            Ptr.write_u16(out_buf, 44 + i * 2, s16 & 65535)
+            i += 1
+        }
+    } else if tag == SV_I64VEC && n > 0 {
+        let vobj = rt_val_ptr(samples)
+        let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < n {
+            let mut x = Ptr.read_i64(vdata, i * 8)
+            if x > 32767 { x = 32767 }
+            if x < -32768 { x = -32768 }
+            Ptr.write_u16(out_buf, 44 + i * 2, x & 65535)
+            i += 1
+        }
+    } else if tag == SV_VEC && n > 0 {
+        let vobj = rt_val_ptr(samples)
+        let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        let mut i: i64 = 0
+        while i < n {
+            let elem = Ptr.add(vdata, i * VAL_SIZE)
+            let mut s16: i64 = 0
+            if rt_val_tag(elem) == SV_FLOAT {
+                s16 = nm_f64_to_pcm16(rt_val_f64(elem))
+            } else {
+                let mut x = nm_val_as_i64(elem)
+                if x > 32767 { x = 32767 }
+                if x < -32768 { x = -32768 }
+                s16 = x
+            }
+            Ptr.write_u16(out_buf, 44 + i * 2, s16 & 65535)
+            i += 1
+        }
+    }
+
+    let ok = nm_write_file_bytes(path, out_buf, total)
+    free(out_buf)
+    ok
+}
+
+@export fn stone_ll_fs_write_ppm_rgb_flipped(path: ptr, w: i64, h: i64, rgb: ptr) -> bool {
+    let hdr = Ptr.stack_buf(96)
+    if Ptr.is_null(path) || Ptr.is_null(rgb) || w <= 0 || h <= 0 {
+        return false
+    }
+    if rt_val_tag(rgb) != SV_BYTES {
+        return false
+    }
+    let bobj = rt_val_ptr(rgb)
+    if Ptr.is_null(bobj) { return false }
+    let bdata = Ptr.read_ptr(bobj, BUF_DATA)
+    let blen = Ptr.read_i64(bobj, BUF_LEN)
+    if Ptr.is_null(bdata) { return false }
+
+    if w > 3074457345618258602 { return false }
+    let row_bytes = w * 3
+    if row_bytes <= 0 { return false }
+    if h > (9223372036854775807 / row_bytes) { return false }
+    let need = row_bytes * h
+    if blen < need { return false }
+
+    let hlen = nm_format_ppm_header(hdr, w, h)
+    if need > (9223372036854775807 - hlen) { return false }
+    let total = hlen + need
+    let out_buf = rt_alloc(total)
+    Ptr.memcpy(out_buf, hdr, hlen)
+
+    let mut y = h - 1
+    let mut dst_off = hlen
+    while y >= 0 {
+        Ptr.memcpy(Ptr.add(out_buf, dst_off), Ptr.add(bdata, y * row_bytes), row_bytes)
+        dst_off += row_bytes
+        y -= 1
+    }
+
+    let ok = nm_write_file_bytes(path, out_buf, total)
+    free(out_buf)
+    ok
+}

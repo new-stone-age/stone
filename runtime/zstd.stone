@@ -1,0 +1,2440 @@
+// ============================================================================
+// Stone 0.2.0 — Pure-Stone Freestanding RFC 8878 Zstandard Runtime (`runtime/zstd.stone`)
+//
+// 100% pure freestanding Stone (zero C source files, zero Stone heap types).
+// Implements:
+//   1. XXH64 (RFC 8878 Section 3.1.1) 32-bit Content_Checksum
+//   2. Predefined & custom FSE tables (LL/OF/ML + Huffman weights)
+//   3. Backward bitstream reader & writer
+//   4. Canonical Huffman table builder & 1-stream / 4-stream literals decoder
+//   5. Full RFC 8878 decoder (skippable frames, concatenated frames, raw/RLE/compressed
+//      blocks, all 4 literal types, all 4 FSE modes, repeat offsets, FCS & XXH64 verify)
+//   6. Legacy STZ2 fallback decoder (with inline Keccak-f[1600] SHA3-256)
+//   7. RFC 8878 encoder (RLE/Raw/Compressed blocks, hash-chain LZ77 + lazy matching,
+//      repeat offsets, predefined FSE backward bitstream writer, XXH64 trailer)
+// ============================================================================
+
+use ffi
+
+// --- Constants (module-private, ZS_ prefixed) ---
+const ZS_MAGIC: i64          = 0xFD2FB528
+const ZS_SKIP_MASK: i64      = 0xFFFFFFF0
+const ZS_SKIP_BASE: i64      = 0x184D2A50
+const ZS_BLOCK_MAX: i64      = 131072
+const ZS_MAX_DECOMPRESS: i64 = 67108864
+
+// Structure byte sizes & offsets:
+// ZsBuf (24B):        data@0 (ptr), len@8 (i64), cap@16 (i64)
+// ZsFseTable (2056B): al@0 (u8), valid@1 (u8), entries[512]@8 (4B each: sym@0, nb@1, base@2:u16)
+// ZsHuffTable (4104B): max_bits@0 (u8), valid@1 (u8), entries[2048]@8 (2B each: sym@0, nb@1)
+// ZsFrameState (10296B): rep[3]@0 (24B), huff@24 (4104B), ll@4128 (2056B), of@6184 (2056B), ml@8240 (2056B)
+// ZsBwdReader (24B):  buf@0 (ptr), len@8 (i64), bits_rem@16 (i64)
+// ZsBwdWriter (40B):  buf@0..23 (ZsBuf), bit_buf@24 (u64), bit_cnt@32 (i64)
+// ZsPredefEnc (2632B): dtable@0 (2056B), states[64][4]@2056 (512B, u16), counts[64]@2568 (64B, u8)
+// ZsEncSeq (16B):     ll_code@0 (u8), of_code@1 (u8), ml_code@2 (u8), pad@3, ll_ex@4 (u32), of_ex@8 (u32), ml_ex@12 (u32)
+
+const ZS_FSE_SIZE: i64       = 2056
+const ZS_HUFF_SIZE: i64      = 4104
+const ZS_FST_HUFF_OFF: i64   = 24
+const ZS_FST_LL_OFF: i64     = 4128
+const ZS_FST_OF_OFF: i64     = 6184
+const ZS_FST_ML_OFF: i64     = 8240
+const ZS_FST_SIZE: i64       = 10296
+const ZS_PENC_SIZE: i64      = 2632
+const ZS_PENC_ST_OFF: i64    = 2056
+const ZS_PENC_CNT_OFF: i64   = 2568
+const ZS_SEQ_SIZE: i64       = 16
+
+// --- 0. Low-Level Little-Endian & Bit Helpers ---
+
+fn zs_le16(p: ptr, off: i64) -> i64 {
+    Ptr.read_u8(p, off) | (Ptr.read_u8(p, off + 1) << 8)
+}
+
+fn zs_le32(p: ptr, off: i64) -> i64 {
+    Ptr.read_u8(p, off)
+        | (Ptr.read_u8(p, off + 1) << 8)
+        | (Ptr.read_u8(p, off + 2) << 16)
+        | (Ptr.read_u8(p, off + 3) << 24)
+}
+
+fn zs_le64(p: ptr, off: i64) -> u64 {
+    let b0: u64 = Ptr.read_u8(p, off) as u64
+    let b1: u64 = Ptr.read_u8(p, off + 1) as u64
+    let b2: u64 = Ptr.read_u8(p, off + 2) as u64
+    let b3: u64 = Ptr.read_u8(p, off + 3) as u64
+    let b4: u64 = Ptr.read_u8(p, off + 4) as u64
+    let b5: u64 = Ptr.read_u8(p, off + 5) as u64
+    let b6: u64 = Ptr.read_u8(p, off + 6) as u64
+    let b7: u64 = Ptr.read_u8(p, off + 7) as u64
+    b0
+        | (b1 << 8u64)
+        | (b2 << 16u64)
+        | (b3 << 24u64)
+        | (b4 << 32u64)
+        | (b5 << 40u64)
+        | (b6 << 48u64)
+        | (b7 << 56u64)
+}
+
+fn zs_rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64u64 - r))
+}
+
+fn zs_high_bit32(v: i64) -> i64 {
+    let mut x: u64 = (v as u64) & 0xFFFFFFFFu64
+    let mut r: i64 = 0
+    while x > 1u64 {
+        x = x >> 1u64
+        r += 1
+    }
+    r
+}
+
+fn zs_ctz32(v: i64) -> i64 {
+    let mut x: u64 = (v as u64) & 0xFFFFFFFFu64
+    if x == 0u64 { return 32 }
+    let mut r: i64 = 0
+    while (x & 1u64) == 0u64 {
+        x = x >> 1u64
+        r += 1
+    }
+    r
+}
+
+// --- Dynamic Byte Buffer Helper (ZsBuf: 24 bytes) ---
+
+fn zs_buf_init(b: ptr) {
+    Ptr.write_ptr(b, 0, Ptr.null())
+    Ptr.write_i64(b, 8, 0)
+    Ptr.write_i64(b, 16, 0)
+}
+
+fn zs_buf_free(b: ptr) {
+    let d = Ptr.read_ptr(b, 0)
+    if !Ptr.is_null(d) {
+        free(d)
+    }
+    Ptr.write_ptr(b, 0, Ptr.null())
+    Ptr.write_i64(b, 8, 0)
+    Ptr.write_i64(b, 16, 0)
+}
+
+fn zs_buf_reserve(b: ptr, extra: i64) -> bool {
+    if extra < 0 { return false }
+    let cur_len = Ptr.read_i64(b, 8)
+    let max_sz: i64 = 0x3FFFFFFF00000000
+    if extra > max_sz - cur_len { return false }
+    let need = cur_len + extra
+    let cur_cap = Ptr.read_i64(b, 16)
+    if need <= cur_cap { return true }
+    let mut ncap: i64 = if cur_cap > 0 { cur_cap } else { 256 }
+    while ncap < need {
+        if ncap > 0x1FFFFFFF00000000 {
+            ncap = need
+            break
+        }
+        ncap = ncap * 2
+    }
+    let nb = realloc(Ptr.read_ptr(b, 0), ncap)
+    if Ptr.is_null(nb) { return false }
+    Ptr.write_ptr(b, 0, nb)
+    Ptr.write_i64(b, 16, ncap)
+    true
+}
+
+fn zs_buf_push(b: ptr, v: i64) -> bool {
+    let cur_len = Ptr.read_i64(b, 8)
+    let cur_cap = Ptr.read_i64(b, 16)
+    if cur_len >= cur_cap {
+        if !zs_buf_reserve(b, 1) { return false }
+    }
+    let d = Ptr.read_ptr(b, 0)
+    Ptr.write_u8(d, cur_len, v & 255)
+    Ptr.write_i64(b, 8, cur_len + 1)
+    true
+}
+
+fn zs_buf_append(b: ptr, src: ptr, n: i64) -> bool {
+    if n <= 0 { return true }
+    if !zs_buf_reserve(b, n) { return false }
+    let d = Ptr.read_ptr(b, 0)
+    let cur_len = Ptr.read_i64(b, 8)
+    Ptr.memcpy(Ptr.add(d, cur_len), src, n)
+    Ptr.write_i64(b, 8, cur_len + n)
+    true
+}
+
+fn zs_buf_append_rep(b: ptr, v: i64, n: i64) -> bool {
+    if n <= 0 { return true }
+    if !zs_buf_reserve(b, n) { return false }
+    let d = Ptr.read_ptr(b, 0)
+    let cur_len = Ptr.read_i64(b, 8)
+    Ptr.memset(Ptr.add(d, cur_len), v & 255, n)
+    Ptr.write_i64(b, 8, cur_len + n)
+    true
+}
+
+// --- 1. XXH64 (RFC 8878 Section 3.1.1) ---
+
+fn zs_xxh64_round(acc_in: u64, inp: u64) -> u64 {
+    let p1: u64 = 0x9E3779B185EBCA87u64
+    let p2: u64 = 0xC2B2AE3D27D4EB4Fu64
+    let mut acc: u64 = acc_in + inp * p2
+    acc = zs_rotl64(acc, 31u64)
+    acc * p1
+}
+
+fn zs_xxh64_merge(acc_in: u64, val: u64) -> u64 {
+    let p1: u64 = 0x9E3779B185EBCA87u64
+    let p4: u64 = 0x85EBCA77C2B2AE63u64
+    let v: u64 = zs_xxh64_round(0u64, val)
+    let mut acc: u64 = acc_in ^ v
+    acc = acc * p1 + p4
+    acc
+}
+
+fn zs_xxh64(data: ptr, len: i64, seed: u64) -> u64 {
+    let p1: u64 = 0x9E3779B185EBCA87u64
+    let p2: u64 = 0xC2B2AE3D27D4EB4Fu64
+    let p3: u64 = 0x165667B19E3779F9u64
+    let p4: u64 = 0x85EBCA77C2B2AE63u64
+    let p5: u64 = 0x27D4EB2F165667C5u64
+
+    let mut p: i64 = 0
+    let mut h64: u64 = 0u64
+    if len >= 32 {
+        let mut v1: u64 = seed + p1 + p2
+        let mut v2: u64 = seed + p2
+        let mut v3: u64 = seed
+        let mut v4: u64 = seed - p1
+        while p + 32 <= len {
+            v1 = zs_xxh64_round(v1, zs_le64(data, p))
+            v2 = zs_xxh64_round(v2, zs_le64(data, p + 8))
+            v3 = zs_xxh64_round(v3, zs_le64(data, p + 16))
+            v4 = zs_xxh64_round(v4, zs_le64(data, p + 24))
+            p += 32
+        }
+        h64 = zs_rotl64(v1, 1u64)
+            + zs_rotl64(v2, 7u64)
+            + zs_rotl64(v3, 12u64)
+            + zs_rotl64(v4, 18u64)
+        h64 = zs_xxh64_merge(h64, v1)
+        h64 = zs_xxh64_merge(h64, v2)
+        h64 = zs_xxh64_merge(h64, v3)
+        h64 = zs_xxh64_merge(h64, v4)
+    } else {
+        h64 = seed + p5
+    }
+    h64 = h64 + (len as u64)
+    while p + 8 <= len {
+        let k1: u64 = zs_xxh64_round(0u64, zs_le64(data, p))
+        h64 = h64 ^ k1
+        h64 = zs_rotl64(h64, 27u64) * p1 + p4
+        p += 8
+    }
+    while p + 4 <= len {
+        h64 = h64 ^ ((zs_le32(data, p) as u64) * p1)
+        h64 = zs_rotl64(h64, 23u64) * p2 + p3
+        p += 4
+    }
+    while p < len {
+        h64 = h64 ^ ((Ptr.read_u8(data, p) as u64) * p5)
+        h64 = zs_rotl64(h64, 11u64) * p1
+        p += 1
+    }
+    h64 = h64 ^ (h64 >> 33u64)
+    h64 = h64 * p2
+    h64 = h64 ^ (h64 >> 29u64)
+    h64 = h64 * p3
+    h64 = h64 ^ (h64 >> 32u64)
+    h64
+}
+
+// --- 2. Predefined FSE Distributions & Sequence Code Tables ---
+
+fn zs_ll_def_dist(i: i64) -> i64 {
+    if i == 0 { return 4 }
+    if i == 1 { return 3 }
+    if i <= 12 { return 2 }
+    if i <= 15 { return 1 }
+    if i <= 24 { return 2 }
+    if i == 25 { return 3 }
+    if i == 26 { return 2 }
+    if i <= 31 { return 1 }
+    -1
+}
+
+fn zs_of_def_dist(i: i64) -> i64 {
+    if i <= 5 { return 1 }
+    if i <= 8 { return 2 }
+    if i <= 23 { return 1 }
+    -1
+}
+
+fn zs_ml_def_dist(i: i64) -> i64 {
+    if i == 0 { return 1 }
+    if i == 1 { return 4 }
+    if i == 2 { return 3 }
+    if i <= 8 { return 2 }
+    if i <= 45 { return 1 }
+    -1
+}
+
+fn zs_fill_def_dist(dst: ptr, kind: i64, n: i64) {
+    let mut i: i64 = 0
+    while i < n {
+        let v = if kind == 0 {
+            zs_ll_def_dist(i)
+        } else if kind == 1 {
+            zs_of_def_dist(i)
+        } else {
+            zs_ml_def_dist(i)
+        }
+        Ptr.write_u16(dst, i * 2, v)
+        i += 1
+    }
+}
+
+fn zs_ll_base(c: i64) -> i64 {
+    if c < 16 { return c }
+    if c < 20 { return 16 + (c - 16) * 2 }
+    if c < 22 { return 24 + (c - 20) * 4 }
+    if c < 24 { return 32 + (c - 22) * 8 }
+    if c == 24 { return 48 }
+    1 << (c - 19)
+}
+
+fn zs_ll_bits(c: i64) -> i64 {
+    if c < 16 { return 0 }
+    if c < 20 { return 1 }
+    if c < 22 { return 2 }
+    if c < 24 { return 3 }
+    if c == 24 { return 4 }
+    c - 19
+}
+
+fn zs_ml_base(c: i64) -> i64 {
+    if c < 32 { return c + 3 }
+    if c < 36 { return 35 + (c - 32) * 2 }
+    if c < 38 { return 43 + (c - 36) * 4 }
+    if c < 40 { return 51 + (c - 38) * 8 }
+    if c < 42 { return 67 + (c - 40) * 16 }
+    if c == 42 { return 99 }
+    (1 << (c - 36)) + 3
+}
+
+fn zs_ml_bits(c: i64) -> i64 {
+    if c < 32 { return 0 }
+    if c < 36 { return 1 }
+    if c < 38 { return 2 }
+    if c < 40 { return 3 }
+    if c < 42 { return 4 }
+    if c == 42 { return 5 }
+    c - 36
+}
+
+// --- 3. FSE Tables ---
+
+fn zs_fse_sym(t: ptr, idx: i64) -> i64 { Ptr.read_u8(t, 8 + idx * 4) }
+fn zs_fse_nb(t: ptr, idx: i64) -> i64 { Ptr.read_u8(t, 8 + idx * 4 + 1) }
+fn zs_fse_base(t: ptr, idx: i64) -> i64 { Ptr.read_u16(t, 8 + idx * 4 + 2) }
+fn zs_fse_set_sym(t: ptr, idx: i64, v: i64) { Ptr.write_u8(t, 8 + idx * 4, v) }
+fn zs_fse_set_nb(t: ptr, idx: i64, v: i64) { Ptr.write_u8(t, 8 + idx * 4 + 1, v) }
+fn zs_fse_set_base(t: ptr, idx: i64, v: i64) { Ptr.write_u16(t, 8 + idx * 4 + 2, v) }
+fn zs_fse_al(t: ptr) -> i64 { Ptr.read_u8(t, 0) }
+fn zs_fse_valid(t: ptr) -> bool { Ptr.read_u8(t, 1) != 0 }
+
+fn zs_fse_make_rle(t: ptr, sym: i64) {
+    Ptr.write_u8(t, 0, 0)
+    Ptr.write_u8(t, 1, 1)
+    zs_fse_set_sym(t, 0, sym)
+    zs_fse_set_nb(t, 0, 0)
+    zs_fse_set_base(t, 0, 0)
+}
+
+fn zs_fse_build(t: ptr, norm: ptr, num_sym: i64, al: i64) -> bool {
+    let symbol_next = Ptr.stack_buf(512)
+    if al < 0 || al > 9 || num_sym < 0 || num_sym > 256 { return false }
+    let table_size: i64 = 1 << al
+    let table_mask: i64 = table_size - 1
+    let step: i64 = (table_size >> 1) + (table_size >> 3) + 3
+    Ptr.memset(symbol_next, 0, 512)
+    Ptr.memset(Ptr.add(t, 8), 0, table_size * 4)
+
+    let mut high_threshold: i64 = table_size
+    let mut s: i64 = 0
+    while s < num_sym {
+        let nv = Ptr.read_i16(norm, s * 2)
+        if nv == -1 {
+            if high_threshold == 0 { return false }
+            high_threshold -= 1
+            zs_fse_set_sym(t, high_threshold, s)
+            Ptr.write_u16(symbol_next, s * 2, 1)
+        } else if nv > 0 {
+            Ptr.write_u16(symbol_next, s * 2, nv)
+        } else if nv < -1 {
+            return false
+        }
+        s += 1
+    }
+
+    let mut pos: i64 = 0
+    s = 0
+    while s < num_sym {
+        let nv = Ptr.read_i16(norm, s * 2)
+        if nv > 0 {
+            if high_threshold == 0 { return false }
+            let mut k: i64 = 0
+            while k < nv {
+                zs_fse_set_sym(t, pos, s)
+                pos = (pos + step) & table_mask
+                while pos >= high_threshold {
+                    pos = (pos + step) & table_mask
+                }
+                k += 1
+            }
+        }
+        s += 1
+    }
+    if pos != 0 { return false }
+
+    let mut i: i64 = 0
+    while i < table_size {
+        let sym = zs_fse_sym(t, i)
+        let next_st = Ptr.read_u16(symbol_next, sym * 2)
+        if next_st == 0 { return false }
+        Ptr.write_u16(symbol_next, sym * 2, next_st + 1)
+        let nb = al - zs_high_bit32(next_st)
+        if nb < 0 { return false }
+        let shifted = next_st << nb
+        if shifted < table_size { return false }
+        zs_fse_set_nb(t, i, nb)
+        zs_fse_set_base(t, i, shifted - table_size)
+        i += 1
+    }
+
+    Ptr.write_u8(t, 0, al)
+    Ptr.write_u8(t, 1, 1)
+    true
+}
+
+fn zs_fwd_peek(data: ptr, len: i64, bp: i64, nb: i64) -> i64 {
+    if nb <= 0 { return 0 }
+    let byte_idx = bp >> 3
+    let bit_off: u64 = (bp & 7) as u64
+    let mut avail: i64 = if byte_idx < len { len - byte_idx } else { 0 }
+    if avail > 8 { avail = 8 }
+    let mut raw: u64 = 0u64
+    let mut k: i64 = 0
+    while k < avail {
+        let b: u64 = Ptr.read_u8(data, byte_idx + k) as u64
+        raw = raw | (b << ((k * 8) as u64))
+        k += 1
+    }
+    let mask: u64 = (1u64 << (nb as u64)) - 1u64
+    ((raw >> bit_off) & mask) as i64
+}
+
+fn zs_fse_read_table(
+    data: ptr,
+    len: i64,
+    max_symbol: i64,
+    max_al: i64,
+    out_tbl: ptr,
+    out_consumed: ptr
+) -> bool {
+    let norm = Ptr.stack_buf(512)
+    if len <= 0 || max_symbol > 255 { return false }
+    let mut bit_pos: i64 = 0
+    let total_bits: i64 = len * 8
+    if bit_pos + 4 > total_bits { return false }
+    let al = zs_fwd_peek(data, len, bit_pos, 4) + 5
+    bit_pos += 4
+    if al > max_al { return false }
+
+    let mut remaining: i64 = (1 << al) + 1
+    let mut threshold: i64 = 1 << al
+    let mut nb_bits: i64 = al + 1
+    Ptr.memset(norm, 0, 512)
+    let mut symbol: i64 = 0
+    let mut prev_is_zero: bool = false
+
+    while remaining > 1 && symbol <= max_symbol {
+        if prev_is_zero {
+            while true {
+                if bit_pos + 2 > total_bits { return false }
+                let r = zs_fwd_peek(data, len, bit_pos, 2)
+                bit_pos += 2
+                symbol += r
+                if r < 3 { break }
+            }
+            if symbol > max_symbol { return false }
+        }
+        let max_val = 2 * threshold - 1 - remaining
+        let raw = zs_fwd_peek(data, len, bit_pos, nb_bits)
+        let low = raw & (threshold - 1)
+        let mut count_p1: i64 = 0
+        if low < max_val {
+            count_p1 = low
+            bit_pos += nb_bits - 1
+        } else {
+            let mut v = raw
+            if v >= threshold { v -= max_val }
+            count_p1 = v
+            bit_pos += nb_bits
+        }
+        if bit_pos > total_bits { return false }
+
+        let count = count_p1 - 1
+        let abs_c = if count < 0 { 0 - count } else { count }
+        if abs_c >= remaining { return false }
+        Ptr.write_u16(norm, symbol * 2, count)
+        symbol += 1
+        remaining -= abs_c
+        prev_is_zero = (count == 0)
+
+        while remaining < threshold {
+            nb_bits -= 1
+            threshold = threshold >> 1
+        }
+    }
+    if remaining != 1 { return false }
+    let consumed = (bit_pos + 7) >> 3
+    if consumed > len { return false }
+    if !zs_fse_build(out_tbl, norm, symbol, al) { return false }
+    Ptr.write_i64(out_consumed, 0, consumed)
+    true
+}
+
+// --- 4. Backward Bitstream Reader & Writer ---
+
+fn zs_bwd_init(r: ptr, buf: ptr, len: i64) -> bool {
+    if len <= 0 { return false }
+    let last = Ptr.read_u8(buf, len - 1)
+    if last == 0 { return false }
+    let hb = zs_high_bit32(last)
+    Ptr.write_ptr(r, 0, buf)
+    Ptr.write_i64(r, 8, len)
+    Ptr.write_i64(r, 16, (len - 1) * 8 + hb)
+    true
+}
+
+fn zs_bwd_extract(r: ptr, bit_pos: i64, nb: i64) -> i64 {
+    if nb <= 0 { return 0 }
+    let buf = Ptr.read_ptr(r, 0)
+    let len = Ptr.read_i64(r, 8)
+    let byte_idx = bit_pos >> 3
+    let bit_off: u64 = (bit_pos & 7) as u64
+    let mut avail: i64 = if byte_idx < len { len - byte_idx } else { 0 }
+    if avail > 8 { avail = 8 }
+    let mut raw: u64 = 0u64
+    let mut k: i64 = 0
+    while k < avail {
+        let b: u64 = Ptr.read_u8(buf, byte_idx + k) as u64
+        raw = raw | (b << ((k * 8) as u64))
+        k += 1
+    }
+    let mask: u64 = (1u64 << (nb as u64)) - 1u64
+    ((raw >> bit_off) & mask) as i64
+}
+
+fn zs_bwd_read(r: ptr, nb: i64, out_p: ptr) -> bool {
+    if nb == 0 {
+        Ptr.write_i64(out_p, 0, 0)
+        return true
+    }
+    let rem = Ptr.read_i64(r, 16) - nb
+    Ptr.write_i64(r, 16, rem)
+    if rem < 0 { return false }
+    Ptr.write_i64(out_p, 0, zs_bwd_extract(r, rem, nb))
+    true
+}
+
+fn zs_bwd_read_opt(r: ptr, nb: i64, out_p: ptr) -> bool {
+    let rem = Ptr.read_i64(r, 16) - nb
+    Ptr.write_i64(r, 16, rem)
+    if rem < 0 { return false }
+    if nb == 0 {
+        Ptr.write_i64(out_p, 0, 0)
+    } else {
+        Ptr.write_i64(out_p, 0, zs_bwd_extract(r, rem, nb))
+    }
+    true
+}
+
+fn zs_bwd_peek_huff(r: ptr, max_bits: i64) -> i64 {
+    let bits_rem = Ptr.read_i64(r, 16)
+    if bits_rem >= max_bits {
+        return zs_bwd_extract(r, bits_rem - max_bits, max_bits)
+    }
+    if bits_rem > 0 {
+        let v = zs_bwd_extract(r, 0, bits_rem)
+        return v << (max_bits - bits_rem)
+    }
+    0
+}
+
+fn zs_bw_init(w: ptr) {
+    zs_buf_init(w)
+    Ptr.write_u64(w, 24, 0u64)
+    Ptr.write_i64(w, 32, 0)
+}
+
+fn zs_bw_write(w: ptr, val: i64, nb: i64) -> bool {
+    if nb <= 0 { return true }
+    let mask: u64 = (1u64 << (nb as u64)) - 1u64
+    let mut bit_buf: u64 = Ptr.read_u64(w, 24)
+    let mut bit_cnt: i64 = Ptr.read_i64(w, 32)
+    bit_buf = bit_buf | (((val as u64) & mask) << (bit_cnt as u64))
+    bit_cnt += nb
+    while bit_cnt >= 8 {
+        if !zs_buf_push(w, (bit_buf & 255u64) as i64) { return false }
+        bit_buf = bit_buf >> 8u64
+        bit_cnt -= 8
+    }
+    Ptr.write_u64(w, 24, bit_buf)
+    Ptr.write_i64(w, 32, bit_cnt)
+    true
+}
+
+fn zs_bw_finish(w: ptr) -> bool {
+    if !zs_bw_write(w, 1, 1) { return false }
+    let bit_cnt = Ptr.read_i64(w, 32)
+    if bit_cnt > 0 {
+        let bit_buf = Ptr.read_u64(w, 24)
+        if !zs_buf_push(w, (bit_buf & 255u64) as i64) { return false }
+    }
+    true
+}
+
+// --- 5. Huffman Table & Literals Decoder ---
+
+fn zs_huff_from_weights(t: ptr, weights: ptr, n_weights: i64) -> bool {
+    let all_w = Ptr.stack_buf(256)
+    let rank_cnt = Ptr.stack_buf(104)
+    let rank_idx = Ptr.stack_buf(104)
+    if n_weights <= 0 || n_weights > 255 { return false }
+    let mut weight_sum: i64 = 0
+    let mut i: i64 = 0
+    while i < n_weights {
+        let wi = Ptr.read_u8(weights, i)
+        if wi > 11 { return false }
+        if wi > 0 { weight_sum += 1 << (wi - 1) }
+        i += 1
+    }
+    if weight_sum == 0 { return false }
+    let max_bits = zs_high_bit32(weight_sum) + 1
+    if max_bits > 11 { return false }
+    let total_pow = 1 << max_bits
+    let left_over = total_pow - weight_sum
+    if left_over <= 0 || (left_over & (left_over - 1)) != 0 { return false }
+    let last_w = zs_ctz32(left_over) + 1
+
+    Ptr.memcpy(all_w, weights, n_weights)
+    Ptr.write_u8(all_w, n_weights, last_w)
+    let n_sym = n_weights + 1
+
+    Ptr.memset(rank_cnt, 0, 104)
+    i = 0
+    while i < n_sym {
+        let wi = Ptr.read_u8(all_w, i)
+        if wi > max_bits { return false }
+        if wi > 0 {
+            Ptr.write_i64(rank_cnt, wi * 8, Ptr.read_i64(rank_cnt, wi * 8) + 1)
+        }
+        i += 1
+    }
+    let mut cur: i64 = 0
+    let mut w: i64 = 1
+    while w <= max_bits {
+        Ptr.write_i64(rank_idx, w * 8, cur)
+        cur += Ptr.read_i64(rank_cnt, w * 8) * (1 << (w - 1))
+        w += 1
+    }
+    let table_size = 1 << max_bits
+    if cur != table_size { return false }
+
+    let mut s: i64 = 0
+    while s < n_sym {
+        let ws = Ptr.read_u8(all_w, s)
+        if ws > 0 {
+            let nb = max_bits + 1 - ws
+            let span = 1 << (ws - 1)
+            let start = Ptr.read_i64(rank_idx, ws * 8)
+            let mut k: i64 = 0
+            while k < span {
+                let off = 8 + (start + k) * 2
+                Ptr.write_u8(t, off, s)
+                Ptr.write_u8(t, off + 1, nb)
+                k += 1
+            }
+            Ptr.write_i64(rank_idx, ws * 8, start + span)
+        }
+        s += 1
+    }
+    Ptr.write_u8(t, 0, max_bits)
+    Ptr.write_u8(t, 1, 1)
+    true
+}
+
+fn zs_huff_read_table(data: ptr, len: i64, t: ptr, out_consumed: ptr) -> bool {
+    let weights = Ptr.stack_buf(256)
+    let ft = Ptr.stack_buf(2056)
+    let hdr_len_p = Ptr.stack_buf(8)
+    let br = Ptr.stack_buf(24)
+    let st1_p = Ptr.stack_buf(8)
+    let st2_p = Ptr.stack_buf(8)
+    let low_p = Ptr.stack_buf(8)
+
+    if len <= 0 { return false }
+    let hdr = Ptr.read_u8(data, 0)
+    if hdr >= 128 {
+        let nw = hdr - 127
+        let wbytes = (nw + 1) >> 1
+        let tot = 1 + wbytes
+        if tot > len { return false }
+        let mut i: i64 = 0
+        while i < nw {
+            let b = Ptr.read_u8(data, 1 + (i >> 1))
+            let wv = if (i & 1) == 0 { b >> 4 } else { b & 15 }
+            Ptr.write_u8(weights, i, wv)
+            i += 1
+        }
+        if !zs_huff_from_weights(t, weights, nw) { return false }
+        Ptr.write_i64(out_consumed, 0, tot)
+        return true
+    }
+
+    let fse_sz = hdr
+    let tot = 1 + fse_sz
+    if fse_sz == 0 || tot > len { return false }
+    let fse_data = Ptr.add(data, 1)
+    Ptr.write_i64(hdr_len_p, 0, 0)
+    if !zs_fse_read_table(fse_data, fse_sz, 12, 6, ft, hdr_len_p) { return false }
+    let hdr_len = Ptr.read_i64(hdr_len_p, 0)
+    if hdr_len >= fse_sz { return false }
+    if !zs_bwd_init(br, Ptr.add(fse_data, hdr_len), fse_sz - hdr_len) { return false }
+    let ft_al = zs_fse_al(ft)
+    if !zs_bwd_read(br, ft_al, st1_p) { return false }
+    if !zs_bwd_read(br, ft_al, st2_p) { return false }
+    let mut st1 = Ptr.read_i64(st1_p, 0)
+    let mut st2 = Ptr.read_i64(st2_p, 0)
+    let mut nw: i64 = 0
+    while true {
+        if nw >= 255 { return false }
+        Ptr.write_u8(weights, nw, zs_fse_sym(ft, st1))
+        nw += 1
+        let nb1 = zs_fse_nb(ft, st1)
+        let base1 = zs_fse_base(ft, st1)
+        if !zs_bwd_read_opt(br, nb1, low_p) {
+            if nw >= 255 { return false }
+            Ptr.write_u8(weights, nw, zs_fse_sym(ft, st2))
+            nw += 1
+            break
+        }
+        st1 = base1 + Ptr.read_i64(low_p, 0)
+
+        if nw >= 255 { return false }
+        Ptr.write_u8(weights, nw, zs_fse_sym(ft, st2))
+        nw += 1
+        let nb2 = zs_fse_nb(ft, st2)
+        let base2 = zs_fse_base(ft, st2)
+        if !zs_bwd_read_opt(br, nb2, low_p) {
+            if nw >= 255 { return false }
+            Ptr.write_u8(weights, nw, zs_fse_sym(ft, st1))
+            nw += 1
+            break
+        }
+        st2 = base2 + Ptr.read_i64(low_p, 0)
+    }
+    if !zs_huff_from_weights(t, weights, nw) { return false }
+    Ptr.write_i64(out_consumed, 0, tot)
+    true
+}
+
+fn zs_huff_decode_stream(t: ptr, src: ptr, src_len: i64, expected_len: i64, out: ptr) -> bool {
+    let br = Ptr.stack_buf(24)
+    if expected_len == 0 {
+        if src_len == 0 { return true }
+        return zs_bwd_init(br, src, src_len) && Ptr.read_i64(br, 16) == 0
+    }
+    if !zs_bwd_init(br, src, src_len) { return false }
+    if !zs_buf_reserve(out, expected_len) { return false }
+    let mb = Ptr.read_u8(t, 0)
+    let out_data = Ptr.read_ptr(out, 0)
+    let mut out_len = Ptr.read_i64(out, 8)
+    let mut i: i64 = 0
+    while i < expected_len {
+        let idx = zs_bwd_peek_huff(br, mb)
+        let sym = Ptr.read_u8(t, 8 + idx * 2)
+        let nb = Ptr.read_u8(t, 8 + idx * 2 + 1)
+        let rem = Ptr.read_i64(br, 16)
+        if nb == 0 || nb > rem { return false }
+        Ptr.write_i64(br, 16, rem - nb)
+        Ptr.write_u8(out_data, out_len, sym)
+        out_len += 1
+        i += 1
+    }
+    Ptr.write_i64(out, 8, out_len)
+    Ptr.read_i64(br, 16) == 0
+}
+
+// --- 6. Legacy STZ2 Fallback Decoder (inline zero-dep SHA3-256) ---
+
+fn zs_keccak_rc(r: i64) -> u64 {
+    if r == 0 { return 0x0000000000000001u64 }
+    if r == 1 { return 0x0000000000008082u64 }
+    if r == 2 { return 0x800000000000808Au64 }
+    if r == 3 { return 0x8000000080008000u64 }
+    if r == 4 { return 0x000000000000808Bu64 }
+    if r == 5 { return 0x0000000080000001u64 }
+    if r == 6 { return 0x8000000080008081u64 }
+    if r == 7 { return 0x8000000000008009u64 }
+    if r == 8 { return 0x000000000000008Au64 }
+    if r == 9 { return 0x0000000000000088u64 }
+    if r == 10 { return 0x0000000080008009u64 }
+    if r == 11 { return 0x000000008000000Au64 }
+    if r == 12 { return 0x000000008000808Bu64 }
+    if r == 13 { return 0x800000000000008Bu64 }
+    if r == 14 { return 0x8000000000008089u64 }
+    if r == 15 { return 0x8000000000008003u64 }
+    if r == 16 { return 0x8000000000008002u64 }
+    if r == 17 { return 0x8000000000000080u64 }
+    if r == 18 { return 0x000000000000800Au64 }
+    if r == 19 { return 0x800000008000000Au64 }
+    if r == 20 { return 0x8000000080008081u64 }
+    if r == 21 { return 0x8000000000008080u64 }
+    if r == 22 { return 0x0000000080000001u64 }
+    0x8000000080008008u64
+}
+
+fn zs_keccak_rotc(i: i64) -> u64 {
+    if i == 0 { return 1u64 }
+    if i == 1 { return 3u64 }
+    if i == 2 { return 6u64 }
+    if i == 3 { return 10u64 }
+    if i == 4 { return 15u64 }
+    if i == 5 { return 21u64 }
+    if i == 6 { return 28u64 }
+    if i == 7 { return 36u64 }
+    if i == 8 { return 45u64 }
+    if i == 9 { return 55u64 }
+    if i == 10 { return 2u64 }
+    if i == 11 { return 14u64 }
+    if i == 12 { return 27u64 }
+    if i == 13 { return 41u64 }
+    if i == 14 { return 56u64 }
+    if i == 15 { return 8u64 }
+    if i == 16 { return 25u64 }
+    if i == 17 { return 43u64 }
+    if i == 18 { return 62u64 }
+    if i == 19 { return 18u64 }
+    if i == 20 { return 39u64 }
+    if i == 21 { return 61u64 }
+    if i == 22 { return 20u64 }
+    44u64
+}
+
+fn zs_keccak_piln(i: i64) -> i64 {
+    if i == 0 { return 10 }
+    if i == 1 { return 7 }
+    if i == 2 { return 11 }
+    if i == 3 { return 17 }
+    if i == 4 { return 18 }
+    if i == 5 { return 3 }
+    if i == 6 { return 5 }
+    if i == 7 { return 16 }
+    if i == 8 { return 8 }
+    if i == 9 { return 21 }
+    if i == 10 { return 24 }
+    if i == 11 { return 4 }
+    if i == 12 { return 15 }
+    if i == 13 { return 23 }
+    if i == 14 { return 19 }
+    if i == 15 { return 13 }
+    if i == 16 { return 12 }
+    if i == 17 { return 2 }
+    if i == 18 { return 20 }
+    if i == 19 { return 14 }
+    if i == 20 { return 22 }
+    if i == 21 { return 9 }
+    if i == 22 { return 6 }
+    1
+}
+
+fn zs_mod5(x: i64) -> i64 {
+    if x >= 5 { x - 5 } else { x }
+}
+
+fn zs_keccak_f1600(st: ptr) {
+    let bc = Ptr.stack_buf(40)
+    let all1: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let mut r: i64 = 0
+    while r < 24 {
+        let mut i: i64 = 0
+        while i < 5 {
+            let v: u64 = Ptr.read_u64(st, i * 8)
+                ^ Ptr.read_u64(st, (i + 5) * 8)
+                ^ Ptr.read_u64(st, (i + 10) * 8)
+                ^ Ptr.read_u64(st, (i + 15) * 8)
+                ^ Ptr.read_u64(st, (i + 20) * 8)
+            Ptr.write_u64(bc, i * 8, v)
+            i += 1
+        }
+        i = 0
+        while i < 5 {
+            let t: u64 = Ptr.read_u64(bc, zs_mod5(i + 4) * 8)
+                ^ zs_rotl64(Ptr.read_u64(bc, zs_mod5(i + 1) * 8), 1u64)
+            let mut j: i64 = 0
+            while j < 25 {
+                let cur: u64 = Ptr.read_u64(st, (j + i) * 8)
+                Ptr.write_u64(st, (j + i) * 8, cur ^ t)
+                j += 5
+            }
+            i += 1
+        }
+        let mut t: u64 = Ptr.read_u64(st, 8)
+        i = 0
+        while i < 24 {
+            let j = zs_keccak_piln(i)
+            let tmp: u64 = Ptr.read_u64(st, j * 8)
+            Ptr.write_u64(st, j * 8, zs_rotl64(t, zs_keccak_rotc(i)))
+            t = tmp
+            i += 1
+        }
+        let mut j: i64 = 0
+        while j < 25 {
+            i = 0
+            while i < 5 {
+                Ptr.write_u64(bc, i * 8, Ptr.read_u64(st, (j + i) * 8))
+                i += 1
+            }
+            i = 0
+            while i < 5 {
+                let b1: u64 = Ptr.read_u64(bc, zs_mod5(i + 1) * 8)
+                let b2: u64 = Ptr.read_u64(bc, zs_mod5(i + 2) * 8)
+                let cur: u64 = Ptr.read_u64(st, (j + i) * 8)
+                Ptr.write_u64(st, (j + i) * 8, cur ^ ((b1 ^ all1) & b2))
+                i += 1
+            }
+            j += 5
+        }
+        Ptr.write_u64(st, 0, Ptr.read_u64(st, 0) ^ zs_keccak_rc(r))
+        r += 1
+    }
+}
+
+fn zs_sha3_256(data: ptr, len: i64, out32: ptr) {
+    let st = Ptr.stack_buf(200)
+    let blk = Ptr.stack_buf(136)
+    Ptr.memset(st, 0, 200)
+    let mut off: i64 = 0
+    while off + 136 <= len {
+        let mut i: i64 = 0
+        while i < 17 {
+            let cur: u64 = Ptr.read_u64(st, i * 8)
+            Ptr.write_u64(st, i * 8, cur ^ zs_le64(data, off + i * 8))
+            i += 1
+        }
+        zs_keccak_f1600(st)
+        off += 136
+    }
+    Ptr.memset(blk, 0, 136)
+    let rem = len - off
+    if rem > 0 {
+        Ptr.memcpy(blk, Ptr.add(data, off), rem)
+    }
+    Ptr.write_u8(blk, rem, 0x06)
+    Ptr.write_u8(blk, 135, Ptr.read_u8(blk, 135) | 0x80)
+    let mut i: i64 = 0
+    while i < 17 {
+        let cur: u64 = Ptr.read_u64(st, i * 8)
+        Ptr.write_u64(st, i * 8, cur ^ zs_le64(blk, i * 8))
+        i += 1
+    }
+    zs_keccak_f1600(st)
+    i = 0
+    while i < 4 {
+        let v: u64 = Ptr.read_u64(st, i * 8)
+        let mut k: i64 = 0
+        while k < 8 {
+            Ptr.write_u8(out32, i * 8 + k, ((v >> ((k * 8) as u64)) & 255u64) as i64)
+            k += 1
+        }
+        i += 1
+    }
+}
+
+fn zs_decode_stz2(src: ptr, src_len: i64, out_buf: ptr, err_out: ptr) -> bool {
+    let digest = Ptr.stack_buf(32)
+    if src_len < 12 {
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated STZ2 frame"))
+        return false
+    }
+    let exp_len = zs_le32(src, 4)
+    if exp_len > ZS_MAX_DECOMPRESS {
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: STZ2 frame exceeds 64 MiB limit"))
+        return false
+    }
+    let mut cap_hint: i64 = if src_len <= 0x0FFFFFFF { src_len * 8 } else { ZS_MAX_DECOMPRESS }
+    if cap_hint < 65536 { cap_hint = 65536 }
+    let mut init_cap: i64 = if exp_len < cap_hint { exp_len } else { cap_hint }
+    if init_cap == 0 { init_cap = 1 }
+    zs_buf_init(out_buf)
+    if !zs_buf_reserve(out_buf, init_cap) {
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: out of memory"))
+        return false
+    }
+    let mut i: i64 = 12
+    let mut ok: bool = true
+    while i < src_len && ok {
+        let tag = Ptr.read_u8(src, i)
+        i += 1
+        let cur_out_len = Ptr.read_i64(out_buf, 8)
+        if (tag & 0x80) == 0 {
+            let l = tag + 1
+            if i + l > src_len || cur_out_len + l > exp_len { ok = false; break }
+            if !zs_buf_append(out_buf, Ptr.add(src, i), l) { ok = false; break }
+            i += l
+        } else if (tag & 0xC0) == 0x80 {
+            let l = (tag & 0x3F) + 4
+            if i >= src_len || cur_out_len + l > exp_len { ok = false; break }
+            let bv = Ptr.read_u8(src, i)
+            i += 1
+            if !zs_buf_append_rep(out_buf, bv, l) { ok = false; break }
+        } else {
+            let mut l: i64 = 0
+            if tag == 0xFF {
+                if i >= src_len { ok = false; break }
+                l = 67 + Ptr.read_u8(src, i)
+                i += 1
+            } else {
+                l = (tag & 0x3F) + 4
+            }
+            if i + 2 > src_len || cur_out_len + l > exp_len { ok = false; break }
+            let dist = zs_le16(src, i)
+            i += 2
+            if dist == 0 || dist > cur_out_len { ok = false; break }
+            if !zs_buf_reserve(out_buf, l) { ok = false; break }
+            let dptr = Ptr.read_ptr(out_buf, 0)
+            let mut ol = cur_out_len
+            let mut k: i64 = 0
+            while k < l {
+                Ptr.write_u8(dptr, ol, Ptr.read_u8(dptr, ol - dist))
+                ol += 1
+                k += 1
+            }
+            Ptr.write_i64(out_buf, 8, ol)
+        }
+    }
+    let final_len = Ptr.read_i64(out_buf, 8)
+    if !ok || final_len != exp_len {
+        zs_buf_free(out_buf)
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: malformed STZ2 stream"))
+        return false
+    }
+    let dptr = Ptr.read_ptr(out_buf, 0)
+    zs_sha3_256(if Ptr.is_null(dptr) { Ptr.cstr("") } else { dptr }, final_len, digest)
+    if rt_memcmp(digest, Ptr.add(src, 8), 4) != 0 {
+        zs_buf_free(out_buf)
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: STZ2 SHA3-256 checksum mismatch"))
+        return false
+    }
+    true
+}
+
+// --- 7. Full RFC 8878 Decoder ---
+
+fn zs_decode_literals(blk: ptr, blk_len: i64, st: ptr, lits: ptr, out_pos: ptr) -> bool {
+    let tree_len_p = Ptr.stack_buf(8)
+    if blk_len <= 0 { return false }
+    Ptr.write_i64(lits, 8, 0)
+    let b0 = Ptr.read_u8(blk, 0)
+    let lit_type = b0 & 3
+    let size_fmt = (b0 >> 2) & 3
+
+    if lit_type == 0 || lit_type == 1 {
+        let mut regen: i64 = 0
+        let mut hdr_len: i64 = 0
+        if size_fmt == 0 || size_fmt == 2 {
+            regen = b0 >> 3
+            hdr_len = 1
+        } else if size_fmt == 1 {
+            if blk_len < 2 { return false }
+            regen = (b0 >> 4) | (Ptr.read_u8(blk, 1) << 4)
+            hdr_len = 2
+        } else {
+            if blk_len < 3 { return false }
+            regen = (b0 >> 4) | (Ptr.read_u8(blk, 1) << 4) | (Ptr.read_u8(blk, 2) << 12)
+            hdr_len = 3
+        }
+        if regen > ZS_BLOCK_MAX { return false }
+        if lit_type == 0 {
+            if hdr_len + regen > blk_len { return false }
+            if !zs_buf_append(lits, Ptr.add(blk, hdr_len), regen) { return false }
+            Ptr.write_i64(out_pos, 0, hdr_len + regen)
+            return true
+        }
+        if hdr_len + 1 > blk_len { return false }
+        if !zs_buf_append_rep(lits, Ptr.read_u8(blk, hdr_len), regen) { return false }
+        Ptr.write_i64(out_pos, 0, hdr_len + 1)
+        return true
+    }
+
+    let mut regen: i64 = 0
+    let mut comp: i64 = 0
+    let mut hdr_len: i64 = 0
+    let mut four_streams: bool = false
+    if size_fmt == 0 || size_fmt == 1 {
+        if blk_len < 3 { return false }
+        let v = b0 | (Ptr.read_u8(blk, 1) << 8) | (Ptr.read_u8(blk, 2) << 16)
+        regen = (v >> 4) & 0x3FF
+        comp = (v >> 14) & 0x3FF
+        hdr_len = 3
+        four_streams = (size_fmt == 1)
+    } else if size_fmt == 2 {
+        if blk_len < 4 { return false }
+        let v = zs_le32(blk, 0)
+        regen = (v >> 4) & 0x3FFF
+        comp = (v >> 18) & 0x3FFF
+        hdr_len = 4
+        four_streams = true
+    } else {
+        if blk_len < 5 { return false }
+        let v: u64 = (zs_le32(blk, 0) as u64) | ((Ptr.read_u8(blk, 4) as u64) << 32u64)
+        regen = ((v >> 4u64) & 0x3FFFFu64) as i64
+        comp = ((v >> 22u64) & 0x3FFFFu64) as i64
+        hdr_len = 5
+        four_streams = true
+    }
+    if regen > ZS_BLOCK_MAX || hdr_len + comp > blk_len { return false }
+    let payload = Ptr.add(blk, hdr_len)
+    let huff_tbl = Ptr.add(st, ZS_FST_HUFF_OFF)
+    let mut sdata = payload
+    let mut sdata_len = comp
+    if lit_type == 2 {
+        Ptr.write_i64(tree_len_p, 0, 0)
+        if !zs_huff_read_table(payload, comp, huff_tbl, tree_len_p) { return false }
+        let tree_len = Ptr.read_i64(tree_len_p, 0)
+        sdata = Ptr.add(payload, tree_len)
+        sdata_len = comp - tree_len
+    } else {
+        if Ptr.read_u8(huff_tbl, 1) == 0 { return false }
+    }
+    if !four_streams {
+        if !zs_huff_decode_stream(huff_tbl, sdata, sdata_len, regen, lits) { return false }
+    } else {
+        if sdata_len < 6 { return false }
+        let s1 = zs_le16(sdata, 0)
+        let s2 = zs_le16(sdata, 2)
+        let s3 = zs_le16(sdata, 4)
+        if 6 + s1 + s2 + s3 > sdata_len { return false }
+        let r1 = (regen + 3) >> 2
+        if 3 * r1 > regen { return false }
+        let r4 = regen - 3 * r1
+        let p1: i64 = 6
+        let p2 = p1 + s1
+        let p3 = p2 + s2
+        let p4 = p3 + s3
+        if !zs_huff_decode_stream(huff_tbl, Ptr.add(sdata, p1), s1, r1, lits) { return false }
+        if !zs_huff_decode_stream(huff_tbl, Ptr.add(sdata, p2), s2, r1, lits) { return false }
+        if !zs_huff_decode_stream(huff_tbl, Ptr.add(sdata, p3), s3, r1, lits) { return false }
+        if !zs_huff_decode_stream(huff_tbl, Ptr.add(sdata, p4), sdata_len - p4, r4, lits) { return false }
+    }
+    Ptr.write_i64(out_pos, 0, hdr_len + comp)
+    true
+}
+
+fn zs_select_fse(
+    mode: i64,
+    blk: ptr,
+    blk_len: i64,
+    pos_p: ptr,
+    def_kind: i64,
+    def_n: i64,
+    def_al: i64,
+    max_sym: i64,
+    max_al: i64,
+    tbl: ptr
+) -> bool {
+    let norm = Ptr.stack_buf(128)
+    let consumed_p = Ptr.stack_buf(8)
+    if mode == 0 {
+        zs_fill_def_dist(norm, def_kind, def_n)
+        return zs_fse_build(tbl, norm, def_n, def_al)
+    }
+    if mode == 1 {
+        let pos = Ptr.read_i64(pos_p, 0)
+        if pos >= blk_len { return false }
+        let sym = Ptr.read_u8(blk, pos)
+        Ptr.write_i64(pos_p, 0, pos + 1)
+        if sym > max_sym { return false }
+        zs_fse_make_rle(tbl, sym)
+        return true
+    }
+    if mode == 2 {
+        let pos = Ptr.read_i64(pos_p, 0)
+        Ptr.write_i64(consumed_p, 0, 0)
+        if !zs_fse_read_table(Ptr.add(blk, pos), blk_len - pos, max_sym, max_al, tbl, consumed_p) {
+            return false
+        }
+        Ptr.write_i64(pos_p, 0, pos + Ptr.read_i64(consumed_p, 0))
+        return true
+    }
+    zs_fse_valid(tbl)
+}
+
+fn zs_decode_comp_block_inner(
+    blk: ptr,
+    blk_len: i64,
+    st: ptr,
+    frame_start: i64,
+    max_block_out: i64,
+    max_offset: i64,
+    out: ptr,
+    lits: ptr
+) -> bool {
+    let pos_p = Ptr.stack_buf(8)
+    let br = Ptr.stack_buf(24)
+    let v1_p = Ptr.stack_buf(8)
+    let v2_p = Ptr.stack_buf(8)
+    let v3_p = Ptr.stack_buf(8)
+
+    Ptr.write_i64(pos_p, 0, 0)
+    if !zs_decode_literals(blk, blk_len, st, lits, pos_p) { return false }
+    let mut pos = Ptr.read_i64(pos_p, 0)
+    if pos >= blk_len { return false }
+
+    let b0 = Ptr.read_u8(blk, pos)
+    pos += 1
+    let mut num_seq: i64 = 0
+    if b0 == 0 {
+        num_seq = 0
+    } else if b0 < 128 {
+        num_seq = b0
+    } else if b0 < 255 {
+        if pos >= blk_len { return false }
+        num_seq = ((b0 - 128) << 8) + Ptr.read_u8(blk, pos)
+        pos += 1
+    } else {
+        if pos + 2 > blk_len { return false }
+        let b1 = Ptr.read_u8(blk, pos)
+        let b2 = Ptr.read_u8(blk, pos + 1)
+        pos += 2
+        num_seq = b1 + (b2 << 8) + 0x7F00
+    }
+
+    let block_start = Ptr.read_i64(out, 8)
+    let lits_len = Ptr.read_i64(lits, 8)
+    let lits_data = Ptr.read_ptr(lits, 0)
+    if num_seq == 0 {
+        return pos == blk_len
+            && lits_len <= max_block_out
+            && block_start + lits_len <= ZS_MAX_DECOMPRESS
+            && zs_buf_append(out, lits_data, lits_len)
+    }
+
+    if pos >= blk_len { return false }
+    let modes = Ptr.read_u8(blk, pos)
+    pos += 1
+    if (modes & 3) != 0 { return false }
+    let ll_mode = (modes >> 6) & 3
+    let of_mode = (modes >> 4) & 3
+    let ml_mode = (modes >> 2) & 3
+
+    let ll_tbl = Ptr.add(st, ZS_FST_LL_OFF)
+    let of_tbl = Ptr.add(st, ZS_FST_OF_OFF)
+    let ml_tbl = Ptr.add(st, ZS_FST_ML_OFF)
+
+    Ptr.write_i64(pos_p, 0, pos)
+    if !zs_select_fse(ll_mode, blk, blk_len, pos_p, 0, 36, 6, 35, 9, ll_tbl) { return false }
+    if !zs_select_fse(of_mode, blk, blk_len, pos_p, 1, 29, 5, 31, 8, of_tbl) { return false }
+    if !zs_select_fse(ml_mode, blk, blk_len, pos_p, 2, 53, 6, 52, 9, ml_tbl) { return false }
+    pos = Ptr.read_i64(pos_p, 0)
+
+    if pos >= blk_len { return false }
+    if !zs_bwd_init(br, Ptr.add(blk, pos), blk_len - pos) { return false }
+
+    if !zs_bwd_read(br, zs_fse_al(ll_tbl), v1_p) { return false }
+    if !zs_bwd_read(br, zs_fse_al(of_tbl), v2_p) { return false }
+    if !zs_bwd_read(br, zs_fse_al(ml_tbl), v3_p) { return false }
+    let mut ll_st = Ptr.read_i64(v1_p, 0)
+    let mut of_st = Ptr.read_i64(v2_p, 0)
+    let mut ml_st = Ptr.read_i64(v3_p, 0)
+
+    let mut lit_pos: i64 = 0
+    let mut s: i64 = 0
+    while s < num_seq {
+        let ll_code = zs_fse_sym(ll_tbl, ll_st)
+        let ll_nb = zs_fse_nb(ll_tbl, ll_st)
+        let ll_base_st = zs_fse_base(ll_tbl, ll_st)
+
+        let of_code = zs_fse_sym(of_tbl, of_st)
+        let of_nb = zs_fse_nb(of_tbl, of_st)
+        let of_base_st = zs_fse_base(of_tbl, of_st)
+
+        let ml_code = zs_fse_sym(ml_tbl, ml_st)
+        let ml_nb = zs_fse_nb(ml_tbl, ml_st)
+        let ml_base_st = zs_fse_base(ml_tbl, ml_st)
+
+        if ll_code > 35 || of_code > 31 || ml_code > 52 { return false }
+
+        if !zs_bwd_read(br, of_code, v1_p) { return false }
+        if !zs_bwd_read(br, zs_ml_bits(ml_code), v2_p) { return false }
+        if !zs_bwd_read(br, zs_ll_bits(ll_code), v3_p) { return false }
+        let of_ex = Ptr.read_i64(v1_p, 0)
+        let ml_ex = Ptr.read_i64(v2_p, 0)
+        let ll_ex = Ptr.read_i64(v3_p, 0)
+
+        let offset_val: u64 = (1u64 << (of_code as u64)) + (of_ex as u64)
+        let match_len = zs_ml_base(ml_code) + ml_ex
+        let lit_len = zs_ll_base(ll_code) + ll_ex
+
+        if s + 1 < num_seq {
+            if !zs_bwd_read(br, ll_nb, v1_p) { return false }
+            if !zs_bwd_read(br, ml_nb, v2_p) { return false }
+            if !zs_bwd_read(br, of_nb, v3_p) { return false }
+            ll_st = ll_base_st + Ptr.read_i64(v1_p, 0)
+            ml_st = ml_base_st + Ptr.read_i64(v2_p, 0)
+            of_st = of_base_st + Ptr.read_i64(v3_p, 0)
+        }
+
+        let mut offset: i64 = 0
+        if offset_val > 3u64 {
+            let off_u: u64 = offset_val - 3u64
+            if off_u > (ZS_MAX_DECOMPRESS as u64) { return false }
+            offset = off_u as i64
+            Ptr.write_i64(st, 16, Ptr.read_i64(st, 8))
+            Ptr.write_i64(st, 8, Ptr.read_i64(st, 0))
+            Ptr.write_i64(st, 0, offset)
+        } else {
+            let mut ridx: i64 = (offset_val as i64) - 1
+            if lit_len == 0 { ridx += 1 }
+            let r0 = Ptr.read_i64(st, 0)
+            let r1 = Ptr.read_i64(st, 8)
+            let r2 = Ptr.read_i64(st, 16)
+            if ridx == 0 {
+                offset = r0
+            } else if ridx == 1 {
+                offset = r1
+                Ptr.write_i64(st, 8, r0)
+                Ptr.write_i64(st, 0, offset)
+            } else if ridx == 2 {
+                offset = r2
+                Ptr.write_i64(st, 16, r1)
+                Ptr.write_i64(st, 8, r0)
+                Ptr.write_i64(st, 0, offset)
+            } else {
+                if r0 <= 1 { return false }
+                offset = r0 - 1
+                Ptr.write_i64(st, 16, r1)
+                Ptr.write_i64(st, 8, r0)
+                Ptr.write_i64(st, 0, offset)
+            }
+        }
+
+        if lit_pos + lit_len > lits_len { return false }
+        if lit_len > ZS_BLOCK_MAX || match_len > ZS_BLOCK_MAX { return false }
+        let added = lit_len + match_len
+        let cur_out_len = Ptr.read_i64(out, 8)
+        if (cur_out_len - block_start) + added > max_block_out
+            || cur_out_len + added > ZS_MAX_DECOMPRESS
+        {
+            return false
+        }
+
+        if !zs_buf_reserve(out, added) { return false }
+        let out_data = Ptr.read_ptr(out, 0)
+        let mut ol = cur_out_len
+        if lit_len > 0 {
+            Ptr.memcpy(Ptr.add(out_data, ol), Ptr.add(lits_data, lit_pos), lit_len)
+            ol += lit_len
+            lit_pos += lit_len
+        }
+        let frame_prod = ol - frame_start
+        if offset <= 0 || offset > frame_prod || offset > max_offset {
+            Ptr.write_i64(out, 8, ol)
+            return false
+        }
+        if offset >= match_len {
+            Ptr.memcpy(Ptr.add(out_data, ol), Ptr.add(out_data, ol - offset), match_len)
+            ol += match_len
+        } else {
+            let mut k: i64 = 0
+            while k < match_len {
+                Ptr.write_u8(out_data, ol, Ptr.read_u8(out_data, ol - offset))
+                ol += 1
+                k += 1
+            }
+        }
+        Ptr.write_i64(out, 8, ol)
+        s += 1
+    }
+
+    if Ptr.read_i64(br, 16) != 0 { return false }
+
+    let rem_lits = lits_len - lit_pos
+    let cur_out_len = Ptr.read_i64(out, 8)
+    if (cur_out_len - block_start) + rem_lits > max_block_out
+        || cur_out_len + rem_lits > ZS_MAX_DECOMPRESS
+    {
+        return false
+    }
+    zs_buf_append(out, Ptr.add(lits_data, lit_pos), rem_lits)
+}
+
+fn zs_decode_comp_block(
+    blk: ptr,
+    blk_len: i64,
+    st: ptr,
+    frame_start: i64,
+    max_block_out: i64,
+    max_offset: i64,
+    out: ptr
+) -> bool {
+    let lits = Ptr.stack_buf(24)
+    zs_buf_init(lits)
+    let ok = zs_decode_comp_block_inner(blk, blk_len, st, frame_start, max_block_out, max_offset, out, lits)
+    zs_buf_free(lits)
+    ok
+}
+
+fn zs_decompress_frames(in_p: ptr, in_len: i64, out_buf: ptr, fst: ptr, err_out: ptr) -> bool {
+    let mut pos: i64 = 0
+    while pos < in_len {
+        if pos + 4 > in_len {
+            Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated magic number"))
+            return false
+        }
+        let magic = zs_le32(in_p, pos)
+        pos += 4
+
+        if (magic & ZS_SKIP_MASK) == ZS_SKIP_BASE {
+            if pos + 4 > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated skippable frame"))
+                return false
+            }
+            let skip = zs_le32(in_p, pos)
+            pos += 4
+            if skip > in_len - pos {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated skippable payload"))
+                return false
+            }
+            pos += skip
+            continue
+        }
+
+        if magic != ZS_MAGIC {
+            Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: invalid Zstandard magic"))
+            return false
+        }
+
+        if pos >= in_len {
+            Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated frame header descriptor"))
+            return false
+        }
+        let fhd = Ptr.read_u8(in_p, pos)
+        pos += 1
+        if (fhd & 0x08) != 0 {
+            Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: reserved bit set in frame header"))
+            return false
+        }
+        let fcs_flag = (fhd >> 6) & 3
+        let single_seg = ((fhd >> 5) & 1) != 0
+        let has_chk = ((fhd >> 2) & 1) != 0
+        let did_flag = fhd & 3
+
+        let mut win_sz: u64 = 0u64
+        if !single_seg {
+            if pos >= in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated window descriptor"))
+                return false
+            }
+            let wd = Ptr.read_u8(in_p, pos)
+            pos += 1
+            let exp: u64 = (wd >> 3) as u64
+            let mant: u64 = (wd & 7) as u64
+            let base: u64 = 1u64 << (10u64 + exp)
+            win_sz = base + (base >> 3u64) * mant
+        }
+
+        let did_bytes = if did_flag == 3 { 4 } else { did_flag }
+        if did_bytes > 0 {
+            if pos + did_bytes > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated dictionary ID"))
+                return false
+            }
+            let mut did: i64 = 0
+            let mut k: i64 = 0
+            while k < did_bytes {
+                did = did | (Ptr.read_u8(in_p, pos + k) << (k * 8))
+                k += 1
+            }
+            pos += did_bytes
+            if did != 0 {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: external Dictionary_ID not supported"))
+                return false
+            }
+        }
+
+        let mut has_fcs: bool = false
+        let mut fcs: u64 = 0u64
+        if fcs_flag == 0 {
+            if single_seg {
+                if pos >= in_len {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated 1-byte FCS"))
+                    return false
+                }
+                fcs = Ptr.read_u8(in_p, pos) as u64
+                pos += 1
+                has_fcs = true
+            }
+        } else if fcs_flag == 1 {
+            if pos + 2 > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated 2-byte FCS"))
+                return false
+            }
+            fcs = (zs_le16(in_p, pos) + 256) as u64
+            pos += 2
+            has_fcs = true
+        } else if fcs_flag == 2 {
+            if pos + 4 > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated 4-byte FCS"))
+                return false
+            }
+            fcs = zs_le32(in_p, pos) as u64
+            pos += 4
+            has_fcs = true
+        } else {
+            if pos + 8 > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated 8-byte FCS"))
+                return false
+            }
+            fcs = zs_le64(in_p, pos)
+            pos += 8
+            has_fcs = true
+        }
+
+        let max_dec_u: u64 = ZS_MAX_DECOMPRESS as u64
+        let max_blk_lim_u: u64 = ZS_BLOCK_MAX as u64
+        if has_fcs {
+            let cur_len_u: u64 = Ptr.read_i64(out_buf, 8) as u64
+            if fcs > max_dec_u || cur_len_u + fcs > max_dec_u {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: Frame_Content_Size exceeds 64 MiB limit"))
+                return false
+            }
+            let mut cap_hint: i64 = if in_len <= 0x0FFFFFFF { in_len * 8 } else { ZS_MAX_DECOMPRESS }
+            if cap_hint < 65536 { cap_hint = 65536 }
+            let fcs_i = fcs as i64
+            let init_res = if fcs_i < cap_hint { fcs_i } else { cap_hint }
+            if init_res > 0 && !zs_buf_reserve(out_buf, init_res) {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: out of memory"))
+                return false
+            }
+        }
+
+        let mut max_blk_u64: u64 = if single_seg {
+            if has_fcs { fcs } else { max_blk_lim_u }
+        } else {
+            win_sz
+        }
+        if max_blk_u64 > max_blk_lim_u { max_blk_u64 = max_blk_lim_u }
+        let max_blk_out = max_blk_u64 as i64
+
+        let mut max_off_u64: u64 = if single_seg {
+            if has_fcs { fcs } else { max_dec_u }
+        } else {
+            win_sz
+        }
+        if max_off_u64 > max_dec_u { max_off_u64 = max_dec_u }
+        let max_offset = max_off_u64 as i64
+
+        let frame_start = Ptr.read_i64(out_buf, 8)
+        Ptr.memset(fst, 0, ZS_FST_SIZE)
+        Ptr.write_i64(fst, 0, 1)
+        Ptr.write_i64(fst, 8, 4)
+        Ptr.write_i64(fst, 16, 8)
+
+        while true {
+            if pos + 3 > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated block header"))
+                return false
+            }
+            let bh = Ptr.read_u8(in_p, pos)
+                | (Ptr.read_u8(in_p, pos + 1) << 8)
+                | (Ptr.read_u8(in_p, pos + 2) << 16)
+            pos += 3
+
+            let last_blk = (bh & 1) != 0
+            let btype = (bh >> 1) & 3
+            let bsize = bh >> 3
+
+            if btype == 0 {
+                let cur_len = Ptr.read_i64(out_buf, 8)
+                if bsize > max_blk_out || cur_len + bsize > ZS_MAX_DECOMPRESS || bsize > in_len - pos {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: invalid or truncated raw block"))
+                    return false
+                }
+                if !zs_buf_append(out_buf, Ptr.add(in_p, pos), bsize) {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: out of memory"))
+                    return false
+                }
+                pos += bsize
+            } else if btype == 1 {
+                let cur_len = Ptr.read_i64(out_buf, 8)
+                if bsize > max_blk_out || cur_len + bsize > ZS_MAX_DECOMPRESS || pos >= in_len {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: invalid or truncated RLE block"))
+                    return false
+                }
+                let rle_b = Ptr.read_u8(in_p, pos)
+                pos += 1
+                if !zs_buf_append_rep(out_buf, rle_b, bsize) {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: out of memory"))
+                    return false
+                }
+            } else if btype == 2 {
+                if bsize > ZS_BLOCK_MAX || bsize > in_len - pos {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: invalid or truncated compressed block"))
+                    return false
+                }
+                if !zs_decode_comp_block(Ptr.add(in_p, pos), bsize, fst, frame_start, max_blk_out, max_offset, out_buf) {
+                    Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: corrupted compressed block"))
+                    return false
+                }
+                pos += bsize
+            } else {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: invalid reserved Block_Type 3"))
+                return false
+            }
+
+            if last_blk { break }
+        }
+
+        let frame_len = Ptr.read_i64(out_buf, 8) - frame_start
+        if has_fcs && (frame_len as u64) != fcs {
+            Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: Frame_Content_Size mismatch"))
+            return false
+        }
+        if has_chk {
+            if pos + 4 > in_len {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: truncated Content_Checksum"))
+                return false
+            }
+            let exp_chk = zs_le32(in_p, pos)
+            pos += 4
+            let fptr = if frame_len > 0 {
+                Ptr.add(Ptr.read_ptr(out_buf, 0), frame_start)
+            } else {
+                Ptr.cstr("")
+            }
+            let act_chk = (zs_xxh64(fptr, frame_len, 0u64) & 0xFFFFFFFFu64) as i64
+            if act_chk != exp_chk {
+                Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: XXH64 Content_Checksum mismatch"))
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn zs_decompress_buf(in_p: ptr, in_len: i64, out_buf: ptr, err_out: ptr) -> bool {
+    Ptr.write_ptr(err_out, 0, Ptr.null())
+    zs_buf_init(out_buf)
+    if in_len <= 0 || Ptr.is_null(in_p) {
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: empty input"))
+        return false
+    }
+    if in_len >= 4
+        && Ptr.read_u8(in_p, 0) == 83
+        && Ptr.read_u8(in_p, 1) == 84
+        && Ptr.read_u8(in_p, 2) == 90
+        && Ptr.read_u8(in_p, 3) == 50
+    {
+        return zs_decode_stz2(in_p, in_len, out_buf, err_out)
+    }
+
+    let fst = malloc(ZS_FST_SIZE)
+    if Ptr.is_null(fst) {
+        Ptr.write_ptr(err_out, 0, Ptr.cstr("Zstd.decompress: out of memory"))
+        return false
+    }
+    let ok = zs_decompress_frames(in_p, in_len, out_buf, fst, err_out)
+    free(fst)
+    if !ok {
+        zs_buf_free(out_buf)
+        return false
+    }
+    true
+}
+
+// --- 8. RFC 8878 Encoder ---
+
+fn zs_predef_enc_init(e: ptr, def_kind: i64, n: i64, al: i64) {
+    let norm = Ptr.stack_buf(128)
+    Ptr.memset(e, 0, ZS_PENC_SIZE)
+    zs_fill_def_dist(norm, def_kind, n)
+    let _ = zs_fse_build(e, norm, n, al)
+    let tsz = 1 << al
+    let mut st: i64 = 0
+    while st < tsz {
+        let sym = zs_fse_sym(e, st)
+        let cnt = Ptr.read_u8(e, ZS_PENC_CNT_OFF + sym)
+        Ptr.write_u16(e, ZS_PENC_ST_OFF + (sym * 4 + cnt) * 2, st)
+        Ptr.write_u8(e, ZS_PENC_CNT_OFF + sym, cnt + 1)
+        st += 1
+    }
+}
+
+fn zs_predef_enc_step(
+    e: ptr,
+    sym: i64,
+    target: i64,
+    out_prev: ptr,
+    out_bits: ptr,
+    out_nb: ptr
+) {
+    let cnt = Ptr.read_u8(e, ZS_PENC_CNT_OFF + sym)
+    let mut i: i64 = 0
+    while i < cnt {
+        let st = Ptr.read_u16(e, ZS_PENC_ST_OFF + (sym * 4 + i) * 2)
+        let lo = zs_fse_base(e, st)
+        let nb = zs_fse_nb(e, st)
+        let span = 1 << nb
+        if target >= lo && target < lo + span {
+            Ptr.write_i64(out_prev, 0, st)
+            Ptr.write_i64(out_bits, 0, target - lo)
+            Ptr.write_i64(out_nb, 0, nb)
+            return
+        }
+        i += 1
+    }
+    Ptr.write_i64(out_prev, 0, 0)
+    Ptr.write_i64(out_bits, 0, 0)
+    Ptr.write_i64(out_nb, 0, 0)
+}
+
+fn zs_enc_ll(ll: i64, code_p: ptr, extra_p: ptr) {
+    if ll < 16 {
+        Ptr.write_i64(code_p, 0, ll)
+        Ptr.write_i64(extra_p, 0, 0)
+        return
+    }
+    let mut c: i64 = 16
+    while c < 36 {
+        let base = zs_ll_base(c)
+        let span = 1 << zs_ll_bits(c)
+        if ll < base + span {
+            Ptr.write_i64(code_p, 0, c)
+            Ptr.write_i64(extra_p, 0, ll - base)
+            return
+        }
+        c += 1
+    }
+    Ptr.write_i64(code_p, 0, 35)
+    Ptr.write_i64(extra_p, 0, ll - zs_ll_base(35))
+}
+
+fn zs_enc_ml(ml: i64, code_p: ptr, extra_p: ptr) {
+    if ml <= 34 {
+        Ptr.write_i64(code_p, 0, ml - 3)
+        Ptr.write_i64(extra_p, 0, 0)
+        return
+    }
+    let mut c: i64 = 32
+    while c < 53 {
+        let base = zs_ml_base(c)
+        let span = 1 << zs_ml_bits(c)
+        if ml < base + span {
+            Ptr.write_i64(code_p, 0, c)
+            Ptr.write_i64(extra_p, 0, ml - base)
+            return
+        }
+        c += 1
+    }
+    Ptr.write_i64(code_p, 0, 52)
+    Ptr.write_i64(extra_p, 0, ml - zs_ml_base(52))
+}
+
+fn zs_enc_of(offset_val: i64, code_p: ptr, extra_p: ptr) {
+    let c = zs_high_bit32(offset_val)
+    Ptr.write_i64(code_p, 0, c)
+    Ptr.write_i64(extra_p, 0, offset_val - (1 << c))
+}
+
+fn zs_hash4(data: ptr, pos: i64) -> i64 {
+    let v: u64 = zs_le32(data, pos) as u64
+    let prod: u64 = (v * 2654435761u64) & 0xFFFFFFFFu64
+    ((prod >> 18u64) & 0x3FFFu64) as i64
+}
+
+fn zs_push_bh(out: ptr, last: bool, btype: i64, bsize: i64) -> bool {
+    let bh = (if last { 1 } else { 0 }) | (btype << 1) | (bsize << 3)
+    if !zs_buf_push(out, bh & 255) { return false }
+    if !zs_buf_push(out, (bh >> 8) & 255) { return false }
+    zs_buf_push(out, (bh >> 16) & 255)
+}
+
+fn zs_push_lits(dst: ptr, lits: ptr, n: i64) -> bool {
+    let mut is_rle: bool = false
+    if n >= 4 {
+        is_rle = true
+        let first = Ptr.read_u8(lits, 0)
+        let mut i: i64 = 1
+        while i < n {
+            if Ptr.read_u8(lits, i) != first {
+                is_rle = false
+                break
+            }
+            i += 1
+        }
+    }
+    let ltype = if is_rle { 1 } else { 0 }
+    if n < 32 {
+        if !zs_buf_push(dst, ltype | (n << 3)) { return false }
+    } else if n < 4096 {
+        let h = ltype | (1 << 2) | (n << 4)
+        if !zs_buf_push(dst, h & 255) { return false }
+        if !zs_buf_push(dst, (h >> 8) & 255) { return false }
+    } else {
+        let h = ltype | (3 << 2) | (n << 4)
+        if !zs_buf_push(dst, h & 255) { return false }
+        if !zs_buf_push(dst, (h >> 8) & 255) { return false }
+        if !zs_buf_push(dst, (h >> 16) & 255) { return false }
+    }
+    if is_rle {
+        return zs_buf_push(dst, Ptr.read_u8(lits, 0))
+    }
+    zs_buf_append(dst, lits, n)
+}
+
+fn zs_find_match(
+    data: ptr,
+    blk_end: i64,
+    p: i64,
+    head: ptr,
+    prev: ptr,
+    rep: ptr,
+    max_chain: i64,
+    out_len: ptr,
+    out_dist: ptr
+) {
+    let mut best_len: i64 = 0
+    let mut best_dist: i64 = 0
+    let max_m = blk_end - p
+    let r0 = Ptr.read_i64(rep, 0)
+    if max_m >= 3 && p >= r0 && r0 <= ZS_BLOCK_MAX {
+        let cpos = p - r0
+        if Ptr.read_u8(data, cpos) == Ptr.read_u8(data, p)
+            && Ptr.read_u8(data, cpos + 1) == Ptr.read_u8(data, p + 1)
+            && Ptr.read_u8(data, cpos + 2) == Ptr.read_u8(data, p + 2)
+        {
+            let mut m: i64 = 3
+            while m < max_m && Ptr.read_u8(data, cpos + m) == Ptr.read_u8(data, p + m) {
+                m += 1
+            }
+            best_len = m
+            best_dist = r0
+        }
+    }
+    if p + 4 <= blk_end {
+        let h = zs_hash4(data, p)
+        let mut cand = Ptr.read_u32(head, h * 4)
+        let mut steps: i64 = 0
+        let none32: i64 = 0xFFFFFFFF
+        let win_mask = ZS_BLOCK_MAX - 1
+        while cand != none32 && steps < max_chain {
+            let cpos = cand
+            let dist = p - cpos
+            if dist <= 0 || dist > ZS_BLOCK_MAX { break }
+            if Ptr.read_u8(data, cpos) == Ptr.read_u8(data, p)
+                && Ptr.read_u8(data, cpos + 1) == Ptr.read_u8(data, p + 1)
+                && Ptr.read_u8(data, cpos + 2) == Ptr.read_u8(data, p + 2)
+                && Ptr.read_u8(data, cpos + 3) == Ptr.read_u8(data, p + 3)
+            {
+                let mut m: i64 = 4
+                while m < max_m && Ptr.read_u8(data, cpos + m) == Ptr.read_u8(data, p + m) {
+                    m += 1
+                }
+                if m > best_len {
+                    best_len = m
+                    best_dist = dist
+                    if best_len == max_m || best_len >= 258 { break }
+                }
+            }
+            let next_c = Ptr.read_u32(prev, (cpos & win_mask) * 4)
+            if next_c >= cand { break }
+            cand = next_c
+            steps += 1
+        }
+    }
+    Ptr.write_i64(out_len, 0, best_len)
+    Ptr.write_i64(out_dist, 0, best_dist)
+}
+
+fn zs_compress_blocks(
+    in_p: ptr,
+    in_len: i64,
+    max_chain: i64,
+    use_lazy: bool,
+    out: ptr,
+    encs: ptr,
+    head: ptr,
+    prev: ptr,
+    seqs: ptr
+) -> bool {
+    let lits = Ptr.stack_buf(24)
+    let comp_blk = Ptr.stack_buf(24)
+    let bw = Ptr.stack_buf(40)
+    let rep = Ptr.stack_buf(24)
+    let mlen_p = Ptr.stack_buf(8)
+    let mdist_p = Ptr.stack_buf(8)
+    let nlen_p = Ptr.stack_buf(8)
+    let ndist_p = Ptr.stack_buf(8)
+    let code_p = Ptr.stack_buf(8)
+    let extra_p = Ptr.stack_buf(8)
+    let ll_p_slot = Ptr.stack_buf(8)
+    let ll_u_slot = Ptr.stack_buf(8)
+    let ll_nb_slot = Ptr.stack_buf(8)
+    let ml_p_slot = Ptr.stack_buf(8)
+    let ml_u_slot = Ptr.stack_buf(8)
+    let ml_nb_slot = Ptr.stack_buf(8)
+    let of_p_slot = Ptr.stack_buf(8)
+    let of_u_slot = Ptr.stack_buf(8)
+    let of_nb_slot = Ptr.stack_buf(8)
+
+    zs_buf_init(lits)
+    zs_buf_init(comp_blk)
+
+    let enc_ll = encs
+    let enc_of = Ptr.add(encs, ZS_PENC_SIZE)
+    let enc_ml = Ptr.add(encs, ZS_PENC_SIZE * 2)
+    zs_predef_enc_init(enc_ll, 0, 36, 6)
+    zs_predef_enc_init(enc_of, 1, 29, 5)
+    zs_predef_enc_init(enc_ml, 2, 53, 6)
+    Ptr.memset(head, 0xFF, 16384 * 4)
+    Ptr.memset(prev, 0xFF, ZS_BLOCK_MAX * 4)
+
+    Ptr.write_i64(rep, 0, 1)
+    Ptr.write_i64(rep, 8, 4)
+    Ptr.write_i64(rep, 16, 8)
+    let win_mask = ZS_BLOCK_MAX - 1
+
+    let mut blk_start: i64 = 0
+    let mut ok: bool = true
+
+    while blk_start < in_len && ok {
+        let mut blk_end = blk_start + ZS_BLOCK_MAX
+        if blk_end > in_len { blk_end = in_len }
+        let blk_len = blk_end - blk_start
+        let is_last = (blk_end == in_len)
+
+        let mut all_same = (blk_len >= 4)
+        let first_b = Ptr.read_u8(in_p, blk_start)
+        if all_same {
+            let mut i = blk_start + 1
+            while i < blk_end {
+                if Ptr.read_u8(in_p, i) != first_b {
+                    all_same = false
+                    break
+                }
+                i += 1
+            }
+        }
+        if all_same {
+            ok = zs_push_bh(out, is_last, 1, blk_len) && zs_buf_push(out, first_b)
+            let ins_s = if blk_end > 64 && blk_end - 64 > blk_start { blk_end - 64 } else { blk_start }
+            let mut p = ins_s
+            while p < blk_end {
+                if p + 4 <= in_len {
+                    let h = zs_hash4(in_p, p)
+                    Ptr.write_i32(prev, (p & win_mask) * 4, Ptr.read_u32(head, h * 4))
+                    Ptr.write_i32(head, h * 4, p)
+                }
+                p += 1
+            }
+            blk_start = blk_end
+            continue
+        }
+
+        if blk_len < 16 {
+            ok = zs_push_bh(out, is_last, 0, blk_len)
+                && zs_buf_append(out, Ptr.add(in_p, blk_start), blk_len)
+            blk_start = blk_end
+            continue
+        }
+
+        let saved_r0 = Ptr.read_i64(rep, 0)
+        let saved_r1 = Ptr.read_i64(rep, 8)
+        let saved_r2 = Ptr.read_i64(rep, 16)
+        Ptr.write_i64(lits, 8, 0)
+        let mut nseq: i64 = 0
+        let mut pos = blk_start
+        let mut lit_anchor = blk_start
+
+        while pos < blk_end && ok {
+            zs_find_match(in_p, blk_end, pos, head, prev, rep, max_chain, mlen_p, mdist_p)
+            let mut mlen = Ptr.read_i64(mlen_p, 0)
+            let mut mdist = Ptr.read_i64(mdist_p, 0)
+
+            if pos + 4 <= in_len {
+                let h = zs_hash4(in_p, pos)
+                Ptr.write_i32(prev, (pos & win_mask) * 4, Ptr.read_u32(head, h * 4))
+                Ptr.write_i32(head, h * 4, pos)
+            }
+
+            if use_lazy && mlen >= 3 && mlen < 128 && pos + 1 < blk_end {
+                zs_find_match(in_p, blk_end, pos + 1, head, prev, rep, max_chain, nlen_p, ndist_p)
+                let nlen = Ptr.read_i64(nlen_p, 0)
+                let ndist = Ptr.read_i64(ndist_p, 0)
+                if nlen >= mlen + 2 {
+                    pos += 1
+                    if pos + 4 <= in_len {
+                        let h = zs_hash4(in_p, pos)
+                        Ptr.write_i32(prev, (pos & win_mask) * 4, Ptr.read_u32(head, h * 4))
+                        Ptr.write_i32(head, h * 4, pos)
+                    }
+                    mlen = nlen
+                    mdist = ndist
+                }
+            }
+
+            if mlen >= 3 && mdist > 0 {
+                let ll = pos - lit_anchor
+                if !zs_buf_append(lits, Ptr.add(in_p, lit_anchor), ll) {
+                    ok = false
+                    break
+                }
+
+                let r0 = Ptr.read_i64(rep, 0)
+                let r1 = Ptr.read_i64(rep, 8)
+                let r2 = Ptr.read_i64(rep, 16)
+                let mut offset_val: i64 = 0
+                if ll > 0 {
+                    if mdist == r0 {
+                        offset_val = 1
+                    } else if mdist == r1 {
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, r1)
+                        offset_val = 2
+                    } else if mdist == r2 {
+                        Ptr.write_i64(rep, 16, r1)
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, r2)
+                        offset_val = 3
+                    } else {
+                        Ptr.write_i64(rep, 16, r1)
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, mdist)
+                        offset_val = mdist + 3
+                    }
+                } else {
+                    if mdist == r1 {
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, r1)
+                        offset_val = 1
+                    } else if mdist == r2 {
+                        Ptr.write_i64(rep, 16, r1)
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, r2)
+                        offset_val = 2
+                    } else if r0 > 1 && mdist == r0 - 1 {
+                        let off = r0 - 1
+                        Ptr.write_i64(rep, 16, r1)
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, off)
+                        offset_val = 3
+                    } else {
+                        Ptr.write_i64(rep, 16, r1)
+                        Ptr.write_i64(rep, 8, r0)
+                        Ptr.write_i64(rep, 0, mdist)
+                        offset_val = mdist + 3
+                    }
+                }
+
+                let sq_off = nseq * ZS_SEQ_SIZE
+                nseq += 1
+                zs_enc_ll(ll, code_p, extra_p)
+                Ptr.write_u8(seqs, sq_off, Ptr.read_i64(code_p, 0))
+                Ptr.write_i32(seqs, sq_off + 4, Ptr.read_i64(extra_p, 0))
+
+                zs_enc_of(offset_val, code_p, extra_p)
+                Ptr.write_u8(seqs, sq_off + 1, Ptr.read_i64(code_p, 0))
+                Ptr.write_i32(seqs, sq_off + 8, Ptr.read_i64(extra_p, 0))
+
+                zs_enc_ml(mlen, code_p, extra_p)
+                Ptr.write_u8(seqs, sq_off + 2, Ptr.read_i64(code_p, 0))
+                Ptr.write_i32(seqs, sq_off + 12, Ptr.read_i64(extra_p, 0))
+
+                let match_end = pos + mlen
+                let mut ins_lim = pos + 65
+                if ins_lim > match_end { ins_lim = match_end }
+                let mut p = pos + 1
+                while p < ins_lim {
+                    if p + 4 <= in_len {
+                        let h = zs_hash4(in_p, p)
+                        Ptr.write_i32(prev, (p & win_mask) * 4, Ptr.read_u32(head, h * 4))
+                        Ptr.write_i32(head, h * 4, p)
+                    }
+                    p += 1
+                }
+                pos = match_end
+                lit_anchor = pos
+            } else {
+                pos += 1
+            }
+        }
+        if ok {
+            ok = zs_buf_append(lits, Ptr.add(in_p, lit_anchor), blk_end - lit_anchor)
+        }
+
+        let mut emitted_comp: bool = false
+        if ok && nseq > 0 {
+            Ptr.write_i64(comp_blk, 8, 0)
+            ok = zs_push_lits(comp_blk, Ptr.read_ptr(lits, 0), Ptr.read_i64(lits, 8))
+            if ok {
+                if nseq < 128 {
+                    ok = zs_buf_push(comp_blk, nseq)
+                } else if nseq < 32512 {
+                    ok = zs_buf_push(comp_blk, (nseq >> 8) + 128)
+                        && zs_buf_push(comp_blk, nseq & 255)
+                } else {
+                    let adj = nseq - 0x7F00
+                    ok = zs_buf_push(comp_blk, 255)
+                        && zs_buf_push(comp_blk, adj & 255)
+                        && zs_buf_push(comp_blk, (adj >> 8) & 255)
+                }
+            }
+            if ok {
+                ok = zs_buf_push(comp_blk, 0)
+            }
+
+            if ok {
+                zs_bw_init(bw)
+                let last_off = (nseq - 1) * ZS_SEQ_SIZE
+                let last_ll_c = Ptr.read_u8(seqs, last_off)
+                let last_of_c = Ptr.read_u8(seqs, last_off + 1)
+                let last_ml_c = Ptr.read_u8(seqs, last_off + 2)
+                let last_ll_ex = Ptr.read_u32(seqs, last_off + 4)
+                let last_of_ex = Ptr.read_u32(seqs, last_off + 8)
+                let last_ml_ex = Ptr.read_u32(seqs, last_off + 12)
+
+                let mut ll_st = Ptr.read_u16(enc_ll, ZS_PENC_ST_OFF + (last_ll_c * 4) * 2)
+                let mut of_st = Ptr.read_u16(enc_of, ZS_PENC_ST_OFF + (last_of_c * 4) * 2)
+                let mut ml_st = Ptr.read_u16(enc_ml, ZS_PENC_ST_OFF + (last_ml_c * 4) * 2)
+
+                ok = zs_bw_write(bw, last_ll_ex, zs_ll_bits(last_ll_c))
+                    && zs_bw_write(bw, last_ml_ex, zs_ml_bits(last_ml_c))
+                    && zs_bw_write(bw, last_of_ex, last_of_c)
+
+                let mut i = nseq - 1
+                while i > 0 && ok {
+                    let s_off = (i - 1) * ZS_SEQ_SIZE
+                    let s_ll_c = Ptr.read_u8(seqs, s_off)
+                    let s_of_c = Ptr.read_u8(seqs, s_off + 1)
+                    let s_ml_c = Ptr.read_u8(seqs, s_off + 2)
+                    let s_ll_ex = Ptr.read_u32(seqs, s_off + 4)
+                    let s_of_ex = Ptr.read_u32(seqs, s_off + 8)
+                    let s_ml_ex = Ptr.read_u32(seqs, s_off + 12)
+
+                    zs_predef_enc_step(enc_ll, s_ll_c, ll_st, ll_p_slot, ll_u_slot, ll_nb_slot)
+                    zs_predef_enc_step(enc_ml, s_ml_c, ml_st, ml_p_slot, ml_u_slot, ml_nb_slot)
+                    zs_predef_enc_step(enc_of, s_of_c, of_st, of_p_slot, of_u_slot, of_nb_slot)
+                    ll_st = Ptr.read_i64(ll_p_slot, 0)
+                    ml_st = Ptr.read_i64(ml_p_slot, 0)
+                    of_st = Ptr.read_i64(of_p_slot, 0)
+
+                    ok = zs_bw_write(bw, Ptr.read_i64(of_u_slot, 0), Ptr.read_i64(of_nb_slot, 0))
+                        && zs_bw_write(bw, Ptr.read_i64(ml_u_slot, 0), Ptr.read_i64(ml_nb_slot, 0))
+                        && zs_bw_write(bw, Ptr.read_i64(ll_u_slot, 0), Ptr.read_i64(ll_nb_slot, 0))
+                        && zs_bw_write(bw, s_ll_ex, zs_ll_bits(s_ll_c))
+                        && zs_bw_write(bw, s_ml_ex, zs_ml_bits(s_ml_c))
+                        && zs_bw_write(bw, s_of_ex, s_of_c)
+                    i -= 1
+                }
+
+                if ok {
+                    ok = zs_bw_write(bw, ml_st, 6)
+                        && zs_bw_write(bw, of_st, 5)
+                        && zs_bw_write(bw, ll_st, 6)
+                        && zs_bw_finish(bw)
+                        && zs_buf_append(comp_blk, Ptr.read_ptr(bw, 0), Ptr.read_i64(bw, 8))
+                }
+                zs_buf_free(bw)
+            }
+
+            let cblk_len = Ptr.read_i64(comp_blk, 8)
+            if ok && cblk_len < blk_len {
+                ok = zs_push_bh(out, is_last, 2, cblk_len)
+                    && zs_buf_append(out, Ptr.read_ptr(comp_blk, 0), cblk_len)
+                emitted_comp = true
+            }
+        }
+
+        if ok && !emitted_comp {
+            Ptr.write_i64(rep, 0, saved_r0)
+            Ptr.write_i64(rep, 8, saved_r1)
+            Ptr.write_i64(rep, 16, saved_r2)
+            ok = zs_push_bh(out, is_last, 0, blk_len)
+                && zs_buf_append(out, Ptr.add(in_p, blk_start), blk_len)
+        }
+        blk_start = blk_end
+    }
+
+    zs_buf_free(lits)
+    zs_buf_free(comp_blk)
+    ok
+}
+
+fn zs_push_u32_le(out: ptr, v: i64) -> bool {
+    zs_buf_push(out, v & 255)
+        && zs_buf_push(out, (v >> 8) & 255)
+        && zs_buf_push(out, (v >> 16) & 255)
+        && zs_buf_push(out, (v >> 24) & 255)
+}
+
+fn zs_compress_buf(in_p: ptr, in_len: i64, level: i64, out_buf: ptr) -> bool {
+    let mut lvl = level
+    if lvl < 1 { lvl = 1 }
+    if lvl > 19 { lvl = 19 }
+    let max_chain: i64 = if lvl <= 1 {
+        4
+    } else if lvl <= 3 {
+        12
+    } else if lvl <= 9 {
+        32
+    } else {
+        64
+    }
+    let use_lazy = (lvl >= 3)
+
+    zs_buf_init(out_buf)
+    let init_res = (if in_len < 65536 { in_len } else { 65536 }) + 32
+    if !zs_buf_reserve(out_buf, init_res) { return false }
+
+    // RFC 8878 Magic: 0xFD2FB528 little-endian -> 28 B5 2F FD
+    if !(zs_buf_push(out_buf, 0x28)
+        && zs_buf_push(out_buf, 0xB5)
+        && zs_buf_push(out_buf, 0x2F)
+        && zs_buf_push(out_buf, 0xFD))
+    {
+        zs_buf_free(out_buf)
+        return false
+    }
+
+    let len64: u64 = in_len as u64
+    let mut hdr_ok: bool = false
+    if len64 < 256u64 {
+        hdr_ok = zs_buf_push(out_buf, 0x24) && zs_buf_push(out_buf, in_len & 255)
+    } else if len64 <= 65791u64 {
+        let v = in_len - 256
+        hdr_ok = zs_buf_push(out_buf, 0x64)
+            && zs_buf_push(out_buf, v & 255)
+            && zs_buf_push(out_buf, (v >> 8) & 255)
+    } else if len64 <= 0xFFFFFFFFu64 {
+        hdr_ok = zs_buf_push(out_buf, 0xA4) && zs_push_u32_le(out_buf, in_len)
+    } else {
+        hdr_ok = zs_buf_push(out_buf, 0xE4)
+        let mut k: i64 = 0
+        while k < 8 && hdr_ok {
+            hdr_ok = zs_buf_push(out_buf, ((len64 >> ((k * 8) as u64)) & 255u64) as i64)
+            k += 1
+        }
+    }
+    if !hdr_ok {
+        zs_buf_free(out_buf)
+        return false
+    }
+
+    if in_len == 0 {
+        if !zs_push_bh(out_buf, true, 0, 0) {
+            zs_buf_free(out_buf)
+            return false
+        }
+        let chk = (zs_xxh64(Ptr.cstr(""), 0, 0u64) & 0xFFFFFFFFu64) as i64
+        if !zs_push_u32_le(out_buf, chk) {
+            zs_buf_free(out_buf)
+            return false
+        }
+        return true
+    }
+
+    let encs = malloc(3 * ZS_PENC_SIZE)
+    let head = malloc(16384 * 4)
+    let prev = malloc(ZS_BLOCK_MAX * 4)
+    let seqs = malloc(43692 * ZS_SEQ_SIZE)
+    if Ptr.is_null(encs) || Ptr.is_null(head) || Ptr.is_null(prev) || Ptr.is_null(seqs) {
+        if !Ptr.is_null(encs) { free(encs) }
+        if !Ptr.is_null(head) { free(head) }
+        if !Ptr.is_null(prev) { free(prev) }
+        if !Ptr.is_null(seqs) { free(seqs) }
+        zs_buf_free(out_buf)
+        return false
+    }
+
+    let ok = zs_compress_blocks(in_p, in_len, max_chain, use_lazy, out_buf, encs, head, prev, seqs)
+    free(encs)
+    free(head)
+    free(prev)
+    free(seqs)
+    if !ok {
+        zs_buf_free(out_buf)
+        return false
+    }
+
+    let chk = (zs_xxh64(in_p, in_len, 0u64) & 0xFFFFFFFFu64) as i64
+    if !zs_push_u32_le(out_buf, chk) {
+        zs_buf_free(out_buf)
+        return false
+    }
+    true
+}
+
+// --- 9. Hex Codec, Typed Error Thrower & C-ABI Exports ---
+
+fn zs_throw(msg: ptr) {
+    let fnames = Ptr.stack_buf(8)
+    let fvals = Ptr.stack_buf(16)
+    let err = Ptr.stack_buf(16)
+    Ptr.write_ptr(fnames, 0, Ptr.cstr("message"))
+    stone_ll_str_new(fvals, msg, rt_cstrlen(msg))
+    stone_ll_struct_new(err, Ptr.cstr("CompressionError"), fnames, fvals, 1)
+    stone_ll_throw(err)
+}
+
+fn zs_hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+fn zs_hex_decode(s: ptr, slen: i64, out_ptr_slot: ptr, out_len_slot: ptr) -> bool {
+    if slen < 0 || (slen & 1) != 0 { return false }
+    let n = slen >> 1
+    let buf = malloc(if n > 0 { n } else { 1 })
+    if Ptr.is_null(buf) { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let hi = zs_hex_nibble(Ptr.read_u8(s, i * 2))
+        let lo = zs_hex_nibble(Ptr.read_u8(s, i * 2 + 1))
+        if hi < 0 || lo < 0 {
+            free(buf)
+            return false
+        }
+        Ptr.write_u8(buf, i, (hi << 4) | lo)
+        i += 1
+    }
+    Ptr.write_ptr(out_ptr_slot, 0, buf)
+    Ptr.write_i64(out_len_slot, 0, n)
+    true
+}
+
+fn zs_bytes_to_hex_out(out: ptr, data: ptr, len: i64) -> bool {
+    let hex_digits = Ptr.cstr("0123456789abcdef")
+    let hlen = len * 2
+    let hbuf = malloc(if hlen > 0 { hlen } else { 1 })
+    if Ptr.is_null(hbuf) { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let b = Ptr.read_u8(data, i)
+        Ptr.write_u8(hbuf, i * 2, Ptr.read_u8(hex_digits, (b >> 4) & 15))
+        Ptr.write_u8(hbuf, i * 2 + 1, Ptr.read_u8(hex_digits, b & 15))
+        i += 1
+    }
+    if !Ptr.is_null(out) {
+        stone_ll_str_new(out, hbuf, hlen)
+    }
+    free(hbuf)
+    true
+}
+
+@export
+pub fn stone_ll_zstd_version(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let s = Ptr.cstr("Stone-Zstd 1.5.7 (Pure-Stone RFC 8878)")
+    stone_ll_str_new(out, s, rt_cstrlen(s))
+}
+
+@export
+pub fn stone_ll_zstd_compress_hex(out: ptr, input: ptr, level: i64) {
+    let tmp_sv = Ptr.stack_buf(16)
+    let out_buf = Ptr.stack_buf(24)
+
+    let mut in_ptr = Ptr.cstr("")
+    let mut in_len: i64 = 0
+    if !Ptr.is_null(input) {
+        if rt_val_tag(input) == SV_STR {
+            in_ptr = rt_str_data(input)
+            in_len = rt_str_len(input)
+        } else {
+            stone_ll_to_str(tmp_sv, input)
+            in_ptr = rt_str_data(tmp_sv)
+            in_len = rt_str_len(tmp_sv)
+        }
+    }
+
+    if !zs_compress_buf(in_ptr, in_len, level, out_buf) {
+        zs_buf_free(out_buf)
+        zs_throw(Ptr.cstr("Zstd.compress_hex: compression failed"))
+        return
+    }
+    let hex_ok = zs_bytes_to_hex_out(out, Ptr.read_ptr(out_buf, 0), Ptr.read_i64(out_buf, 8))
+    zs_buf_free(out_buf)
+    if !hex_ok {
+        zs_throw(Ptr.cstr("Zstd.compress_hex: out of memory"))
+    }
+}
+
+@export
+pub fn stone_ll_zstd_decompress_hex(out: ptr, hex_in: ptr) {
+    let tmp_sv = Ptr.stack_buf(16)
+    let src_ptr_slot = Ptr.stack_buf(8)
+    let src_len_slot = Ptr.stack_buf(8)
+    let dst_buf = Ptr.stack_buf(24)
+    let err_slot = Ptr.stack_buf(8)
+
+    let mut hs_ptr = Ptr.cstr("")
+    let mut hs_len: i64 = 0
+    if !Ptr.is_null(hex_in) {
+        if rt_val_tag(hex_in) == SV_STR {
+            hs_ptr = rt_str_data(hex_in)
+            hs_len = rt_str_len(hex_in)
+        } else {
+            stone_ll_to_str(tmp_sv, hex_in)
+            hs_ptr = rt_str_data(tmp_sv)
+            hs_len = rt_str_len(tmp_sv)
+        }
+    }
+
+    Ptr.write_ptr(src_ptr_slot, 0, Ptr.null())
+    Ptr.write_i64(src_len_slot, 0, 0)
+    if !zs_hex_decode(hs_ptr, hs_len, src_ptr_slot, src_len_slot) {
+        zs_throw(Ptr.cstr("Zstd.decompress_hex: invalid hex payload"))
+        return
+    }
+
+    let src_ptr = Ptr.read_ptr(src_ptr_slot, 0)
+    let src_len = Ptr.read_i64(src_len_slot, 0)
+    Ptr.write_ptr(err_slot, 0, Ptr.null())
+    let ok = zs_decompress_buf(src_ptr, src_len, dst_buf, err_slot)
+    free(src_ptr)
+
+    if !ok {
+        zs_buf_free(dst_buf)
+        let err_msg = Ptr.read_ptr(err_slot, 0)
+        if Ptr.is_null(err_msg) {
+            zs_throw(Ptr.cstr("Zstd.decompress_hex: invalid Zstandard frame"))
+        } else {
+            zs_throw(err_msg)
+        }
+        return
+    }
+
+    if !Ptr.is_null(out) {
+        let dptr = Ptr.read_ptr(dst_buf, 0)
+        let dlen = Ptr.read_i64(dst_buf, 8)
+        stone_ll_str_new(out, if Ptr.is_null(dptr) { Ptr.cstr("") } else { dptr }, dlen)
+    }
+    zs_buf_free(dst_buf)
+}

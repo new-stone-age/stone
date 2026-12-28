@@ -1,0 +1,3279 @@
+/// Stone-KiCad GPU Workstation — 100% Pure-Stone OpenGL 3.3 Core Desktop
+/// PCB, 3D Board, Schematic Viewer & Live 16-Thread DRC/ERC Application (`gui.stone`)
+///
+/// Calls `/usr/lib64/libglfw.so.3` and `/usr/lib64/libGL.so.1` directly via `gl.stone`.
+/// ZERO C wrappers, ZERO C headers, ZERO Rust!
+
+use sexpr
+use geom
+use pcb
+use zones
+use dru
+use lib
+use drc
+use sch
+use erc
+use gl
+
+// ============================================================================
+// Constants & Mode Tags
+// ============================================================================
+
+const MODE_PCB_2D: i64 = 0
+const MODE_PCB_3D: i64 = 1
+const MODE_SCH: i64 = 2
+
+const SEG_PCB_TRACK: f64 = 0.0
+const SEG_EDGE_CUTS: f64 = 1.0
+const SEG_COURTYARD: f64 = 2.0
+const SEG_SCH_WIRE: f64 = 3.0
+const SEG_SCH_SYM: f64 = 4.0
+const SEG_SCH_SHEET: f64 = 5.0
+const SEG_SCH_NC: f64 = 6.0
+const SEG_SCH_ACCENT: f64 = 7.0
+
+// ============================================================================
+// Utility & Formatting Helpers
+// ============================================================================
+
+fn gui_fmt_fixed(v: f64, decimals: i64) -> str {
+    if !v.is_finite() {
+        return "0.0"
+    }
+    if v.abs() > 1.0e11 {
+        return v.to_str()
+    }
+    let d: i64 = if decimals < 1 { 1 } else if decimals > 4 { 4 } else { decimals }
+    let scale_i: i64 = if d == 1 { 10 } else if d == 2 { 100 } else if d == 3 { 1000 } else { 10000 }
+    let scaled: i64 = (v * scale_i.to_f64()).round().to_i64()
+    if scaled == 0 {
+        if d == 1 { return "0.0" }
+        if d == 2 { return "0.00" }
+        if d == 3 { return "0.000" }
+        return "0.0000"
+    }
+    let neg: bool = scaled < 0
+    let mag: i64 = if neg { 0 - scaled } else { scaled }
+    let whole: i64 = mag / scale_i
+    let frac: i64 = mag % scale_i
+    let mut out = if neg { "-" } else { "" }
+    out.push_str(whole.to_str())
+    out.push_str(".")
+    let fstr = frac.to_str()
+    let pad: i64 = d - fstr.len().to_i64()
+    let mut pi: i64 = 0
+    while pi < pad {
+        out.push_str("0")
+        pi += 1
+    }
+    out.push_str(fstr)
+    out
+}
+
+fn gui_basename(path: str) -> str {
+    let n = path.len().to_i64()
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash < 0 { path } else { path.slice_bytes(last_slash + 1, n) }
+}
+
+fn gui_parent_dir(path: str) -> str {
+    let n = path.len().to_i64()
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash < 0 { "" } else if last_slash == 0 { "/" } else { path.slice_bytes(0, last_slash) }
+}
+
+fn gui_join_dir(dir: str, fname: str) -> str {
+    if dir.is_empty() || dir == "." { return fname.clone() }
+    if fname.starts_with("/") { return fname.clone() }
+    if dir.ends_with("/") { dir + fname } else { dir + "/" + fname }
+}
+
+fn gui_sibling_dru(pcb_path: str) -> str {
+    if pcb_path.ends_with(".kicad_pcb") {
+        let n = pcb_path.len().to_i64()
+        pcb_path.slice_bytes(0, n - 10) + ".kicad_dru"
+    } else {
+        pcb_path + ".kicad_dru"
+    }
+}
+
+fn gui_read_file(path: str) -> Result<str, str> needs { Fs } {
+    try {
+        Result.Ok(Fs.read_text(path))
+    } catch {
+        _ => Result.Err("failed to read file: " + path)
+    }
+}
+
+fn gui_truncate(s: str, max_len: i64) -> str {
+    let n = s.len().to_i64()
+    if n <= max_len { return s }
+    if max_len <= 3 { return s.slice_bytes(0, max_len) }
+    s.slice_bytes(0, max_len - 2) + ".."
+}
+
+fn gui_percentile_ms(sorted_ns: Vec<i64>, pct: f64) -> f64 {
+    let n = sorted_ns.len().to_i64()
+    if n <= 0 { return 0.0 }
+    let mut idx = ((pct / 100.0) * ((n - 1).to_f64())).round().to_i64()
+    if idx < 0 { idx = 0 }
+    if idx >= n { idx = n - 1 }
+    sorted_ns[idx].to_f64() / 1.0e6
+}
+
+fn empty_pcb_board() -> PcbBoard {
+    PcbBoard {
+        src: "",
+        version: 0,
+        generator: "",
+        rules: default_design_rules(),
+        net_names: Vec.new(),
+        fp_refs: Vec.new(),
+        tracks: Vec.new(),
+        vias: Vec.new(),
+        pads: Vec.new(),
+        footprints: Vec.new(),
+        zones: Vec.new(),
+        board_thickness: 1.6,
+        has_edge_cuts: false,
+        edge_min_x: 0.0,
+        edge_min_y: 0.0,
+        edge_max_x: 100.0,
+        edge_max_y: 100.0,
+    }
+}
+
+fn empty_sch_doc() -> SchDoc {
+    SchDoc {
+        version: 0,
+        sheet_count: 1,
+        symbols: Vec.new(),
+        pins: Vec.new(),
+        wires: Vec.new(),
+        labels: Vec.new(),
+        junctions: Vec.new(),
+        no_connects: Vec.new(),
+        sheet_files: Vec.new(),
+        sheet_pins: Vec.new(),
+    }
+}
+
+// ============================================================================
+// Unified Violation Marker & Hierarchical Sheet Box Extractor
+// ============================================================================
+
+struct UiViolation {
+    x: f64,
+    y: f64,
+    is_error: bool,
+    sheet: i64,
+    rule: str,
+    message: str,
+}
+
+struct SchSheetBox {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    name: str,
+    file: str,
+}
+
+fn gui_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn gui_is_delim(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 40u8 || c == 41u8 || c == 34u8
+}
+
+fn gui_skip_ws(src: str, n: i64, start: i64) -> i64 {
+    let mut p = start
+    while p < n && gui_is_ws(src.byte(p)) { p += 1 }
+    p
+}
+
+fn gui_scan_tok(src: str, n: i64, start: i64) -> i64 {
+    if start >= n { return start }
+    if src.byte(start) == 34u8 {
+        let mut p = start + 1
+        while p < n {
+            let c = src.byte(p)
+            if c == 92u8 { p += 2 }
+            else if c == 34u8 { return p + 1 }
+            else { p += 1 }
+        }
+        return n
+    }
+    let mut p = start
+    while p < n && !gui_is_delim(src.byte(p)) { p += 1 }
+    p
+}
+
+fn gui_unquote(src: str, s: i64, e: i64) -> str {
+    if e - s >= 2 && src.byte(s) == 34u8 && src.byte(e - 1) == 34u8 {
+        src.slice_bytes(s + 1, e - 1)
+    } else if e > s {
+        src.slice_bytes(s, e)
+    } else {
+        ""
+    }
+}
+
+fn gui_skip_rest(src: str, n: i64, start: i64) -> i64 {
+    let mut p = start
+    let mut d: i64 = 1
+    while p < n && d > 0 {
+        let c = src.byte(p)
+        if c == 40u8 { d += 1; p += 1 }
+        else if c == 41u8 { d -= 1; p += 1 }
+        else if c == 34u8 {
+            p += 1
+            while p < n {
+                let q = src.byte(p)
+                if q == 92u8 { p += 2 }
+                else if q == 34u8 { p += 1; break }
+                else { p += 1 }
+            }
+        } else {
+            p += 1
+        }
+    }
+    p
+}
+
+/// Scans top-level `(sheet (at x y) (size w h) ...)` boxes from a `.kicad_sch` source string.
+fn scan_sch_sheet_boxes(src: str) -> Vec<SchSheetBox> {
+    let mut out: Vec<SchSheetBox> = Vec.new()
+    let n = src.len().to_i64()
+    let mut p = gui_skip_ws(src, n, 0)
+    if p >= n || src.byte(p) != 40u8 { return out }
+    p = gui_skip_ws(src, n, p + 1)
+    let r_end = gui_scan_tok(src, n, p)
+    p = r_end
+
+    while p < n {
+        p = gui_skip_ws(src, n, p)
+        if p >= n || src.byte(p) == 41u8 { break }
+        if src.byte(p) != 40u8 {
+            p = gui_scan_tok(src, n, p)
+            continue
+        }
+        p = gui_skip_ws(src, n, p + 1)
+        let ts = p
+        let te = gui_scan_tok(src, n, ts)
+        p = te
+        if te - ts == 5 && src.slice_bytes(ts, te) == "sheet" {
+            let mut sx = 0.0
+            let mut sy = 0.0
+            let mut sw = 25.4
+            let mut sh = 15.24
+            let mut sname = ""
+            let mut sfile = ""
+            while p < n {
+                p = gui_skip_ws(src, n, p)
+                if p >= n { break }
+                if src.byte(p) == 41u8 { p += 1; break }
+                if src.byte(p) != 40u8 { p = gui_scan_tok(src, n, p); continue }
+                p = gui_skip_ws(src, n, p + 1)
+                let ks = p
+                let ke = gui_scan_tok(src, n, ks)
+                let key = src.slice_bytes(ks, ke)
+                p = ke
+                if key == "at" {
+                    p = gui_skip_ws(src, n, p)
+                    let a1s = p; let a1e = gui_scan_tok(src, n, a1s)
+                    sx = parse_f64_fast(gui_unquote(src, a1s, a1e), 0.0)
+                    p = gui_skip_ws(src, n, a1e)
+                    let a2s = p; let a2e = gui_scan_tok(src, n, a2s)
+                    sy = parse_f64_fast(gui_unquote(src, a2s, a2e), 0.0)
+                    p = gui_skip_rest(src, n, a2e)
+                } else if key == "size" {
+                    p = gui_skip_ws(src, n, p)
+                    let a1s = p; let a1e = gui_scan_tok(src, n, a1s)
+                    sw = parse_f64_fast(gui_unquote(src, a1s, a1e), 25.4)
+                    p = gui_skip_ws(src, n, a1e)
+                    let a2s = p; let a2e = gui_scan_tok(src, n, a2s)
+                    sh = parse_f64_fast(gui_unquote(src, a2s, a2e), 15.24)
+                    p = gui_skip_rest(src, n, a2e)
+                } else if key == "property" {
+                    p = gui_skip_ws(src, n, p)
+                    let a1s = p; let a1e = gui_scan_tok(src, n, a1s)
+                    let pname = gui_unquote(src, a1s, a1e)
+                    p = gui_skip_ws(src, n, a1e)
+                    let a2s = p; let a2e = gui_scan_tok(src, n, a2s)
+                    let pval = gui_unquote(src, a2s, a2e)
+                    if pname == "Sheetname" { sname = pval }
+                    else if pname == "Sheetfile" { sfile = pval }
+                    p = gui_skip_rest(src, n, a2e)
+                } else {
+                    p = gui_skip_rest(src, n, p)
+                }
+            }
+            out.push(SchSheetBox { x: sx, y: sy, w: sw, h: sh, name: sname, file: sfile })
+        } else {
+            p = gui_skip_rest(src, n, p)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// GLSL 330 Core Shaders (8 Specialized GPU Pipelines)
+// ============================================================================
+
+struct GpuShaders {
+    // 1. 2D background drafting grid & PCB substrate
+    prog_bg: i64,
+    bg_u_cam: i64,
+    bg_u_vp: i64,
+    bg_u_board: i64,
+    bg_u_mode: i64,
+    // 2. 2D triangulated zones & filled boxes
+    prog_poly: i64,
+    poly_u_buf: i64,
+    poly_u_cam: i64,
+    poly_u_lmask: i64,
+    poly_u_hnet: i64,
+    poly_u_hatch: i64,
+    // 3. 2D GPU-instanced analytic capsule tracks/lines
+    prog_track: i64,
+    trk_u_buf: i64,
+    trk_u_cam: i64,
+    trk_u_vph: i64,
+    trk_u_lmask: i64,
+    trk_u_hnet: i64,
+    // 4. 2D GPU-instanced analytic pads/vias/junctions
+    prog_pad: i64,
+    pad_u_buf: i64,
+    pad_u_cam: i64,
+    pad_u_vph: i64,
+    pad_u_lmask: i64,
+    pad_u_hnet: i64,
+    // 5. 2D GPU-instanced world-space vector text quads (schematic labels/titles)
+    prog_wquad: i64,
+    wq_u_buf: i64,
+    wq_u_cam: i64,
+    // 6. 2D GPU-instanced pulsing DRC/ERC violation overlay
+    prog_drc: i64,
+    drc_u_buf: i64,
+    drc_u_cam: i64,
+    drc_u_vph: i64,
+    drc_u_time: i64,
+    drc_u_focus: i64,
+    // 7. 3D drafting floor grid
+    prog_3d_grid: i64,
+    g3_u_vp: i64,
+    g3_u_y: i64,
+    g3_u_extent: i64,
+    // 8. 3D Phong-lit instanced solid meshes (FR-4 slab, IC packages, via barrels, beacons)
+    prog_3d_solid: i64,
+    s3_u_inst: i64,
+    s3_u_mesh: i64,
+    s3_u_vp: i64,
+    s3_u_eye: i64,
+    // 9. 3D GPU-instanced copper tracks (reuses 2D track texture with zero extra VRAM!)
+    prog_3d_track: i64,
+    t3_u_buf: i64,
+    t3_u_vp: i64,
+    t3_u_center: i64,
+    t3_u_lmask: i64,
+    t3_u_hnet: i64,
+    // 10. 3D GPU-instanced pads/vias (reuses 2D pad texture with zero extra VRAM!)
+    prog_3d_pad: i64,
+    p3_u_buf: i64,
+    p3_u_vp: i64,
+    p3_u_center: i64,
+    p3_u_lmask: i64,
+    p3_u_hnet: i64,
+}
+
+fn compile_all_shaders() -> GpuShaders needs { Stdio } {
+    // --- 1. 2D Background Grid & Board Substrate ---
+    let mut bg_vs = "#version 330 core\n"
+    bg_vs.push_str("out vec2 v_ndc;\n")
+    bg_vs.push_str("void main() {\n")
+    bg_vs.push_str("    vec2 p[6] = vec2[6](\n")
+    bg_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    bg_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,1.0), vec2(-1.0,1.0)\n")
+    bg_vs.push_str("    );\n")
+    bg_vs.push_str("    v_ndc = p[gl_VertexID];\n")
+    bg_vs.push_str("    gl_Position = vec4(v_ndc, 0.99, 1.0);\n")
+    bg_vs.push_str("}\n")
+
+    let mut bg_fs = "#version 330 core\n"
+    bg_fs.push_str("in vec2 v_ndc;\n")
+    bg_fs.push_str("uniform vec4 u_cam;\n")
+    bg_fs.push_str("uniform vec2 u_vp;\n")
+    bg_fs.push_str("uniform vec4 u_board;\n")
+    bg_fs.push_str("uniform int u_mode;\n")
+    bg_fs.push_str("out vec4 frag_color;\n")
+    bg_fs.push_str("float grid_line(vec2 w, float step_mm, float px_mm) {\n")
+    bg_fs.push_str("    vec2 g = abs(fract(w / step_mm - 0.5) - 0.5) * step_mm;\n")
+    bg_fs.push_str("    float d = min(g.x, g.y);\n")
+    bg_fs.push_str("    return 1.0 - smoothstep(0.0, max(px_mm * 1.15, 0.001), d);\n")
+    bg_fs.push_str("}\n")
+    bg_fs.push_str("void main() {\n")
+    bg_fs.push_str("    vec2 w = vec2(v_ndc.x / u_cam.z + u_cam.x, -v_ndc.y / u_cam.w + u_cam.y);\n")
+    bg_fs.push_str("    float px_mm = 2.0 / max(u_vp.y * u_cam.w, 1e-6);\n")
+    bg_fs.push_str("    float minor_step = 1.0;\n")
+    bg_fs.push_str("    if (px_mm > 0.04) minor_step = 2.5;\n")
+    bg_fs.push_str("    if (px_mm > 0.12) minor_step = 10.0;\n")
+    bg_fs.push_str("    if (px_mm > 0.45) minor_step = 25.0;\n")
+    bg_fs.push_str("    if (px_mm > 1.2) minor_step = 50.0;\n")
+    bg_fs.push_str("    float major_step = minor_step * 5.0;\n")
+    bg_fs.push_str("    if (u_mode == 2) {\n")
+    bg_fs.push_str("        minor_step = (px_mm > 0.20) ? 12.7 : 2.54;\n")
+    bg_fs.push_str("        major_step = minor_step * 5.0;\n")
+    bg_fs.push_str("    }\n")
+    bg_fs.push_str("    float g_min = grid_line(w, minor_step, px_mm);\n")
+    bg_fs.push_str("    float g_maj = grid_line(w, major_step, px_mm);\n")
+    bg_fs.push_str("    vec3 base = (u_mode == 2) ? vec3(0.038, 0.058, 0.110) : vec3(0.028, 0.038, 0.068);\n")
+    bg_fs.push_str("    if (u_mode == 0) {\n")
+    bg_fs.push_str("        bool inside = w.x >= u_board.x && w.x <= u_board.z && w.y >= u_board.y && w.y <= u_board.w;\n")
+    bg_fs.push_str("        if (inside) {\n")
+    bg_fs.push_str("            base = vec3(0.042, 0.082, 0.075);\n")
+    bg_fs.push_str("        }\n")
+    bg_fs.push_str("    }\n")
+    bg_fs.push_str("    vec3 minor_c = (u_mode == 2) ? vec3(0.075, 0.115, 0.195) : vec3(0.065, 0.095, 0.145);\n")
+    bg_fs.push_str("    vec3 major_c = (u_mode == 2) ? vec3(0.115, 0.175, 0.285) : vec3(0.105, 0.155, 0.225);\n")
+    bg_fs.push_str("    vec3 col = mix(base, minor_c, g_min * 0.45);\n")
+    bg_fs.push_str("    col = mix(col, major_c, g_maj * 0.65);\n")
+    bg_fs.push_str("    frag_color = vec4(col, 1.0);\n")
+    bg_fs.push_str("}\n")
+
+    let prog_bg = gl_compile_program(bg_vs, bg_fs)
+
+    // --- 2. 2D Triangulated Copper Zones & Filled Schematic Boxes ---
+    let mut poly_vs = "#version 330 core\n"
+    poly_vs.push_str("uniform sampler2D u_buf;\n")
+    poly_vs.push_str("uniform vec4 u_cam;\n")
+    poly_vs.push_str("uniform int u_layer_mask;\n")
+    poly_vs.push_str("uniform int u_highlight_net;\n")
+    poly_vs.push_str("out vec4 v_color;\n")
+    poly_vs.push_str("out vec2 v_world;\n")
+    poly_vs.push_str("void main() {\n")
+    poly_vs.push_str("    int base = gl_VertexID * 2;\n")
+    poly_vs.push_str("    vec4 a_pos_meta = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    poly_vs.push_str("    vec4 a_color = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    poly_vs.push_str("    int lmask = int(a_pos_meta.z + 0.5);\n")
+    poly_vs.push_str("    if (lmask > 0 && (lmask & u_layer_mask) == 0) {\n")
+    poly_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    poly_vs.push_str("        v_color = vec4(0.0);\n")
+    poly_vs.push_str("        v_world = vec2(0.0);\n")
+    poly_vs.push_str("        return;\n")
+    poly_vs.push_str("    }\n")
+    poly_vs.push_str("    vec2 w = a_pos_meta.xy;\n")
+    poly_vs.push_str("    vec2 ndc = vec2((w.x - u_cam.x) * u_cam.z, -(w.y - u_cam.y) * u_cam.w);\n")
+    poly_vs.push_str("    gl_Position = vec4(ndc, 0.0, 1.0);\n")
+    poly_vs.push_str("    vec4 c = a_color;\n")
+    poly_vs.push_str("    int nid = int(a_pos_meta.w + 0.5);\n")
+    poly_vs.push_str("    if (u_highlight_net >= 0 && lmask > 0) {\n")
+    poly_vs.push_str("        if (nid == u_highlight_net) { c = vec4(0.95, 0.78, 0.28, 0.36); }\n")
+    poly_vs.push_str("        else { c.a *= 0.25; }\n")
+    poly_vs.push_str("    }\n")
+    poly_vs.push_str("    v_color = c;\n")
+    poly_vs.push_str("    v_world = w;\n")
+    poly_vs.push_str("}\n")
+
+    let mut poly_fs = "#version 330 core\n"
+    poly_fs.push_str("in vec4 v_color;\n")
+    poly_fs.push_str("in vec2 v_world;\n")
+    poly_fs.push_str("uniform float u_hatch;\n")
+    poly_fs.push_str("out vec4 frag_color;\n")
+    poly_fs.push_str("void main() {\n")
+    poly_fs.push_str("    if (v_color.a <= 0.001) discard;\n")
+    poly_fs.push_str("    vec4 c = v_color;\n")
+    poly_fs.push_str("    if (u_hatch > 0.5) {\n")
+    poly_fs.push_str("        float stripe = abs(fract((v_world.x + v_world.y) * 0.55) - 0.5);\n")
+    poly_fs.push_str("        float h = 1.0 - smoothstep(0.06, 0.14, stripe);\n")
+    poly_fs.push_str("        c.rgb += vec3(0.08) * h;\n")
+    poly_fs.push_str("        c.a = clamp(c.a + 0.12 * h, 0.0, 0.65);\n")
+    poly_fs.push_str("    }\n")
+    poly_fs.push_str("    frag_color = c;\n")
+    poly_fs.push_str("}\n")
+
+    let prog_poly = gl_compile_program(poly_vs, poly_fs)
+
+    // --- 3. 2D GPU-Instanced Analytic Capsule Segments (100k Tracks in 1 Draw Call!) ---
+    let mut trk_vs = "#version 330 core\n"
+    trk_vs.push_str("uniform sampler2D u_buf;\n")
+    trk_vs.push_str("uniform vec4 u_cam;\n")
+    trk_vs.push_str("uniform float u_vp_h;\n")
+    trk_vs.push_str("uniform int u_layer_mask;\n")
+    trk_vs.push_str("uniform int u_highlight_net;\n")
+    trk_vs.push_str("out vec2 v_local;\n")
+    trk_vs.push_str("out float v_len;\n")
+    trk_vs.push_str("out float v_hw;\n")
+    trk_vs.push_str("out float v_px;\n")
+    trk_vs.push_str("out vec4 v_color;\n")
+    trk_vs.push_str("vec3 layer_color(int m) {\n")
+    trk_vs.push_str("    if ((m & 1) != 0)  return vec3(0.92, 0.28, 0.28);\n")
+    trk_vs.push_str("    if ((m & 32) != 0) return vec3(0.24, 0.56, 1.00);\n")
+    trk_vs.push_str("    if ((m & 2) != 0)  return vec3(0.92, 0.64, 0.19);\n")
+    trk_vs.push_str("    if ((m & 4) != 0)  return vec3(0.17, 0.80, 0.74);\n")
+    trk_vs.push_str("    if ((m & 8) != 0)  return vec3(0.76, 0.38, 0.92);\n")
+    trk_vs.push_str("    if ((m & 16) != 0) return vec3(0.30, 0.80, 0.45);\n")
+    trk_vs.push_str("    return vec3(0.88, 0.71, 0.30);\n")
+    trk_vs.push_str("}\n")
+    trk_vs.push_str("void main() {\n")
+    trk_vs.push_str("    int base = gl_InstanceID * 2;\n")
+    trk_vs.push_str("    vec4 a_seg = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    trk_vs.push_str("    vec4 a_meta = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    trk_vs.push_str("    int kind = int(a_meta.w + 0.5);\n")
+    trk_vs.push_str("    int lmask = int(a_meta.y + 0.5);\n")
+    trk_vs.push_str("    if (kind == 0 && (lmask & u_layer_mask) == 0) {\n")
+    trk_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    trk_vs.push_str("        v_color = vec4(0.0);\n")
+    trk_vs.push_str("        return;\n")
+    trk_vs.push_str("    }\n")
+    trk_vs.push_str("    vec2 p0 = a_seg.xy;\n")
+    trk_vs.push_str("    vec2 p1 = a_seg.zw;\n")
+    trk_vs.push_str("    float px_mm = 2.0 / max(u_vp_h * u_cam.w, 1e-6);\n")
+    trk_vs.push_str("    float hw = max(a_meta.x * 0.5, 0.02);\n")
+    trk_vs.push_str("    float min_px_hw = (kind == 0) ? 0.52 : ((kind == 1 || kind == 3 || kind == 5) ? 0.85 : 0.60);\n")
+    trk_vs.push_str("    float eff_hw = max(hw, px_mm * min_px_hw);\n")
+    trk_vs.push_str("    float pad = eff_hw + px_mm * 1.6;\n")
+    trk_vs.push_str("    float view_hw = 1.0 / max(u_cam.z, 1e-6);\n")
+    trk_vs.push_str("    float view_hh = 1.0 / max(u_cam.w, 1e-6);\n")
+    trk_vs.push_str("    if (max(p0.x, p1.x) + pad < u_cam.x - view_hw || min(p0.x, p1.x) - pad > u_cam.x + view_hw ||\n")
+    trk_vs.push_str("        max(p0.y, p1.y) + pad < u_cam.y - view_hh || min(p0.y, p1.y) - pad > u_cam.y + view_hh) {\n")
+    trk_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    trk_vs.push_str("        v_color = vec4(0.0);\n")
+    trk_vs.push_str("        return;\n")
+    trk_vs.push_str("    }\n")
+    trk_vs.push_str("    vec2 delta = p1 - p0;\n")
+    trk_vs.push_str("    float seg_len = length(delta);\n")
+    trk_vs.push_str("    vec2 dir = (seg_len > 1e-6) ? (delta / seg_len) : vec2(1.0, 0.0);\n")
+    trk_vs.push_str("    vec2 nrm = vec2(-dir.y, dir.x);\n")
+    trk_vs.push_str("    vec2 u_arr[6] = vec2[6](\n")
+    trk_vs.push_str("        vec2(0.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    trk_vs.push_str("        vec2(0.0,-1.0), vec2(1.0,1.0), vec2(0.0,1.0)\n")
+    trk_vs.push_str("    );\n")
+    trk_vs.push_str("    vec2 uv = u_arr[gl_VertexID];\n")
+    trk_vs.push_str("    float lx = (uv.x < 0.5) ? -pad : (seg_len + pad);\n")
+    trk_vs.push_str("    float ly = uv.y * pad;\n")
+    trk_vs.push_str("    vec2 w = p0 + dir * lx + nrm * ly;\n")
+    trk_vs.push_str("    vec2 ndc = vec2((w.x - u_cam.x) * u_cam.z, -(w.y - u_cam.y) * u_cam.w);\n")
+    trk_vs.push_str("    gl_Position = vec4(ndc, 0.0, 1.0);\n")
+    trk_vs.push_str("    v_local = vec2(lx, ly);\n")
+    trk_vs.push_str("    v_len = seg_len;\n")
+    trk_vs.push_str("    v_hw = eff_hw;\n")
+    trk_vs.push_str("    v_px = px_mm;\n")
+    trk_vs.push_str("    float cov = clamp(hw / eff_hw, 0.58, 1.0);\n")
+    trk_vs.push_str("    vec4 col = vec4(1.0);\n")
+    trk_vs.push_str("    if (kind == 0) {\n")
+    trk_vs.push_str("        col = vec4(layer_color(lmask), 0.90 * cov);\n")
+    trk_vs.push_str("        int nid = int(a_meta.z + 0.5);\n")
+    trk_vs.push_str("        if (u_highlight_net >= 0) {\n")
+    trk_vs.push_str("            if (nid == u_highlight_net) { col = vec4(1.00, 0.85, 0.30, 1.0); }\n")
+    trk_vs.push_str("            else { col.a *= 0.18; }\n")
+    trk_vs.push_str("        }\n")
+    trk_vs.push_str("    } else if (kind == 1) {\n")
+    trk_vs.push_str("        col = vec4(0.91, 0.73, 0.31, 0.98);\n")
+    trk_vs.push_str("    } else if (kind == 2) {\n")
+    trk_vs.push_str("        col = vec4(0.56, 0.67, 0.84, 0.52);\n")
+    trk_vs.push_str("    } else if (kind == 3) {\n")
+    trk_vs.push_str("        col = vec4(0.24, 0.86, 0.48, 0.95);\n")
+    trk_vs.push_str("    } else if (kind == 4) {\n")
+    trk_vs.push_str("        col = vec4(0.90, 0.42, 0.35, 0.95);\n")
+    trk_vs.push_str("    } else if (kind == 5) {\n")
+    trk_vs.push_str("        col = vec4(0.90, 0.72, 0.30, 0.98);\n")
+    trk_vs.push_str("    } else if (kind == 6) {\n")
+    trk_vs.push_str("        col = vec4(0.32, 0.78, 1.00, 0.95);\n")
+    trk_vs.push_str("    } else {\n")
+    trk_vs.push_str("        col = vec4(0.96, 0.78, 0.28, 0.95);\n")
+    trk_vs.push_str("    }\n")
+    trk_vs.push_str("    v_color = col;\n")
+    trk_vs.push_str("}\n")
+
+    let mut trk_fs = "#version 330 core\n"
+    trk_fs.push_str("in vec2 v_local;\n")
+    trk_fs.push_str("in float v_len;\n")
+    trk_fs.push_str("in float v_hw;\n")
+    trk_fs.push_str("in float v_px;\n")
+    trk_fs.push_str("in vec4 v_color;\n")
+    trk_fs.push_str("out vec4 frag_color;\n")
+    trk_fs.push_str("void main() {\n")
+    trk_fs.push_str("    if (v_color.a <= 0.005) discard;\n")
+    trk_fs.push_str("    float t = clamp(v_local.x, 0.0, v_len);\n")
+    trk_fs.push_str("    float dist = length(v_local - vec2(t, 0.0)) - v_hw;\n")
+    trk_fs.push_str("    float aa = max(fwidth(dist), 1e-5);\n")
+    trk_fs.push_str("    float alpha = 1.0 - smoothstep(-aa, aa, dist);\n")
+    trk_fs.push_str("    if (alpha <= 0.005) discard;\n")
+    trk_fs.push_str("    float core = 1.0 - smoothstep(-v_hw, 0.0, dist);\n")
+    trk_fs.push_str("    float sheen = (v_hw > v_px * 2.2) ? (0.10 * core) : 0.0;\n")
+    trk_fs.push_str("    frag_color = vec4(v_color.rgb + vec3(sheen), v_color.a * alpha);\n")
+    trk_fs.push_str("}\n")
+
+    let prog_track = gl_compile_program(trk_vs, trk_fs)
+
+    // --- 4. 2D GPU-Instanced Analytic Pads, Vias & Schematic Nodes ---
+    let mut pad_vs = "#version 330 core\n"
+    pad_vs.push_str("uniform sampler2D u_buf;\n")
+    pad_vs.push_str("uniform vec4 u_cam;\n")
+    pad_vs.push_str("uniform float u_vp_h;\n")
+    pad_vs.push_str("uniform int u_layer_mask;\n")
+    pad_vs.push_str("uniform int u_highlight_net;\n")
+    pad_vs.push_str("out vec2 v_local;\n")
+    pad_vs.push_str("out vec2 v_half;\n")
+    pad_vs.push_str("out float v_drill_r;\n")
+    pad_vs.push_str("out float v_kind;\n")
+    pad_vs.push_str("out vec4 v_color;\n")
+    pad_vs.push_str("void main() {\n")
+    pad_vs.push_str("    int base = gl_InstanceID * 2;\n")
+    pad_vs.push_str("    vec4 a_geom = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    pad_vs.push_str("    vec4 a_meta = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    pad_vs.push_str("    int kind = int(a_meta.w + 0.5);\n")
+    pad_vs.push_str("    int lmask = int(a_meta.y + 0.5);\n")
+    pad_vs.push_str("    if (kind <= 3 && lmask > 0 && (lmask & u_layer_mask) == 0) {\n")
+    pad_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    pad_vs.push_str("        v_color = vec4(0.0);\n")
+    pad_vs.push_str("        return;\n")
+    pad_vs.push_str("    }\n")
+    pad_vs.push_str("    float px_mm = 2.0 / max(u_vp_h * u_cam.w, 1e-6);\n")
+    pad_vs.push_str("    vec2 half_sz = max(a_geom.zw * 0.5, vec2(px_mm * 0.95));\n")
+    pad_vs.push_str("    float pad = px_mm * 1.6;\n")
+    pad_vs.push_str("    float view_hw = 1.0 / max(u_cam.z, 1e-6);\n")
+    pad_vs.push_str("    float view_hh = 1.0 / max(u_cam.w, 1e-6);\n")
+    pad_vs.push_str("    if (a_geom.x + half_sz.x + pad < u_cam.x - view_hw || a_geom.x - half_sz.x - pad > u_cam.x + view_hw ||\n")
+    pad_vs.push_str("        a_geom.y + half_sz.y + pad < u_cam.y - view_hh || a_geom.y - half_sz.y - pad > u_cam.y + view_hh) {\n")
+    pad_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    pad_vs.push_str("        v_color = vec4(0.0);\n")
+    pad_vs.push_str("        return;\n")
+    pad_vs.push_str("    }\n")
+    pad_vs.push_str("    vec2 q[6] = vec2[6](\n")
+    pad_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    pad_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,1.0), vec2(-1.0,1.0)\n")
+    pad_vs.push_str("    );\n")
+    pad_vs.push_str("    vec2 loc = q[gl_VertexID] * (half_sz + vec2(pad));\n")
+    pad_vs.push_str("    vec2 w = a_geom.xy + loc;\n")
+    pad_vs.push_str("    vec2 ndc = vec2((w.x - u_cam.x) * u_cam.z, -(w.y - u_cam.y) * u_cam.w);\n")
+    pad_vs.push_str("    gl_Position = vec4(ndc, 0.0, 1.0);\n")
+    pad_vs.push_str("    v_local = loc;\n")
+    pad_vs.push_str("    v_half = half_sz;\n")
+    pad_vs.push_str("    v_drill_r = a_meta.x * 0.5;\n")
+    pad_vs.push_str("    v_kind = a_meta.w;\n")
+    pad_vs.push_str("    vec4 col = vec4(0.90, 0.72, 0.32, 0.96);\n")
+    pad_vs.push_str("    if (kind == 0) { col = vec4(0.78, 0.84, 0.92, 0.96); }\n")
+    pad_vs.push_str("    else if (kind == 1) {\n")
+    pad_vs.push_str("        col = ((lmask & 32) != 0 && (lmask & 1) == 0) ? vec4(0.32, 0.65, 1.00, 0.96) : vec4(0.93, 0.64, 0.28, 0.96);\n")
+    pad_vs.push_str("    } else if (kind == 2) { col = vec4(0.94, 0.77, 0.34, 0.98); }\n")
+    pad_vs.push_str("    else if (kind == 3) { col = vec4(0.35, 0.42, 0.55, 0.85); }\n")
+    pad_vs.push_str("    else if (kind == 4) { col = vec4(0.24, 0.90, 0.50, 1.00); }\n")
+    pad_vs.push_str("    else if (kind == 5) { col = vec4(0.96, 0.78, 0.30, 0.95); }\n")
+    pad_vs.push_str("    else if (kind == 6) { col = vec4(0.96, 0.80, 0.32, 1.00); }\n")
+    pad_vs.push_str("    else { col = vec4(0.38, 0.80, 1.00, 0.95); }\n")
+    pad_vs.push_str("    if (kind <= 2 && u_highlight_net >= 0) {\n")
+    pad_vs.push_str("        int nid = int(a_meta.z + 0.5);\n")
+    pad_vs.push_str("        if (nid == u_highlight_net) { col = vec4(1.00, 0.87, 0.32, 1.0); }\n")
+    pad_vs.push_str("        else { col.a *= 0.22; }\n")
+    pad_vs.push_str("    }\n")
+    pad_vs.push_str("    v_color = col;\n")
+    pad_vs.push_str("}\n")
+
+    let mut pad_fs = "#version 330 core\n"
+    pad_fs.push_str("in vec2 v_local;\n")
+    pad_fs.push_str("in vec2 v_half;\n")
+    pad_fs.push_str("in float v_drill_r;\n")
+    pad_fs.push_str("in float v_kind;\n")
+    pad_fs.push_str("in vec4 v_color;\n")
+    pad_fs.push_str("out vec4 frag_color;\n")
+    pad_fs.push_str("void main() {\n")
+    pad_fs.push_str("    if (v_color.a <= 0.005) discard;\n")
+    pad_fs.push_str("    int kind = int(v_kind + 0.5);\n")
+    pad_fs.push_str("    float d_outer;\n")
+    pad_fs.push_str("    if (kind == 1) {\n")
+    pad_fs.push_str("        float cr = min(v_half.x, v_half.y) * 0.22;\n")
+    pad_fs.push_str("        vec2 q = abs(v_local) - (v_half - vec2(cr));\n")
+    pad_fs.push_str("        d_outer = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cr;\n")
+    pad_fs.push_str("    } else if (kind == 6 || kind == 7) {\n")
+    pad_fs.push_str("        d_outer = (abs(v_local.x) / max(v_half.x, 1e-4) + abs(v_local.y) / max(v_half.y, 1e-4) - 1.0) * min(v_half.x, v_half.y);\n")
+    pad_fs.push_str("    } else {\n")
+    pad_fs.push_str("        float r = max(v_half.x, v_half.y);\n")
+    pad_fs.push_str("        d_outer = length(v_local) - r;\n")
+    pad_fs.push_str("    }\n")
+    pad_fs.push_str("    float aa = max(fwidth(d_outer), 1e-5);\n")
+    pad_fs.push_str("    float a = 1.0 - smoothstep(-aa, aa, d_outer);\n")
+    pad_fs.push_str("    if (a <= 0.005) discard;\n")
+    pad_fs.push_str("    vec3 col = v_color.rgb;\n")
+    pad_fs.push_str("    if (v_drill_r > 0.005) {\n")
+    pad_fs.push_str("        float d_hole = length(v_local) - v_drill_r;\n")
+    pad_fs.push_str("        float aa_h = max(fwidth(d_hole), 1e-5);\n")
+    pad_fs.push_str("        float in_hole = 1.0 - smoothstep(-aa_h, aa_h, d_hole);\n")
+    pad_fs.push_str("        float rim = smoothstep(-aa_h * 2.5, 0.0, d_hole) * (1.0 - smoothstep(0.0, aa_h * 2.5, d_hole));\n")
+    pad_fs.push_str("        col = mix(col, vec3(0.03, 0.04, 0.07), in_hole);\n")
+    pad_fs.push_str("        col += vec3(0.14) * rim;\n")
+    pad_fs.push_str("    } else if (kind == 1) {\n")
+    pad_fs.push_str("        float bevel = 1.0 - smoothstep(-v_half.x * 0.45, 0.0, d_outer);\n")
+    pad_fs.push_str("        col += vec3(0.08) * bevel;\n")
+    pad_fs.push_str("    }\n")
+    pad_fs.push_str("    frag_color = vec4(col, v_color.a * a);\n")
+    pad_fs.push_str("}\n")
+
+    let prog_pad = gl_compile_program(pad_vs, pad_fs)
+
+    // --- 5. 2D GPU-Instanced World-Space Vector Text Quads ---
+    let mut wq_vs = "#version 330 core\n"
+    wq_vs.push_str("uniform sampler2D u_buf;\n")
+    wq_vs.push_str("uniform vec4 u_cam;\n")
+    wq_vs.push_str("out vec4 v_color;\n")
+    wq_vs.push_str("void main() {\n")
+    wq_vs.push_str("    int base = gl_InstanceID * 2;\n")
+    wq_vs.push_str("    vec4 a_rect = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    wq_vs.push_str("    vec4 a_color = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    wq_vs.push_str("    vec2 c[6] = vec2[6](\n")
+    wq_vs.push_str("        vec2(0.0,0.0), vec2(1.0,0.0), vec2(1.0,1.0),\n")
+    wq_vs.push_str("        vec2(0.0,0.0), vec2(1.0,1.0), vec2(0.0,1.0)\n")
+    wq_vs.push_str("    );\n")
+    wq_vs.push_str("    vec2 w = a_rect.xy + c[gl_VertexID] * a_rect.zw;\n")
+    wq_vs.push_str("    vec2 ndc = vec2((w.x - u_cam.x) * u_cam.z, -(w.y - u_cam.y) * u_cam.w);\n")
+    wq_vs.push_str("    gl_Position = vec4(ndc, 0.0, 1.0);\n")
+    wq_vs.push_str("    v_color = a_color;\n")
+    wq_vs.push_str("}\n")
+
+    let mut wq_fs = "#version 330 core\n"
+    wq_fs.push_str("in vec4 v_color;\n")
+    wq_fs.push_str("out vec4 frag_color;\n")
+    wq_fs.push_str("void main() { frag_color = v_color; }\n")
+
+    let prog_wquad = gl_compile_program(wq_vs, wq_fs)
+
+    // --- 6. 2D GPU-Instanced Pulsing DRC / ERC Violation Overlay ---
+    let mut drc_vs = "#version 330 core\n"
+    drc_vs.push_str("uniform sampler2D u_buf;\n")
+    drc_vs.push_str("uniform vec4 u_cam;\n")
+    drc_vs.push_str("uniform float u_vp_h;\n")
+    drc_vs.push_str("uniform float u_time;\n")
+    drc_vs.push_str("uniform int u_focus_idx;\n")
+    drc_vs.push_str("out vec2 v_uv;\n")
+    drc_vs.push_str("out float v_sev;\n")
+    drc_vs.push_str("out float v_focused;\n")
+    drc_vs.push_str("out float v_pulse;\n")
+    drc_vs.push_str("void main() {\n")
+    drc_vs.push_str("    int base = gl_InstanceID * 2;\n")
+    drc_vs.push_str("    vec4 a_pos = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    drc_vs.push_str("    vec4 a_flags = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    drc_vs.push_str("    int idx = int(a_flags.x + 0.5);\n")
+    drc_vs.push_str("    float focused = (idx == u_focus_idx) ? 1.0 : 0.0;\n")
+    drc_vs.push_str("    float px_mm = 2.0 / max(u_vp_h * u_cam.w, 1e-6);\n")
+    drc_vs.push_str("    float pulse = 0.5 + 0.5 * sin(u_time * 4.0 + float(idx) * 0.35);\n")
+    drc_vs.push_str("    float is_err = a_pos.w;\n")
+    drc_vs.push_str("    float min_r = (focused > 0.5) ? (px_mm * 28.0) : ((is_err > 0.5) ? (px_mm * 11.0) : (px_mm * 4.8));\n")
+    drc_vs.push_str("    float world_r = (focused > 0.5) ? max(a_pos.z, 1.6) : ((is_err > 0.5) ? a_pos.z * 0.95 : a_pos.z * 0.50);\n")
+    drc_vs.push_str("    float rad = max(world_r, min_r) * (1.0 + 0.06 * pulse);\n")
+    drc_vs.push_str("    float view_hw = 1.0 / max(u_cam.z, 1e-6);\n")
+    drc_vs.push_str("    float view_hh = 1.0 / max(u_cam.w, 1e-6);\n")
+    drc_vs.push_str("    if (a_pos.x + rad < u_cam.x - view_hw || a_pos.x - rad > u_cam.x + view_hw ||\n")
+    drc_vs.push_str("        a_pos.y + rad < u_cam.y - view_hh || a_pos.y - rad > u_cam.y + view_hh) {\n")
+    drc_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    drc_vs.push_str("        v_sev = 0.0; v_focused = 0.0; v_pulse = 0.0; v_uv = vec2(2.0);\n")
+    drc_vs.push_str("        return;\n")
+    drc_vs.push_str("    }\n")
+    drc_vs.push_str("    vec2 q[6] = vec2[6](\n")
+    drc_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    drc_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,1.0), vec2(-1.0,1.0)\n")
+    drc_vs.push_str("    );\n")
+    drc_vs.push_str("    vec2 uv = q[gl_VertexID];\n")
+    drc_vs.push_str("    vec2 w = a_pos.xy + uv * rad;\n")
+    drc_vs.push_str("    vec2 ndc = vec2((w.x - u_cam.x) * u_cam.z, -(w.y - u_cam.y) * u_cam.w);\n")
+    drc_vs.push_str("    gl_Position = vec4(ndc, 0.0, 1.0);\n")
+    drc_vs.push_str("    v_uv = uv;\n")
+    drc_vs.push_str("    v_sev = a_pos.w;\n")
+    drc_vs.push_str("    v_focused = focused;\n")
+    drc_vs.push_str("    v_pulse = pulse;\n")
+    drc_vs.push_str("}\n")
+
+    let mut drc_fs = "#version 330 core\n"
+    drc_fs.push_str("in vec2 v_uv;\n")
+    drc_fs.push_str("in float v_sev;\n")
+    drc_fs.push_str("in float v_focused;\n")
+    drc_fs.push_str("in float v_pulse;\n")
+    drc_fs.push_str("out vec4 frag_color;\n")
+    drc_fs.push_str("void main() {\n")
+    drc_fs.push_str("    float r = length(v_uv);\n")
+    drc_fs.push_str("    if (r > 1.0) discard;\n")
+    drc_fs.push_str("    vec3 base = (v_sev > 0.5) ? vec3(1.00, 0.18, 0.30) : vec3(1.00, 0.72, 0.18);\n")
+    drc_fs.push_str("    float dr = abs(r - 0.70);\n")
+    drc_fs.push_str("    float halo_s = (v_focused > 0.5) ? 0.42 : ((v_sev > 0.5) ? 0.30 : 0.14);\n")
+    drc_fs.push_str("    float halo = exp(-dr * dr * 22.0) * (halo_s + 0.10 * v_pulse);\n")
+    drc_fs.push_str("    float ring1 = 1.0 - smoothstep(0.03, 0.085, dr);\n")
+    drc_fs.push_str("    float ring2 = (v_focused > 0.5) ? (1.0 - smoothstep(0.02, 0.06, abs(r - 0.90))) : 0.0;\n")
+    drc_fs.push_str("    vec2 av = abs(v_uv);\n")
+    drc_fs.push_str("    float tick_on = (v_sev > 0.5 || v_focused > 0.5) ? 1.0 : 0.0;\n")
+    drc_fs.push_str("    float cross_h = (1.0 - smoothstep(0.02, 0.055, av.y)) * step(0.50, av.x) * step(av.x, 0.96);\n")
+    drc_fs.push_str("    float cross_v = (1.0 - smoothstep(0.02, 0.055, av.x)) * step(0.50, av.y) * step(av.y, 0.96);\n")
+    drc_fs.push_str("    float cross_m = max(cross_h, cross_v) * 0.85 * tick_on;\n")
+    drc_fs.push_str("    float ring_a = (v_sev > 0.5 || v_focused > 0.5) ? 0.92 : 0.62;\n")
+    drc_fs.push_str("    float alpha = clamp(halo + ring1 * ring_a + ring2 * 0.95 + cross_m, 0.0, 1.0);\n")
+    drc_fs.push_str("    if (alpha <= 0.01) discard;\n")
+    drc_fs.push_str("    vec3 col = mix(base, vec3(1.00, 0.93, 0.62), clamp(ring2 * 0.90, 0.0, 1.0));\n")
+    drc_fs.push_str("    frag_color = vec4(col, alpha);\n")
+    drc_fs.push_str("}\n")
+
+    let prog_drc = gl_compile_program(drc_vs, drc_fs)
+
+    // --- 7. 3D Drafting Floor Grid ---
+    let mut g3_vs = "#version 330 core\n"
+    g3_vs.push_str("uniform mat4 u_vp;\n")
+    g3_vs.push_str("uniform float u_y;\n")
+    g3_vs.push_str("uniform float u_extent;\n")
+    g3_vs.push_str("out vec2 v_xz;\n")
+    g3_vs.push_str("void main() {\n")
+    g3_vs.push_str("    vec2 q[6] = vec2[6](\n")
+    g3_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    g3_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,1.0), vec2(-1.0,1.0)\n")
+    g3_vs.push_str("    );\n")
+    g3_vs.push_str("    v_xz = q[gl_VertexID] * u_extent;\n")
+    g3_vs.push_str("    gl_Position = u_vp * vec4(v_xz.x, u_y, v_xz.y, 1.0);\n")
+    g3_vs.push_str("}\n")
+
+    let mut g3_fs = "#version 330 core\n"
+    g3_fs.push_str("in vec2 v_xz;\n")
+    g3_fs.push_str("uniform float u_extent;\n")
+    g3_fs.push_str("out vec4 frag_color;\n")
+    g3_fs.push_str("float gline(vec2 p, float step_s) {\n")
+    g3_fs.push_str("    vec2 coord = p / step_s;\n")
+    g3_fs.push_str("    vec2 grid = abs(fract(coord - 0.5) - 0.5) / max(fwidth(coord), vec2(1e-4));\n")
+    g3_fs.push_str("    return 1.0 - min(min(grid.x, grid.y), 1.0);\n")
+    g3_fs.push_str("}\n")
+    g3_fs.push_str("void main() {\n")
+    g3_fs.push_str("    float dist_f = clamp(1.0 - length(v_xz) / (u_extent * 0.92), 0.0, 1.0);\n")
+    g3_fs.push_str("    float fade = dist_f * dist_f;\n")
+    g3_fs.push_str("    float g10 = gline(v_xz, 10.0) * 0.35;\n")
+    g3_fs.push_str("    float g50 = gline(v_xz, 50.0) * 0.70;\n")
+    g3_fs.push_str("    float g = max(g10, g50) * fade;\n")
+    g3_fs.push_str("    if (g <= 0.005) discard;\n")
+    g3_fs.push_str("    vec3 col = mix(vec3(0.12, 0.19, 0.31), vec3(0.28, 0.38, 0.55), clamp(g50, 0.0, 1.0));\n")
+    g3_fs.push_str("    frag_color = vec4(col, g * 0.85);\n")
+    g3_fs.push_str("}\n")
+
+    let prog_3d_grid = gl_compile_program(g3_vs, g3_fs)
+
+    // --- 8. 3D Phong-Lit Instanced Solid Meshes ---
+    let mut s3_vs = "#version 330 core\n"
+    s3_vs.push_str("uniform sampler2D u_inst;\n")
+    s3_vs.push_str("uniform sampler2D u_mesh;\n")
+    s3_vs.push_str("uniform mat4 u_vp;\n")
+    s3_vs.push_str("out vec3 v_world;\n")
+    s3_vs.push_str("out vec3 v_nrm;\n")
+    s3_vs.push_str("out vec3 v_local;\n")
+    s3_vs.push_str("out vec4 v_color;\n")
+    s3_vs.push_str("out vec4 v_top_mode;\n")
+    s3_vs.push_str("out float v_spec;\n")
+    s3_vs.push_str("void main() {\n")
+    s3_vs.push_str("    int mv = gl_VertexID * 2;\n")
+    s3_vs.push_str("    vec3 a_pos = texelFetch(u_mesh, ivec2(mv & 2047, mv >> 11), 0).xyz;\n")
+    s3_vs.push_str("    vec3 a_nrm = texelFetch(u_mesh, ivec2((mv + 1) & 2047, (mv + 1) >> 11), 0).xyz;\n")
+    s3_vs.push_str("    int ib = gl_InstanceID * 4;\n")
+    s3_vs.push_str("    vec4 i_center_rot = texelFetch(u_inst, ivec2(ib & 2047, ib >> 11), 0);\n")
+    s3_vs.push_str("    vec4 i_scale_spec = texelFetch(u_inst, ivec2((ib + 1) & 2047, (ib + 1) >> 11), 0);\n")
+    s3_vs.push_str("    vec4 i_color = texelFetch(u_inst, ivec2((ib + 2) & 2047, (ib + 2) >> 11), 0);\n")
+    s3_vs.push_str("    vec4 i_top_mode = texelFetch(u_inst, ivec2((ib + 3) & 2047, (ib + 3) >> 11), 0);\n")
+    s3_vs.push_str("    vec3 lp = a_pos * i_scale_spec.xyz;\n")
+    s3_vs.push_str("    float c = cos(i_center_rot.w);\n")
+    s3_vs.push_str("    float s = sin(i_center_rot.w);\n")
+    s3_vs.push_str("    vec3 rp = vec3(lp.x * c - lp.z * s, lp.y, lp.x * s + lp.z * c);\n")
+    s3_vs.push_str("    vec3 rn = normalize(vec3(a_nrm.x * c - a_nrm.z * s, a_nrm.y, a_nrm.x * s + a_nrm.z * c));\n")
+    s3_vs.push_str("    vec3 wp = rp + i_center_rot.xyz;\n")
+    s3_vs.push_str("    gl_Position = u_vp * vec4(wp, 1.0);\n")
+    s3_vs.push_str("    v_world = wp;\n")
+    s3_vs.push_str("    v_nrm = rn;\n")
+    s3_vs.push_str("    v_local = a_pos;\n")
+    s3_vs.push_str("    v_color = i_color;\n")
+    s3_vs.push_str("    v_top_mode = i_top_mode;\n")
+    s3_vs.push_str("    v_spec = i_scale_spec.w;\n")
+    s3_vs.push_str("}\n")
+
+    let mut s3_fs = "#version 330 core\n"
+    s3_fs.push_str("in vec3 v_world;\n")
+    s3_fs.push_str("in vec3 v_nrm;\n")
+    s3_fs.push_str("in vec3 v_local;\n")
+    s3_fs.push_str("in vec4 v_color;\n")
+    s3_fs.push_str("in vec4 v_top_mode;\n")
+    s3_fs.push_str("in float v_spec;\n")
+    s3_fs.push_str("uniform vec3 u_eye;\n")
+    s3_fs.push_str("out vec4 frag_color;\n")
+    s3_fs.push_str("void main() {\n")
+    s3_fs.push_str("    vec3 n = normalize(v_nrm);\n")
+    s3_fs.push_str("    vec3 base = v_color.rgb;\n")
+    s3_fs.push_str("    int mode = int(v_top_mode.w + 0.5);\n")
+    s3_fs.push_str("    if (mode == 1 && abs(n.y) > 0.5) {\n")
+    s3_fs.push_str("        base = v_top_mode.rgb;\n")
+    s3_fs.push_str("        float edge_x = 0.5 - abs(v_local.x);\n")
+    s3_fs.push_str("        float edge_z = 0.5 - abs(v_local.z);\n")
+    s3_fs.push_str("        if (min(edge_x, edge_z) < 0.004) { base = vec3(0.88, 0.72, 0.30); }\n")
+    s3_fs.push_str("    } else if (mode == 2 && n.y > 0.5) {\n")
+    s3_fs.push_str("        base = v_top_mode.rgb;\n")
+    s3_fs.push_str("        float d_pin1 = length(v_local.xz - vec2(-0.32, -0.28));\n")
+    s3_fs.push_str("        if (d_pin1 < 0.09) { base = vec3(0.92, 0.76, 0.32); }\n")
+    s3_fs.push_str("        float border = min(0.5 - abs(v_local.x), 0.5 - abs(v_local.z));\n")
+    s3_fs.push_str("        if (border < 0.06) { base *= 1.35; }\n")
+    s3_fs.push_str("    } else if (mode == 3) {\n")
+    s3_fs.push_str("        frag_color = vec4(base * 1.15, v_color.a);\n")
+    s3_fs.push_str("        return;\n")
+    s3_fs.push_str("    }\n")
+    s3_fs.push_str("    vec3 l1 = normalize(vec3(0.45, 0.85, 0.35));\n")
+    s3_fs.push_str("    vec3 l2 = normalize(vec3(-0.60, 0.40, -0.55));\n")
+    s3_fs.push_str("    vec3 v = normalize(u_eye - v_world);\n")
+    s3_fs.push_str("    float d1 = max(dot(n, l1), 0.0);\n")
+    s3_fs.push_str("    float d2 = max(dot(n, l2), 0.0);\n")
+    s3_fs.push_str("    vec3 h1 = normalize(l1 + v);\n")
+    s3_fs.push_str("    float sp = pow(max(dot(n, h1), 0.0), 36.0) * v_spec;\n")
+    s3_fs.push_str("    float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.14;\n")
+    s3_fs.push_str("    vec3 lit = base * (0.28 + 0.72 * d1 + 0.24 * d2) + vec3(1.0, 0.96, 0.88) * sp + vec3(0.40, 0.58, 0.85) * rim;\n")
+    s3_fs.push_str("    frag_color = vec4(lit, v_color.a);\n")
+    s3_fs.push_str("}\n")
+
+    let prog_3d_solid = gl_compile_program(s3_vs, s3_fs)
+
+    // --- 9. 3D GPU-Instanced Copper Tracks (reuses 2D track texture!) ---
+    let mut t3_vs = "#version 330 core\n"
+    t3_vs.push_str("uniform sampler2D u_buf;\n")
+    t3_vs.push_str("uniform mat4 u_vp;\n")
+    t3_vs.push_str("uniform vec4 u_center;\n")
+    t3_vs.push_str("uniform int u_layer_mask;\n")
+    t3_vs.push_str("uniform int u_highlight_net;\n")
+    t3_vs.push_str("out vec2 v_local;\n")
+    t3_vs.push_str("out float v_len;\n")
+    t3_vs.push_str("out float v_hw;\n")
+    t3_vs.push_str("out vec4 v_color;\n")
+    t3_vs.push_str("void main() {\n")
+    t3_vs.push_str("    int base = gl_InstanceID * 2;\n")
+    t3_vs.push_str("    vec4 a_seg = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    t3_vs.push_str("    vec4 a_meta = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    t3_vs.push_str("    int kind = int(a_meta.w + 0.5);\n")
+    t3_vs.push_str("    int lmask = int(a_meta.y + 0.5);\n")
+    t3_vs.push_str("    if (kind != 0 || (lmask & u_layer_mask) == 0) {\n")
+    t3_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    t3_vs.push_str("        v_color = vec4(0.0);\n")
+    t3_vs.push_str("        return;\n")
+    t3_vs.push_str("    }\n")
+    t3_vs.push_str("    float half_th = u_center.z;\n")
+    t3_vs.push_str("    float y_surf = half_th + 0.05;\n")
+    t3_vs.push_str("    vec3 col = vec3(0.86, 0.56, 0.25);\n")
+    t3_vs.push_str("    if ((lmask & 1) != 0) {\n")
+    t3_vs.push_str("        y_surf = half_th + 0.05;\n")
+    t3_vs.push_str("        col = vec3(0.84, 0.55, 0.24);\n")
+    t3_vs.push_str("    } else if ((lmask & 32) != 0) {\n")
+    t3_vs.push_str("        y_surf = -half_th - 0.05;\n")
+    t3_vs.push_str("        col = vec3(0.28, 0.62, 0.96);\n")
+    t3_vs.push_str("    } else {\n")
+    t3_vs.push_str("        // Subtle translucent inner copper preview slightly above top if desired? Hide inside solid FR-4!\n")
+    t3_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    t3_vs.push_str("        v_color = vec4(0.0);\n")
+    t3_vs.push_str("        return;\n")
+    t3_vs.push_str("    }\n")
+    t3_vs.push_str("    vec2 p0 = a_seg.xy - u_center.xy;\n")
+    t3_vs.push_str("    vec2 p1 = a_seg.zw - u_center.xy;\n")
+    t3_vs.push_str("    vec2 delta = p1 - p0;\n")
+    t3_vs.push_str("    float seg_len = length(delta);\n")
+    t3_vs.push_str("    vec2 dir = (seg_len > 1e-6) ? (delta / seg_len) : vec2(1.0, 0.0);\n")
+    t3_vs.push_str("    vec2 nrm = vec2(-dir.y, dir.x);\n")
+    t3_vs.push_str("    float hw = max(a_meta.x * 0.5, 0.14);\n")
+    t3_vs.push_str("    float pad = hw + 0.06;\n")
+    t3_vs.push_str("    vec2 u_arr[6] = vec2[6](\n")
+    t3_vs.push_str("        vec2(0.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    t3_vs.push_str("        vec2(0.0,-1.0), vec2(1.0,1.0), vec2(0.0,1.0)\n")
+    t3_vs.push_str("    );\n")
+    t3_vs.push_str("    vec2 uv = u_arr[gl_VertexID];\n")
+    t3_vs.push_str("    float lx = (uv.x < 0.5) ? -pad : (seg_len + pad);\n")
+    t3_vs.push_str("    float ly = uv.y * pad;\n")
+    t3_vs.push_str("    vec2 xz = p0 + dir * lx + nrm * ly;\n")
+    t3_vs.push_str("    gl_Position = u_vp * vec4(xz.x, y_surf, xz.y, 1.0);\n")
+    t3_vs.push_str("    v_local = vec2(lx, ly);\n")
+    t3_vs.push_str("    v_len = seg_len;\n")
+    t3_vs.push_str("    v_hw = hw;\n")
+    t3_vs.push_str("    float alpha = 0.95;\n")
+    t3_vs.push_str("    if (u_highlight_net >= 0) {\n")
+    t3_vs.push_str("        int nid = int(a_meta.z + 0.5);\n")
+    t3_vs.push_str("        if (nid == u_highlight_net) { col = vec3(1.00, 0.88, 0.34); alpha = 1.0; }\n")
+    t3_vs.push_str("        else { alpha = 0.25; }\n")
+    t3_vs.push_str("    }\n")
+    t3_vs.push_str("    v_color = vec4(col, alpha);\n")
+    t3_vs.push_str("}\n")
+
+    let mut t3_fs = "#version 330 core\n"
+    t3_fs.push_str("in vec2 v_local;\n")
+    t3_fs.push_str("in float v_len;\n")
+    t3_fs.push_str("in float v_hw;\n")
+    t3_fs.push_str("in vec4 v_color;\n")
+    t3_fs.push_str("out vec4 frag_color;\n")
+    t3_fs.push_str("void main() {\n")
+    t3_fs.push_str("    if (v_color.a <= 0.01) discard;\n")
+    t3_fs.push_str("    float t = clamp(v_local.x, 0.0, v_len);\n")
+    t3_fs.push_str("    float d = length(v_local - vec2(t, 0.0)) - v_hw;\n")
+    t3_fs.push_str("    if (d > 0.0) discard;\n")
+    t3_fs.push_str("    float ridge = 1.0 - smoothstep(-v_hw, 0.0, d);\n")
+    t3_fs.push_str("    frag_color = vec4(v_color.rgb * (0.90 + 0.26 * ridge), v_color.a);\n")
+    t3_fs.push_str("}\n")
+
+    let prog_3d_track = gl_compile_program(t3_vs, t3_fs)
+
+    // --- 10. 3D GPU-Instanced ENIG Gold Pads & Vias (reuses 2D pad texture!) ---
+    let mut p3_vs = "#version 330 core\n"
+    p3_vs.push_str("uniform sampler2D u_buf;\n")
+    p3_vs.push_str("uniform mat4 u_vp;\n")
+    p3_vs.push_str("uniform vec4 u_center;\n")
+    p3_vs.push_str("uniform int u_layer_mask;\n")
+    p3_vs.push_str("uniform int u_highlight_net;\n")
+    p3_vs.push_str("out vec2 v_local;\n")
+    p3_vs.push_str("out vec2 v_half;\n")
+    p3_vs.push_str("out float v_drill;\n")
+    p3_vs.push_str("out float v_kind;\n")
+    p3_vs.push_str("out vec4 v_color;\n")
+    p3_vs.push_str("void main() {\n")
+    p3_vs.push_str("    int base = gl_InstanceID * 2;\n")
+    p3_vs.push_str("    vec4 a_geom = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    p3_vs.push_str("    vec4 a_meta = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    p3_vs.push_str("    int kind = int(a_meta.w + 0.5);\n")
+    p3_vs.push_str("    int lmask = int(a_meta.y + 0.5);\n")
+    p3_vs.push_str("    if (kind > 3 || (lmask & u_layer_mask) == 0) {\n")
+    p3_vs.push_str("        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n")
+    p3_vs.push_str("        v_color = vec4(0.0);\n")
+    p3_vs.push_str("        return;\n")
+    p3_vs.push_str("    }\n")
+    p3_vs.push_str("    float y_surf = ((lmask & 1) != 0 || kind == 0 || kind == 2) ? (u_center.z + 0.085) : (-u_center.z - 0.085);\n")
+    p3_vs.push_str("    vec2 half_sz = max(a_geom.zw * 0.5, vec2(0.18));\n")
+    p3_vs.push_str("    vec2 q[6] = vec2[6](\n")
+    p3_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,-1.0), vec2(1.0,1.0),\n")
+    p3_vs.push_str("        vec2(-1.0,-1.0), vec2(1.0,1.0), vec2(-1.0,1.0)\n")
+    p3_vs.push_str("    );\n")
+    p3_vs.push_str("    vec2 loc = q[gl_VertexID] * (half_sz + vec2(0.04));\n")
+    p3_vs.push_str("    vec2 xz = (a_geom.xy - u_center.xy) + loc;\n")
+    p3_vs.push_str("    gl_Position = u_vp * vec4(xz.x, y_surf, xz.y, 1.0);\n")
+    p3_vs.push_str("    v_local = loc;\n")
+    p3_vs.push_str("    v_half = half_sz;\n")
+    p3_vs.push_str("    v_drill = a_meta.x * 0.5;\n")
+    p3_vs.push_str("    v_kind = a_meta.w;\n")
+    p3_vs.push_str("    vec3 col = (kind == 0) ? vec3(0.84, 0.88, 0.94) : vec3(0.95, 0.78, 0.34);\n")
+    p3_vs.push_str("    if (u_highlight_net >= 0 && int(a_meta.z + 0.5) == u_highlight_net) { col = vec3(1.0, 0.92, 0.45); }\n")
+    p3_vs.push_str("    v_color = vec4(col, 1.0);\n")
+    p3_vs.push_str("}\n")
+
+    let mut p3_fs = "#version 330 core\n"
+    p3_fs.push_str("in vec2 v_local;\n")
+    p3_fs.push_str("in vec2 v_half;\n")
+    p3_fs.push_str("in float v_drill;\n")
+    p3_fs.push_str("in float v_kind;\n")
+    p3_fs.push_str("in vec4 v_color;\n")
+    p3_fs.push_str("out vec4 frag_color;\n")
+    p3_fs.push_str("void main() {\n")
+    p3_fs.push_str("    if (v_color.a <= 0.01) discard;\n")
+    p3_fs.push_str("    int kind = int(v_kind + 0.5);\n")
+    p3_fs.push_str("    float d;\n")
+    p3_fs.push_str("    if (kind == 1) {\n")
+    p3_fs.push_str("        vec2 q = abs(v_local) - v_half;\n")
+    p3_fs.push_str("        d = max(q.x, q.y);\n")
+    p3_fs.push_str("    } else {\n")
+    p3_fs.push_str("        d = length(v_local) - max(v_half.x, v_half.y);\n")
+    p3_fs.push_str("    }\n")
+    p3_fs.push_str("    if (d > 0.0) discard;\n")
+    p3_fs.push_str("    vec3 col = v_color.rgb;\n")
+    p3_fs.push_str("    if (v_drill > 0.005 && length(v_local) < v_drill) {\n")
+    p3_fs.push_str("        col = vec3(0.03, 0.04, 0.06);\n")
+    p3_fs.push_str("    }\n")
+    p3_fs.push_str("    frag_color = vec4(col, 1.0);\n")
+    p3_fs.push_str("}\n")
+
+    let prog_3d_pad = gl_compile_program(p3_vs, p3_fs)
+
+    GpuShaders {
+        prog_bg: prog_bg,
+        bg_u_cam: glGetUniformLocation(prog_bg, "u_cam"),
+        bg_u_vp: glGetUniformLocation(prog_bg, "u_vp"),
+        bg_u_board: glGetUniformLocation(prog_bg, "u_board"),
+        bg_u_mode: glGetUniformLocation(prog_bg, "u_mode"),
+
+        prog_poly: prog_poly,
+        poly_u_buf: glGetUniformLocation(prog_poly, "u_buf"),
+        poly_u_cam: glGetUniformLocation(prog_poly, "u_cam"),
+        poly_u_lmask: glGetUniformLocation(prog_poly, "u_layer_mask"),
+        poly_u_hnet: glGetUniformLocation(prog_poly, "u_highlight_net"),
+        poly_u_hatch: glGetUniformLocation(prog_poly, "u_hatch"),
+
+        prog_track: prog_track,
+        trk_u_buf: glGetUniformLocation(prog_track, "u_buf"),
+        trk_u_cam: glGetUniformLocation(prog_track, "u_cam"),
+        trk_u_vph: glGetUniformLocation(prog_track, "u_vp_h"),
+        trk_u_lmask: glGetUniformLocation(prog_track, "u_layer_mask"),
+        trk_u_hnet: glGetUniformLocation(prog_track, "u_highlight_net"),
+
+        prog_pad: prog_pad,
+        pad_u_buf: glGetUniformLocation(prog_pad, "u_buf"),
+        pad_u_cam: glGetUniformLocation(prog_pad, "u_cam"),
+        pad_u_vph: glGetUniformLocation(prog_pad, "u_vp_h"),
+        pad_u_lmask: glGetUniformLocation(prog_pad, "u_layer_mask"),
+        pad_u_hnet: glGetUniformLocation(prog_pad, "u_highlight_net"),
+
+        prog_wquad: prog_wquad,
+        wq_u_buf: glGetUniformLocation(prog_wquad, "u_buf"),
+        wq_u_cam: glGetUniformLocation(prog_wquad, "u_cam"),
+
+        prog_drc: prog_drc,
+        drc_u_buf: glGetUniformLocation(prog_drc, "u_buf"),
+        drc_u_cam: glGetUniformLocation(prog_drc, "u_cam"),
+        drc_u_vph: glGetUniformLocation(prog_drc, "u_vp_h"),
+        drc_u_time: glGetUniformLocation(prog_drc, "u_time"),
+        drc_u_focus: glGetUniformLocation(prog_drc, "u_focus_idx"),
+
+        prog_3d_grid: prog_3d_grid,
+        g3_u_vp: glGetUniformLocation(prog_3d_grid, "u_vp"),
+        g3_u_y: glGetUniformLocation(prog_3d_grid, "u_y"),
+        g3_u_extent: glGetUniformLocation(prog_3d_grid, "u_extent"),
+
+        prog_3d_solid: prog_3d_solid,
+        s3_u_inst: glGetUniformLocation(prog_3d_solid, "u_inst"),
+        s3_u_mesh: glGetUniformLocation(prog_3d_solid, "u_mesh"),
+        s3_u_vp: glGetUniformLocation(prog_3d_solid, "u_vp"),
+        s3_u_eye: glGetUniformLocation(prog_3d_solid, "u_eye"),
+
+        prog_3d_track: prog_3d_track,
+        t3_u_buf: glGetUniformLocation(prog_3d_track, "u_buf"),
+        t3_u_vp: glGetUniformLocation(prog_3d_track, "u_vp"),
+        t3_u_center: glGetUniformLocation(prog_3d_track, "u_center"),
+        t3_u_lmask: glGetUniformLocation(prog_3d_track, "u_layer_mask"),
+        t3_u_hnet: glGetUniformLocation(prog_3d_track, "u_highlight_net"),
+
+        prog_3d_pad: prog_3d_pad,
+        p3_u_buf: glGetUniformLocation(prog_3d_pad, "u_buf"),
+        p3_u_vp: glGetUniformLocation(prog_3d_pad, "u_vp"),
+        p3_u_center: glGetUniformLocation(prog_3d_pad, "u_center"),
+        p3_u_lmask: glGetUniformLocation(prog_3d_pad, "u_layer_mask"),
+        p3_u_hnet: glGetUniformLocation(prog_3d_pad, "u_highlight_net"),
+    }
+}
+
+// ============================================================================
+// 3D Unit Mesh Generators (Cube + 8-Sided Cylinder)
+// ============================================================================
+
+fn push_tri_nrm(
+    mut b: Bytes,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    x2: f64, y2: f64, z2: f64,
+    nx: f64, ny: f64, nz: f64,
+) -> () {
+    // 32 bytes/vertex (2 vec4s): (pos.xyz, 0), (nrm.xyz, 0)
+    b.push_f32x8(x0, y0, z0, 0.0, nx, ny, nz, 0.0)
+    b.push_f32x8(x1, y1, z1, 0.0, nx, ny, nz, 0.0)
+    b.push_f32x8(x2, y2, z2, 0.0, nx, ny, nz, 0.0)
+}
+
+fn push_quad_nrm(
+    mut b: Bytes,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    x2: f64, y2: f64, z2: f64,
+    x3: f64, y3: f64, z3: f64,
+    nx: f64, ny: f64, nz: f64,
+) -> () {
+    push_tri_nrm(mut b, x0, y0, z0, x1, y1, z1, x2, y2, z2, nx, ny, nz)
+    push_tri_nrm(mut b, x0, y0, z0, x2, y2, z2, x3, y3, z3, nx, ny, nz)
+}
+
+/// Builds a centered unit cube `[-0.5, +0.5]^3` (36 vertices x 32 bytes = 1152 bytes).
+fn build_unit_cube_mesh() -> Bytes {
+    let mut b = Bytes.with_capacity(1152)
+    let h = 0.5
+    // +Y top
+    push_quad_nrm(mut b, -h, h, -h,  -h, h, h,   h, h, h,    h, h, -h,   0.0, 1.0, 0.0)
+    // -Y bottom
+    push_quad_nrm(mut b, -h, -h, h,  -h, -h, -h, h, -h, -h,  h, -h, h,   0.0, -1.0, 0.0)
+    // +Z front
+    push_quad_nrm(mut b, -h, -h, h,   h, -h, h,  h, h, h,   -h, h, h,    0.0, 0.0, 1.0)
+    // -Z back
+    push_quad_nrm(mut b,  h, -h, -h, -h, -h, -h, -h, h, -h,  h, h, -h,   0.0, 0.0, -1.0)
+    // +X right
+    push_quad_nrm(mut b,  h, -h, h,   h, -h, -h, h, h, -h,   h, h, h,    1.0, 0.0, 0.0)
+    // -X left
+    push_quad_nrm(mut b, -h, -h, -h, -h, -h, h,  -h, h, h,  -h, h, -h,  -1.0, 0.0, 0.0)
+    b
+}
+
+/// Builds a centered 8-sided vertical cylinder (`radius = 0.5`, `y in [-0.5, +0.5]`, 96 vertices).
+fn build_unit_cyl8_mesh() -> Bytes {
+    let mut b = Bytes.with_capacity(96 * 32)
+    let segs: i64 = 8
+    let two_pi = 6.283185307179586
+    let mut i: i64 = 0
+    while i < segs {
+        let a0 = (i.to_f64() / segs.to_f64()) * two_pi
+        let a1 = ((i + 1).to_f64() / segs.to_f64()) * two_pi
+        let c0 = a0.cos(); let s0 = a0.sin()
+        let c1 = a1.cos(); let s1 = a1.sin()
+        let x0 = 0.5 * c0; let z0 = 0.5 * s0
+        let x1 = 0.5 * c1; let z1 = 0.5 * s1
+        let nx = 0.5 * (c0 + c1); let nz = 0.5 * (s0 + s1)
+        let nlen = (nx * nx + nz * nz).sqrt()
+        let unx = if nlen > 1.0e-6 { nx / nlen } else { 1.0 }
+        let unz = if nlen > 1.0e-6 { nz / nlen } else { 0.0 }
+        // Side quad
+        push_quad_nrm(mut b, x0, -0.5, z0, x1, -0.5, z1, x1, 0.5, z1, x0, 0.5, z0, unx, 0.0, unz)
+        // Top cap tri
+        push_tri_nrm(mut b, 0.0, 0.5, 0.0, x1, 0.5, z1, x0, 0.5, z0, 0.0, 1.0, 0.0)
+        // Bottom cap tri
+        push_tri_nrm(mut b, 0.0, -0.5, 0.0, x0, -0.5, z0, x1, -0.5, z1, 0.0, -1.0, 0.0)
+        i += 1
+    }
+    b
+}
+
+// ============================================================================
+// GPU Scene Buffers & Packing (PCB + 3D + Schematic)
+// ============================================================================
+
+struct GpuScene {
+    dummy_vao: i64,
+    // 2D Polygons (zones / schematic filled boxes)
+    poly_tex: i64,
+    poly_verts: i64,
+    // 2D Tracks / Lines (also reused by 3D track shader!)
+    track_tex: i64,
+    track_count: i64,
+    // 2D Board outlines / courtyards / schematic outlines
+    decor_tex: i64,
+    decor_count: i64,
+    // 2D Pads & Vias (also reused by 3D pad shader!)
+    pad_tex: i64,
+    pad_count: i64,
+    // 2D World-space vector text quads (schematic sheet titles & labels)
+    wquad_tex: i64,
+    wquad_count: i64,
+    // 2D DRC/ERC Violations
+    drc_tex: i64,
+    drc_count: i64,
+    // 3D Solid Meshes (GPU-instanced via RGBA32F vertex-pulling data textures)
+    cube_mesh_tex: i64,
+    cube_inst_tex: i64,
+    cube_inst_count: i64,
+    cyl_mesh_tex: i64,
+    cyl_inst_tex: i64,
+    cyl_inst_count: i64,
+    beacon_inst_tex: i64,
+    beacon_count: i64,
+    // World bounding box
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    board_thick: f64,
+}
+
+fn push_world_text(
+    mut b: Bytes,
+    wx: f64, wy: f64, px_mm: f64,
+    text: str,
+    r: f64, g: f64, bl: f64, a: f64,
+) -> i64 {
+    let n = text.len().to_i64()
+    let mut cx = wx
+    let step = 6.0 * px_mm
+    let mut emitted: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let bits = font_glyph_5x7(text.byte(i).to_i64())
+        if bits != 0 {
+            let mut row: i64 = 0
+            while row < 7 {
+                let row_bits = (bits >> (row * 5)) & 31
+                if row_bits != 0 {
+                    let py = wy + row.to_f64() * px_mm
+                    let mut col: i64 = 0
+                    while col < 5 {
+                        if (row_bits & (16 >> col)) != 0 {
+                            let rs = col
+                            col += 1
+                            while col < 5 && (row_bits & (16 >> col)) != 0 {
+                                col += 1
+                            }
+                            b.push_f32x8(
+                                cx + rs.to_f64() * px_mm,
+                                py,
+                                (col - rs).to_f64() * px_mm,
+                                px_mm,
+                                r, g, bl, a,
+                            )
+                            emitted += 1
+                        } else {
+                            col += 1
+                        }
+                    }
+                }
+                row += 1
+            }
+        }
+        cx = cx + step
+        i += 1
+    }
+    emitted
+}
+
+fn push_rect_outline(
+    mut b: Bytes,
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    w: f64, kind: f64,
+) -> i64 {
+    b.push_f32x8(x0, y0, x1, y0, w, 0.0, 0.0, kind)
+    b.push_f32x8(x1, y0, x1, y1, w, 0.0, 0.0, kind)
+    b.push_f32x8(x1, y1, x0, y1, w, 0.0, 0.0, kind)
+    b.push_f32x8(x0, y1, x0, y0, w, 0.0, 0.0, kind)
+    4
+}
+
+fn push_filled_rect_poly(
+    mut b: Bytes,
+    x0: f64, y0: f64, x1: f64, y1: f64,
+    lmask: f64, net_id: f64,
+    r: f64, g: f64, bl: f64, a: f64,
+) -> i64 {
+    b.push_f32x8(x0, y0, lmask, net_id, r, g, bl, a)
+    b.push_f32x8(x1, y0, lmask, net_id, r, g, bl, a)
+    b.push_f32x8(x1, y1, lmask, net_id, r, g, bl, a)
+    b.push_f32x8(x0, y0, lmask, net_id, r, g, bl, a)
+    b.push_f32x8(x1, y1, lmask, net_id, r, g, bl, a)
+    b.push_f32x8(x0, y1, lmask, net_id, r, g, bl, a)
+    6
+}
+
+fn zone_rgb_for_layer(lmask: u64) -> Vec<f64> {
+    let mut c: Vec<f64> = Vec.with_capacity(3)
+    if (lmask & LAYER_F_CU) != 0u64 {
+        c.push(0.86); c.push(0.28); c.push(0.32)
+    } else if (lmask & LAYER_B_CU) != 0u64 {
+        c.push(0.24); c.push(0.55); c.push(0.96)
+    } else if (lmask & LAYER_IN1_CU) != 0u64 {
+        c.push(0.88); c.push(0.62); c.push(0.20)
+    } else if (lmask & LAYER_IN2_CU) != 0u64 {
+        c.push(0.18); c.push(0.76); c.push(0.66)
+    } else {
+        c.push(0.26); c.push(0.78); c.push(0.52)
+    }
+    c
+}
+
+struct PackTimings {
+    pack_ms: f64,
+    upload_ms: f64,
+}
+
+fn build_pcb_gpu_scene(
+    board: PcbBoard,
+    viols: Vec<UiViolation>,
+    mut timings: PackTimings,
+) -> GpuScene needs { Clock } {
+    let t_pack0 = Clock.monotonic_ns()
+
+    // 1. Compute board bounds
+    let mut min_x = board.edge_min_x
+    let mut min_y = board.edge_min_y
+    let mut max_x = board.edge_max_x
+    let mut max_y = board.edge_max_y
+    if !board.has_edge_cuts || max_x <= min_x || max_y <= min_y {
+        min_x = 1.0e9; min_y = 1.0e9; max_x = -1.0e9; max_y = -1.0e9
+        let nt = board.tracks.len().to_i64()
+        let tv: view Vec<TrackSeg> = view board.tracks
+        let mut i: i64 = 0
+        while i < nt {
+            let x1 = tv[i].x1; let y1 = tv[i].y1; let x2 = tv[i].x2; let y2 = tv[i].y2
+            if x1 < min_x { min_x = x1 }; if x1 > max_x { max_x = x1 }
+            if x2 < min_x { min_x = x2 }; if x2 > max_x { max_x = x2 }
+            if y1 < min_y { min_y = y1 }; if y1 > max_y { max_y = y1 }
+            if y2 < min_y { min_y = y2 }; if y2 > max_y { max_y = y2 }
+            i += 1
+        }
+        if max_x <= min_x { min_x = 0.0; max_x = 100.0; min_y = 0.0; max_y = 100.0 }
+    }
+    let board_cx = 0.5 * (min_x + max_x)
+    let board_cy = 0.5 * (min_y + max_y)
+    let board_w = max_x - min_x
+    let board_h = max_y - min_y
+    let thick = if board.board_thickness > 0.1 { board.board_thickness } else { 1.6 }
+
+    // 2. Pack ALL tracks back-to-front by layer (B.Cu -> In4 -> In3 -> In2 -> In1 -> F.Cu)
+    let n_tracks = board.tracks.len().to_i64()
+    let mut track_buf = Bytes.with_capacity(n_tracks * 32 + 32)
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let mut packed_tracks: i64 = 0
+    let mut pass: i64 = 0
+    while pass < 6 {
+        let target: u64 = if pass == 0 { LAYER_B_CU }
+            else if pass == 1 { LAYER_IN4_CU }
+            else if pass == 2 { LAYER_IN3_CU }
+            else if pass == 3 { LAYER_IN2_CU }
+            else if pass == 4 { LAYER_IN1_CU }
+            else { LAYER_F_CU }
+        let mut ti: i64 = 0
+        while ti < n_tracks {
+            let lm = tracks_v[ti].layer_mask
+            let matched = if pass < 5 {
+                (lm & target) != 0u64 && (lm & LAYER_F_CU) == 0u64
+            } else {
+                (lm & LAYER_F_CU) != 0u64 || (lm & 62u64) == 0u64
+            }
+            if matched {
+                track_buf.push_f32x8(
+                    tracks_v[ti].x1,
+                    tracks_v[ti].y1,
+                    tracks_v[ti].x2,
+                    tracks_v[ti].y2,
+                    tracks_v[ti].width,
+                    (lm & 63u64).to_f64(),
+                    tracks_v[ti].net.to_f64(),
+                    SEG_PCB_TRACK,
+                )
+                packed_tracks += 1
+            }
+            ti += 1
+        }
+        pass += 1
+    }
+
+    // 3. Pack ALL pads + vias into ONE instanced buffer (32 bytes/instance)
+    let n_pads = board.pads.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let mut pad_buf = Bytes.with_capacity((n_pads + n_vias) * 32 + 32)
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let mut packed_pads: i64 = 0
+    let mut pi: i64 = 0
+    while pi < n_pads {
+        let pk = pads_v[pi].pad_kind
+        let kind_f = if pk == 0 { 1.0 } else if pk == 1 { 2.0 } else { 3.0 }
+        pad_buf.push_f32x8(
+            pads_v[pi].x,
+            pads_v[pi].y,
+            pads_v[pi].sx,
+            pads_v[pi].sy,
+            pads_v[pi].drill,
+            (pads_v[pi].layer_mask & 63u64).to_f64(),
+            pads_v[pi].net.to_f64(),
+            kind_f,
+        )
+        packed_pads += 1
+        pi += 1
+    }
+    let mut vi: i64 = 0
+    while vi < n_vias {
+        pad_buf.push_f32x8(
+            vias_v[vi].x,
+            vias_v[vi].y,
+            vias_v[vi].size,
+            vias_v[vi].size,
+            vias_v[vi].drill,
+            (vias_v[vi].layer_mask & 63u64).to_f64(),
+            vias_v[vi].net.to_f64(),
+            0.0,
+        )
+        packed_pads += 1
+        vi += 1
+    }
+
+    // 4. Pack Copper Zones (triangulated fills + crisp outlines)
+    let n_zones = board.zones.len().to_i64()
+    let mut poly_buf = Bytes.with_capacity(n_zones * 192 + 64)
+    let mut poly_verts: i64 = 0
+    let mut decor_buf = Bytes.with_capacity((board.footprints.len().to_i64() * 5 + n_zones * 6 + 16) * 32)
+    let mut decor_count: i64 = 0
+
+    let mut zi: i64 = 0
+    while zi < n_zones {
+        let znet = board.zones[zi].net.to_f64()
+        let n_fills = board.zones[zi].fill_layer_masks.len().to_i64()
+        if n_fills > 0 {
+            let mut fi: i64 = 0
+            while fi < n_fills {
+                let s = board.zones[zi].fill_starts[fi]
+                let e = board.zones[zi].fill_starts[fi + 1]
+                let flm = board.zones[zi].fill_layer_masks[fi]
+                if e - s >= 3 {
+                    let col = zone_rgb_for_layer(flm)
+                    let cr = col[0]; let cg = col[1]; let cb = col[2]
+                    let lm_f = (flm & 63u64).to_f64()
+                    let x0 = board.zones[zi].fill_pts_x[s]
+                    let y0 = board.zones[zi].fill_pts_y[s]
+                    let mut k = s + 1
+                    while k + 1 < e {
+                        poly_buf.push_f32x8(x0, y0, lm_f, znet, cr, cg, cb, 0.24)
+                        poly_buf.push_f32x8(board.zones[zi].fill_pts_x[k], board.zones[zi].fill_pts_y[k], lm_f, znet, cr, cg, cb, 0.24)
+                        poly_buf.push_f32x8(board.zones[zi].fill_pts_x[k + 1], board.zones[zi].fill_pts_y[k + 1], lm_f, znet, cr, cg, cb, 0.24)
+                        poly_verts += 3
+                        k += 1
+                    }
+                    let mut ek = s
+                    while ek < e {
+                        let nxt = if ek + 1 < e { ek + 1 } else { s }
+                        decor_buf.push_f32x8(
+                            board.zones[zi].fill_pts_x[ek], board.zones[zi].fill_pts_y[ek],
+                            board.zones[zi].fill_pts_x[nxt], board.zones[zi].fill_pts_y[nxt],
+                            0.18, 0.0, 0.0, SEG_COURTYARD,
+                        )
+                        decor_count += 1
+                        ek += 1
+                    }
+                }
+                fi += 1
+            }
+        } else {
+            let cnt = board.zones[zi].pts_x.len().to_i64()
+            let zlm = board.zones[zi].layer_mask
+            if cnt >= 3 {
+                let col = zone_rgb_for_layer(zlm)
+                let cr = col[0]; let cg = col[1]; let cb = col[2]
+                let lm_f = (zlm & 63u64).to_f64()
+                let x0 = board.zones[zi].pts_x[0]
+                let y0 = board.zones[zi].pts_y[0]
+                let mut k: i64 = 1
+                while k + 1 < cnt {
+                    poly_buf.push_f32x8(x0, y0, lm_f, znet, cr, cg, cb, 0.24)
+                    poly_buf.push_f32x8(board.zones[zi].pts_x[k], board.zones[zi].pts_y[k], lm_f, znet, cr, cg, cb, 0.24)
+                    poly_buf.push_f32x8(board.zones[zi].pts_x[k + 1], board.zones[zi].pts_y[k + 1], lm_f, znet, cr, cg, cb, 0.24)
+                    poly_verts += 3
+                    k += 1
+                }
+            }
+        }
+        zi += 1
+    }
+
+    // 5. Pack Edge.Cuts gold frame + Footprint courtyards & silkscreen markers
+    decor_count += push_rect_outline(mut decor_buf, min_x, min_y, max_x, max_y, 0.45, SEG_EDGE_CUTS)
+    let n_fps = board.footprints.len().to_i64()
+    let fps_v: view Vec<BoardFootprint> = view board.footprints
+    let mut fpi: i64 = 0
+    while fpi < n_fps {
+        if fps_v[fpi].has_crtyd {
+            let x0 = fps_v[fpi].crtyd_min_x
+            let y0 = fps_v[fpi].crtyd_min_y
+            let x1 = fps_v[fpi].crtyd_max_x
+            let y1 = fps_v[fpi].crtyd_max_y
+            decor_count += push_rect_outline(mut decor_buf, x0, y0, x1, y1, 0.14, SEG_COURTYARD)
+        }
+        fpi += 1
+    }
+
+    // 6. Pack 3D Solid Instances (FR-4 PCB slab + all 3D IC bodies -> cube instances; all via barrels -> cyl instances)
+    let mut cube_inst = Bytes.with_capacity((n_fps + 2) * 64)
+    let mut cube_cnt: i64 = 0
+    // Instance 0: FR-4 PCB Substrate Slab (emerald solder-mask top/bottom, warm FR-4 edge)
+    cube_inst.push_f32x8(0.0, 0.0, 0.0, 0.0,  board_w, thick, board_h, 0.35)
+    cube_inst.push_f32x8(0.36, 0.42, 0.25, 1.0,  0.055, 0.295, 0.185, 1.0)
+    cube_cnt += 1
+
+    // Footprint 3D IC / SMD package bodies extruded above the PCB
+    fpi = 0
+    while fpi < n_fps {
+        let on_back = (fps_v[fpi].layer_mask & LAYER_B_CU) != 0u64 && (fps_v[fpi].layer_mask & LAYER_F_CU) == 0u64
+        let mut bx0 = fps_v[fpi].x - 1.8
+        let mut bx1 = fps_v[fpi].x + 1.8
+        let mut by0 = fps_v[fpi].y - 1.2
+        let mut by1 = fps_v[fpi].y + 1.2
+        if fps_v[fpi].has_crtyd {
+            let cw = fps_v[fpi].crtyd_max_x - fps_v[fpi].crtyd_min_x
+            let ch = fps_v[fpi].crtyd_max_y - fps_v[fpi].crtyd_min_y
+            bx0 = fps_v[fpi].crtyd_min_x + cw * 0.12
+            bx1 = fps_v[fpi].crtyd_max_x - cw * 0.12
+            by0 = fps_v[fpi].crtyd_min_y + ch * 0.12
+            by1 = fps_v[fpi].crtyd_max_y - ch * 0.12
+        }
+        let pw = if bx1 - bx0 > 0.6 { bx1 - bx0 } else { 1.4 }
+        let pd = if by1 - by0 > 0.6 { by1 - by0 } else { 1.4 }
+        let ph = if pw * pd > 18.0 { 2.6 } else { 2.05 }
+        let pcx = 0.5 * (bx0 + bx1) - board_cx
+        let pcz = 0.5 * (by0 + by1) - board_cy
+        let pcy = if on_back { -(0.5 * thick + 0.5 * ph) } else { 0.5 * thick + 0.5 * ph }
+        // Dark-charcoal IC epoxy sides + lighter matte charcoal top + pin-1 gold dot (mode 2)
+        cube_inst.push_f32x8(pcx, pcy, pcz, 0.0,  pw, ph, pd, 0.48)
+        cube_inst.push_f32x8(0.11, 0.13, 0.18, 1.0,  0.19, 0.22, 0.29, 2.0)
+        cube_cnt += 1
+        fpi += 1
+    }
+
+    // Via Barrels (8-sided metallic cylinders extending through the full PCB!)
+    let mut cyl_inst = Bytes.with_capacity(n_vias * 64 + 64)
+    let mut cyl_cnt: i64 = 0
+    vi = 0
+    while vi < n_vias {
+        let vx = vias_v[vi].x - board_cx
+        let vz = vias_v[vi].y - board_cy
+        let vs = if vias_v[vi].size > 0.25 { vias_v[vi].size } else { 0.45 }
+        cyl_inst.push_f32x8(vx, 0.0, vz, 0.0,  vs, thick + 0.20, vs, 0.85)
+        cyl_inst.push_f32x8(0.76, 0.82, 0.90, 1.0,  0.88, 0.78, 0.42, 0.0)
+        cyl_cnt += 1
+        vi += 1
+    }
+
+    // 7. Pack DRC Violations (2D pulsing halos + 3D sleek crimson error beacons)
+    let n_viols = viols.len().to_i64()
+    let mut drc_buf = Bytes.with_capacity(n_viols * 32 + 32)
+    let mut beacon_inst = Bytes.with_capacity(n_viols * 64 + 64)
+    let mut beacon_cnt: i64 = 0
+    let mut drc_i: i64 = 0
+    while drc_i < n_viols {
+        let sev = if viols[drc_i].is_error { 1.0 } else { 0.0 }
+        drc_buf.push_f32x8(viols[drc_i].x, viols[drc_i].y, 1.6, sev, drc_i.to_f64(), 0.0, 0.0, 0.0)
+        if viols[drc_i].is_error {
+            beacon_inst.push_f32x8(
+                viols[drc_i].x - board_cx, 0.5 * thick + 3.4, viols[drc_i].y - board_cy, 0.785,
+                1.35, 3.6, 1.35, 0.35,
+            )
+            beacon_inst.push_f32x8(1.0, 0.16, 0.28, 0.88, 1.0, 0.32, 0.42, 3.0)
+            beacon_cnt += 1
+        }
+        drc_i += 1
+    }
+
+    let mut cube_mesh = build_unit_cube_mesh()
+    let mut cyl_mesh = build_unit_cyl8_mesh()
+    let t_pack1 = Clock.monotonic_ns()
+
+    // 8. Upload ALL GPU Data Textures to RTX VRAM
+    let dummy_vao = gl_gen_vao()
+
+    let poly_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(poly_tex, mut poly_buf)
+
+    let track_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(track_tex, mut track_buf)
+
+    let decor_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(decor_tex, mut decor_buf)
+
+    let pad_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(pad_tex, mut pad_buf)
+
+    let wquad_tex = gl_gen_tex()
+
+    let drc_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(drc_tex, mut drc_buf)
+
+    let cube_mesh_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(cube_mesh_tex, mut cube_mesh)
+
+    let cube_inst_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(cube_inst_tex, mut cube_inst)
+
+    let cyl_mesh_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(cyl_mesh_tex, mut cyl_mesh)
+
+    let cyl_inst_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(cyl_inst_tex, mut cyl_inst)
+
+    let beacon_inst_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(beacon_inst_tex, mut beacon_inst)
+
+    glFinish()
+    let t_up1 = Clock.monotonic_ns()
+    timings.pack_ms = (t_pack1 - t_pack0).to_f64() / 1.0e6
+    timings.upload_ms = (t_up1 - t_pack1).to_f64() / 1.0e6
+
+    GpuScene {
+        dummy_vao: dummy_vao,
+        poly_tex: poly_tex,
+        poly_verts: poly_verts,
+        track_tex: track_tex,
+        track_count: packed_tracks,
+        decor_tex: decor_tex,
+        decor_count: decor_count,
+        pad_tex: pad_tex,
+        pad_count: packed_pads,
+        wquad_tex: wquad_tex,
+        wquad_count: 0,
+        drc_tex: drc_tex,
+        drc_count: n_viols,
+        cube_mesh_tex: cube_mesh_tex,
+        cube_inst_tex: cube_inst_tex,
+        cube_inst_count: cube_cnt,
+        cyl_mesh_tex: cyl_mesh_tex,
+        cyl_inst_tex: cyl_inst_tex,
+        cyl_inst_count: cyl_cnt,
+        beacon_inst_tex: beacon_inst_tex,
+        beacon_count: beacon_cnt,
+        min_x: min_x,
+        min_y: min_y,
+        max_x: max_x,
+        max_y: max_y,
+        board_thick: thick,
+    }
+}
+
+fn build_sch_gpu_scene(
+    doc: SchDoc,
+    sheets: Vec<SchSheetBox>,
+    viols: Vec<UiViolation>,
+    active_sheet: i64,
+    mut timings: PackTimings,
+) -> GpuScene needs { Clock } {
+    let t_pack0 = Clock.monotonic_ns()
+
+    let mut min_x = 1.0e9
+    let mut min_y = 1.0e9
+    let mut max_x = -1.0e9
+    let mut max_y = -1.0e9
+
+    // 1. Hierarchical Sheet Boxes (on root sheet 0)
+    let n_sheets = sheets.len().to_i64()
+    let n_syms = doc.symbols.len().to_i64()
+    let n_wires = doc.wires.len().to_i64()
+    let n_pins = doc.pins.len().to_i64()
+    let n_juncs = doc.junctions.len().to_i64()
+    let n_ncs = doc.no_connects.len().to_i64()
+    let n_lbls = doc.labels.len().to_i64()
+    let n_spins = doc.sheet_pins.len().to_i64()
+
+    let mut poly_buf = Bytes.with_capacity((n_sheets + n_syms) * 192 + 128)
+    let mut poly_verts: i64 = 0
+    let mut track_buf = Bytes.with_capacity((n_wires + 8) * 32)
+    let mut track_count: i64 = 0
+    let mut decor_buf = Bytes.with_capacity((n_sheets * 4 + n_syms * 6 + n_pins + n_ncs * 2 + 16) * 32)
+    let mut decor_count: i64 = 0
+    let mut pad_buf = Bytes.with_capacity((n_juncs + n_pins + n_spins + n_lbls + 16) * 32)
+    let mut pad_count: i64 = 0
+    let mut wquad_buf = Bytes.with_capacity((n_sheets * 120 + n_syms * 40 + n_lbls * 24) * 32 + 1024)
+    let mut wquad_count: i64 = 0
+
+    if active_sheet == 0 {
+        let mut shi: i64 = 0
+        while shi < n_sheets {
+            let x0 = sheets[shi].x
+            let y0 = sheets[shi].y
+            let x1 = x0 + sheets[shi].w
+            let y1 = y0 + sheets[shi].h
+            if x0 < min_x { min_x = x0 }; if x1 > max_x { max_x = x1 }
+            if y0 < min_y { min_y = y0 }; if y1 > max_y { max_y = y1 }
+            // Rich translucent cobalt sheet fill + gold border + title header strip
+            poly_verts += push_filled_rect_poly(mut poly_buf, x0, y0, x1, y1, 0.0, 0.0, 0.095, 0.175, 0.345, 0.82)
+            poly_verts += push_filled_rect_poly(mut poly_buf, x0, y0, x1, y0 + 3.4, 0.0, 0.0, 0.15, 0.25, 0.46, 0.92)
+            decor_count += push_rect_outline(mut decor_buf, x0, y0, x1, y1, 0.34, SEG_SCH_SHEET)
+            if !sheets[shi].name.is_empty() {
+                wquad_count += push_world_text(mut wquad_buf, x0 + 1.0, y0 + 0.85, 0.24, gui_truncate(sheets[shi].name.clone(), 15), 0.96, 0.82, 0.38, 0.98)
+            }
+            if !sheets[shi].file.is_empty() {
+                wquad_count += push_world_text(mut wquad_buf, x0 + 1.0, y1 - 2.6, 0.17, gui_truncate(gui_basename(sheets[shi].file.clone()), 20), 0.65, 0.78, 0.94, 0.85)
+            }
+            shi += 1
+        }
+    }
+
+    // 2. Wires on active sheet (emerald green SDF capsules)
+    let wires_v: view Vec<SchWire> = view doc.wires
+    let mut wi: i64 = 0
+    while wi < n_wires {
+        if wires_v[wi].sheet_idx == active_sheet {
+            let x1 = wires_v[wi].x1; let y1 = wires_v[wi].y1
+            let x2 = wires_v[wi].x2; let y2 = wires_v[wi].y2
+            if x1 < min_x { min_x = x1 }; if x1 > max_x { max_x = x1 }
+            if x2 < min_x { min_x = x2 }; if x2 > max_x { max_x = x2 }
+            if y1 < min_y { min_y = y1 }; if y1 > max_y { max_y = y1 }
+            if y2 < min_y { min_y = y2 }; if y2 > max_y { max_y = y2 }
+            track_buf.push_f32x8(x1, y1, x2, y2, 0.38, 0.0, 0.0, SEG_SCH_WIRE)
+            track_count += 1
+        }
+        wi += 1
+    }
+
+    // 3. Component Symbols + Bodies + Pin Stubs + RefDes text
+    let mut si: i64 = 0
+    while si < n_syms {
+        if doc.symbols[si].sheet_idx == active_sheet {
+            let sx = doc.symbols[si].x
+            let sy = doc.symbols[si].y
+            let is_pwr = doc.symbols[si].is_power || doc.symbols[si].refdes.starts_with("#PWR")
+            if is_pwr {
+                if sx - 2.0 < min_x { min_x = sx - 2.0 }; if sx + 2.0 > max_x { max_x = sx + 2.0 }
+                if sy - 2.0 < min_y { min_y = sy - 2.0 }; if sy + 2.0 > max_y { max_y = sy + 2.0 }
+                // Clean power symbol T-bar
+                decor_buf.push_f32x8(sx, sy, sx, sy - 2.2, 0.30, 0.0, 0.0, SEG_SCH_ACCENT)
+                decor_buf.push_f32x8(sx - 1.6, sy - 2.2, sx + 1.6, sy - 2.2, 0.36, 0.0, 0.0, SEG_SCH_ACCENT)
+                decor_count += 2
+            } else {
+                let is_res = doc.symbols[si].lib_id.contains(":R")
+                let hw = if is_res { 3.2 } else { 4.8 }
+                let hh = if is_res { 1.4 } else { 2.4 }
+                let x0 = sx - hw; let y0 = sy - hh; let x1 = sx + hw; let y1 = sy + hh
+                if x0 < min_x { min_x = x0 }; if x1 > max_x { max_x = x1 }
+                if y0 < min_y { min_y = y0 }; if y1 > max_y { max_y = y1 }
+                poly_verts += push_filled_rect_poly(mut poly_buf, x0, y0, x1, y1, 0.0, 0.0, 0.13, 0.16, 0.25, 0.90)
+                decor_count += push_rect_outline(mut decor_buf, x0, y0, x1, y1, 0.32, SEG_SCH_SYM)
+                if !doc.symbols[si].refdes.is_empty() {
+                    wquad_count += push_world_text(mut wquad_buf, x0 + 0.6, y0 - 1.6, 0.18, gui_truncate(doc.symbols[si].refdes.clone(), 8), 0.72, 0.88, 1.00, 0.92)
+                }
+            }
+        }
+        si += 1
+    }
+
+    // 4. Symbol Pins (stubs + terminal dots)
+    let mut pi: i64 = 0
+    while pi < n_pins {
+        let sidx = doc.pins[pi].sym_idx
+        if sidx >= 0 && sidx < n_syms && doc.symbols[sidx].sheet_idx == active_sheet {
+            let px = doc.pins[pi].x
+            let py = doc.pins[pi].y
+            let sx = doc.symbols[sidx].x
+            let sy = doc.symbols[sidx].y
+            if px < min_x { min_x = px }; if px > max_x { max_x = px }
+            if py < min_y { min_y = py }; if py > max_y { max_y = py }
+            let dx = sx - px; let dy = sy - py
+            let dl = (dx * dx + dy * dy).sqrt()
+            if dl > 0.5 {
+                let stub = if dl > 2.6 { 2.4 } else { dl * 0.55 }
+                decor_buf.push_f32x8(px, py, px + (dx / dl) * stub, py + (dy / dl) * stub, 0.24, 0.0, 0.0, SEG_SCH_SYM)
+                decor_count += 1
+            }
+            pad_buf.push_f32x8(px, py, 0.95, 0.95, 0.35, 0.0, 0.0, 5.0)
+            pad_count += 1
+        }
+        pi += 1
+    }
+
+    // 5. Sheet Pins, Junctions, No-Connects & Labels
+    let mut spi: i64 = 0
+    while spi < n_spins {
+        if doc.sheet_pins[spi].sheet_idx == active_sheet {
+            pad_buf.push_f32x8(doc.sheet_pins[spi].x, doc.sheet_pins[spi].y, 1.8, 1.8, 0.0, 0.0, 0.0, 6.0)
+            pad_count += 1
+        }
+        spi += 1
+    }
+
+    let juncs_v: view Vec<SchPoint> = view doc.junctions
+    let mut ji: i64 = 0
+    while ji < n_juncs {
+        if juncs_v[ji].sheet_idx == active_sheet {
+            pad_buf.push_f32x8(juncs_v[ji].x, juncs_v[ji].y, 1.35, 1.35, 0.0, 0.0, 0.0, 4.0)
+            pad_count += 1
+        }
+        ji += 1
+    }
+
+    let ncs_v: view Vec<SchPoint> = view doc.no_connects
+    let mut ni: i64 = 0
+    while ni < n_ncs {
+        if ncs_v[ni].sheet_idx == active_sheet {
+            let x = ncs_v[ni].x; let y = ncs_v[ni].y
+            decor_buf.push_f32x8(x - 0.9, y - 0.9, x + 0.9, y + 0.9, 0.26, 0.0, 0.0, SEG_SCH_NC)
+            decor_buf.push_f32x8(x - 0.9, y + 0.9, x + 0.9, y - 0.9, 0.26, 0.0, 0.0, SEG_SCH_NC)
+            decor_count += 2
+        }
+        ni += 1
+    }
+
+    let mut li: i64 = 0
+    while li < n_lbls {
+        if doc.labels[li].sheet_idx == active_sheet {
+            let lx = doc.labels[li].x; let ly = doc.labels[li].y
+            if lx < min_x { min_x = lx }; if lx > max_x { max_x = lx }
+            if ly < min_y { min_y = ly }; if ly > max_y { max_y = ly }
+            let kind_f = if doc.labels[li].is_global || doc.labels[li].is_hierarchical { 6.0 } else { 7.0 }
+            pad_buf.push_f32x8(lx, ly, 1.4, 1.4, 0.0, 0.0, 0.0, kind_f)
+            pad_count += 1
+            if !doc.labels[li].text.is_empty() && li < 1200 {
+                let tr = if doc.labels[li].is_global { 0.98 } else { 0.45 }
+                let tg = if doc.labels[li].is_global { 0.80 } else { 0.86 }
+                let tb = if doc.labels[li].is_global { 0.30 } else { 1.00 }
+                wquad_count += push_world_text(mut wquad_buf, lx + 1.0, ly - 1.2, 0.14, gui_truncate(doc.labels[li].text.clone(), 10), tr, tg, tb, 0.82)
+            }
+        }
+        li += 1
+    }
+
+    if max_x <= min_x { min_x = 0.0; max_x = 220.0; min_y = 0.0; max_y = 160.0 }
+
+    // 6. ERC Violations on active sheet
+    let n_viols = viols.len().to_i64()
+    let mut drc_buf = Bytes.with_capacity(n_viols * 32 + 32)
+    let mut drc_cnt: i64 = 0
+    let mut vi: i64 = 0
+    while vi < n_viols {
+        if viols[vi].sheet == active_sheet || active_sheet < 0 {
+            let sev = if viols[vi].is_error { 1.0 } else { 0.0 }
+            drc_buf.push_f32x8(viols[vi].x, viols[vi].y, 2.2, sev, vi.to_f64(), 0.0, 0.0, 0.0)
+            drc_cnt += 1
+        }
+        vi += 1
+    }
+
+    let t_pack1 = Clock.monotonic_ns()
+
+    // Upload GPU Data Textures
+    let dummy_vao = gl_gen_vao()
+
+    let poly_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(poly_tex, mut poly_buf)
+
+    let track_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(track_tex, mut track_buf)
+
+    let decor_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(decor_tex, mut decor_buf)
+
+    let pad_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(pad_tex, mut pad_buf)
+
+    let wquad_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(wquad_tex, mut wquad_buf)
+
+    let drc_tex = gl_gen_tex()
+    let _ = gl_upload_texbuf(drc_tex, mut drc_buf)
+
+    glFinish()
+    let t_up1 = Clock.monotonic_ns()
+    timings.pack_ms = (t_pack1 - t_pack0).to_f64() / 1.0e6
+    timings.upload_ms = (t_up1 - t_pack1).to_f64() / 1.0e6
+
+    GpuScene {
+        dummy_vao: dummy_vao,
+        poly_tex: poly_tex,
+        poly_verts: poly_verts,
+        track_tex: track_tex,
+        track_count: track_count,
+        decor_tex: decor_tex,
+        decor_count: decor_count,
+        pad_tex: pad_tex,
+        pad_count: pad_count,
+        wquad_tex: wquad_tex,
+        wquad_count: wquad_count,
+        drc_tex: drc_tex,
+        drc_count: drc_cnt,
+        cube_mesh_tex: 0,
+        cube_inst_tex: 0,
+        cube_inst_count: 0,
+        cyl_mesh_tex: 0,
+        cyl_inst_tex: 0,
+        cyl_inst_count: 0,
+        beacon_inst_tex: 0,
+        beacon_count: 0,
+        min_x: min_x,
+        min_y: min_y,
+        max_x: max_x,
+        max_y: max_y,
+        board_thick: 1.6,
+    }
+}
+
+fn upload_violations_vbo(mut scene: GpuScene, viols: Vec<UiViolation>, active_sheet: i64, is_sch: bool) -> () {
+    let n = viols.len().to_i64()
+    let mut drc_buf = Bytes.with_capacity(n * 32 + 32)
+    let mut beacon_buf = Bytes.with_capacity(n * 64 + 64)
+    let board_cx = 0.5 * (scene.min_x + scene.max_x)
+    let board_cy = 0.5 * (scene.min_y + scene.max_y)
+    let mut cnt: i64 = 0
+    let mut bcnt: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if !is_sch || viols[i].sheet == active_sheet || active_sheet < 0 {
+            let sev = if viols[i].is_error { 1.0 } else { 0.0 }
+            let rad = if is_sch { 1.8 } else { 1.6 }
+            drc_buf.push_f32x8(viols[i].x, viols[i].y, rad, sev, i.to_f64(), 0.0, 0.0, 0.0)
+            if !is_sch && viols[i].is_error {
+                beacon_buf.push_f32x8(
+                    viols[i].x - board_cx, 0.5 * scene.board_thick + 3.4, viols[i].y - board_cy, 0.785,
+                    1.35, 3.6, 1.35, 0.35,
+                )
+                beacon_buf.push_f32x8(1.0, 0.16, 0.28, 0.88, 1.0, 0.32, 0.42, 3.0)
+                bcnt += 1
+            }
+            cnt += 1
+        }
+        i += 1
+    }
+    let _ = gl_upload_texbuf(scene.drc_tex, mut drc_buf)
+    scene.drc_count = cnt
+    if !is_sch && scene.beacon_inst_tex != 0 {
+        let _ = gl_upload_texbuf(scene.beacon_inst_tex, mut beacon_buf)
+        scene.beacon_count = bcnt
+    }
+}
+
+// ============================================================================
+// Camera & Viewer State
+// ============================================================================
+
+struct AppState {
+    mode: i64,
+    is_sch: bool,
+    all_rules: bool,
+    threads: i64,
+    vp_w: i64,
+    vp_h: i64,
+    // 2D camera
+    cam_x: f64,
+    cam_y: f64,
+    base_half_h: f64,
+    zoom: f64,
+    // 3D orbit camera
+    yaw: f64,
+    pitch: f64,
+    dist: f64,
+    base_dist: f64,
+    // Layer & overlay toggles
+    layer_mask: i64,
+    show_zones: bool,
+    show_drc: bool,
+    highlight_net: i64,
+    focus_viol: i64,
+    active_sheet: i64,
+    // Telemetry & HUD readouts
+    file_name: str,
+    stats_line: str,
+    drc_ms: f64,
+    viol_total: i64,
+    viol_errors: i64,
+    viol_warns: i64,
+    fps_est: f64,
+    frame_ms_est: f64,
+    cursor_wx: f64,
+    cursor_wy: f64,
+}
+
+fn fit_camera_to_scene(mut st: AppState, scene: GpuScene) -> () {
+    let bw = scene.max_x - scene.min_x
+    let bh = scene.max_y - scene.min_y
+    let aspect = st.vp_w.to_f64() / (if st.vp_h > 0 { st.vp_h.to_f64() } else { 720.0 })
+    // Account for left HUD panel (192 px) and top/bottom bars (76 px)
+    let avail_w_frac = ((st.vp_w - 220).to_f64() / st.vp_w.to_f64()).clamp(0.45, 0.92)
+    let avail_h_frac = ((st.vp_h - 104).to_f64() / st.vp_h.to_f64()).clamp(0.50, 0.92)
+    let need_h_from_y = (bh * 0.54) / avail_h_frac
+    let need_h_from_x = ((bw * 0.54) / avail_w_frac) / aspect
+    let bh_fit = if need_h_from_y > need_h_from_x { need_h_from_y } else { need_h_from_x }
+    st.base_half_h = if bh_fit > 1.0 { bh_fit } else { 50.0 }
+    st.zoom = 1.0
+
+    // Center world nicely in the open canvas to the right of the left HUD panel
+    let px_mm = (2.0 * st.base_half_h) / st.vp_h.to_f64()
+    st.cam_x = 0.5 * (scene.min_x + scene.max_x) - 94.0 * px_mm
+    st.cam_y = 0.5 * (scene.min_y + scene.max_y) - 4.0 * px_mm
+
+    let diag = (bw * bw + bh * bh).sqrt()
+    st.base_dist = if diag > 10.0 { diag * 0.66 } else { 150.0 }
+    st.dist = st.base_dist
+    st.yaw = 0.52
+    st.pitch = 0.56
+}
+
+fn focus_camera_on_violation(mut st: AppState, viols: Vec<UiViolation>, idx: i64, target_zoom: f64) -> () {
+    let n = viols.len().to_i64()
+    if n <= 0 || idx < 0 || idx >= n {
+        return ()
+    }
+    st.focus_viol = idx
+    st.zoom = if target_zoom > 0.1 { target_zoom } else { 12.0 }
+    let half_h = st.base_half_h / st.zoom
+    let px_mm = (2.0 * half_h) / st.vp_h.to_f64()
+    st.cam_x = viols[idx].x - 90.0 * px_mm
+    st.cam_y = viols[idx].y
+}
+
+fn screen_to_world_x(st: AppState, sx: f64) -> f64 {
+    let aspect = st.vp_w.to_f64() / st.vp_h.to_f64()
+    let half_h = st.base_half_h / st.zoom
+    let half_w = half_h * aspect
+    let ndc_x = (sx / st.vp_w.to_f64()) * 2.0 - 1.0
+    st.cam_x + ndc_x * half_w
+}
+
+fn screen_to_world_y(st: AppState, sy: f64) -> f64 {
+    let half_h = st.base_half_h / st.zoom
+    let ndc_y = 1.0 - (sy / st.vp_h.to_f64()) * 2.0
+    st.cam_y - ndc_y * half_h
+}
+
+/// Picks the nearest net under `(wx, wy)` in 2D PCB mode (`-1` if none within tolerance).
+fn pick_nearest_net(board: PcbBoard, wx: f64, wy: f64, tol: f64, lmask: i64) -> i64 {
+    let mut best_d2 = tol * tol
+    let mut best_net: i64 = -1
+    let lm_u = lmask.to_u64()
+
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let np = board.pads.len().to_i64()
+    let mut i: i64 = 0
+    while i < np {
+        if (pads_v[i].layer_mask & lm_u) != 0u64 {
+            let dx = wx - pads_v[i].x; let dy = wy - pads_v[i].y
+            let r = 0.5 * (if pads_v[i].sx > pads_v[i].sy { pads_v[i].sx } else { pads_v[i].sy })
+            let d2 = dx * dx + dy * dy
+            let lim = (r + tol) * (r + tol)
+            if d2 < lim && d2 < best_d2 {
+                best_d2 = d2
+                best_net = pads_v[i].net
+            }
+        }
+        i += 1
+    }
+
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let nv = board.vias.len().to_i64()
+    i = 0
+    while i < nv {
+        if (vias_v[i].layer_mask & lm_u) != 0u64 {
+            let dx = wx - vias_v[i].x; let dy = wy - vias_v[i].y
+            let d2 = dx * dx + dy * dy
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_net = vias_v[i].net
+            }
+        }
+        i += 1
+    }
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let nt = board.tracks.len().to_i64()
+    i = 0
+    while i < nt {
+        if (tracks_v[i].layer_mask & lm_u) != 0u64 {
+            let x1 = tracks_v[i].x1; let x2 = tracks_v[i].x2
+            let lo_x = (if x1 < x2 { x1 } else { x2 }) - tol
+            let hi_x = (if x1 > x2 { x1 } else { x2 }) + tol
+            if wx >= lo_x && wx <= hi_x {
+                let y1 = tracks_v[i].y1; let y2 = tracks_v[i].y2
+                let lo_y = (if y1 < y2 { y1 } else { y2 }) - tol
+                let hi_y = (if y1 > y2 { y1 } else { y2 }) + tol
+                if wy >= lo_y && wy <= hi_y {
+                    let d2 = pt_seg_dist_sq(wx, wy, x1, y1, x2, y2)
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_net = tracks_v[i].net
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    best_net
+}
+
+// ============================================================================
+// Live DRC / ERC Runner Helpers
+// ============================================================================
+
+fn run_live_pcb_drc(
+    board: PcbBoard,
+    input_path: str,
+    all_rules: bool,
+    threads: i64,
+    fp_libs: FootprintLibraryIndex,
+    mut out_ms: Vec<f64>,
+) -> Vec<UiViolation> needs { Clock, Fs } {
+    let t0 = Clock.monotonic_ns()
+    let mut rep = if all_rules {
+        run_pcb_drc_all_rules_with_libs(board, threads, fp_libs, 199)
+    } else if threads <= 1 {
+        run_pcb_drc(board)
+    } else {
+        run_pcb_drc_parallel(board, threads)
+    }
+    let sib_dru = gui_sibling_dru(input_path)
+    if Fs.is_file(sib_dru.clone()) {
+        match gui_read_file(sib_dru) {
+            Result.Ok(dsrc) => {
+                match parse_kicad_dru(dsrc) {
+                    Result.Ok(ddoc) => { drc_append_dru(mut rep, board, ddoc) }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+    }
+    let t1 = Clock.monotonic_ns()
+    out_ms.set(0, (t1 - t0).to_f64() / 1.0e6)
+
+    let n = rep.violations.len().to_i64()
+    let mut out: Vec<UiViolation> = Vec.with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        out.push(UiViolation {
+            x: rep.violations[i].x,
+            y: rep.violations[i].y,
+            is_error: rep.violations[i].severity == "error",
+            sheet: 0,
+            rule: rep.violations[i].rule.clone(),
+            message: rep.violations[i].message.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+fn run_live_sch_erc(
+    doc: SchDoc,
+    all_rules: bool,
+    sym_libs: SymbolLibraryIndex,
+    mut out_ms: Vec<f64>,
+) -> Vec<UiViolation> needs { Clock } {
+    let t0 = Clock.monotonic_ns()
+    let rep = if all_rules {
+        run_sch_erc_all_rules_with_libs(doc, sym_libs)
+    } else {
+        run_sch_erc(doc)
+    }
+    let t1 = Clock.monotonic_ns()
+    out_ms.set(0, (t1 - t0).to_f64() / 1.0e6)
+
+    let n = rep.violations.len().to_i64()
+    let mut out: Vec<UiViolation> = Vec.with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        out.push(UiViolation {
+            x: rep.violations[i].x,
+            y: rep.violations[i].y,
+            is_error: rep.violations[i].severity == "error",
+            sheet: rep.violations[i].sheet,
+            rule: rep.violations[i].rule.clone(),
+            message: rep.violations[i].message.clone(),
+        })
+        i += 1
+    }
+    out
+}
+
+fn update_viol_counts(mut st: AppState, viols: Vec<UiViolation>) -> () {
+    let n = viols.len().to_i64()
+    let mut errs: i64 = 0
+    let mut warns: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if viols[i].is_error { errs += 1 } else { warns += 1 }
+        i += 1
+    }
+    st.viol_total = n
+    st.viol_errors = errs
+    st.viol_warns = warns
+    if st.focus_viol >= n {
+        st.focus_viol = if n > 0 { 0 } else { -1 }
+    }
+}
+
+// ============================================================================
+// Frame Rendering (2D PCB, 3D PCB, Schematic + 1-Draw-Call HUD)
+// ============================================================================
+
+fn render_hud_overlay(
+    mut hud: HudRenderer,
+    st: AppState,
+    board: PcbBoard,
+    viols: Vec<UiViolation>,
+) -> () {
+    hud_begin(mut hud)
+    let w = st.vp_w.to_f64()
+    let h = st.vp_h.to_f64()
+
+    // --- Top Bar (Obsidian Slate #0B0E1D + Gold bottom trim) ---
+    hud_rect(mut hud, 0.0, 0.0, w, 38.0, 0.043, 0.055, 0.114, 0.94)
+    hud_rect(mut hud, 0.0, 37.0, w, 1.5, 0.886, 0.714, 0.298, 0.78)
+
+    hud_text(mut hud, 14.0, 14.0, 1.5, "STONE-KICAD GPU 0.2.0", 0.94, 0.76, 0.32, 1.0)
+    hud_rect(mut hud, 214.0, 8.0, 1.0, 22.0, 0.24, 0.30, 0.44, 0.85)
+    hud_text(mut hud, 226.0, 14.0, 1.5, gui_truncate(st.file_name.clone(), 22), 0.92, 0.95, 1.0, 1.0)
+    hud_rect(mut hud, 434.0, 8.0, 1.0, 22.0, 0.24, 0.30, 0.44, 0.85)
+    hud_text(mut hud, 446.0, 14.0, 1.5, st.stats_line.clone(), 0.64, 0.74, 0.88, 0.96)
+
+    // Right-side Top Bar: Mode badge + DRC/ERC pill + FPS readout
+    let mode_lbl = if st.mode == MODE_PCB_3D { "3D PCB" } else if st.mode == MODE_SCH { "SCHEMATIC" } else { "2D PCB" }
+    let drc_tag = if st.is_sch { "ERC: " } else { "DRC: " }
+    let drc_txt = drc_tag + st.viol_total.to_str() + " (" + gui_fmt_fixed(st.drc_ms, 1) + " ms)"
+    let fps_txt = "FPS " + gui_fmt_fixed(st.fps_est, 1) + " (" + gui_fmt_fixed(st.frame_ms_est, 2) + " ms)"
+
+    let fps_w = hud_text_width(fps_txt.clone(), 1.5)
+    let drc_w = hud_text_width(drc_txt.clone(), 1.5)
+    let mode_w = hud_text_width(mode_lbl, 1.5)
+    let rx_fps = w - fps_w - 14.0
+    let rx_drc = rx_fps - drc_w - 24.0
+    let rx_mode = rx_drc - mode_w - 24.0
+
+    hud_panel(mut hud, rx_mode - 8.0, 7.0, mode_w + 16.0, 24.0, 0.10, 0.15, 0.26, 0.95, 0.42, 0.56, 0.78, 0.75)
+    hud_text(mut hud, rx_mode, 14.0, 1.5, mode_lbl, 0.78, 0.90, 1.0, 1.0)
+
+    let d_r = if st.viol_total > 0 { 0.98 } else { 0.28 }
+    let d_g = if st.viol_total > 0 { 0.26 } else { 0.88 }
+    let d_b = if st.viol_total > 0 { 0.36 } else { 0.50 }
+    hud_panel(mut hud, rx_drc - 8.0, 7.0, drc_w + 16.0, 24.0, 0.12, 0.06, 0.10, 0.95, d_r, d_g, d_b, 0.85)
+    hud_text(mut hud, rx_drc, 14.0, 1.5, drc_txt, d_r, d_g, d_b, 1.0)
+
+    hud_text(mut hud, rx_fps, 14.0, 1.5, fps_txt, 0.42, 0.92, 0.62, 1.0)
+
+    // --- Left Layer / Inspector Panel ---
+    let px = 12.0
+    let py = 50.0
+    let pw = 180.0
+    let ph = if st.is_sch { 232.0 } else { 294.0 }
+    hud_panel(mut hud, px, py, pw, ph, 0.043, 0.055, 0.114, 0.90, 0.34, 0.42, 0.58, 0.70)
+    hud_rect(mut hud, px + 1.0, py + 1.0, pw - 2.0, 24.0, 0.08, 0.11, 0.20, 0.92)
+
+    if !st.is_sch {
+        hud_text(mut hud, px + 10.0, py + 8.0, 1.5, "COPPER LAYERS", 0.92, 0.76, 0.32, 1.0)
+        let mut ry = py + 34.0
+        let step_y = 24.0
+        let mut row: i64 = 0
+        while row < 6 {
+            let is_on = if row == 0 { (st.layer_mask & 1) != 0 }
+                else if row == 1 { (st.layer_mask & 32) != 0 }
+                else if row == 2 { (st.layer_mask & 2) != 0 }
+                else if row == 3 { (st.layer_mask & 4) != 0 }
+                else if row == 4 { st.show_zones }
+                else { st.show_drc }
+            let sr = if row == 0 { 0.92 } else if row == 1 { 0.24 } else if row == 2 { 0.92 } else if row == 3 { 0.17 } else if row == 4 { 0.26 } else { 1.00 }
+            let sg = if row == 0 { 0.28 } else if row == 1 { 0.56 } else if row == 2 { 0.64 } else if row == 3 { 0.80 } else if row == 4 { 0.78 } else { 0.22 }
+            let sb = if row == 0 { 0.28 } else if row == 1 { 1.00 } else if row == 2 { 0.19 } else if row == 3 { 0.74 } else if row == 4 { 0.52 } else { 0.32 }
+            let nm = if row == 0 { "1: F.Cu" }
+                else if row == 1 { "2: B.Cu" }
+                else if row == 2 { "3: In1.Cu" }
+                else if row == 3 { "4: In2.Cu" }
+                else if row == 4 { "5: Zones" }
+                else { "6: DRC" }
+
+            let sw_a = if is_on { 1.0 } else { 0.22 }
+            hud_panel(mut hud, px + 10.0, ry, 14.0, 14.0, sr, sg, sb, sw_a, 0.75, 0.80, 0.90, 0.6)
+            let tx_a = if is_on { 0.96 } else { 0.40 }
+            hud_text(mut hud, px + 32.0, ry + 2.0, 1.5, nm, 0.88, 0.92, 0.98, tx_a)
+            let st_lbl = if is_on { "ON" } else { "OFF" }
+            let st_r = if is_on { 0.36 } else { 0.55 }
+            let st_g = if is_on { 0.90 } else { 0.42 }
+            let st_b = if is_on { 0.56 } else { 0.45 }
+            hud_text(mut hud, px + pw - 36.0, ry + 2.0, 1.5, st_lbl, st_r, st_g, st_b, 0.95)
+            ry = ry + step_y
+            row += 1
+        }
+        hud_rect(mut hud, px + 8.0, ry + 4.0, pw - 16.0, 1.0, 0.26, 0.34, 0.50, 0.70)
+        ry = ry + 14.0
+        let rmode = if st.all_rules { "ALL-RULES 16T" } else { "STANDARD 16T" }
+        hud_text(mut hud, px + 10.0, ry, 1.5, rmode, 0.92, 0.76, 0.32, 0.95)
+        ry = ry + 20.0
+        hud_text(mut hud, px + 10.0, ry, 1.5, "ERR:  " + st.viol_errors.to_str(), 1.0, 0.32, 0.40, 1.0)
+        ry = ry + 18.0
+        hud_text(mut hud, px + 10.0, ry, 1.5, "WARN: " + st.viol_warns.to_str(), 1.0, 0.74, 0.22, 1.0)
+        ry = ry + 22.0
+        if st.highlight_net >= 0 {
+            let n_nets = board.net_names.len().to_i64()
+            let nname = if st.highlight_net < n_nets && !board.net_names[st.highlight_net].is_empty() {
+                board.net_names[st.highlight_net].clone()
+            } else {
+                "NET_" + st.highlight_net.to_str()
+            }
+            hud_text(mut hud, px + 10.0, ry, 1.5, "NET: " + gui_truncate(nname, 12), 1.0, 0.85, 0.30, 1.0)
+        } else {
+            hud_text(mut hud, px + 10.0, ry, 1.5, "NET: ALL", 0.58, 0.68, 0.82, 0.85)
+        }
+    } else {
+        hud_text(mut hud, px + 10.0, py + 8.0, 1.5, "SCHEMATIC", 0.92, 0.76, 0.32, 1.0)
+        let mut ry = py + 34.0
+        hud_panel(mut hud, px + 10.0, ry, 14.0, 14.0, 0.24, 0.86, 0.48, 1.0, 0.8, 0.9, 0.9, 0.5)
+        hud_text(mut hud, px + 32.0, ry + 2.0, 1.5, "Wires", 0.88, 0.94, 1.0, 0.95)
+        ry = ry + 22.0
+        hud_panel(mut hud, px + 10.0, ry, 14.0, 14.0, 0.16, 0.30, 0.58, 1.0, 0.90, 0.72, 0.30, 0.95)
+        hud_text(mut hud, px + 32.0, ry + 2.0, 1.5, "Sheets", 0.88, 0.94, 1.0, 0.95)
+        ry = ry + 22.0
+        hud_panel(mut hud, px + 10.0, ry, 14.0, 14.0, 0.90, 0.42, 0.35, 1.0, 0.8, 0.9, 0.9, 0.5)
+        hud_text(mut hud, px + 32.0, ry + 2.0, 1.5, "Symbols", 0.88, 0.94, 1.0, 0.95)
+        ry = ry + 22.0
+        hud_panel(mut hud, px + 10.0, ry, 14.0, 14.0, 0.38, 0.80, 1.00, 1.0, 0.8, 0.9, 0.9, 0.5)
+        hud_text(mut hud, px + 32.0, ry + 2.0, 1.5, "Labels", 0.88, 0.94, 1.0, 0.95)
+        ry = ry + 22.0
+        hud_panel(mut hud, px + 10.0, ry, 14.0, 14.0, 1.00, 0.22, 0.32, if st.show_drc { 1.0 } else { 0.25 }, 0.8, 0.9, 0.9, 0.5)
+        hud_text(mut hud, px + 32.0, ry + 2.0, 1.5, "ERC Overlay", 0.88, 0.94, 1.0, 0.95)
+        ry = ry + 26.0
+        hud_rect(mut hud, px + 8.0, ry, pw - 16.0, 1.0, 0.26, 0.34, 0.50, 0.70)
+        ry = ry + 10.0
+        hud_text(mut hud, px + 10.0, ry, 1.5, "ERR:  " + st.viol_errors.to_str(), 1.0, 0.32, 0.40, 1.0)
+        ry = ry + 18.0
+        hud_text(mut hud, px + 10.0, ry, 1.5, "WARN: " + st.viol_warns.to_str(), 1.0, 0.74, 0.22, 1.0)
+        ry = ry + 18.0
+        hud_text(mut hud, px + 10.0, ry, 1.5, "SHEET: #" + st.active_sheet.to_str(), 0.75, 0.86, 1.0, 0.95)
+    }
+
+    // --- Bottom Status Bar ---
+    let by = h - 32.0
+    hud_rect(mut hud, 0.0, by, w, 32.0, 0.043, 0.055, 0.114, 0.94)
+    hud_rect(mut hud, 0.0, by, w, 1.0, 0.30, 0.38, 0.54, 0.80)
+
+    let coord_txt = if st.mode == MODE_PCB_3D {
+        "ORBIT YAW:" + gui_fmt_fixed(st.yaw * 57.2958, 0) + " PITCH:" + gui_fmt_fixed(st.pitch * 57.2958, 0) + " DIST:" + gui_fmt_fixed(st.dist, 0) + "mm"
+    } else {
+        "XY: (" + gui_fmt_fixed(st.cursor_wx, 2) + ", " + gui_fmt_fixed(st.cursor_wy, 2) + ") mm   ZOOM: " + gui_fmt_fixed(st.zoom * 100.0, 0) + "%"
+    }
+    hud_text(mut hud, 14.0, by + 11.0, 1.5, coord_txt.clone(), 0.78, 0.88, 1.0, 0.96)
+
+    // Active violation banner in bottom bar (dynamically placed after coord_txt -> zero overlap!)
+    if st.focus_viol >= 0 && st.focus_viol < viols.len().to_i64() {
+        let cw = hud_text_width(coord_txt, 1.5)
+        let div_x = 14.0 + cw + 14.0
+        hud_rect(mut hud, div_x, by + 6.0, 1.0, 20.0, 0.28, 0.36, 0.52, 0.85)
+        let vx = div_x + 14.0
+        let max_chars = ((w - vx - 16.0) / 9.0).floor().to_i64()
+        let fv = viols[st.focus_viol]
+        let vtxt = "[" + (st.focus_viol + 1).to_str() + "/" + st.viol_total.to_str() + "] " + fv.rule + " @ (" + gui_fmt_fixed(fv.x, 2) + "," + gui_fmt_fixed(fv.y, 2) + "): " + fv.message
+        let vr = 1.0
+        let vg = if fv.is_error { 0.42 } else { 0.78 }
+        let vb = if fv.is_error { 0.48 } else { 0.28 }
+        hud_text(mut hud, vx, by + 11.0, 1.5, gui_truncate(vtxt, if max_chars > 12 { max_chars } else { 12 }), vr, vg, vb, 1.0)
+    } else {
+        let hints = "1-6:LAYERS  V/3:2D-3D  D:DRC  A:ALL-RULES  R:RUN  F:FIT  [/]:VIOL  S:SHOT  ESC:QUIT"
+        let hw = hud_text_width(hints, 1.5)
+        hud_text(mut hud, w - hw - 14.0, by + 11.0, 1.5, hints, 0.62, 0.72, 0.86, 0.92)
+    }
+
+    hud_flush(mut hud, st.vp_w, st.vp_h)
+}
+
+fn render_frame(
+    sh: GpuShaders,
+    scene: GpuScene,
+    mut hud: HudRenderer,
+    st: AppState,
+    board: PcbBoard,
+    viols: Vec<UiViolation>,
+    time_s: f64,
+) -> () {
+    glViewport(0, 0, st.vp_w, st.vp_h)
+    glClearColor(0.028, 0.038, 0.068, 1.0)
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+    glBindVertexArray(scene.dummy_vao)
+
+    let aspect = st.vp_w.to_f64() / (if st.vp_h > 0 { st.vp_h.to_f64() } else { 720.0 })
+
+    if st.mode == MODE_PCB_3D {
+        // --- 3D PERSPECTIVE PCB RENDERER ---
+        let board_cx = 0.5 * (scene.min_x + scene.max_x)
+        let board_cy = 0.5 * (scene.min_y + scene.max_y)
+        let bw = scene.max_x - scene.min_x
+        let bh = scene.max_y - scene.min_y
+        let diag = (bw * bw + bh * bh).sqrt()
+        let cp = st.pitch.cos(); let sp = st.pitch.sin()
+        let cy = st.yaw.cos(); let sy = st.yaw.sin()
+        let ex = st.dist * cp * sy
+        let ey = st.dist * sp
+        let ez = st.dist * cp * cy
+        let shift = st.dist * 0.065
+        let tx = -cy * shift
+        let tz = sy * shift
+
+        let proj = mat4_perspective(0.76, aspect, 0.5, diag * 8.0 + 400.0)
+        let view_m = mat4_look_at(ex + tx, ey, ez + tz, tx, 0.0, tz, 0.0, 1.0, 0.0)
+        let vp_m = mat4_mul(proj, view_m)
+
+        glEnable(GL_DEPTH_TEST)
+        glDepthFunc(GL_LEQUAL)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+        // 1. 3D Solid FR-4 Substrate + Extruded IC Bodies
+        if scene.cube_inst_count > 0 {
+            glUseProgram(sh.prog_3d_solid)
+            glUniformMatrix4fv(sh.s3_u_vp, 1, GL_FALSE, vp_m.as_ptr())
+            glUniform3f(sh.s3_u_eye, ex + tx, ey, ez + tz)
+            glUniform1i(sh.s3_u_inst, 0)
+            glUniform1i(sh.s3_u_mesh, 1)
+            gl_bind_tex0(scene.cube_inst_tex)
+            gl_bind_tex1(scene.cube_mesh_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 36, scene.cube_inst_count)
+        }
+
+        // 2. 3D Metallic Via Barrels (8-sided cylinders)
+        if scene.cyl_inst_count > 0 {
+            glUseProgram(sh.prog_3d_solid)
+            glUniformMatrix4fv(sh.s3_u_vp, 1, GL_FALSE, vp_m.as_ptr())
+            glUniform3f(sh.s3_u_eye, ex + tx, ey, ez + tz)
+            glUniform1i(sh.s3_u_inst, 0)
+            glUniform1i(sh.s3_u_mesh, 1)
+            gl_bind_tex0(scene.cyl_inst_tex)
+            gl_bind_tex1(scene.cyl_mesh_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 96, scene.cyl_inst_count)
+        }
+
+        // 3. 3D GPU-Instanced Copper Tracks on Top & Bottom Surfaces (reuses 2D texture!)
+        if scene.track_count > 0 {
+            glUseProgram(sh.prog_3d_track)
+            glUniformMatrix4fv(sh.t3_u_vp, 1, GL_FALSE, vp_m.as_ptr())
+            glUniform4f(sh.t3_u_center, board_cx, board_cy, 0.5 * scene.board_thick, 0.0)
+            glUniform1i(sh.t3_u_lmask, st.layer_mask)
+            glUniform1i(sh.t3_u_hnet, st.highlight_net)
+            glUniform1i(sh.t3_u_buf, 0)
+            gl_bind_tex0(scene.track_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.track_count)
+        }
+
+        // 4. 3D GPU-Instanced ENIG Gold Pads & Drilled Vias (reuses 2D texture!)
+        if scene.pad_count > 0 {
+            glUseProgram(sh.prog_3d_pad)
+            glUniformMatrix4fv(sh.p3_u_vp, 1, GL_FALSE, vp_m.as_ptr())
+            glUniform4f(sh.p3_u_center, board_cx, board_cy, 0.5 * scene.board_thick, 0.0)
+            glUniform1i(sh.p3_u_lmask, st.layer_mask)
+            glUniform1i(sh.p3_u_hnet, st.highlight_net)
+            glUniform1i(sh.p3_u_buf, 0)
+            gl_bind_tex0(scene.pad_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.pad_count)
+        }
+
+        // 5. 3D DRC Violation Beacons
+        if st.show_drc && scene.beacon_count > 0 {
+            glUseProgram(sh.prog_3d_solid)
+            glUniformMatrix4fv(sh.s3_u_vp, 1, GL_FALSE, vp_m.as_ptr())
+            glUniform3f(sh.s3_u_eye, ex + tx, ey, ez + tz)
+            glUniform1i(sh.s3_u_inst, 0)
+            glUniform1i(sh.s3_u_mesh, 1)
+            gl_bind_tex0(scene.beacon_inst_tex)
+            gl_bind_tex1(scene.cube_mesh_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 36, scene.beacon_count)
+        }
+
+        // 6. 3D Drafting Floor Grid (rendered translucent after opaques with depth test)
+        glDepthMask(GL_FALSE)
+        glUseProgram(sh.prog_3d_grid)
+        glUniformMatrix4fv(sh.g3_u_vp, 1, GL_FALSE, vp_m.as_ptr())
+        glUniform1f(sh.g3_u_y, -(0.5 * scene.board_thick + 2.4))
+        glUniform1f(sh.g3_u_extent, diag * 1.45)
+        glDrawArrays(GL_TRIANGLES, 0, 6)
+        glDepthMask(GL_TRUE)
+    } else {
+        // --- 2D GPU-INSTANCED PCB / SCHEMATIC RENDERER ---
+        let half_h = st.base_half_h / st.zoom
+        let scale_y = 1.0 / half_h
+        let scale_x = scale_y / aspect
+
+        glDisable(GL_DEPTH_TEST)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+
+        // 1. Background drafting grid & PCB substrate
+        glUseProgram(sh.prog_bg)
+        glUniform4f(sh.bg_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+        glUniform2f(sh.bg_u_vp, st.vp_w.to_f64(), st.vp_h.to_f64())
+        glUniform4f(sh.bg_u_board, scene.min_x, scene.min_y, scene.max_x, scene.max_y)
+        glUniform1i(sh.bg_u_mode, st.mode)
+        glDrawArrays(GL_TRIANGLES, 0, 6)
+
+        // 2. Triangulated Copper Zones (PCB) OR Sheet/Symbol Boxes (Schematic)
+        if scene.poly_verts > 0 && (st.is_sch || st.show_zones) {
+            glUseProgram(sh.prog_poly)
+            glUniform4f(sh.poly_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+            glUniform1i(sh.poly_u_lmask, st.layer_mask)
+            glUniform1i(sh.poly_u_hnet, st.highlight_net)
+            glUniform1f(sh.poly_u_hatch, if st.is_sch { 0.0 } else { 1.0 })
+            glUniform1i(sh.poly_u_buf, 0)
+            gl_bind_tex0(scene.poly_tex)
+            glDrawArrays(GL_TRIANGLES, 0, scene.poly_verts)
+        }
+
+        // 3. GPU-Instanced Tracks / Schematic Wires (1 draw call for ALL 100k tracks!)
+        if scene.track_count > 0 {
+            glUseProgram(sh.prog_track)
+            glUniform4f(sh.trk_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+            glUniform1f(sh.trk_u_vph, st.vp_h.to_f64())
+            glUniform1i(sh.trk_u_lmask, st.layer_mask)
+            glUniform1i(sh.trk_u_hnet, st.highlight_net)
+            glUniform1i(sh.trk_u_buf, 0)
+            gl_bind_tex0(scene.track_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.track_count)
+        }
+
+        // 4. Edge.Cuts, Courtyards, Schematic Symbol & Sheet Outlines
+        if scene.decor_count > 0 {
+            glUseProgram(sh.prog_track)
+            glUniform4f(sh.trk_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+            glUniform1f(sh.trk_u_vph, st.vp_h.to_f64())
+            glUniform1i(sh.trk_u_lmask, st.layer_mask)
+            glUniform1i(sh.trk_u_hnet, -1)
+            glUniform1i(sh.trk_u_buf, 0)
+            gl_bind_tex0(scene.decor_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.decor_count)
+        }
+
+        // 5. GPU-Instanced Pads & Vias / Schematic Junctions, Pins & Labels (1 draw call!)
+        if scene.pad_count > 0 {
+            glUseProgram(sh.prog_pad)
+            glUniform4f(sh.pad_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+            glUniform1f(sh.pad_u_vph, st.vp_h.to_f64())
+            glUniform1i(sh.pad_u_lmask, st.layer_mask)
+            glUniform1i(sh.pad_u_hnet, st.highlight_net)
+            glUniform1i(sh.pad_u_buf, 0)
+            gl_bind_tex0(scene.pad_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.pad_count)
+        }
+
+        // 6. Schematic World-Space Text Labels & Sheet Titles (1 draw call!)
+        if scene.wquad_count > 0 {
+            glUseProgram(sh.prog_wquad)
+            glUniform4f(sh.wq_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+            glUniform1i(sh.wq_u_buf, 0)
+            gl_bind_tex0(scene.wquad_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.wquad_count)
+        }
+
+        // 7. Pulsing DRC / ERC Violation Overlay (1 draw call!)
+        if st.show_drc && scene.drc_count > 0 {
+            glUseProgram(sh.prog_drc)
+            glUniform4f(sh.drc_u_cam, st.cam_x, st.cam_y, scale_x, scale_y)
+            glUniform1f(sh.drc_u_vph, st.vp_h.to_f64())
+            glUniform1f(sh.drc_u_time, time_s)
+            glUniform1i(sh.drc_u_focus, st.focus_viol)
+            glUniform1i(sh.drc_u_buf, 0)
+            gl_bind_tex0(scene.drc_tex)
+            glDrawArraysInstanced(GL_TRIANGLES, 0, 6, scene.drc_count)
+        }
+    }
+    glBindVertexArray(0)
+
+    // 8. Crisp 1-Draw-Call HUD Overlay
+    render_hud_overlay(mut hud, st, board, viols)
+}
+
+// ============================================================================
+// CLI Usage & Main Application Entrypoint
+// ============================================================================
+
+fn print_gui_usage() -> () needs { Stdio } {
+    Stdio.println("stone-kicad-gui 0.2.0 — 100% Pure-Stone OpenGL 3.3 Core PCB, 3D & Schematic Viewer")
+    Stdio.println("")
+    Stdio.println("USAGE:")
+    Stdio.println("  stone-kicad-gui <file.kicad_pcb|file.kicad_sch> [OPTIONS]")
+    Stdio.println("")
+    Stdio.println("OPTIONS:")
+    Stdio.println("  --all-rules             Enable full KiCad 10 extended DRC/ERC rule suite")
+    Stdio.println("  --mode 2d|3d            Initial PCB render mode (default: 2d)")
+    Stdio.println("  --zoom <factor>         Initial zoom multiplier (default: 1.0)")
+    Stdio.println("  --focus-violation <idx> Focus & center camera on violation index")
+    Stdio.println("  --bench-frames <N>      Run N unthrottled animated GPU frames & report FPS/ms")
+    Stdio.println("  --screenshot <out.ppm>  Capture live GPU framebuffer to P6 PPM file")
+    Stdio.println("  --width <W>             Viewport width in pixels (default: 1280)")
+    Stdio.println("  --height <H>            Viewport height in pixels (default: 720)")
+    Stdio.println("  --threads <N>           Parallel DRC thread count (default: 16)")
+    Stdio.println("  --hidden                Run with hidden GLFW window + 4x MSAA offscreen FBO")
+}
+
+pub fn main() -> u8 needs { Stdio, Fs, Env, Clock } {
+    let t_app_start = Clock.monotonic_ns()
+    let args: Vec<str> = Env.args()
+    let argc: i64 = args.len().to_i64()
+    if argc <= 1 {
+        print_gui_usage()
+        return 0u8
+    }
+
+    let mut input_path = ""
+    let mut all_rules = false
+    let mut req_mode = "2d"
+    let mut req_zoom: f64 = 0.0
+    let mut focus_viol: i64 = -1
+    let mut bench_frames: i64 = 0
+    let mut screenshot_path = ""
+    let mut win_w: i64 = 1280
+    let mut win_h: i64 = 720
+    let mut threads: i64 = 16
+    let mut hidden = false
+
+    let mut ai: i64 = 1
+    while ai < argc {
+        let a = args[ai].clone()
+        if a == "--help" || a == "-h" {
+            print_gui_usage()
+            return 0u8
+        } else if a == "--all-rules" {
+            all_rules = true
+            ai += 1
+        } else if a == "--hidden" {
+            hidden = true
+            ai += 1
+        } else if a == "--mode" && ai + 1 < argc {
+            req_mode = args[ai + 1].clone()
+            ai += 2
+        } else if a.starts_with("--mode=") {
+            req_mode = a.slice_bytes(7, a.len().to_i64())
+            ai += 1
+        } else if a == "--zoom" && ai + 1 < argc {
+            req_zoom = parse_f64_fast(args[ai + 1].clone(), 1.0)
+            ai += 2
+        } else if a.starts_with("--zoom=") {
+            req_zoom = parse_f64_fast(a.slice_bytes(7, a.len().to_i64()), 1.0)
+            ai += 1
+        } else if a == "--focus-violation" && ai + 1 < argc {
+            focus_viol = parse_i64_fast(args[ai + 1].clone(), 0)
+            ai += 2
+        } else if a.starts_with("--focus-violation=") {
+            focus_viol = parse_i64_fast(a.slice_bytes(18, a.len().to_i64()), 0)
+            ai += 1
+        } else if a == "--bench-frames" && ai + 1 < argc {
+            bench_frames = parse_i64_fast(args[ai + 1].clone(), 0)
+            ai += 2
+        } else if a.starts_with("--bench-frames=") {
+            bench_frames = parse_i64_fast(a.slice_bytes(15, a.len().to_i64()), 0)
+            ai += 1
+        } else if a == "--screenshot" && ai + 1 < argc {
+            screenshot_path = args[ai + 1].clone()
+            ai += 2
+        } else if a.starts_with("--screenshot=") {
+            screenshot_path = a.slice_bytes(13, a.len().to_i64())
+            ai += 1
+        } else if a == "--width" && ai + 1 < argc {
+            win_w = parse_i64_fast(args[ai + 1].clone(), 1280)
+            ai += 2
+        } else if a == "--height" && ai + 1 < argc {
+            win_h = parse_i64_fast(args[ai + 1].clone(), 720)
+            ai += 2
+        } else if a == "--threads" && ai + 1 < argc {
+            threads = parse_i64_fast(args[ai + 1].clone(), 16)
+            ai += 2
+        } else if !a.starts_with("-") {
+            input_path = a
+            ai += 1
+        } else {
+            Stdio.eprintln("stone-kicad-gui: unknown option: " + a)
+            return 2u8
+        }
+    }
+
+    if input_path.is_empty() {
+        Stdio.eprintln("stone-kicad-gui: missing <file.kicad_pcb|file.kicad_sch>")
+        return 2u8
+    }
+
+    let is_sch = input_path.ends_with(".kicad_sch")
+
+    // 1. Read & Parse Input File
+    let t_parse0 = Clock.monotonic_ns()
+    let src = match gui_read_file(input_path.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad-gui: " + msg)
+            return 1u8
+        }
+    }
+
+    let mut board = empty_pcb_board()
+    let mut sch_doc = empty_sch_doc()
+    let mut sch_sheets: Vec<SchSheetBox> = Vec.new()
+    let mut fp_libs = empty_fp_lib_index()
+    let mut sym_libs = empty_sym_lib_index()
+
+    if is_sch {
+        sch_doc = match parse_kicad_sch(src.clone()) {
+            Result.Ok(d) => d,
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad-gui: sch parse error: " + msg)
+                return 1u8
+            }
+        }
+        sch_sheets = scan_sch_sheet_boxes(src.clone())
+        // Recursively load relative hierarchical child `.kicad_sch` subsheets
+        let n_root_sh = sch_doc.sheet_files.len().to_i64()
+        if n_root_sh > 0 {
+            let root_dir = gui_parent_dir(input_path.clone())
+            let mut loaded: Set<str> = Set.new()
+            let _ = loaded.insert(input_path.clone())
+            let mut q: Vec<str> = Vec.with_capacity(n_root_sh)
+            let mut qi: i64 = 0
+            while qi < n_root_sh {
+                q.push(gui_join_dir(root_dir.clone(), sch_doc.sheet_files[qi].clone()))
+                qi += 1
+            }
+            let mut next_sh: i64 = 1
+            let mut qh: i64 = 0
+            while qh < q.len().to_i64() && next_sh < 4096 {
+                let sp = q[qh].clone()
+                qh += 1
+                if !loaded.contains(sp.clone()) {
+                    let _ = loaded.insert(sp.clone())
+                    match gui_read_file(sp.clone()) {
+                        Result.Ok(sub_src) => {
+                            match parse_kicad_sch_append_subsheet(sub_src, next_sh, mut sch_doc) {
+                                Result.Ok(nested) => {
+                                    let sdir = gui_parent_dir(sp)
+                                    let nn = nested.len().to_i64()
+                                    let mut ni: i64 = 0
+                                    while ni < nn {
+                                        q.push(gui_join_dir(sdir.clone(), nested[ni].clone()))
+                                        ni += 1
+                                    }
+                                    next_sh += 1
+                                }
+                                Result.Err(_) => {}
+                            }
+                        }
+                        Result.Err(_) => {}
+                    }
+                }
+            }
+        }
+        let sdir = gui_parent_dir(input_path.clone())
+        let sib_sym = gui_join_dir(sdir.clone(), "sym-lib-table")
+        if Fs.is_file(sib_sym.clone()) {
+            let _ = load_sym_lib_table(sib_sym, sdir, mut sym_libs)
+        }
+    } else {
+        board = match parse_kicad_pcb(src) {
+            Result.Ok(b) => b,
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad-gui: pcb parse error: " + msg)
+                return 1u8
+            }
+        }
+        let bdir = gui_parent_dir(input_path.clone())
+        let sib_fp = gui_join_dir(bdir.clone(), "fp-lib-table")
+        if Fs.is_file(sib_fp.clone()) {
+            let _ = load_fp_lib_table(sib_fp, bdir, mut fp_libs)
+        }
+    }
+    let t_parse1 = Clock.monotonic_ns()
+    let parse_ms = (t_parse1 - t_parse0).to_f64() / 1.0e6
+
+    // 2. Run Initial Live 16-Thread DRC / ERC
+    let mut drc_ms_box: Vec<f64> = Vec.new()
+    drc_ms_box.push(0.0)
+    let mut viols = if is_sch {
+        run_live_sch_erc(sch_doc, all_rules, sym_libs, mut drc_ms_box)
+    } else {
+        run_live_pcb_drc(board, input_path.clone(), all_rules, threads, fp_libs, mut drc_ms_box)
+    }
+    let drc_ms = drc_ms_box[0]
+
+    // 3. Initialize GLFW3 + OpenGL 3.3 Core Context
+    if glfwInit() == 0 {
+        Stdio.eprintln("stone-kicad-gui: glfwInit() failed (is DISPLAY set?)")
+        return 1u8
+    }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3)
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3)
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE)
+    glfwWindowHint(GLFW_SAMPLES, 4)
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE)
+    glfwWindowHint(GLFW_VISIBLE, if hidden { GLFW_FALSE } else { GLFW_TRUE })
+
+    let title = "Stone-KiCad GPU 0.2.0 — " + gui_basename(input_path.clone())
+    let win = glfwCreateWindow(win_w, win_h, title, 0, 0)
+    if win == 0 {
+        Stdio.eprintln("stone-kicad-gui: glfwCreateWindow() failed")
+        glfwTerminate()
+        return 1u8
+    }
+    glfwMakeContextCurrent(win)
+    glfwSwapInterval(if bench_frames > 0 || hidden { 0 } else { 1 })
+    glEnable(GL_MULTISAMPLE)
+
+    let gl_renderer = glGetString(GL_RENDERER)
+    let gl_version = glGetString(GL_VERSION)
+
+    // Create Offscreen FBO when hidden (4x MSAA in 3D mode; 1x in 2D since SDF is analytically AA'd!)
+    let want_3d = !is_sch && (req_mode == "3d" || req_mode == "3D")
+    let fbo_samples: i64 = if want_3d { 4 } else { 1 }
+    let offscreen = if hidden {
+        gl_create_offscreen_fbo(win_w, win_h, fbo_samples)
+    } else {
+        gl_empty_offscreen()
+    }
+    if offscreen.active {
+        glBindFramebuffer(GL_FRAMEBUFFER, offscreen.msaa_fbo)
+    }
+
+    // 4. Compile Shaders & Pack/Upload GPU Scene Buffers
+    let shaders = compile_all_shaders()
+    let mut hud = hud_new()
+    let mut timings = PackTimings { pack_ms: 0.0, upload_ms: 0.0 }
+    let mut scene = if is_sch {
+        build_sch_gpu_scene(sch_doc, sch_sheets, viols, 0, mut timings)
+    } else {
+        build_pcb_gpu_scene(board, viols, mut timings)
+    }
+
+    let stats_line = if is_sch {
+        sch_doc.symbols.len().to_i64().to_str() + " SYM  " +
+        sch_doc.pins.len().to_i64().to_str() + " PIN  " +
+        sch_doc.wires.len().to_i64().to_str() + " WIRE  " +
+        sch_sheets.len().to_i64().to_str() + " SH"
+    } else {
+        board.tracks.len().to_i64().to_str() + " TRK " +
+        board.vias.len().to_i64().to_str() + " VIA " +
+        board.pads.len().to_i64().to_str() + " PAD " +
+        board.footprints.len().to_i64().to_str() + " FP"
+    }
+
+    let init_mode = if is_sch {
+        MODE_SCH
+    } else if req_mode == "3d" || req_mode == "3D" {
+        MODE_PCB_3D
+    } else {
+        MODE_PCB_2D
+    }
+
+    let mut st = AppState {
+        mode: init_mode,
+        is_sch: is_sch,
+        all_rules: all_rules,
+        threads: threads,
+        vp_w: win_w,
+        vp_h: win_h,
+        cam_x: 0.0,
+        cam_y: 0.0,
+        base_half_h: 100.0,
+        zoom: 1.0,
+        yaw: 0.56,
+        pitch: 0.62,
+        dist: 200.0,
+        base_dist: 200.0,
+        layer_mask: 63,
+        show_zones: true,
+        show_drc: true,
+        highlight_net: -1,
+        focus_viol: -1,
+        active_sheet: 0,
+        file_name: gui_basename(input_path.clone()),
+        stats_line: stats_line,
+        drc_ms: drc_ms,
+        viol_total: 0,
+        viol_errors: 0,
+        viol_warns: 0,
+        fps_est: 60.0,
+        frame_ms_est: 16.6,
+        cursor_wx: 0.5 * (scene.min_x + scene.max_x),
+        cursor_wy: 0.5 * (scene.min_y + scene.max_y),
+    }
+    update_viol_counts(mut st, viols)
+    fit_camera_to_scene(mut st, scene)
+    if focus_viol >= 0 && focus_viol < viols.len().to_i64() {
+        let z = if req_zoom > 0.0 { req_zoom } else { 14.0 }
+        focus_camera_on_violation(mut st, viols, focus_viol, z)
+        st.cursor_wx = viols[focus_viol].x
+        st.cursor_wy = viols[focus_viol].y
+    } else if req_zoom > 0.0 {
+        st.zoom = req_zoom
+    }
+
+    // 5. Render First Live GPU Frame & Measure Cold Open-to-First-Frame Latency!
+    let t_f0 = Clock.monotonic_ns()
+    render_frame(shaders, scene, mut hud, st, board, viols, 0.35)
+    glFinish()
+    let t_f1 = Clock.monotonic_ns()
+    let first_frame_ms = (t_f1 - t_app_start).to_f64() / 1.0e6
+    let init_render_ms = (t_f1 - t_f0).to_f64() / 1.0e6
+    if init_render_ms > 0.01 {
+        st.frame_ms_est = init_render_ms
+        st.fps_est = 1000.0 / init_render_ms
+    }
+
+    // Emit structured telemetry
+    Stdio.println("GL_RENDERER=" + gl_renderer)
+    Stdio.println("GL_VERSION=" + gl_version)
+    Stdio.println("FILE=" + input_path)
+    let mode_tag = if st.mode == MODE_PCB_3D { "3d" } else if st.mode == MODE_SCH { "sch" } else { "2d" }
+    Stdio.println("MODE=" + mode_tag)
+    Stdio.println("PARSE_MS=" + gui_fmt_fixed(parse_ms, 2))
+    Stdio.println("DRC_MS=" + gui_fmt_fixed(drc_ms, 2))
+    Stdio.println("VIOLATIONS=" + st.viol_total.to_str())
+    Stdio.println("GPU_PACK_MS=" + gui_fmt_fixed(timings.pack_ms, 2))
+    Stdio.println("GPU_UPLOAD_MS=" + gui_fmt_fixed(timings.upload_ms, 2))
+    Stdio.println("FIRST_FRAME_MS=" + gui_fmt_fixed(first_frame_ms, 2))
+
+    // 6. Optional Live Animated GPU Benchmark Loop (`--bench-frames N`)
+    if bench_frames > 0 {
+        glfwSwapInterval(0)
+        let saved_cx = st.cam_x
+        let saved_cy = st.cam_y
+        let saved_zoom = st.zoom
+        let saved_yaw = st.yaw
+        let saved_pitch = st.pitch
+        let saved_dist = st.dist
+
+        let mut frame_ns: Vec<i64> = Vec.with_capacity(bench_frames)
+        let t_bench0 = Clock.monotonic_ns()
+        let mut bi: i64 = 0
+        while bi < bench_frames {
+            let phase = (bi.to_f64() / bench_frames.to_f64()) * 6.283185307179586
+            if st.mode == MODE_PCB_3D {
+                st.yaw = saved_yaw + phase
+                st.pitch = saved_pitch + 0.12 * phase.sin()
+            } else {
+                st.cam_x = saved_cx + 8.0 * phase.sin()
+                st.cam_y = saved_cy + 5.0 * phase.cos()
+                st.zoom = saved_zoom * (1.0 + 0.12 * phase.sin())
+            }
+            let tf_s = Clock.monotonic_ns()
+            render_frame(shaders, scene, mut hud, st, board, viols, bi.to_f64() * 0.016)
+            if !offscreen.active {
+                glfwSwapBuffers(win)
+            }
+            glFinish()
+            let tf_e = Clock.monotonic_ns()
+            let dt_ns = if tf_e >= tf_s { tf_e - tf_s } else { 0 }
+            frame_ns.push(dt_ns)
+            let dt_ms = dt_ns.to_f64() / 1.0e6
+            if dt_ms > 0.005 {
+                st.frame_ms_est = dt_ms
+                st.fps_est = 1000.0 / dt_ms
+            }
+            bi += 1
+        }
+        let t_bench1 = Clock.monotonic_ns()
+        let total_bench_s = (t_bench1 - t_bench0).to_f64() / 1.0e9
+        frame_ns.sort_by(|a: i64, b: i64| -> i64 {
+            if a < b { -1 } else if a > b { 1 } else { 0 }
+        })
+        let med_ms = gui_percentile_ms(frame_ns, 50.0)
+        let p99_ms = gui_percentile_ms(frame_ns, 99.0)
+        let avg_fps = if total_bench_s > 1.0e-6 { bench_frames.to_f64() / total_bench_s } else { 0.0 }
+        Stdio.println("BENCH_FRAMES=" + bench_frames.to_str())
+        Stdio.println("MEDIAN_FRAME_MS=" + gui_fmt_fixed(med_ms, 3))
+        Stdio.println("P99_FRAME_MS=" + gui_fmt_fixed(p99_ms, 3))
+        Stdio.println("AVG_FPS=" + gui_fmt_fixed(avg_fps, 1))
+
+        // Restore exact framed camera and display real measured FPS in HUD!
+        st.cam_x = saved_cx
+        st.cam_y = saved_cy
+        st.zoom = saved_zoom
+        st.yaw = saved_yaw
+        st.pitch = saved_pitch
+        st.dist = saved_dist
+        st.frame_ms_est = med_ms
+        st.fps_est = avg_fps
+    }
+
+    // 7. Capture Live GPU Screenshot (`--screenshot <out.ppm>`)
+    if !screenshot_path.is_empty() {
+        render_frame(shaders, scene, mut hud, st, board, viols, 0.35)
+        glFinish()
+        let rgb = gl_read_pixels_rgb(offscreen, st.vp_w, st.vp_h)
+        let ok = Fs.write_ppm_flipped(screenshot_path.clone(), st.vp_w, st.vp_h, rgb)
+        if ok {
+            Stdio.println("SCREENSHOT=" + screenshot_path + " (" + st.vp_w.to_str() + "x" + st.vp_h.to_str() + ")")
+        } else {
+            Stdio.eprintln("stone-kicad-gui: failed to write screenshot: " + screenshot_path)
+        }
+    }
+
+    // Exit immediately for headless / benchmark / screenshot runs
+    if hidden || bench_frames > 0 || !screenshot_path.is_empty() {
+        glfwDestroyWindow(win)
+        glfwTerminate()
+        return 0u8
+    }
+
+    // 8. Full Interactive Desktop Event Loop
+    let mut fb_w_buf = Bytes.zeros(4)
+    let mut fb_h_buf = Bytes.zeros(4)
+    let mut mx_buf = Bytes.zeros(8)
+    let mut my_buf = Bytes.zeros(8)
+
+    let mut dragging_l = false
+    let mut dragging_r = false
+    let mut drag_start_x = 0.0
+    let mut drag_start_y = 0.0
+    let mut prev_mx = 0.0
+    let mut prev_my = 0.0
+
+    // Edge-trigger latch array for toggle keys
+    let mut key_prev: Vec<i64> = Vec.new()
+    key_prev.resize(16, 0)
+    let mut shot_seq: i64 = 0
+    let mut last_t = glfwGetTime()
+
+    while glfwWindowShouldClose(win) == 0 {
+        glfwPollEvents()
+        let now_t = glfwGetTime()
+        let dt = (now_t - last_t).clamp(0.0005, 0.1)
+        last_t = now_t
+        st.frame_ms_est = st.frame_ms_est * 0.85 + (dt * 1000.0) * 0.15
+        st.fps_est = if st.frame_ms_est > 0.01 { 1000.0 / st.frame_ms_est } else { 999.0 }
+
+        glfwGetFramebufferSize(win, fb_w_buf.as_ptr(), fb_h_buf.as_ptr())
+        let fw = fb_w_buf.read_i32_le(0)
+        let fh = fb_h_buf.read_i32_le(0)
+        if fw > 32 && fh > 32 {
+            st.vp_w = fw
+            st.vp_h = fh
+        }
+
+        glfwGetCursorPos(win, mx_buf.as_ptr(), my_buf.as_ptr())
+        let mx = mx_buf.read_f64_le(0)
+        let my = my_buf.read_f64_le(0)
+        st.cursor_wx = screen_to_world_x(st, mx)
+        st.cursor_wy = screen_to_world_y(st, my)
+
+        // Mouse drag pan / 3D orbit / click net highlight
+        let lbtn = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS
+        let rbtn = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS
+        if lbtn {
+            if !dragging_l {
+                dragging_l = true
+                drag_start_x = mx
+                drag_start_y = my
+            } else {
+                let dx = mx - prev_mx
+                let dy = my - prev_my
+                if st.mode == MODE_PCB_3D {
+                    st.yaw = st.yaw - dx * 0.008
+                    st.pitch = (st.pitch + dy * 0.008).clamp(0.08, 1.48)
+                } else {
+                    let px_mm = (2.0 * (st.base_half_h / st.zoom)) / st.vp_h.to_f64()
+                    st.cam_x = st.cam_x - dx * px_mm
+                    st.cam_y = st.cam_y - dy * px_mm
+                }
+            }
+        } else if dragging_l {
+            dragging_l = false
+            let md = (mx - drag_start_x).abs() + (my - drag_start_y).abs()
+            if md < 5.0 && st.mode == MODE_PCB_2D {
+                let px_mm = (2.0 * (st.base_half_h / st.zoom)) / st.vp_h.to_f64()
+                let tol = if px_mm * 8.0 > 0.8 { px_mm * 8.0 } else { 0.8 }
+                st.highlight_net = pick_nearest_net(board, st.cursor_wx, st.cursor_wy, tol, st.layer_mask)
+            }
+        }
+
+        if rbtn {
+            if !dragging_r {
+                dragging_r = true
+            } else {
+                let dy = my - prev_my
+                let factor = 1.0 - dy * 0.006
+                if st.mode == MODE_PCB_3D {
+                    st.dist = (st.dist / factor.clamp(0.5, 2.0)).clamp(15.0, st.base_dist * 4.0)
+                } else {
+                    st.zoom = (st.zoom * factor.clamp(0.5, 2.0)).clamp(0.15, 200.0)
+                }
+            }
+        } else {
+            dragging_r = false
+        }
+        prev_mx = mx
+        prev_my = my
+
+        // Continuous zoom / pan keys
+        if glfwGetKey(win, GLFW_KEY_EQUAL) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_KP_ADD) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS {
+            let zf = 1.0 + 1.8 * dt
+            if st.mode == MODE_PCB_3D { st.dist = (st.dist / zf).clamp(15.0, st.base_dist * 4.0) }
+            else { st.zoom = (st.zoom * zf).clamp(0.15, 200.0) }
+        }
+        if glfwGetKey(win, GLFW_KEY_MINUS) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_KP_SUBTRACT) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS {
+            let zf = 1.0 + 1.8 * dt
+            if st.mode == MODE_PCB_3D { st.dist = (st.dist * zf).clamp(15.0, st.base_dist * 4.0) }
+            else { st.zoom = (st.zoom / zf).clamp(0.15, 200.0) }
+        }
+        let pan_step = (st.base_half_h / st.zoom) * 0.9 * dt
+        if glfwGetKey(win, GLFW_KEY_LEFT) == GLFW_PRESS {
+            if st.mode == MODE_PCB_3D { st.yaw -= 1.4 * dt } else { st.cam_x -= pan_step }
+        }
+        if glfwGetKey(win, GLFW_KEY_RIGHT) == GLFW_PRESS {
+            if st.mode == MODE_PCB_3D { st.yaw += 1.4 * dt } else { st.cam_x += pan_step }
+        }
+        if glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS {
+            if st.mode == MODE_PCB_3D { st.pitch = (st.pitch + 1.2 * dt).clamp(0.08, 1.48) } else { st.cam_y -= pan_step }
+        }
+        if glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS {
+            if st.mode == MODE_PCB_3D { st.pitch = (st.pitch - 1.2 * dt).clamp(0.08, 1.48) } else { st.cam_y += pan_step }
+        }
+
+        if glfwGetKey(win, GLFW_KEY_ESCAPE) == GLFW_PRESS {
+            glfwSetWindowShouldClose(win, GLFW_TRUE)
+        }
+
+        // Edge-triggered toggle keys
+        let k1 = glfwGetKey(win, GLFW_KEY_1)
+        if k1 == GLFW_PRESS && key_prev[0] == 0 { st.layer_mask = st.layer_mask ^ 1 }
+        key_prev.set(0, k1)
+
+        let k2 = glfwGetKey(win, GLFW_KEY_2)
+        if k2 == GLFW_PRESS && key_prev[1] == 0 { st.layer_mask = st.layer_mask ^ 32 }
+        key_prev.set(1, k2)
+
+        let k3 = glfwGetKey(win, GLFW_KEY_3)
+        if k3 == GLFW_PRESS && key_prev[2] == 0 {
+            if !st.is_sch {
+                if st.mode == MODE_PCB_2D { st.layer_mask = st.layer_mask ^ 2 }
+                else { st.mode = MODE_PCB_2D }
+            }
+        }
+        key_prev.set(2, k3)
+
+        let k4 = glfwGetKey(win, GLFW_KEY_4)
+        if k4 == GLFW_PRESS && key_prev[3] == 0 { st.layer_mask = st.layer_mask ^ 4 }
+        key_prev.set(3, k4)
+
+        let k5 = glfwGetKey(win, GLFW_KEY_5)
+        if k5 == GLFW_PRESS && key_prev[4] == 0 { st.show_zones = !st.show_zones }
+        key_prev.set(4, k5)
+
+        let k6 = glfwGetKey(win, GLFW_KEY_6)
+        if k6 == GLFW_PRESS && key_prev[5] == 0 { st.show_drc = !st.show_drc }
+        key_prev.set(5, k6)
+
+        let kv = glfwGetKey(win, GLFW_KEY_V)
+        if kv == GLFW_PRESS && key_prev[6] == 0 && !st.is_sch {
+            st.mode = if st.mode == MODE_PCB_2D { MODE_PCB_3D } else { MODE_PCB_2D }
+        }
+        key_prev.set(6, kv)
+
+        let kd = glfwGetKey(win, GLFW_KEY_D)
+        if kd == GLFW_PRESS && key_prev[7] == 0 { st.show_drc = !st.show_drc }
+        key_prev.set(7, kd)
+
+        let kf = glfwGetKey(win, GLFW_KEY_F)
+        if kf == GLFW_PRESS && key_prev[8] == 0 {
+            st.focus_viol = -1
+            st.highlight_net = -1
+            fit_camera_to_scene(mut st, scene)
+        }
+        key_prev.set(8, kf)
+
+        let ka = glfwGetKey(win, GLFW_KEY_A)
+        let kr = glfwGetKey(win, GLFW_KEY_R)
+        let rerun = (ka == GLFW_PRESS && key_prev[9] == 0) || (kr == GLFW_PRESS && key_prev[10] == 0)
+        if ka == GLFW_PRESS && key_prev[9] == 0 { st.all_rules = !st.all_rules }
+        key_prev.set(9, ka)
+        key_prev.set(10, kr)
+        if rerun {
+            viols = if st.is_sch {
+                run_live_sch_erc(sch_doc, st.all_rules, sym_libs, mut drc_ms_box)
+            } else {
+                run_live_pcb_drc(board, input_path.clone(), st.all_rules, st.threads, fp_libs, mut drc_ms_box)
+            }
+            st.drc_ms = drc_ms_box[0]
+            update_viol_counts(mut st, viols)
+            upload_violations_vbo(mut scene, viols, st.active_sheet, st.is_sch)
+        }
+
+        let klb = glfwGetKey(win, GLFW_KEY_LEFT_BRACKET)
+        if klb == GLFW_PRESS && key_prev[11] == 0 && st.viol_total > 0 {
+            let nxt = if st.focus_viol <= 0 { st.viol_total - 1 } else { st.focus_viol - 1 }
+            focus_camera_on_violation(mut st, viols, nxt, 14.0)
+        }
+        key_prev.set(11, klb)
+
+        let krb = glfwGetKey(win, GLFW_KEY_RIGHT_BRACKET)
+        if krb == GLFW_PRESS && key_prev[12] == 0 && st.viol_total > 0 {
+            let nxt = if st.focus_viol + 1 >= st.viol_total { 0 } else { st.focus_viol + 1 }
+            focus_camera_on_violation(mut st, viols, nxt, 14.0)
+        }
+        key_prev.set(12, krb)
+
+        let ks = glfwGetKey(win, GLFW_KEY_S)
+        if ks == GLFW_PRESS && key_prev[13] == 0 {
+            shot_seq += 1
+            let sp = "stone_kicad_shot_" + shot_seq.to_str() + ".ppm"
+            glFinish()
+            let rgb = gl_read_pixels_rgb(offscreen, st.vp_w, st.vp_h)
+            let _ = Fs.write_ppm_flipped(sp.clone(), st.vp_w, st.vp_h, rgb)
+            Stdio.println("SCREENSHOT=" + sp)
+        }
+        key_prev.set(13, ks)
+
+        render_frame(shaders, scene, mut hud, st, board, viols, now_t)
+        glfwSwapBuffers(win)
+    }
+
+    glfwDestroyWindow(win)
+    glfwTerminate()
+    0u8
+}
