@@ -27,13 +27,13 @@ Stone 0.2.0 bootstraps from pure LLVM 23 IR seeds for **both** the compiler and 
 
 Running `sh bootstrap/build-standalone.sh` (zero Rust, zero C/H runtime source):
 
-1. Compiles the compiler seed `bootstrap/stonec_seed.ll.gz` (`1.9 MB` gz, `18,380,117 B` raw LLVM 23 IR, `835` functions) together with the Linux runtime seed `bootstrap/stone_rt_seed.ll.gz` (`550 KB` gz, `3,885,739 B` raw LLVM 23 IR, `872` functions) via Clang/LLVM 23 into Stage 1 (`bootstrap/bin/stone`).
+1. Compiles the compiler seed `bootstrap/stonec_seed.ll.gz` (`2.0 MB` gz, `18,719,606 B` raw LLVM 23 IR, `843` functions) together with the Linux runtime seed `bootstrap/stone_rt_seed.ll.gz` (`584 KB` gz, `4,130,927 B` raw LLVM 23 IR, `910` functions) via Clang/LLVM 23 into Stage 1 (`bootstrap/bin/stone`).
 2. Uses Stage 1 to compile `compiler-stone/` to `stage2.ll` and `runtime/` to `stage2_rt.ll` (via `stone emit-llvm --no-runtime`), linking Stage 2.
 3. Uses Stage 2 to compile `compiler-stone/` to `stage3.ll` and `runtime/` to `stage3_rt.ll`.
 4. Verifies both 3-way bit-for-bit fixed points (`0 B` diff):
-   - **Compiler:** `seed.ll == stage2.ll == stage3.ll` — SHA-256 `78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9`
-   - **Runtime (Linux):** `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` — SHA-256 `2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e`
-5. Ships three cross-OS runtime seeds — `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`544 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`549 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`552 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
+   - **Compiler:** `seed.ll == stage2.ll == stage3.ll` — SHA-256 `4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8`
+   - **Runtime (Linux):** `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` — SHA-256 `83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27`
+5. Ships three cross-OS runtime seeds — `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`580 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`584 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`589 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 
 After bootstrap, `8/8` `tests/stone/*.stone` suites (`38/38` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) + `pkg/` (60) modules (`0` failures), `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, and `8/8` stages of `bash compiler-stone/bootstrap.sh` all pass.
 

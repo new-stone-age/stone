@@ -151,7 +151,7 @@ fn cr_throw_err(ty_cstr: ptr, msg_cstr: ptr) {
 
 fn cr_secure_zero(p: ptr, len: i64) {
     if Ptr.is_null(p) || len <= 0 { return }
-    Ptr.memset(p, 0, len)
+    Ptr.memset_volatile(p, 0, len)
 }
 
 fn cr_ct_memeq(a: ptr, b: ptr, len: i64) -> bool {
@@ -254,7 +254,7 @@ fn cr_hex_nibble(c: i64) -> i64 {
 fn cr_hex_decode_alloc(s: ptr, slen: i64, out_buf_slot: ptr, out_len_slot: ptr) -> bool {
     Ptr.write_ptr(out_buf_slot, 0, Ptr.null())
     Ptr.write_i64(out_len_slot, 0, 0)
-    if (slen & 1) != 0 { return false }
+    if slen < 0 || (slen & 1) != 0 { return false }
     let n = slen / 2
     let alloc_sz = if n > 0 { n } else { 1 }
     let buf = malloc(alloc_sz)
@@ -264,6 +264,7 @@ fn cr_hex_decode_alloc(s: ptr, slen: i64, out_buf_slot: ptr, out_len_slot: ptr) 
         let hi = cr_hex_nibble(Ptr.read_u8(s, i * 2))
         let lo = cr_hex_nibble(Ptr.read_u8(s, i * 2 + 1))
         if hi < 0 || lo < 0 {
+            cr_secure_zero(buf, alloc_sz)
             free(buf)
             return false
         }
@@ -288,6 +289,7 @@ fn cr_bytes_to_hex_val(out: ptr, data: ptr, len: i64) {
     }
     Ptr.write_u8(buf, out_len, 0)
     stone_ll_str_new(out, buf, out_len)
+    cr_secure_zero(buf, out_len)
     free(buf)
 }
 
@@ -313,6 +315,7 @@ fn cr_bytes_pair_to_hex_val(out: ptr, a: ptr, alen: i64, b: ptr, blen: i64) {
     }
     Ptr.write_u8(buf, out_len, 0)
     stone_ll_str_new(out, buf, out_len)
+    cr_secure_zero(buf, out_len)
     free(buf)
 }
 
@@ -1827,6 +1830,7 @@ fn cr_mlkem_kpke_decrypt(dk_pke: ptr, ct: ptr, m: ptr) -> bool {
     }
     cr_mlkem_encode_1_comp(w, m)
     cr_secure_zero(s_hat, 1536)
+    cr_secure_zero(su, 512)
     cr_secure_zero(w, 512)
     true
 }
@@ -2853,11 +2857,11 @@ fn cr_ec_double(c: ptr, out: ptr, p_pt: ptr) {
 
 fn cr_ec_add(c: ptr, out: ptr, p_pt: ptr, q_pt: ptr) {
     if Ptr.read_i64(p_pt, CR_PT_INF) != 0 {
-        Ptr.memcpy(out, q_pt, CR_PT_SIZE)
+        if out != q_pt { Ptr.memcpy(out, q_pt, CR_PT_SIZE) }
         return
     }
     if Ptr.read_i64(q_pt, CR_PT_INF) != 0 {
-        Ptr.memcpy(out, p_pt, CR_PT_SIZE)
+        if out != p_pt { Ptr.memcpy(out, p_pt, CR_PT_SIZE) }
         return
     }
     let k = Ptr.read_i64(c, CR_EC_K)
@@ -3068,6 +3072,7 @@ fn cr_der_next(cur: ptr, out: ptr) -> bool {
     if clen < 2 { return false }
     let start = Ptr.read_ptr(cur, CR_CUR_P)
     let tag = Ptr.read_u8(start, 0)
+    if (tag & 0x1f) == 0x1f { return false }
     let lb = Ptr.read_u8(start, 1)
     let mut hdr: i64 = 2
     let mut vlen: i64 = 0
@@ -4076,6 +4081,8 @@ fn cr_b64_val(c: i64) -> i64 {
 }
 
 fn cr_b64_decode_pem(src: ptr, src_len: i64, out_len_slot: ptr) -> ptr {
+    Ptr.write_i64(out_len_slot, 0, 0)
+    if src_len < 0 { return Ptr.null() }
     let out = malloc((src_len * 3) / 4 + 4)
     if Ptr.is_null(out) { return Ptr.null() }
     let mut o: i64 = 0
@@ -4163,6 +4170,33 @@ fn cr_ca_store_load_os(st: ptr, err_slot: ptr) -> bool {
             return false
         }
         return true
+    }
+    if Ptr.target_os() == OS_WINDOWS {
+        let hstore = CertOpenSystemStoreA(Ptr.null(), Ptr.cstr("ROOT"))
+        if !Ptr.is_null(hstore) {
+            let mut cert_ctx = CertEnumCertificatesInStore(hstore, Ptr.null())
+            while !Ptr.is_null(cert_ctx) {
+                let enc = Ptr.read_u32(cert_ctx, 0)
+                let der_p = Ptr.read_ptr(cert_ctx, 8)
+                let der_len = Ptr.read_u32(cert_ctx, 16)
+                if (enc & 1) != 0 && !Ptr.is_null(der_p) && der_len > 0 {
+                    let _ = cr_ca_store_add(st, der_p, der_len)
+                }
+                cert_ctx = CertEnumCertificatesInStore(hstore, cert_ctx)
+            }
+            let _ = CertCloseStore(hstore, 0)
+        }
+        if Ptr.read_i64(st, CR_CA_COUNT) > 0 { return true }
+        let ssl_cert_file = getenv(Ptr.cstr("SSL_CERT_FILE"))
+        if !Ptr.is_null(ssl_cert_file) && Ptr.read_u8(ssl_cert_file, 0) != 0 {
+            if cr_ca_store_load_pem_file(st, ssl_cert_file) { return true }
+        }
+        Ptr.write_ptr(err_slot, 0, Ptr.cstr("failed to load Windows ROOT CA trust store"))
+        return false
+    }
+    let ssl_cert_file = getenv(Ptr.cstr("SSL_CERT_FILE"))
+    if !Ptr.is_null(ssl_cert_file) && Ptr.read_u8(ssl_cert_file, 0) != 0 {
+        if cr_ca_store_load_pem_file(st, ssl_cert_file) { return true }
     }
     if cr_ca_store_load_pem_file(st, Ptr.cstr("/etc/ssl/certs/ca-certificates.crt")) { return true }
     if cr_ca_store_load_pem_file(st, Ptr.cstr("/etc/pki/tls/certs/ca-bundle.crt")) { return true }
@@ -4348,7 +4382,7 @@ fn cr_tls_make_nonce(iv: ptr, seq: u64, nonce: ptr) {
 }
 
 fn cr_tls_send_encrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_slot: ptr, inner_type: i64, pt: ptr, pt_len: i64) -> bool {
-    if pt_len > 16384 { return false }
+    if pt_len < 0 || pt_len > 16384 { return false }
     let seq = Ptr.read_u64(seq_slot, 0)
     if seq == 0xFFFFFFFFFFFFFFFFu64 { return false }
     let inner_len = pt_len + 1
@@ -4373,12 +4407,12 @@ fn cr_tls_send_encrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_sl
     cr_tls_make_nonce(iv, seq, nonce)
     Ptr.write_u64(seq_slot, 0, seq + 1u64)
 
-    if key_len == 32 {
-        let _ = cr_aes256_gcm_encrypt_raw(key, nonce, 12, rec, 5, plain, inner_len, Ptr.add(rec, 5), Ptr.add(rec, 5 + inner_len))
+    let enc_ok = if key_len == 32 {
+        cr_aes256_gcm_encrypt_raw(key, nonce, 12, rec, 5, plain, inner_len, Ptr.add(rec, 5), Ptr.add(rec, 5 + inner_len))
     } else {
-        let _ = cr_aes128_gcm_encrypt_raw(key, nonce, 12, rec, 5, plain, inner_len, Ptr.add(rec, 5), Ptr.add(rec, 5 + inner_len))
+        cr_aes128_gcm_encrypt_raw(key, nonce, 12, rec, 5, plain, inner_len, Ptr.add(rec, 5), Ptr.add(rec, 5 + inner_len))
     }
-    let ok = cr_tls_send_all(fd, rec, 5 + rec_payload)
+    let ok = if enc_ok { cr_tls_send_all(fd, rec, 5 + rec_payload) } else { false }
     cr_secure_zero(plain, inner_len)
     free(plain)
     free(rec)
@@ -4395,7 +4429,7 @@ fn cr_tls_recv_record(fd: i64, hdr: ptr, payload: ptr, max_payload: i64, out_len
     1
 }
 
-fn cr_tls_recv_decrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_slot: ptr, itype_slot: ptr, pt_out: ptr, pt_len_slot: ptr, err_slot: ptr) -> i64 {
+fn cr_tls_recv_decrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_slot: ptr, itype_slot: ptr, pt_out: ptr, pt_len_slot: ptr, allow_ccs: bool, err_slot: ptr) -> i64 {
     let hdr = Ptr.stack_buf(5)
     let raw = Ptr.stack_buf(16640)
     let rlen_slot = Ptr.stack_buf(8)
@@ -4411,6 +4445,10 @@ fn cr_tls_recv_decrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_sl
         let rlen = Ptr.read_i64(rlen_slot, 0)
         let h0 = Ptr.read_u8(hdr, 0)
         if h0 == 0x14 {
+            if !allow_ccs {
+                Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected post-handshake ChangeCipherSpec record"))
+                return -1
+            }
             if rlen != 1 || Ptr.read_u8(raw, 0) != 0x01 {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("malformed ChangeCipherSpec record"))
                 return -1
@@ -4726,7 +4764,7 @@ fn cr_tls_read_encrypted_hs_msg(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_sl
                 return true
             }
         }
-        let rc = cr_tls_recv_decrypted_record(fd, key_len, key, iv, seq_slot, itype_slot, pt, plen_slot, err_slot)
+        let rc = cr_tls_recv_decrypted_record(fd, key_len, key, iv, seq_slot, itype_slot, pt, plen_slot, true, err_slot)
         if rc <= 0 { return false }
         let itype = Ptr.read_i64(itype_slot, 0)
         let plen = Ptr.read_i64(plen_slot, 0)
@@ -4990,6 +5028,9 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
             return false
         }
         let mut saw_tls13 = false
+        let mut saw_sv = false
+        let mut saw_ks = false
+        let mut saw_cookie = false
         let mut ks_data = Ptr.null()
         let mut ks_len: i64 = 0
         let mut cookie = Ptr.null()
@@ -5004,15 +5045,27 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated ServerHello extension"))
                 return false
             }
-            if et == 0x002b && el == 2 && Ptr.read_u8(p, 0) == 0x03 && Ptr.read_u8(p, 1) == 0x04 {
+            if et == 0x002b {
+                if saw_sv || el != 2 || Ptr.read_u8(p, 0) != 0x03 || Ptr.read_u8(p, 1) != 0x04 {
+                    free(sh)
+                    Ptr.write_ptr(err_slot, 0, Ptr.cstr("invalid or duplicate supported_versions extension"))
+                    return false
+                }
+                saw_sv = true
                 saw_tls13 = true
             } else if et == 0x0033 {
+                if saw_ks {
+                    free(sh)
+                    Ptr.write_ptr(err_slot, 0, Ptr.cstr("duplicate key_share extension"))
+                    return false
+                }
+                saw_ks = true
                 ks_data = p
                 ks_len = el
             } else if et == 0x002c {
-                if !is_hrr || el < 3 {
+                if !is_hrr || saw_cookie || el < 3 {
                     free(sh)
-                    Ptr.write_ptr(err_slot, 0, Ptr.cstr("invalid cookie extension"))
+                    Ptr.write_ptr(err_slot, 0, Ptr.cstr("invalid or duplicate cookie extension"))
                     return false
                 }
                 let cl = (Ptr.read_u8(p, 0) << 8) | Ptr.read_u8(p, 1)
@@ -5021,8 +5074,13 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
                     Ptr.write_ptr(err_slot, 0, Ptr.cstr("malformed HRR cookie length"))
                     return false
                 }
+                saw_cookie = true
                 cookie = Ptr.add(p, 2)
                 cookie_len = cl
+            } else {
+                free(sh)
+                Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected ServerHello extension"))
+                return false
             }
             p = Ptr.add(p, el)
             rem -= el
@@ -5038,7 +5096,7 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
             return false
         }
         if is_hrr {
-            if did_hrr || ks_len != 2 || Ptr.read_i64(hs_plain, CR_TB_LEN) != 0 {
+            if did_hrr || ks_len != 2 || cookie_len == 0 || Ptr.read_i64(hs_plain, CR_TB_LEN) != 0 {
                 free(sh)
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected or malformed HelloRetryRequest"))
                 return false
@@ -5234,6 +5292,20 @@ fn cr_tls13_run_encrypted_hs(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
         let msg = Ptr.read_ptr(msg_slot, 0)
         let mlen = Ptr.read_i64(mlen_slot, 0)
         if mtype == 0x08 && !got_ee {
+            if mlen < 6 { free(msg); Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated EncryptedExtensions")); return false }
+            let ee_ext_len = (Ptr.read_u8(msg, 4) << 8) | Ptr.read_u8(msg, 5)
+            if 6 + ee_ext_len != mlen { free(msg); Ptr.write_ptr(err_slot, 0, Ptr.cstr("malformed EncryptedExtensions length")); return false }
+            let mut ep = Ptr.add(msg, 6)
+            let mut erem = ee_ext_len
+            while erem >= 4 {
+                let eel = (Ptr.read_u8(ep, 2) << 8) | Ptr.read_u8(ep, 3)
+                ep = Ptr.add(ep, 4)
+                erem -= 4
+                if eel > erem { free(msg); Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated EncryptedExtensions entry")); return false }
+                ep = Ptr.add(ep, eel)
+                erem -= eel
+            }
+            if erem != 0 { free(msg); Ptr.write_ptr(err_slot, 0, Ptr.cstr("trailing bytes in EncryptedExtensions")); return false }
             got_ee = true
             let ok_ap = cr_tbuf_append(transcript, msg, mlen)
             free(msg)
@@ -5445,7 +5517,7 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
     let mut post_hs_records: i64 = 0
 
     while true {
-        let rc = cr_tls_recv_decrypted_record(fd, key_len, s_ap_key, s_ap_iv, s_seq, itype_slot, pt, plen_slot, err_slot)
+        let rc = cr_tls_recv_decrypted_record(fd, key_len, s_ap_key, s_ap_iv, s_seq, itype_slot, pt, plen_slot, false, err_slot)
         if rc == 0 {
             if !saw_close_notify {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected EOF without TLS close_notify"))
@@ -5525,6 +5597,10 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                 }
             }
         } else if itype == 0x17 {
+            if Ptr.read_i64(post_hs, CR_TB_LEN) != 0 {
+                Ptr.write_ptr(err_slot, 0, Ptr.cstr("application data interleaved with incomplete post-handshake message"))
+                return false
+            }
             if plen == 0 {
                 empty_app_count += 1
                 if empty_app_count > 16 {
@@ -5908,10 +5984,16 @@ fn stone_ll_crypto_aes256_gcm_encrypt(out: ptr, key_hex: ptr, iv_hex: ptr, aad: 
         cr_throw_err(Ptr.cstr("CryptoError"), Ptr.cstr("AES-256-GCM: out of memory"))
         return
     }
-    let _ = cr_aes256_gcm_encrypt_raw(key, nonce, nonce_len, aad_data, aad_len, pt_data, pt_len, ct, tag)
+    let enc_ok = cr_aes256_gcm_encrypt_raw(key, nonce, nonce_len, aad_data, aad_len, pt_data, pt_len, ct, tag)
     cr_secure_zero(key, key_len)
     free(key)
     free(nonce)
+    if !enc_ok {
+        cr_secure_zero(ct, if pt_len > 0 { pt_len } else { 1 })
+        free(ct)
+        cr_throw_err(Ptr.cstr("CryptoError"), Ptr.cstr("AES-256-GCM: encryption failed"))
+        return
+    }
     cr_bytes_pair_to_hex_val(out, ct, pt_len, tag, 16)
     free(ct)
 }
@@ -6101,8 +6183,9 @@ fn stone_ll_tls_loopback_handshake(out: ptr, payload: ptr) {
             err_msg = Ptr.cstr("PQ-TLS 1.3: out of memory")
         } else {
             let aad = Ptr.cstr("PQ-TLSv1.3|ML-KEM-768+AES-256-GCM-SHA3-256")
-            let _ = cr_aes256_gcm_encrypt_raw(key_mat, Ptr.add(key_mat, 32), 12, aad, 42, pl_data, pl_len, enc, tag)
-            if !cr_aes256_gcm_decrypt_raw(key_mat, Ptr.add(key_mat, 32), 12, aad, 42, enc, pl_len, tag, dec) {
+            if !cr_aes256_gcm_encrypt_raw(key_mat, Ptr.add(key_mat, 32), 12, aad, 42, pl_data, pl_len, enc, tag) {
+                err_msg = Ptr.cstr("PQ-TLS 1.3: AES-256-GCM record encryption failed")
+            } else if !cr_aes256_gcm_decrypt_raw(key_mat, Ptr.add(key_mat, 32), 12, aad, 42, enc, pl_len, tag, dec) {
                 err_msg = Ptr.cstr("PQ-TLS 1.3: AES-256-GCM record authentication failed")
             }
         }
@@ -6142,6 +6225,10 @@ fn stone_ll_tls_connect_https_get(out: ptr, host: ptr, port: i64, path: ptr) {
     let hlen = rt_str_len(host)
     let pdata = rt_str_data(path)
     let plen = rt_str_len(path)
+    if (hlen > 0 && cr_memchr(hdata, 0, hlen) >= 0) || (plen > 0 && cr_memchr(pdata, 0, plen) >= 0) {
+        cr_throw_err(Ptr.cstr("TlsError"), Ptr.cstr("Tls.connect_https_get: embedded NUL byte in host or path"))
+        return
+    }
     let host_c = malloc(hlen + 1)
     let path_c = malloc(plen + 1)
     if Ptr.is_null(host_c) || Ptr.is_null(path_c) {

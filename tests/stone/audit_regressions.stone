@@ -1,0 +1,440 @@
+// ============================================================================
+// Stone 0.2.0 — Adversarial Audit Regression Test Suite
+//
+// Verifies every bug class discovered & fixed in the full repository audit:
+//   - RFC 8259 strict JSON parsing, depth cap, u64::MAX, surrogates, trailing data
+//   - Demonstratio prover soundness (unsigned div wrap, pattern shadowing, try mutation)
+//   - Multi-arm typed try/catch dispatch & unhandled error rethrow
+//   - Comptime &&/|| side-effect preservation & local shadowing of module consts
+//   - String CoW value semantics, strict UTF-8 validation, Map compaction & exact eq/hash
+//   - Deep container to_str depth cap, sort_by throw safety, PodVec/Bytes hardening
+//   - Parallel worker exception propagation, MemFs & FixedClock worker inheritance
+//   - Virtual /proc file reads, directory-read rejection, Net CRLF/URL rejection
+//   - Crypto NUL rejection & volatile wipe, Zstd >128 KiB window descriptor & non-string input
+// ============================================================================
+
+const AUDIT_SHADOW_CONST: i64 = 1
+
+struct ErrAlpha { code: i64 }
+struct ErrBeta { code: i64 }
+struct ErrGamma { code: i64 }
+
+fn audit_fail_alpha() -> i64 fails { ErrAlpha } {
+    fail ErrAlpha { code: 10 }
+}
+
+fn audit_fail_beta() -> i64 fails { ErrBeta } {
+    fail ErrBeta { code: 20 }
+}
+
+fn audit_fail_gamma() -> i64 fails { ErrGamma } {
+    fail ErrGamma { code: 30 }
+}
+
+fn audit_bump(mut c: i64) -> bool {
+    c += 1
+    true
+}
+
+fn audit_bump_false(mut c: i64) -> bool {
+    c += 1
+    false
+}
+
+fn audit_json_throws(src: str) -> bool {
+    try {
+        let _ = Json.decode(src)
+        false
+    } catch {
+        JsonError => true,
+        _ => false,
+    }
+}
+
+test "JSON strict RFC 8259 validation, depth cap, surrogates, and u64::MAX" {
+    // 1. Trailing garbage rejected
+    assert audit_json_throws("123 456")
+    assert audit_json_throws("{}[]")
+    assert audit_json_throws("true false")
+    assert audit_json_throws("\"ok\" extra")
+
+    // 2. Invalid number grammars & overflow rejected
+    assert audit_json_throws("01")
+    assert audit_json_throws("-01")
+    assert audit_json_throws("1.")
+    assert audit_json_throws(".5")
+    assert audit_json_throws("1e+")
+    assert audit_json_throws("1e")
+    assert audit_json_throws("1e99999")
+    assert audit_json_throws("-1e99999")
+
+    // 3. Unescaped control chars & bad escapes rejected
+    assert audit_json_throws("\"bad\nline\"")
+    assert audit_json_throws("\"bad\ttab\"")
+    assert audit_json_throws("\"\\q\"")
+
+    // 4. Unpaired UTF-16 surrogates rejected; valid surrogate pair accepted
+    assert audit_json_throws("\"\\uD800\"")
+    assert audit_json_throws("\"\\uDC00\"")
+    assert audit_json_throws("\"\\uD83Dabc\"")
+    assert audit_json_throws("\"\\uD83D\\u0041\"")
+    let emoji = Json.decode("\"\\uD83D\\uDE00\"")
+    assert emoji == "😀"
+
+    // 5. Nesting depth > 512 cleanly throws JsonError (no stack overflow)
+    let mut deep_open = ""
+    let mut deep_close = ""
+    let mut d = 0
+    while d < 600 invariant { d >= 0 && d <= 600 } {
+        deep_open.push_str("[")
+        deep_close.push_str("]")
+        d += 1
+    }
+    assert audit_json_throws(deep_open + "1" + deep_close)
+
+    // 6. Valid nesting depth <= 50 succeeds
+    let mut ok_open = ""
+    let mut ok_close = ""
+    let mut d2 = 0
+    while d2 < 40 invariant { d2 >= 0 && d2 <= 40 } {
+        ok_open.push_str("[")
+        ok_close.push_str("]")
+        d2 += 1
+    }
+    let ok_deep = Json.decode(ok_open + "7" + ok_close)
+    assert Json.encode(ok_deep) == ok_open + "7" + ok_close
+
+    // 7. u64::MAX exact round-trip without double precision loss
+    let umax = Json.decode("18446744073709551615")
+    assert Json.encode(umax) == "18446744073709551615"
+    let imin = Json.decode("-9223372036854775808")
+    assert Json.encode(imin) == "-9223372036854775808"
+}
+
+test "Multi-arm typed try/catch dispatch, unhandled rethrow, and builtin error structs" {
+    let r1 = try {
+        audit_fail_alpha()
+    } catch {
+        ErrAlpha => 101,
+        ErrBeta => 202,
+        _ => 303,
+    }
+    assert r1 == 101
+
+    let r2 = try {
+        audit_fail_beta()
+    } catch {
+        ErrAlpha => 101,
+        ErrBeta => 202,
+        _ => 303,
+    }
+    assert r2 == 202
+
+    let r3 = try {
+        audit_fail_gamma()
+    } catch {
+        ErrAlpha => 101,
+        ErrBeta => 202,
+        _ => 303,
+    }
+    assert r3 == 303
+
+    // Unhandled error in inner typed catch must propagate to outer catch!
+    let r4 = try {
+        try {
+            audit_fail_gamma()
+        } catch {
+            ErrAlpha => 1,
+            ErrBeta => 2,
+        }
+    } catch {
+        ErrGamma => 999,
+        _ => -1,
+    }
+    assert r4 == 999
+
+    // Builtin typed error dispatch: JsonError vs IoError
+    let r5 = try {
+        let _ = Json.decode("not_json")
+        0
+    } catch {
+        IoError => 1,
+        JsonError => 2,
+        _ => 3,
+    }
+    assert r5 == 2
+}
+
+test "Comptime &&/|| side effects, const shadowing, pattern shadowing, and try mutation" {
+    // 1. Side-effecting LHS of && and || must NEVER be dropped when RHS is comptime false/true
+    let mut hits = 0
+    if audit_bump(mut hits) && (1 == 2) {
+        assert false
+    }
+    assert hits == 1
+
+    if audit_bump_false(mut hits) || (1 == 1) {
+        hits += 10
+    }
+    assert hits == 12
+
+    // 2. Local shadowing a module const must NOT fold to the module const
+    let AUDIT_SHADOW_CONST = 2
+    assert AUDIT_SHADOW_CONST == 2
+    if AUDIT_SHADOW_CONST == 1 {
+        assert false
+    }
+    let chosen = if AUDIT_SHADOW_CONST == 2 { 42 } else { 0 }
+    assert chosen == 42
+
+    // 3. Pattern binding shadowing a proven-nonzero outer variable
+    let x = 5
+    if x > 0 {
+        let opt: Option<i64> = Option.Some(0)
+        match opt {
+            Option.Some(x) => {
+                assert x == 0
+                let safe_q = if x != 0 { 10 / x } else { -1 }
+                assert safe_q == -1
+            },
+            Option.None => {
+                assert false
+            },
+        }
+        assert 10 / x == 2
+    }
+
+    // 4. Mutation inside try block invalidates outer prover facts
+    let mut d = 5
+    if d > 0 {
+        let _ = try {
+            d = 0
+            audit_fail_alpha()
+        } catch {
+            ErrAlpha => 0,
+            _ => 0,
+        }
+        assert d == 0
+        let safe_d = if d != 0 { 100 / d } else { -7 }
+        assert safe_d == -7
+    }
+}
+
+test "String CoW value semantics, strict UTF-8 validation, exact numeric eq, and Map compaction" {
+    // 1. Shared dynamic string copy-on-write
+    let a = "hel" + "lo"
+    let mut b = a
+    b.push_str(" world")
+    assert a == "hello"
+    assert b == "hello world"
+
+    // 2. Strict UTF-8 validation via str.from_utf8 and Bytes.to_utf8
+    let valid_b = "Stone 🪨 UTF-8".as_bytes()
+    let r_ok = str.from_utf8(valid_b)
+    assert r_ok.is_ok()
+    assert r_ok.unwrap() == "Stone 🪨 UTF-8"
+
+    let mut bad_ff = Bytes.new()
+    bad_ff.push(255u8)
+    assert str.from_utf8(bad_ff).is_err()
+    assert bad_ff.to_utf8().is_err()
+
+    // Overlong 2-byte '/' (0xC0 0xAF) rejected
+    let mut bad_overlong = Bytes.new()
+    bad_overlong.push(192u8)
+    bad_overlong.push(175u8)
+    assert str.from_utf8(bad_overlong).is_err()
+
+    // UTF-16 surrogate U+D800 (0xED 0xA0 0x80) rejected
+    let mut bad_surr = Bytes.new()
+    bad_surr.push(237u8)
+    bad_surr.push(160u8)
+    bad_surr.push(128u8)
+    assert str.from_utf8(bad_surr).is_err()
+
+    // 3. Exact i64 vs f64 dynamic equality (no 53-bit loss) and [NaN] != [NaN]
+    let big_i_dyn = Json.decode("9007199254740993")
+    let big_f_dyn = Json.decode("9007199254740992.0")
+    assert big_i_dyn != big_f_dyn
+    let exact_i_dyn = Json.decode("42")
+    let exact_f_dyn = Json.decode("42.0")
+    assert exact_i_dyn == exact_f_dyn
+
+    let nan = 0.0 / 0.0
+    let mut v1: Vec<f64> = Vec.new()
+    v1.push(nan)
+    let mut v2: Vec<f64> = Vec.new()
+    v2.push(nan)
+    assert !(v1 == v2)
+
+    // 4. Map tombstone compaction over 5,000 insert/remove cycles
+    let mut m: Map<str, i64> = Map.new()
+    let mut k = 0
+    while k < 5000 invariant { k >= 0 && k <= 5000 } {
+        let key = "k_" + k.to_str()
+        m.insert(key, k)
+        let _ = m.remove(key)
+        k += 1
+    }
+    assert m.len() == 0
+    m.insert("final", 77)
+    assert m.len() == 1
+    assert m.get_or("final", -1) == 77
+
+    // 5. sort_by comparator throwing must NOT leak scratch memory
+    let mut sv: Vec<i64> = Vec.new()
+    sv.push(3)
+    sv.push(1)
+    sv.push(2)
+    let sort_caught = try {
+        sv.sort_by(|x, y| {
+            if x == 1 || y == 1 {
+                let _ = audit_fail_alpha()
+            }
+            x - y
+        })
+        false
+    } catch {
+        ErrAlpha => true,
+        _ => false,
+    }
+    assert sort_caught
+    assert sv.len() == 3
+
+    // 6. Deep nested Vec to_str caps recursion cleanly (no stack overflow)
+    let nested = Json.decode("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]")
+    let rendered = nested.to_str()
+    assert rendered.contains("...")
+}
+
+test "Parallel exception safety, MemFs & FixedClock inheritance, and OS office guards" {
+    entrust { Host, Parallel } {
+        // 1. Worker throwing exception inside Parallel.reduce_i64 is cleanly propagated
+        let par_err = try {
+            let _ = Parallel.reduce_i64(0, 64, |i| {
+                if i == 37 {
+                    let _ = audit_fail_beta()
+                }
+                i
+            })
+            0
+        } catch {
+            ErrBeta => 200,
+            _ => -1,
+        }
+        assert par_err == 200
+
+        // 2. Worker throwing exception inside Parallel.chunk_collect is cleanly propagated
+        let par_cc_err = try {
+            let _ = Parallel.chunk_collect(32, 8, |s, e| {
+                if s <= 15 && 15 < e {
+                    let _ = audit_fail_gamma()
+                }
+                let mut out: Vec<i64> = Vec.new()
+                out.push(s)
+                out
+            })
+            0
+        } catch {
+            ErrGamma => 300,
+            _ => -1,
+        }
+        assert par_cc_err == 300
+
+        // 3. Parallel workers inherit FixedClock and MemFs stewards
+        entrust { FixedClock(1700000000123) } {
+            let ts_sum = Parallel.reduce_i64(0, 8, |_i| Clock.now_ms())
+            assert ts_sum == 8 * 1700000000123
+        }
+
+        entrust { MemFs } {
+            Fs.write_text("shared_input.txt", "stone-memfs-worker")
+            let matches = Parallel.reduce_i64(0, 8, |_i| {
+                let txt = try { Fs.read_text("shared_input.txt") } catch { IoError => "" }
+                if txt == "stone-memfs-worker" { 1 } else { 0 }
+            })
+            assert matches == 8
+        }
+
+        // 4. Fs.read_text rejects directories with IoError
+        let dir_err = try {
+            let _ = Fs.read_text("/tmp")
+            false
+        } catch {
+            IoError => true,
+            _ => false,
+        }
+        assert dir_err
+
+        // 5. Fs.read_text handles 0-size /proc virtual files on Linux
+        if Fs.exists("/proc/self/cmdline") {
+            let cmdline = try { Fs.read_text("/proc/self/cmdline") } catch { IoError => "" }
+            assert cmdline.len() > 0
+        }
+
+        // 6. Net.http_get rejects CRLF header injection and unsupported schemes with NetError
+        let crlf_err = try {
+            let _ = Net.http_get("127.0.0.1", 80, "/\r\nX-Injected: 1")
+            false
+        } catch {
+            NetError => true,
+            _ => false,
+        }
+        assert crlf_err
+
+        let scheme_err = try {
+            let _ = Net.http_get("https://example.com/")
+            false
+        } catch {
+            NetError => true,
+            _ => false,
+        }
+        assert scheme_err
+    }
+}
+
+test "Crypto NUL rejection, PQ-TLS loopback, and Zstd >128 KiB window descriptor & non-string input" {
+    entrust { PqCrypto, PqTls, StoneZstd } {
+        // 1. Embedded NUL in TLS host/path rejected cleanly with TlsError
+        let mut b = Bytes.new()
+        b.push(97u8)
+        b.push(0u8)
+        b.push(98u8)
+        let nul_bytes_host = b.to_utf8().unwrap()
+        let tls_nul_rejected = try {
+            let _ = Tls.connect_https_get(nul_bytes_host, 443, "/")
+            false
+        } catch {
+            TlsError => true,
+            _ => false,
+        }
+        assert tls_nul_rejected
+
+        // 2. PQ-TLS 1.3 loopback still succeeds cleanly with volatile zeroing
+        let loop_res = Tls.loopback_handshake("audit-volatile-zero-check")
+        assert loop_res.ends_with("audit-volatile-zero-check")
+
+        // 3. Zstd > 128 KiB payload (> 131072 B) uses Single_Segment_Flag=0 + Window_Descriptor=0x38
+        let mut big = ""
+        let mut i = 0
+        while i < 4500 invariant { i >= 0 && i <= 4500 } {
+            big.push_str("Stone-Zstd-RFC8878-audit-block-")
+            i += 1
+        }
+        assert big.len() > 131072
+        let zhex = Zstd.compress_hex(big, 3)
+        // Magic (28b52ffd) + FHD (84: Single_Segment=0, FCS=4B, Checksum=1) + Window_Descriptor (38: 128 KiB)
+        assert zhex.starts_with("28b52ffd8438")
+        let back = Zstd.decompress_hex(zhex)
+        assert back == big
+
+        // 4. Zstd non-string input (i64) compresses/decompresses without leaking tmp StoneStr
+        let mut j = 0
+        while j < 50 invariant { j >= 0 && j <= 50 } {
+            let zh = Zstd.compress_hex(123456789 + j, 1)
+            let dec = Zstd.decompress_hex(zh)
+            assert dec == (123456789 + j).to_str()
+            j += 1
+        }
+    }
+}

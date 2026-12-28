@@ -8,9 +8,15 @@
 
 use ffi
 
+const JS_MAX_DEPTH: i64 = 512
+
 fn js_throw(msg: ptr) {
+    let fnames = Ptr.stack_buf(8)
+    let fvals = Ptr.stack_buf(16)
     let err = Ptr.stack_buf(16)
-    stone_ll_str_new(err, msg, rt_cstrlen(msg))
+    Ptr.write_ptr(fnames, 0, Ptr.cstr("message"))
+    stone_ll_str_new(fvals, msg, rt_cstrlen(msg))
+    stone_ll_struct_new(err, Ptr.cstr("JsonError"), fnames, fvals, 1)
     stone_ll_throw(err)
 }
 
@@ -144,7 +150,11 @@ fn js_append_escaped_str(out: ptr, data: ptr, len: i64) {
     stone_ll_str_append_raw(out, Ptr.cstr("\""), 1)
 }
 
-fn js_encode_into(out: ptr, v: ptr) {
+fn js_encode_into(out: ptr, v: ptr, depth: i64) {
+    if depth >= JS_MAX_DEPTH {
+        js_throw(Ptr.cstr("JsonError: maximum nesting depth exceeded"))
+        return
+    }
     let tmp_slot = Ptr.stack_buf(16)
     let tag = rt_val_tag(v)
     if tag == SV_UNIT {
@@ -191,7 +201,7 @@ fn js_encode_into(out: ptr, v: ptr) {
                 if i > 0 {
                     stone_ll_str_append_raw(out, Ptr.cstr(","), 1)
                 }
-                js_encode_into(out, Ptr.add(data, i * VAL_SIZE))
+                js_encode_into(out, Ptr.add(data, i * VAL_SIZE), depth + 1)
                 i += 1
             }
         }
@@ -248,9 +258,11 @@ fn js_encode_into(out: ptr, v: ptr) {
                     stone_ll_str_append_raw(out, Ptr.cstr(","), 1)
                 }
                 if !Ptr.is_null(box_fn) {
+                    let tp = stone_ll_tmp_top()
                     rt_val_set_i64(tmp_slot, SV_UNIT, 0)
                     Ptr.call_v_pp(box_fn, tmp_slot, Ptr.add(data, i * esize))
-                    js_encode_into(out, tmp_slot)
+                    js_encode_into(out, tmp_slot, depth + 1)
+                    stone_ll_tmp_flush(tp)
                 } else {
                     stone_ll_str_append_raw(out, Ptr.cstr("null"), 4)
                 }
@@ -279,12 +291,14 @@ fn js_encode_into(out: ptr, v: ptr) {
                     if rt_val_tag(key_ptr) == SV_STR {
                         js_append_escaped_str(out, rt_str_data(key_ptr), rt_str_len(key_ptr))
                     } else {
+                        let tp = stone_ll_tmp_top()
                         rt_val_set_i64(tmp_slot, SV_UNIT, 0)
                         stone_ll_to_str(tmp_slot, key_ptr)
                         js_append_escaped_str(out, rt_str_data(tmp_slot), rt_str_len(tmp_slot))
+                        stone_ll_tmp_flush(tp)
                     }
                     stone_ll_str_append_raw(out, Ptr.cstr(":"), 1)
-                    js_encode_into(out, Ptr.add(it, MITEM_VAL))
+                    js_encode_into(out, Ptr.add(it, MITEM_VAL), depth + 1)
                 }
                 i += 1
             }
@@ -307,7 +321,7 @@ fn js_encode_into(out: ptr, v: ptr) {
                 let fname = Ptr.read_ptr(fnames, i * 8)
                 js_append_escaped_str(out, fname, rt_cstrlen(fname))
                 stone_ll_str_append_raw(out, Ptr.cstr(":"), 1)
-                js_encode_into(out, Ptr.add(fields, i * VAL_SIZE))
+                js_encode_into(out, Ptr.add(fields, i * VAL_SIZE), depth + 1)
                 i += 1
             }
         }
@@ -316,9 +330,11 @@ fn js_encode_into(out: ptr, v: ptr) {
     }
     // Default (SV_ENUM, SV_TUPLE, SV_CHAR, SV_SET, SV_BYTES, SV_CLOSURE, SV_RANGE):
     // format via stone_ll_to_str and emit as a JSON-escaped string, matching stone_rt.c.
+    let tp = stone_ll_tmp_top()
     rt_val_set_i64(tmp_slot, SV_UNIT, 0)
     stone_ll_to_str(tmp_slot, v)
     js_append_escaped_str(out, rt_str_data(tmp_slot), rt_str_len(tmp_slot))
+    stone_ll_tmp_flush(tp)
 }
 
 @export fn stone_ll_json_encode(out: ptr, v: ptr) {
@@ -328,13 +344,13 @@ fn js_encode_into(out: ptr, v: ptr) {
         stone_ll_str_append_raw(out, Ptr.cstr("null"), 4)
         return
     }
-    js_encode_into(out, v)
+    js_encode_into(out, v, 0)
 }
 
 // --- Recursive-Descent JSON Decoder ---
 
 fn js_is_space(c: i64) -> bool {
-    c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+    c == 32 || c == 9 || c == 10 || c == 13
 }
 
 fn js_is_digit(c: i64) -> bool {
@@ -413,6 +429,12 @@ fn js_parse_str(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
             closed = true
             break
         }
+        if c < 32 {
+            Ptr.write_i64(pos_slot, 0, pos)
+            js_throw(Ptr.cstr("JsonError: unescaped control character in string"))
+            stone_ll_unit(out)
+            return
+        }
         if c == 92 {
             pos += 1
             if pos >= len { break }
@@ -450,27 +472,40 @@ fn js_parse_str(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
                     return
                 }
                 pos += 4
-                if cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= len {
-                    if Ptr.read_u8(data, pos) == 92 && Ptr.read_u8(data, pos + 1) == 117 {
-                        let lo = js_parse_hex4(data, len, pos + 2)
-                        if lo >= 0xDC00 && lo <= 0xDFFF {
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00))
-                            pos += 6
-                        }
+                if cp >= 0xDC00 && cp <= 0xDFFF {
+                    js_throw(Ptr.cstr("JsonError: unpaired low surrogate"))
+                    stone_ll_unit(out)
+                    return
+                }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if pos + 6 > len || Ptr.read_u8(data, pos) != 92 || Ptr.read_u8(data, pos + 1) != 117 {
+                        js_throw(Ptr.cstr("JsonError: unpaired high surrogate"))
+                        stone_ll_unit(out)
+                        return
                     }
+                    let lo = js_parse_hex4(data, len, pos + 2)
+                    if lo < 0xDC00 || lo > 0xDFFF {
+                        js_throw(Ptr.cstr("JsonError: invalid low surrogate"))
+                        stone_ll_unit(out)
+                        return
+                    }
+                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00))
+                    pos += 6
                 }
                 let ulen = js_utf8_encode(cp, ch_buf)
                 stone_ll_str_append_raw(out, ch_buf, ulen)
             } else {
-                Ptr.write_u8(ch_buf, 0, e)
-                stone_ll_str_append_raw(out, ch_buf, 1)
+                Ptr.write_i64(pos_slot, 0, pos)
+                js_throw(Ptr.cstr("JsonError: invalid escape sequence"))
+                stone_ll_unit(out)
+                return
             }
         } else {
             let seg = pos
             pos += 1
             while pos < len {
                 let nc = Ptr.read_u8(data, pos)
-                if nc == 34 || nc == 92 { break }
+                if nc == 34 || nc == 92 || nc < 32 { break }
                 pos += 1
             }
             stone_ll_str_append_raw(out, Ptr.add(data, seg), pos - seg)
@@ -483,11 +518,15 @@ fn js_parse_str(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
     }
 }
 
-fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
+fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr, depth: i64) {
+    if depth >= JS_MAX_DEPTH {
+        js_throw(Ptr.cstr("JsonError: maximum nesting depth exceeded"))
+        stone_ll_unit(out)
+        return
+    }
     let elem = Ptr.stack_buf(16)
     let key = Ptr.stack_buf(16)
     let val = Ptr.stack_buf(16)
-    let prev = Ptr.stack_buf(16)
     let nbuf = Ptr.stack_buf(128)
 
     js_skip_ws(data, len, pos_slot)
@@ -512,9 +551,11 @@ fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
             return
         }
         while true {
+            let tp = stone_ll_tmp_top()
             rt_val_set_i64(elem, SV_UNIT, 0)
-            js_parse_val(elem, data, len, pos_slot)
+            js_parse_val(elem, data, len, pos_slot, depth + 1)
             stone_ll_push(out, elem)
+            stone_ll_tmp_flush(tp)
             js_skip_ws(data, len, pos_slot)
             let p2 = Ptr.read_i64(pos_slot, 0)
             if p2 < len && Ptr.read_u8(data, p2) == 44 {
@@ -540,19 +581,21 @@ fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
         }
         while true {
             js_skip_ws(data, len, pos_slot)
+            let tp = stone_ll_tmp_top()
             rt_val_set_i64(key, SV_UNIT, 0)
             js_parse_str(key, data, len, pos_slot)
             js_skip_ws(data, len, pos_slot)
             let p2 = Ptr.read_i64(pos_slot, 0)
             if p2 >= len || Ptr.read_u8(data, p2) != 58 {
+                stone_ll_tmp_flush(tp)
                 js_throw(Ptr.cstr("JsonError: expected :"))
                 return
             }
             Ptr.write_i64(pos_slot, 0, p2 + 1)
             rt_val_set_i64(val, SV_UNIT, 0)
-            js_parse_val(val, data, len, pos_slot)
-            rt_val_set_i64(prev, SV_UNIT, 0)
-            stone_ll_map_insert(prev, out, key, val)
+            js_parse_val(val, data, len, pos_slot, depth + 1)
+            stone_ll_map_insert(Ptr.null(), out, key, val)
+            stone_ll_tmp_flush(tp)
             js_skip_ws(data, len, pos_slot)
             let p3 = Ptr.read_i64(pos_slot, 0)
             if p3 < len && Ptr.read_u8(data, p3) == 44 {
@@ -585,24 +628,42 @@ fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
     if c == 45 || js_is_digit(c) {
         let start = pos
         let mut p = pos
+        let mut neg = false
         let mut is_f = false
         if p < len && Ptr.read_u8(data, p) == 45 {
+            neg = true
             p += 1
         }
         let dstart = p
-        while p < len && js_is_digit(Ptr.read_u8(data, p)) {
-            p += 1
-        }
-        if p == dstart {
+        if p >= len || !js_is_digit(Ptr.read_u8(data, p)) {
             js_throw(Ptr.cstr("JsonError: unexpected token"))
             stone_ll_unit(out)
             return
         }
+        if Ptr.read_u8(data, p) == 48 {
+            p += 1
+            if p < len && js_is_digit(Ptr.read_u8(data, p)) {
+                js_throw(Ptr.cstr("JsonError: leading zero in number"))
+                stone_ll_unit(out)
+                return
+            }
+        } else {
+            while p < len && js_is_digit(Ptr.read_u8(data, p)) {
+                p += 1
+            }
+        }
+        let dend = p
         if p < len && Ptr.read_u8(data, p) == 46 {
             is_f = true
             p += 1
+            let fstart = p
             while p < len && js_is_digit(Ptr.read_u8(data, p)) {
                 p += 1
+            }
+            if p == fstart {
+                js_throw(Ptr.cstr("JsonError: expected digit after decimal point"))
+                stone_ll_unit(out)
+                return
             }
         }
         if p < len {
@@ -616,13 +677,57 @@ fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
                         p += 1
                     }
                 }
+                let estart = p
                 while p < len && js_is_digit(Ptr.read_u8(data, p)) {
                     p += 1
+                }
+                if p == estart {
+                    js_throw(Ptr.cstr("JsonError: expected digit in exponent"))
+                    stone_ll_unit(out)
+                    return
                 }
             }
         }
         Ptr.write_i64(pos_slot, 0, p)
+        if !is_f {
+            let mut acc: u64 = 0u64
+            let mut ovf = false
+            let mut di = dstart
+            while di < dend {
+                let d: u64 = (Ptr.read_u8(data, di) - 48) as u64
+                if acc > (18446744073709551615u64 - d) / 10u64 {
+                    ovf = true
+                    break
+                }
+                acc = acc * 10u64 + d
+                di += 1
+            }
+            if !ovf {
+                if neg {
+                    if acc <= 9223372036854775808u64 {
+                        if acc == 9223372036854775808u64 {
+                            stone_ll_int(out, -9223372036854775807 - 1)
+                        } else {
+                            stone_ll_int(out, 0 - (acc as i64))
+                        }
+                        return
+                    }
+                } else {
+                    if acc <= 9223372036854775807u64 {
+                        stone_ll_int(out, acc as i64)
+                    } else {
+                        rt_val_set_i64(out, SV_UINT, acc as i64)
+                    }
+                    return
+                }
+            }
+        }
         let nlen = p - start
+        if nlen >= 0x7FFFFFFFFFFFFFFE {
+            js_throw(Ptr.cstr("JsonError: numeric overflow"))
+            stone_ll_unit(out)
+            return
+        }
         let mut use_buf = nbuf
         let mut heap_buf = Ptr.null()
         if nlen >= 127 {
@@ -631,14 +736,18 @@ fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
         }
         Ptr.memcpy(use_buf, Ptr.add(data, start), nlen)
         Ptr.write_u8(use_buf, nlen, 0)
-        if is_f {
-            stone_ll_float(out, strtod(use_buf, Ptr.null()))
-        } else {
-            stone_ll_int(out, strtoll(use_buf, Ptr.null(), 10))
-        }
+        let fv = strtod(use_buf, Ptr.null())
         if !Ptr.is_null(heap_buf) {
             free(heap_buf)
         }
+        let fbits = Ptr.f64_to_bits(fv)
+        let exp_mask: i64 = 0x7FF0000000000000
+        if (fbits & exp_mask) == exp_mask {
+            js_throw(Ptr.cstr("JsonError: numeric overflow"))
+            stone_ll_unit(out)
+            return
+        }
+        stone_ll_float(out, fv)
         return
     }
     js_throw(Ptr.cstr("JsonError: unexpected token"))
@@ -662,5 +771,9 @@ fn js_parse_val(out: ptr, data: ptr, len: i64, pos_slot: ptr) {
     let data = rt_str_data(sv)
     let len = rt_str_len(sv)
     Ptr.write_i64(pos_slot, 0, 0)
-    js_parse_val(out, data, len, pos_slot)
+    js_parse_val(out, data, len, pos_slot, 0)
+    js_skip_ws(data, len, pos_slot)
+    if Ptr.read_i64(pos_slot, 0) != len {
+        js_throw(Ptr.cstr("JsonError: trailing characters after JSON value"))
+    }
 }

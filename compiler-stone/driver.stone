@@ -338,8 +338,38 @@ pub fn driver_target_is_macos(target: str) -> bool {
     lower.contains("apple") || lower.contains("darwin")
 }
 
-/// Detects the native host target triple (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
-/// `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), honoring `STONE_TARGET` when set.
+/// Detects the physical host target triple without honoring `STONE_TARGET`.
+pub fn driver_native_host_triple() -> str {
+    entrust { Host } {
+        let wos = Env.var("OS")
+        match wos {
+            Some(v) => {
+                if v.to_lower().contains("windows") {
+                    return "x86_64-pc-windows-msvc"
+                }
+            },
+            None => {},
+        }
+        let mut margs: Vec<str> = Vec.new()
+        margs.push("-m")
+        let cap = Process.capture("uname", margs)
+        let arch = capture_out(cap).trim().to_lower()
+        let is_arm64 = arch.contains("arm64") || arch.contains("aarch64")
+        if Fs.exists("/System/Library/CoreServices/SystemVersion.plist") {
+            if is_arm64 {
+                return "aarch64-apple-darwin"
+            }
+            return "x86_64-apple-darwin"
+        }
+        if is_arm64 {
+            return "aarch64-unknown-linux-gnu"
+        }
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+/// Detects the effective host target triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+/// `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`), honoring `STONE_TARGET` when set.
 pub fn driver_host_triple() -> str {
     entrust { Host } {
         let ov = Env.var("STONE_TARGET")
@@ -351,26 +381,48 @@ pub fn driver_host_triple() -> str {
             },
             None => {},
         }
-        let wos = Env.var("OS")
-        match wos {
-            Some(v) => {
-                if v.to_lower().contains("windows") {
-                    return "x86_64-pc-windows-msvc"
-                }
-            },
-            None => {},
-        }
-        if Fs.exists("/System/Library/CoreServices/SystemVersion.plist") {
-            let mut margs: Vec<str> = Vec.new()
-            margs.push("-m")
-            let cap = Process.capture("uname", margs)
-            if capture_out(cap).contains("arm64") {
-                return "aarch64-apple-darwin"
-            }
-            return "x86_64-apple-darwin"
-        }
-        "x86_64-unknown-linux-gnu"
+        driver_native_host_triple()
     }
+}
+
+@sanctuary
+pub fn driver_has_sanitizer(sorted_sans: Vec<str>, name: str) -> bool {
+    let n = sorted_sans.len().to_i64()
+    let mut i: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if sorted_sans[i] == name { return true }
+        i += 1
+    }
+    false
+}
+
+/// Builds the LLVM 23 `opt` optimization + sanitizer pass flag.
+/// Returns `opt_flag` unchanged when no IR sanitizer passes (`address`/`thread`) are active.
+@sanctuary
+pub fn driver_opt_pass_flag(opt_flag: str, sorted_sans: Vec<str>) -> str {
+    let has_asan = driver_has_sanitizer(sorted_sans, "address")
+    let has_tsan = driver_has_sanitizer(sorted_sans, "thread")
+    if !has_asan && !has_tsan {
+        return opt_flag.clone()
+    }
+    let mut passes = if opt_flag == "-O1" {
+        "default<O1>"
+    } else if opt_flag == "-O2" {
+        "default<O2>"
+    } else if opt_flag == "-O3" {
+        "default<O3>"
+    } else {
+        ""
+    }
+    if has_asan {
+        if !passes.is_empty() { passes.push_str(",") }
+        passes.push_str("asan")
+    }
+    if has_tsan {
+        if !passes.is_empty() { passes.push_str(",") }
+        passes.push_str("tsan-module,function(tsan)")
+    }
+    "-passes=" + passes
 }
 
 /// Returns a writable OS temporary directory (`TEMP`/`TMP` on Windows, `/tmp` on POSIX).
@@ -667,7 +719,17 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
             return ""
         }
 
-        let base_key = driver_runtime_cache_key(0, 0, opts)
+        let native_host = driver_native_host_triple()
+        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+        let is_cross = eff_target != native_host
+        let is_win = driver_target_is_windows(eff_target)
+        let is_wasm = driver_target_is_wasm(eff_target)
+        let sorted_sans = driver_sort_dedup_sanitizers(opts.sanitizers)
+
+        let mut cache_opts = opts.clone()
+        cache_opts.target = eff_target.clone()
+        cache_opts.release = opts.release && !is_cross
+        let base_key = driver_runtime_cache_key(0, 0, cache_opts)
         let st_fp = driver_stone_rt_fingerprint(rt_stone)
         let key = driver_fnv1a_hex(base_key + "|st=" + st_fp)
 
@@ -688,9 +750,6 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
 
         let pid = Process.pid()
         let tmp_path = target_path + "." + pid.to_str() + ".tmp"
-        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
-        let is_win = driver_target_is_windows(eff_target)
-        let is_wasm = driver_target_is_wasm(eff_target)
 
         // Pure-Stone runtime (`runtime/rt.stone`) -> `.ll` -> `.bc` via self-hosted `stone emit-llvm --no-runtime`
         let tmp_st_ll = tmp_path + ".st.ll"
@@ -702,6 +761,12 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
         em_args.push("--no-runtime")
         em_args.push("--target")
         em_args.push(eff_target.clone())
+        if driver_has_sanitizer(sorted_sans, "address") {
+            em_args.push("--asan")
+        }
+        if driver_has_sanitizer(sorted_sans, "thread") {
+            em_args.push("--tsan")
+        }
         em_args.push(rt_stone.clone())
         em_args.push(tmp_st_ll.clone())
         let rc_em = driver_run_tool("stone emit-llvm --no-runtime (rt.stone)", self_exe, em_args)
@@ -723,8 +788,9 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
         if !need_bc {
             let opt_bc = tmp_path + ".opt.bc"
             let mut o_args: Vec<str> = Vec.new()
-            o_args.push("-O3")
-            if opts.release && opts.target.is_empty() { o_args.push("-mcpu=native") }
+            let rt_opt_flag = driver_opt_pass_flag("-O3", sorted_sans)
+            o_args.push(rt_opt_flag)
+            if opts.release && !is_cross { o_args.push("-mcpu=native") }
             o_args.push(tmp_st_bc.clone())
             o_args.push("-o")
             o_args.push(opt_bc.clone())
@@ -738,8 +804,10 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
             l_args.push("-O3")
             l_args.push("-filetype=obj")
             if !is_win && !is_wasm { l_args.push("-relocation-model=pic") }
-            if !opts.target.is_empty() {
-                l_args.push("-mtriple=" + opts.target)
+            if is_cross || !opts.target.is_empty() {
+                l_args.push("-mtriple=" + eff_target)
+            } else if opts.release {
+                l_args.push("-mcpu=native")
             }
             l_args.push(opt_bc.clone())
             l_args.push("-o")
@@ -785,18 +853,21 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
 // ============================================================================
 
 pub fn driver_append_link_flags(mut args: Vec<str>, opts: DriverBuildOpts) {
+    let native_host = driver_native_host_triple()
     let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+    let is_cross = eff_target != native_host
     let is_win = driver_target_is_windows(eff_target)
     let is_wasm = driver_target_is_wasm(eff_target)
     let is_macos = driver_target_is_macos(eff_target)
 
-    if !opts.target.is_empty() {
+    if is_cross || !opts.target.is_empty() {
         args.push("--target")
-        args.push(opts.target.clone())
+        args.push(eff_target.clone())
     }
     if is_win {
         args.push("-lws2_32")
         args.push("-ladvapi32")
+        args.push("-lcrypt32")
     } else if !is_wasm {
         args.push("-lm")
         if !is_macos || opts.uses_parallel {
@@ -931,6 +1002,15 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
             return rc
         }
 
+        let native_host = driver_native_host_triple()
+        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+        let is_cross = eff_target != native_host
+        let is_win = driver_target_is_windows(eff_target)
+        let is_wasm = driver_target_is_wasm(eff_target)
+        let sorted_sans = driver_sort_dedup_sanitizers(opts.sanitizers)
+        let has_ir_san = driver_has_sanitizer(sorted_sans, "address") || driver_has_sanitizer(sorted_sans, "thread")
+        let opt_pass_flag = driver_opt_pass_flag(opt_flag, sorted_sans)
+
         let lto_norm = opts.lto.trim().to_lower()
         let use_lto = !lto_norm.is_empty() && lto_norm != "off" && lto_norm != "none" && lto_norm != "false" && opt_flag != "-O0" && emit != "staticlib"
 
@@ -955,8 +1035,8 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
 
             if rc == 0 {
                 let mut opt_args: Vec<str> = Vec.new()
-                opt_args.push(opt_flag.clone())
-                if opts.target.is_empty() && opts.release {
+                opt_args.push(opt_pass_flag.clone())
+                if !is_cross && opts.release {
                     opt_args.push("-mcpu=native")
                 }
                 opt_args.push(linked_bc.clone())
@@ -969,9 +1049,11 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 let mut llc_args: Vec<str> = Vec.new()
                 llc_args.push(opt_flag.clone())
                 llc_args.push("-filetype=obj")
-                llc_args.push("-relocation-model=pic")
-                if !opts.target.is_empty() {
-                    llc_args.push("-mtriple=" + opts.target)
+                if !is_win && !is_wasm {
+                    llc_args.push("-relocation-model=pic")
+                }
+                if is_cross || !opts.target.is_empty() {
+                    llc_args.push("-mtriple=" + eff_target)
                 } else if opts.release {
                     llc_args.push("-mcpu=native")
                 }
@@ -1005,10 +1087,10 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
             let user_o = driver_path_join(work_dir, "user.o")
             let mut llc_in = user_bc.clone()
 
-            if opt_flag != "-O0" {
+            if opt_flag != "-O0" || has_ir_san {
                 let mut opt_args: Vec<str> = Vec.new()
-                opt_args.push(opt_flag.clone())
-                if opts.target.is_empty() && opts.release {
+                opt_args.push(opt_pass_flag.clone())
+                if !is_cross && opts.release {
                     opt_args.push("-mcpu=native")
                 }
                 opt_args.push(user_bc.clone())
@@ -1022,9 +1104,11 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 let mut llc_args: Vec<str> = Vec.new()
                 llc_args.push(opt_flag.clone())
                 llc_args.push("-filetype=obj")
-                llc_args.push("-relocation-model=pic")
-                if !opts.target.is_empty() {
-                    llc_args.push("-mtriple=" + opts.target)
+                if !is_win && !is_wasm {
+                    llc_args.push("-relocation-model=pic")
+                }
+                if is_cross || !opts.target.is_empty() {
+                    llc_args.push("-mtriple=" + eff_target)
                 } else if opts.release {
                     llc_args.push("-mcpu=native")
                 }

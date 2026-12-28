@@ -45,15 +45,15 @@ PATH="/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin" bash compiler-stone/bootstra
 ### DOUBLE Pure LLVM 23 IR 3-Way Fixed-Point Proof (Compiler + Runtime)
 
 ```text
-78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9  seed.ll      (18,380,117 B, 835 fns, 1.9 MB gz)
-78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9  stage2.ll    (18,380,117 B, 835 fns)
-78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9  stage3.ll    (18,380,117 B, 835 fns)
-2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e  rt_seed.ll   (3,885,739 B, 872 fns, 550 KB gz)
-2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e  stage2_rt.ll (3,885,739 B, 872 fns)
-2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e  stage3_rt.ll (3,885,739 B, 872 fns)
+4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  seed.ll      (18,719,606 B, 843 fns, 2.0 MB gz)
+4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  stage2.ll    (18,719,606 B, 843 fns)
+4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  stage3.ll    (18,719,606 B, 843 fns)
+83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  rt_seed.ll   (4,130,927 B, 910 fns, 584 KB gz)
+83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  stage2_rt.ll (4,130,927 B, 910 fns)
+83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  stage3_rt.ll (4,130,927 B, 910 fns)
 ```
 
 Verified cross-OS pure-Stone runtime seeds in `bootstrap/`:
-- `stone_rt_seed_macos_arm64.ll.gz` (`544 KB` gz, `aarch64-apple-darwin`, `61` clean `libSystem` imports)
-- `stone_rt_seed_macos_x64.ll.gz` (`549 KB` gz, `x86_64-apple-darwin`, `61` clean `libSystem` + `$INODE64` imports)
-- `stone_rt_seed_windows.ll.gz` (`552 KB` gz, `x86_64-pc-windows-msvc`, `66` clean UCRT/Kernel32/Advapi32/Winsock2 imports, `0` POSIX leaks)
+- `stone_rt_seed_macos_arm64.ll.gz` (`580 KB` gz, `aarch64-apple-darwin`, `61` clean `libSystem` imports)
+- `stone_rt_seed_macos_x64.ll.gz` (`584 KB` gz, `x86_64-apple-darwin`, `61` clean `libSystem` + `$INODE64` imports)
+- `stone_rt_seed_windows.ll.gz` (`589 KB` gz, `x86_64-pc-windows-msvc`, `66` clean UCRT/Kernel32/Advapi32/Winsock2 imports, `0` POSIX leaks)

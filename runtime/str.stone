@@ -20,6 +20,14 @@ fn st_isspace(b: i64) -> bool {
     b == 32 || (b >= 9 && b <= 13)
 }
 
+const ST_MAX_I64: i64         = 9223372036854775807
+const ST_HALF_MAX_I64: i64    = 4611686018427387903
+
+fn st_oom() {
+    rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+    exit(1)
+}
+
 fn st_alloc_str_obj(cap_req: i64) -> ptr {
     let cap: i64 = if cap_req < ST_MIN_CAP { ST_MIN_CAP } else { cap_req }
     let obj = stone_ll_alloc_obj(BUF_SIZE, GC_STR)
@@ -28,6 +36,7 @@ fn st_alloc_str_obj(cap_req: i64) -> ptr {
     Ptr.write_ptr(obj, BUF_DATA, buf)
     Ptr.write_i64(obj, BUF_LEN, 0)
     Ptr.write_i64(obj, BUF_CAP, cap)
+    stone_ll_gc_adjust_bytes(obj, BUF_SIZE, BUF_SIZE + cap)
     obj
 }
 
@@ -54,13 +63,13 @@ fn st_utf8_encode(cp: i64, out_buf: ptr) -> i64 {
         Ptr.write_u8(out_buf, 1, 0x80 | (cp & 0x3F))
         return 2
     }
-    if cp >= 0 && cp <= 0xFFFF {
+    if cp >= 0 && cp <= 0xFFFF && !(cp >= 0xD800 && cp <= 0xDFFF) {
         Ptr.write_u8(out_buf, 0, 0xE0 | (cp >> 12))
         Ptr.write_u8(out_buf, 1, 0x80 | ((cp >> 6) & 0x3F))
         Ptr.write_u8(out_buf, 2, 0x80 | (cp & 0x3F))
         return 3
     }
-    if cp >= 0 && cp <= 0x10FFFF {
+    if cp >= 0x10000 && cp <= 0x10FFFF {
         Ptr.write_u8(out_buf, 0, 0xF0 | (cp >> 18))
         Ptr.write_u8(out_buf, 1, 0x80 | ((cp >> 12) & 0x3F))
         Ptr.write_u8(out_buf, 2, 0x80 | ((cp >> 6) & 0x3F))
@@ -71,6 +80,43 @@ fn st_utf8_encode(cp: i64, out_buf: ptr) -> i64 {
     1
 }
 
+fn st_is_valid_utf8(s: ptr, len: i64) -> bool {
+    if len <= 0 { return true }
+    if Ptr.is_null(s) { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let b0 = Ptr.read_u8(s, i)
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= len { return false }
+            let b1 = Ptr.read_u8(s, i + 1)
+            if (b1 & 0xC0) != 0x80 { return false }
+            i += 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 2 >= len { return false }
+            let b1 = Ptr.read_u8(s, i + 1)
+            let b2 = Ptr.read_u8(s, i + 2)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+            if b0 == 0xE0 && b1 < 0xA0 { return false }
+            if b0 == 0xED && b1 >= 0xA0 { return false }
+            i += 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 3 >= len { return false }
+            let b1 = Ptr.read_u8(s, i + 1)
+            let b2 = Ptr.read_u8(s, i + 2)
+            let b3 = Ptr.read_u8(s, i + 3)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+            if b0 == 0xF0 && b1 < 0x90 { return false }
+            if b0 == 0xF4 && b1 >= 0x90 { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
 fn st_utf8_decode_next(s: ptr, len: i64, pos_slot: ptr) -> i64 {
     let pos = Ptr.read_i64(pos_slot, 0)
     if pos >= len { return 0 }
@@ -79,29 +125,39 @@ fn st_utf8_decode_next(s: ptr, len: i64, pos_slot: ptr) -> i64 {
         Ptr.write_i64(pos_slot, 0, pos + 1)
         return b0
     }
-    if (b0 & 0xE0) == 0xC0 && pos + 1 < len {
+    if b0 >= 0xC2 && b0 <= 0xDF && pos + 1 < len {
         let b1 = Ptr.read_u8(s, pos + 1)
-        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-        Ptr.write_i64(pos_slot, 0, pos + 2)
-        return cp
+        if (b1 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            Ptr.write_i64(pos_slot, 0, pos + 2)
+            return cp
+        }
     }
-    if (b0 & 0xF0) == 0xE0 && pos + 2 < len {
+    if b0 >= 0xE0 && b0 <= 0xEF && pos + 2 < len {
         let b1 = Ptr.read_u8(s, pos + 1)
         let b2 = Ptr.read_u8(s, pos + 2)
-        let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-        Ptr.write_i64(pos_slot, 0, pos + 3)
-        return cp
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+                Ptr.write_i64(pos_slot, 0, pos + 3)
+                return cp
+            }
+        }
     }
-    if (b0 & 0xF8) == 0xF0 && pos + 3 < len {
+    if b0 >= 0xF0 && b0 <= 0xF4 && pos + 3 < len {
         let b1 = Ptr.read_u8(s, pos + 1)
         let b2 = Ptr.read_u8(s, pos + 2)
         let b3 = Ptr.read_u8(s, pos + 3)
-        let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-        Ptr.write_i64(pos_slot, 0, pos + 4)
-        return cp
+        if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            if cp >= 0x10000 && cp <= 0x10FFFF {
+                Ptr.write_i64(pos_slot, 0, pos + 4)
+                return cp
+            }
+        }
     }
     Ptr.write_i64(pos_slot, 0, pos + 1)
-    b0
+    0xFFFD
 }
 
 fn st_str_append_raw_obj(obj: ptr, data: ptr, n: i64) {
@@ -112,21 +168,25 @@ fn st_str_append_raw_obj(obj: ptr, data: ptr, n: i64) {
         exit(1)
     }
     let cur_len = Ptr.read_i64(obj, BUF_LEN)
+    if n > ST_MAX_I64 - 1 - cur_len { st_oom() }
     let mut buf = Ptr.read_ptr(obj, BUF_DATA)
-    let data_addr = Ptr.to_i64(data)
-    let old_addr = Ptr.to_i64(buf)
-    let aliased = !Ptr.is_null(buf) && data_addr >= old_addr && data_addr <= old_addr + cap
-    let rel_off = data_addr - old_addr
+    let data_u: u64 = Ptr.to_i64(data) as u64
+    let old_u: u64 = Ptr.to_i64(buf) as u64
+    let rel_u: u64 = data_u - old_u
+    let aliased = !Ptr.is_null(buf) && data_u >= old_u && rel_u < (cap as u64)
+    let rel_off: i64 = rel_u as i64
     let need = cur_len + n + 1
     if need > cap {
-        let mut nc: i64 = if cap > 0 { cap * 2 } else { ST_MIN_CAP }
+        let old_cap = cap
+        let mut nc: i64 = if cap > 0 { if cap > ST_HALF_MAX_I64 { need } else { cap * 2 } } else { ST_MIN_CAP }
         while nc < need {
-            nc = nc * 2
+            nc = if nc > ST_HALF_MAX_I64 { need } else { nc * 2 }
         }
         buf = rt_realloc(buf, nc)
         cap = nc
         Ptr.write_ptr(obj, BUF_DATA, buf)
         Ptr.write_i64(obj, BUF_CAP, cap)
+        stone_ll_gc_adjust_bytes(obj, BUF_SIZE + old_cap, BUF_SIZE + cap)
     }
     let src_use = if aliased { Ptr.add(buf, rel_off) } else { data }
     Ptr.memmove(Ptr.add(buf, cur_len), src_use, n)
@@ -138,27 +198,33 @@ fn st_str_append_raw_obj(obj: ptr, data: ptr, n: i64) {
 fn st_bytes_append_raw_obj(bobj: ptr, data: ptr, n: i64) {
     if Ptr.is_null(bobj) || Ptr.is_null(data) || n <= 0 { return }
     let cur_len = Ptr.read_i64(bobj, BUF_LEN)
+    if n > ST_MAX_I64 - cur_len { st_oom() }
     let mut cap = Ptr.read_i64(bobj, BUF_CAP)
     let mut bdata = Ptr.read_ptr(bobj, BUF_DATA)
-    let data_addr = Ptr.to_i64(data)
-    let old_addr = Ptr.to_i64(bdata)
-    let aliased = !Ptr.is_null(bdata) && data_addr >= old_addr && data_addr <= old_addr + cap
-    let rel_off = data_addr - old_addr
+    let data_u: u64 = Ptr.to_i64(data) as u64
+    let old_u: u64 = Ptr.to_i64(bdata) as u64
+    let rel_u: u64 = data_u - old_u
+    let aliased = !Ptr.is_null(bdata) && data_u >= old_u && rel_u < (cap as u64)
+    let rel_off: i64 = rel_u as i64
     let need = cur_len + n
-    if need > cap {
-        let mut nc: i64 = if cap > 0 { cap * 2 } else { ST_MIN_CAP }
-        while nc < need {
-            nc = nc * 2
+    let is_mmap = Ptr.read_u8(bobj, BYTES_MMAP)
+    if need > cap || is_mmap != 0 {
+        let old_cap = cap
+        let mut nc: i64 = if cap > 0 { cap } else { ST_MIN_CAP }
+        if need > nc {
+            nc = if nc > ST_HALF_MAX_I64 { need } else { nc * 2 }
+            while nc < need {
+                nc = if nc > ST_HALF_MAX_I64 { need } else { nc * 2 }
+            }
         }
-        let is_mmap = Ptr.read_u8(bobj, BYTES_MMAP)
         if is_mmap != 0 {
             let nb = rt_alloc(nc)
             if cur_len > 0 && !Ptr.is_null(bdata) {
                 Ptr.memcpy(nb, bdata, cur_len)
             }
-            if !Ptr.is_null(bdata) && cap > 0 {
+            if !Ptr.is_null(bdata) && old_cap > 0 {
                 if Ptr.target_os() != OS_WINDOWS {
-                    let _ = munmap(bdata, cap)
+                    let _ = munmap(bdata, old_cap)
                 }
             }
             bdata = nb
@@ -169,6 +235,7 @@ fn st_bytes_append_raw_obj(bobj: ptr, data: ptr, n: i64) {
         cap = nc
         Ptr.write_ptr(bobj, BUF_DATA, bdata)
         Ptr.write_i64(bobj, BUF_CAP, cap)
+        stone_ll_gc_adjust_bytes(bobj, BYTES_SIZE + old_cap, BYTES_SIZE + cap)
     }
     let src_use = if aliased { Ptr.add(bdata, rel_off) } else { data }
     Ptr.memmove(Ptr.add(bdata, cur_len), src_use, n)
@@ -406,6 +473,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
 @export fn stone_ll_str_new(out: ptr, data: ptr, len: i64) {
     if Ptr.is_null(out) { return }
     let n: i64 = if !Ptr.is_null(data) && len > 0 { len } else { 0 }
+    if n >= ST_MAX_I64 { st_oom() }
     let obj = st_alloc_str_obj(n + 1)
     let buf = Ptr.read_ptr(obj, BUF_DATA)
     if n > 0 {
@@ -419,6 +487,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
 // 2. Allocate empty StoneStr with initial capacity max(cap + 1, 16)
 @export fn stone_ll_str_with_cap(out: ptr, cap: i64) {
     if Ptr.is_null(out) { return }
+    if cap >= ST_MAX_I64 { st_oom() }
     let req: i64 = if cap > 0 { cap + 1 } else { ST_MIN_CAP }
     let obj = st_alloc_str_obj(req)
     rt_val_set_ptr(out, SV_STR, obj)
@@ -442,6 +511,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
         let la = rt_str_len(a)
         let db = rt_str_data(b)
         let lb = rt_str_len(b)
+        if la > ST_MAX_I64 - 1 - lb { st_oom() }
         let n = la + lb
         let obj = st_alloc_str_obj(n + 1)
         let buf = Ptr.read_ptr(obj, BUF_DATA)
@@ -470,11 +540,25 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     rt_val_set_ptr(out, SV_STR, obj)
 }
 
+// Unshare only immortal/static string literals (`cap == 0` / immortal rc) without
+// mutating refcounts on unowned caller stack copies; owned slots & struct/vec fields
+// are already unshared for `rc > 1` by `lf_ensure_mut_str_receiver` / `stone_ll_ensure_mut_str_slot`.
+fn st_ensure_writable_str(s: ptr) {
+    if Ptr.is_null(s) || rt_val_tag(s) != SV_STR { return }
+    let obj = rt_val_ptr(s)
+    if Ptr.is_null(obj) { return }
+    let cap = Ptr.read_i64(obj, BUF_CAP)
+    let rc = Ptr.atomic_load_i32(Ptr.add(obj, HDR_RC))
+    if cap == 0 || rc == 2147483647 {
+        stone_ll_str_new(s, Ptr.read_ptr(obj, BUF_DATA), Ptr.read_i64(obj, BUF_LEN))
+    }
+}
+
 // 5. Append raw bytes `data[0..len)` to mutable StoneStr slot (unshares immortal literals)
 @export fn stone_ll_str_append_raw(s: ptr, data: ptr, len: i64) {
     if Ptr.is_null(s) || Ptr.is_null(data) || len <= 0 { return }
     if rt_val_tag(s) != SV_STR { return }
-    stone_ll_ensure_mut_str_slot(s)
+    st_ensure_writable_str(s)
     let obj = rt_val_ptr(s)
     if Ptr.is_null(obj) { return }
     st_str_append_raw_obj(obj, data, len)
@@ -486,7 +570,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     if rt_val_tag(s) != SV_STR { return }
     let vtag = rt_val_tag(v)
     if vtag == SV_STR {
-        stone_ll_ensure_mut_str_slot(s)
+        st_ensure_writable_str(s)
         let obj = rt_val_ptr(s)
         if Ptr.is_null(obj) { return }
         let n = rt_str_len(v)
@@ -534,7 +618,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     let ctag = rt_val_tag(s)
     if ctag != SV_STR && ctag != SV_BYTES { return }
     if ctag == SV_STR {
-        stone_ll_ensure_mut_str_slot(s)
+        st_ensure_writable_str(s)
     }
     let tmp = Ptr.stack_buf(16)
     let rv = st_to_str_val(rhs, tmp)
@@ -560,7 +644,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     if rt_val_tag(src) == SV_STR {
         let ctag = rt_val_tag(s)
         if ctag == SV_STR {
-            stone_ll_ensure_mut_str_slot(s)
+            st_ensure_writable_str(s)
         }
         let sdata = rt_str_data(src)
         let slen = rt_str_len(src)
@@ -737,14 +821,21 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     rt_val_copy(out, res)
 }
 
-// 13. Convert SV_BYTES (or any value) to Result.Ok(str) matching `stone_bytes_to_utf8`
+// 13. Convert SV_BYTES (or any value) to Result.Ok(str) / Result.Err(str) validating UTF-8
 @export fn stone_ll_str_from_utf8(out: ptr, b: ptr) {
     if Ptr.is_null(out) { return }
     let inner = Ptr.stack_buf(16)
     if Ptr.is_null(b) {
         stone_ll_str_new(inner, Ptr.cstr(""), 0)
     } else if rt_val_tag(b) == SV_BYTES {
-        stone_ll_str_new(inner, rt_bytes_data(b), rt_bytes_len(b))
+        let bdata = rt_bytes_data(b)
+        let blen = rt_bytes_len(b)
+        if !st_is_valid_utf8(bdata, blen) {
+            stone_ll_str_new(inner, Ptr.cstr("invalid UTF-8"), 13)
+            stone_ll_err(out, inner)
+            return
+        }
+        stone_ll_str_new(inner, bdata, blen)
     } else if rt_val_tag(b) == SV_STR {
         rt_val_copy(inner, b)
     } else {
@@ -1120,6 +1211,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
         stone_ll_str_new(out, Ptr.cstr(""), 0)
         return
     }
+    if n > (ST_MAX_I64 - 1) / slen { st_oom() }
     let total = slen * n
     let obj = st_alloc_str_obj(total + 1)
     let buf = Ptr.read_ptr(obj, BUF_DATA)
@@ -1169,6 +1261,7 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     if vtag == SV_VEC {
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
         let mut all_str = true
+        if sp_len > 0 && n > 1 && sp_len > (ST_MAX_I64 - 1) / (n - 1) { st_oom() }
         let mut total: i64 = sp_len * (n - 1)
         let mut i: i64 = 0
         while i < n {
@@ -1177,7 +1270,9 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
                 all_str = false
                 break
             }
-            total += rt_str_len(ep)
+            let elen = rt_str_len(ep)
+            if elen > ST_MAX_I64 - 1 - total { st_oom() }
+            total += elen
             i += 1
         }
         if all_str {
@@ -1206,10 +1301,12 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
         stone_ll_str_with_cap(res, 32)
         let mut k: i64 = 0
         while k < n {
+            let tp = stone_ll_tmp_top()
             if k > 0 && sp_len > 0 {
                 stone_ll_str_append_raw(res, sp_data, sp_len)
             }
             stone_ll_str_append_val(res, Ptr.add(vdata, k * VAL_SIZE))
+            stone_ll_tmp_flush(tp)
             k += 1
         }
         rt_val_copy(out, res)
@@ -1217,7 +1314,8 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     }
     if vtag == SV_I64VEC {
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
-        stone_ll_str_with_cap(res, n * 4 + sp_len * (n - 1))
+        let init_cap: i64 = if n > 1048576 { 4194304 } else { n * 4 + (if sp_len < 64 { sp_len * (n - 1) } else { 0 }) }
+        stone_ll_str_with_cap(res, init_cap)
         let robj = rt_val_ptr(res)
         let mut i: i64 = 0
         while i < n {
@@ -1233,14 +1331,17 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     }
     if vtag == SV_F64VEC {
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
-        stone_ll_str_with_cap(res, n * 8 + sp_len * (n - 1))
+        let init_cap: i64 = if n > 1048576 { 8388608 } else { n * 8 + (if sp_len < 64 { sp_len * (n - 1) } else { 0 }) }
+        stone_ll_str_with_cap(res, init_cap)
         let mut i: i64 = 0
         while i < n {
+            let tp = stone_ll_tmp_top()
             if i > 0 && sp_len > 0 {
                 stone_ll_str_append_raw(res, sp_data, sp_len)
             }
             rt_val_set_f64(elem, Ptr.read_f64(vdata, i * 8))
             stone_ll_str_append_val(res, elem)
+            stone_ll_tmp_flush(tp)
             i += 1
         }
         rt_val_copy(out, res)
@@ -1250,11 +1351,13 @@ fn st_parse_i64_raw(data: ptr, len: i64, val_out: ptr) -> bool {
     stone_ll_str_with_cap(res, 32)
     let mut i: i64 = 0
     while i < n {
+        let tp = stone_ll_tmp_top()
         if i > 0 && sp_len > 0 {
             stone_ll_str_append_raw(res, sp_data, sp_len)
         }
         stone_ll_vec_get_checked(elem, vec, i)
         stone_ll_str_append_val(res, elem)
+        stone_ll_tmp_flush(tp)
         i += 1
     }
     rt_val_copy(out, res)

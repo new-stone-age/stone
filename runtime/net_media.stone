@@ -83,13 +83,39 @@ fn nm_find_byte_in(data: ptr, start: i64, end_pos: i64, needle: i64) -> i64 {
 fn nm_send_all(fd: i64, buf: ptr, len: i64) -> i64 {
     let mut sent: i64 = 0
     while sent < len {
-        let r = os_sock_send(fd, Ptr.add(buf, sent), len - sent, false)
+        let r = os_sock_send(fd, Ptr.add(buf, sent), len - sent, true)
         if r <= 0 {
             return if sent > 0 { sent } else { r }
         }
         sent += r
     }
     sent
+}
+
+fn nm_parse_port_strict(s: ptr, len: i64, allow_zero: bool) -> i64 {
+    if Ptr.is_null(s) || len <= 0 || len > 5 { return -1 }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < len {
+        let ch = Ptr.read_u8(s, i)
+        if ch < 48 || ch > 57 { return -1 }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    if acc > 65535 { return -1 }
+    if !allow_zero && acc <= 0 { return -1 }
+    acc
+}
+
+fn nm_has_http_ctl(data: ptr, len: i64) -> bool {
+    if Ptr.is_null(data) || len <= 0 { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let ch = Ptr.read_u8(data, i)
+        if ch <= 32 || ch == 127 { return true }
+        i += 1
+    }
+    false
 }
 
 fn nm_f64_to_i64(x: f64) -> i64 {
@@ -127,7 +153,16 @@ fn nm_f64_to_pcm16(x: f64) -> i64 {
 fn nm_fs_ensure_parent(path: ptr) {
     if Ptr.is_null(path) { return }
     let len = rt_cstrlen(path)
-    let slash = nm_find_last_byte(path, len, 47)
+    let mut slash: i64 = -1
+    let mut k: i64 = len - 1
+    while k >= 0 {
+        let ch = Ptr.read_u8(path, k)
+        if ch == 47 || (Ptr.target_os() == OS_WINDOWS && ch == 92) {
+            slash = k
+            break
+        }
+        k -= 1
+    }
     if slash <= 0 { return }
     let dir = rt_alloc(slash + 1)
     Ptr.memcpy(dir, path, slash)
@@ -136,15 +171,19 @@ fn nm_fs_ensure_parent(path: ptr) {
     while i < slash {
         let ch = Ptr.read_u8(dir, i)
         if ch == 47 || (Ptr.target_os() == OS_WINDOWS && ch == 92) {
-            Ptr.write_u8(dir, i, 0)
-            if Ptr.read_u8(dir, 0) != 0 {
-                let _ = os_mkdir(dir)
+            if !(Ptr.target_os() == OS_WINDOWS && i == 2 && Ptr.read_u8(dir, 1) == 58) {
+                Ptr.write_u8(dir, i, 0)
+                if Ptr.read_u8(dir, 0) != 0 {
+                    let _ = os_mkdir(dir)
+                }
+                Ptr.write_u8(dir, i, ch)
             }
-            Ptr.write_u8(dir, i, ch)
         }
         i += 1
     }
-    let _ = os_mkdir(dir)
+    if !(Ptr.target_os() == OS_WINDOWS && slash == 2 && Ptr.read_u8(dir, 1) == 58) {
+        let _ = os_mkdir(dir)
+    }
     free(dir)
 }
 
@@ -186,6 +225,7 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
 // === TCP & HTTP Net Office ===
 
 @export fn stone_ll_net_tcp_connect(host: ptr, port: i64) -> i64 {
+    if port <= 0 || port > 65535 { return -1 }
     os_sock_ensure_init()
     let tmp_h = Ptr.stack_buf(16)
     let port_s = Ptr.stack_buf(32)
@@ -194,10 +234,17 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
 
     let hval = nm_str_val(host, tmp_h)
     let hdata = rt_str_data(hval)
+    let hlen = rt_str_len(hval)
+    if hlen <= 0 { return -1 }
+    let mut hi: i64 = 0
+    while hi < hlen {
+        if Ptr.read_u8(hdata, hi) == 0 { return -1 }
+        hi += 1
+    }
     let _ = nm_fmt_i64(port_s, port)
 
     Ptr.memset(hints, 0, 48)
-    Ptr.write_i32(hints, 4, NM_AF_INET as i64)
+    Ptr.write_i32(hints, 4, 0) // AF_UNSPEC (IPv4 + IPv6)
     Ptr.write_i32(hints, 8, NM_SOCK_STREAM as i64)
     Ptr.write_ptr(res_slot, 0, Ptr.null())
 
@@ -208,21 +255,26 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
         return -1
     }
 
-    let fam = Ptr.read_i32(res, 4) as i32
-    let stype = Ptr.read_i32(res, 8) as i32
-    let proto = Ptr.read_i32(res, 12) as i32
-    let addrlen = Ptr.read_u32(res, 16) as i32
-    let ai_addr = Ptr.read_ptr(res, os_sock_ai_addr_off())
-
-    let fd = os_sock_socket(fam, stype, proto)
-    if fd < 0 {
-        freeaddrinfo(res)
-        return -1
-    }
-    if os_sock_connect(fd, ai_addr, addrlen) != 0 {
-        os_sock_close(fd)
-        freeaddrinfo(res)
-        return -1
+    let addr_off = os_sock_ai_addr_off()
+    let mut cur = res
+    let mut fd: i64 = -1
+    while !Ptr.is_null(cur) {
+        let fam = Ptr.read_i32(cur, 4) as i32
+        let stype = Ptr.read_i32(cur, 8) as i32
+        let proto = Ptr.read_i32(cur, 12) as i32
+        let addrlen = Ptr.read_u32(cur, 16) as i32
+        let ai_addr = Ptr.read_ptr(cur, addr_off)
+        if !Ptr.is_null(ai_addr) && addrlen > 0 {
+            let s = os_sock_socket(fam, stype, proto)
+            if s >= 0 {
+                if os_sock_connect(s, ai_addr, addrlen) == 0 {
+                    fd = s
+                    break
+                }
+                os_sock_close(s)
+            }
+        }
+        cur = Ptr.read_ptr(cur, 40) // ai_next@40 on 64-bit Linux, macOS, and Win64
     }
     freeaddrinfo(res)
     fd
@@ -236,12 +288,20 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     let alen = rt_str_len(aval)
     let colon = nm_find_last_byte(adata, alen, 58)
     if colon < 0 { return -1 }
-    stone_ll_str_new(host_val, adata, colon)
-    let port = strtoll(Ptr.add(adata, colon + 1), Ptr.null(), 10)
+    let mut hstart: i64 = 0
+    let mut hlen: i64 = colon
+    if hlen >= 2 && Ptr.read_u8(adata, 0) == 91 && Ptr.read_u8(adata, colon - 1) == 93 {
+        hstart = 1
+        hlen = colon - 2
+    }
+    let port = nm_parse_port_strict(Ptr.add(adata, colon + 1), alen - (colon + 1), false)
+    if port < 0 { return -1 }
+    stone_ll_str_new(host_val, Ptr.add(adata, hstart), hlen)
     stone_ll_net_tcp_connect(host_val, port)
 }
 
 @export fn stone_ll_net_tcp_listen(host: ptr, port: i64) -> i64 {
+    if port < 0 || port > 65535 { return -1 }
     os_sock_ensure_init()
     let tmp_h = Ptr.stack_buf(16)
     let saddr = Ptr.stack_buf(16)
@@ -249,6 +309,11 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     let hval = nm_str_val(host, tmp_h)
     let hdata = rt_str_data(hval)
     let hlen = rt_str_len(hval)
+    let mut hi: i64 = 0
+    while hi < hlen {
+        if Ptr.read_u8(hdata, hi) == 0 { return -1 }
+        hi += 1
+    }
 
     let fd = os_sock_socket(NM_AF_INET, NM_SOCK_STREAM, 0)
     if fd < 0 { return -1 }
@@ -257,8 +322,16 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     os_sock_fill_ipv4(saddr, port)
     if hlen == 0 || rt_cstreq(hdata, Ptr.cstr("0.0.0.0")) {
         Ptr.write_i32(saddr, 4, 0)
+    } else if rt_cstreq(hdata, Ptr.cstr("localhost")) {
+        if inet_pton(NM_AF_INET, Ptr.cstr("127.0.0.1"), Ptr.add(saddr, 4)) != 1 {
+            os_sock_close(fd)
+            return -1
+        }
     } else {
-        let _ = inet_pton(NM_AF_INET, hdata, Ptr.add(saddr, 4))
+        if inet_pton(NM_AF_INET, hdata, Ptr.add(saddr, 4)) != 1 {
+            os_sock_close(fd)
+            return -1
+        }
     }
 
     if os_sock_bind(fd, saddr, 16) != 0 || os_sock_listen(fd, 16) != 0 {
@@ -276,8 +349,9 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     let alen = rt_str_len(aval)
     let colon = nm_find_last_byte(adata, alen, 58)
     if colon < 0 { return -1 }
+    let port = nm_parse_port_strict(Ptr.add(adata, colon + 1), alen - (colon + 1), true)
+    if port < 0 { return -1 }
     stone_ll_str_new(host_val, adata, colon)
-    let port = strtoll(Ptr.add(adata, colon + 1), Ptr.null(), 10)
     stone_ll_net_tcp_listen(host_val, port)
 }
 
@@ -293,12 +367,14 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
         let bdata = rt_bytes_data(data)
         let blen = rt_bytes_len(data)
         if blen <= 0 || Ptr.is_null(bdata) {
-            return os_sock_send(fd, Ptr.cstr(""), 0, false)
+            return 0
         }
-        return os_sock_send(fd, bdata, blen, false)
+        return os_sock_send(fd, bdata, blen, true)
     }
     let sv = nm_str_val(data, tmp_s)
-    os_sock_send(fd, rt_str_data(sv), rt_str_len(sv), false)
+    let slen = rt_str_len(sv)
+    if slen <= 0 { return 0 }
+    os_sock_send(fd, rt_str_data(sv), slen, true)
 }
 
 @export fn stone_ll_net_tcp_recv(out: ptr, fd: i64, max_bytes: i64) {
@@ -307,8 +383,9 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
         stone_ll_str_new(out, Ptr.cstr(""), 0)
         return
     }
-    let n = if max_bytes > 0 { max_bytes } else { 4096 }
-    let buf = rt_alloc(n + 1)
+    let mut n = if max_bytes > 0 { max_bytes } else { 4096 }
+    if n > 67108864 { n = 67108864 } // Cap single recv buffer at 64 MiB (prevents i64+1 overflow / DoS)
+    let buf = rt_alloc(n)
     let got = os_sock_recv(fd, buf, n)
     if got <= 0 {
         free(buf)
@@ -323,28 +400,44 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     os_sock_close(fd)
 }
 
+fn nm_throw_err(msg: ptr) {
+    let fnames = Ptr.stack_buf(8)
+    let fvals = Ptr.stack_buf(16)
+    let err = Ptr.stack_buf(16)
+    Ptr.write_ptr(fnames, 0, Ptr.cstr("message"))
+    stone_ll_str_new(fvals, msg, rt_cstrlen(msg))
+    stone_ll_struct_new(err, Ptr.cstr("NetError"), fnames, fvals, 1)
+    stone_ll_throw(err)
+}
+
 @export fn stone_ll_net_http_get(out: ptr, host: ptr, port: i64, path: ptr) {
     if Ptr.is_null(out) { return }
-    let err_slot = Ptr.stack_buf(16)
     let tmp_h = Ptr.stack_buf(16)
     let tmp_p = Ptr.stack_buf(16)
     let chunk = Ptr.stack_buf(4096)
-
-    let fd = stone_ll_net_tcp_connect(host, port)
-    if fd < 0 {
-        let emsg = Ptr.cstr("Net.http_get: connection failed")
-        stone_ll_str_new(err_slot, emsg, rt_cstrlen(emsg))
-        stone_ll_throw(err_slot)
-        stone_ll_str_new(out, Ptr.cstr(""), 0)
-        return
-    }
 
     let hval = nm_str_val(host, tmp_h)
     let pval = nm_str_val(path, tmp_p)
     let hdata = rt_str_data(hval)
     let hlen = rt_str_len(hval)
-    let pdata = rt_str_data(pval)
-    let plen = rt_str_len(pval)
+    let mut pdata = rt_str_data(pval)
+    let mut plen = rt_str_len(pval)
+    if plen == 0 {
+        pdata = Ptr.cstr("/")
+        plen = 1
+    }
+    if hlen <= 0 || nm_has_http_ctl(hdata, hlen) || nm_has_http_ctl(pdata, plen) || port <= 0 || port > 65535 {
+        nm_throw_err(Ptr.cstr("Net.http_get: invalid host, port, or path"))
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+
+    let fd = stone_ll_net_tcp_connect(host, port)
+    if fd < 0 {
+        nm_throw_err(Ptr.cstr("Net.http_get: connection failed"))
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
 
     let pfx = Ptr.cstr("GET ")
     let mid = Ptr.cstr(" HTTP/1.0\r\nHost: ")
@@ -352,28 +445,36 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     let pfx_len = rt_cstrlen(pfx)
     let mid_len = rt_cstrlen(mid)
     let sfx_len = rt_cstrlen(sfx)
+    if plen > 0x3FFFFFFF || hlen > 0x3FFFFFFF {
+        os_sock_close(fd)
+        nm_throw_err(Ptr.cstr("Net.http_get: request too large"))
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
     let req_len = pfx_len + plen + mid_len + hlen + sfx_len
     let req = rt_alloc(req_len + 1)
 
     let mut off: i64 = 0
     Ptr.memcpy(Ptr.add(req, off), pfx, pfx_len)
     off += pfx_len
-    if plen > 0 {
-        Ptr.memcpy(Ptr.add(req, off), pdata, plen)
-        off += plen
-    }
+    Ptr.memcpy(Ptr.add(req, off), pdata, plen)
+    off += plen
     Ptr.memcpy(Ptr.add(req, off), mid, mid_len)
     off += mid_len
-    if hlen > 0 {
-        Ptr.memcpy(Ptr.add(req, off), hdata, hlen)
-        off += hlen
-    }
+    Ptr.memcpy(Ptr.add(req, off), hdata, hlen)
+    off += hlen
     Ptr.memcpy(Ptr.add(req, off), sfx, sfx_len)
     off += sfx_len
     Ptr.write_u8(req, off, 0)
 
-    let _ = nm_send_all(fd, req, req_len)
+    let sent = nm_send_all(fd, req, req_len)
     free(req)
+    if sent != req_len {
+        os_sock_close(fd)
+        nm_throw_err(Ptr.cstr("Net.http_get: send failed"))
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
 
     stone_ll_str_with_cap(out, 4096)
     while true {
@@ -396,19 +497,47 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     let mut off: i64 = 0
     if ulen >= 7 && rt_memcmp(udata, Ptr.cstr("http://"), 7) == 0 {
         off = 7
+    } else {
+        // Reject explicit non-http schemes like https:// or ftp://
+        let mut si: i64 = 0
+        while si + 2 < ulen {
+            if Ptr.read_u8(udata, si) == 58 && Ptr.read_u8(udata, si + 1) == 47 && Ptr.read_u8(udata, si + 2) == 47 {
+                nm_throw_err(Ptr.cstr("Net.http_get_url: unsupported URL scheme (expected http://)"))
+                stone_ll_str_new(out, Ptr.cstr(""), 0)
+                return
+            }
+            si += 1
+        }
     }
-    let slash = nm_find_byte_in(udata, off, ulen, 47)
-    let host_end = if slash >= 0 { slash } else { ulen }
+    // Strip URL fragment '#'
+    let hash_pos = nm_find_byte_in(udata, off, ulen, 35)
+    let eff_len = if hash_pos >= 0 { hash_pos } else { ulen }
+    let slash = nm_find_byte_in(udata, off, eff_len, 47)
+    let qmark = nm_find_byte_in(udata, off, eff_len, 63)
+    let mut host_end = eff_len
+    if slash >= 0 && slash < host_end { host_end = slash }
+    if qmark >= 0 && qmark < host_end { host_end = qmark }
     let colon = nm_find_byte_in(udata, off, host_end, 58)
     let host_len = (if colon >= 0 { colon } else { host_end }) - off
-    stone_ll_str_new(host_val, Ptr.add(udata, off), host_len)
     let port: i64 = if colon >= 0 {
-        strtoll(Ptr.add(udata, colon + 1), Ptr.null(), 10)
+        nm_parse_port_strict(Ptr.add(udata, colon + 1), host_end - (colon + 1), false)
     } else {
         80
     }
-    if slash >= 0 {
-        stone_ll_str_new(path_val, Ptr.add(udata, slash), ulen - slash)
+    if host_len <= 0 || port < 0 {
+        nm_throw_err(Ptr.cstr("Net.http_get_url: invalid URL host or port"))
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
+        return
+    }
+    stone_ll_str_new(host_val, Ptr.add(udata, off), host_len)
+    if host_end < eff_len {
+        if Ptr.read_u8(udata, host_end) == 47 {
+            stone_ll_str_new(path_val, Ptr.add(udata, host_end), eff_len - host_end)
+        } else {
+            stone_ll_str_with_cap(path_val, eff_len - host_end + 1)
+            stone_ll_str_append_raw(path_val, Ptr.cstr("/"), 1)
+            stone_ll_str_append_raw(path_val, Ptr.add(udata, host_end), eff_len - host_end)
+        }
     } else {
         stone_ll_str_new(path_val, Ptr.cstr("/"), 1)
     }
@@ -419,7 +548,11 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
 
 @export fn stone_ll_write_ppm(path: ptr, w: i64, h: i64, pixels: ptr) -> bool {
     let hdr = Ptr.stack_buf(96)
-    if Ptr.is_null(path) { return false }
+    if Ptr.is_null(path) || Ptr.is_null(pixels) || w <= 0 || h <= 0 { return false }
+    if w > 0x7FFFFFFFFFFFFFFF / 3 { return false }
+    let row = w * 3
+    if h > (0x7FFFFFFFFFFFFFFF - 96) / row { return false }
+    let need = row * h
     let hlen = nm_format_ppm_header(hdr, w, h)
 
     let tag = rt_val_tag(pixels)
@@ -431,34 +564,46 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
         if !Ptr.is_null(vobj) {
             plen = Ptr.read_i64(vobj, BUF_LEN)
         }
+    } else {
+        return false
     }
-    if plen < 0 { plen = 0 }
+    if plen < need { return false }
 
-    let total = hlen + plen
+    let total = hlen + need
     let out_buf = rt_alloc(total)
     Ptr.memcpy(out_buf, hdr, hlen)
 
-    if tag == SV_BYTES && plen > 0 {
+    if tag == SV_BYTES {
         let bdata = rt_bytes_data(pixels)
-        if !Ptr.is_null(bdata) {
-            Ptr.memcpy(Ptr.add(out_buf, hlen), bdata, plen)
+        if Ptr.is_null(bdata) {
+            free(out_buf)
+            return false
         }
-    } else if tag == SV_I64VEC && plen > 0 {
+        Ptr.memcpy(Ptr.add(out_buf, hlen), bdata, need)
+    } else if tag == SV_I64VEC {
         let vobj = rt_val_ptr(pixels)
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        if Ptr.is_null(vdata) {
+            free(out_buf)
+            return false
+        }
         let mut i: i64 = 0
-        while i < plen {
+        while i < need {
             let mut c = Ptr.read_i64(vdata, i * 8)
             if c < 0 { c = 0 }
             if c > 255 { c = 255 }
             Ptr.write_u8(out_buf, hlen + i, c)
             i += 1
         }
-    } else if tag == SV_VEC && plen > 0 {
+    } else if tag == SV_VEC {
         let vobj = rt_val_ptr(pixels)
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        if Ptr.is_null(vdata) {
+            free(out_buf)
+            return false
+        }
         let mut i: i64 = 0
-        while i < plen {
+        while i < need {
             let mut c = nm_val_as_i64(Ptr.add(vdata, i * VAL_SIZE))
             if c < 0 { c = 0 }
             if c > 255 { c = 255 }
@@ -473,7 +618,7 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
 }
 
 @export fn stone_ll_write_wav(path: ptr, sample_rate: i64, samples: ptr) -> bool {
-    if Ptr.is_null(path) { return false }
+    if Ptr.is_null(path) || Ptr.is_null(samples) { return false }
     let tag = rt_val_tag(samples)
     let mut n: i64 = 0
     if tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_VEC {
@@ -482,11 +627,12 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
             n = Ptr.read_i64(vobj, BUF_LEN)
         }
     }
-    if n < 0 { n = 0 }
+    if n < 0 || n > 1073741800 { return false }
 
     let data_bytes = n * 2
     let riff_size = 36 + data_bytes
     let sr = if sample_rate > 0 { sample_rate } else { 44100 }
+    if sr > 1073741823 { return false }
     let byte_rate = sr * 2
     let total = 44 + data_bytes
 
@@ -509,6 +655,10 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     if tag == SV_F64VEC && n > 0 {
         let vobj = rt_val_ptr(samples)
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        if Ptr.is_null(vdata) {
+            free(out_buf)
+            return false
+        }
         let mut i: i64 = 0
         while i < n {
             let s16 = nm_f64_to_pcm16(Ptr.read_f64(vdata, i * 8))
@@ -518,6 +668,10 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     } else if tag == SV_I64VEC && n > 0 {
         let vobj = rt_val_ptr(samples)
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        if Ptr.is_null(vdata) {
+            free(out_buf)
+            return false
+        }
         let mut i: i64 = 0
         while i < n {
             let mut x = Ptr.read_i64(vdata, i * 8)
@@ -529,6 +683,10 @@ fn nm_format_ppm_header(buf: ptr, w: i64, h: i64) -> i64 {
     } else if tag == SV_VEC && n > 0 {
         let vobj = rt_val_ptr(samples)
         let vdata = Ptr.read_ptr(vobj, BUF_DATA)
+        if Ptr.is_null(vdata) {
+            free(out_buf)
+            return false
+        }
         let mut i: i64 = 0
         while i < n {
             let elem = Ptr.add(vdata, i * VAL_SIZE)

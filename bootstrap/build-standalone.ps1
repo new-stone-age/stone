@@ -48,7 +48,7 @@ function Invoke-LlvmLinkExe([string]$LlFile, [string]$RtLl, [string]$OutExe, [st
     & llvm-link.exe "$stem.bc" "$stem.rt.bc" -o "$stem.linked.bc"; if ($LASTEXITCODE -ne 0) { throw "llvm-link failed" }
     & opt.exe -O3 "$stem.linked.bc" -o "$stem.opt.bc"; if ($LASTEXITCODE -ne 0) { throw "opt failed" }
     & llc.exe -O3 "-mtriple=$TargetTriple" -filetype=obj "$stem.opt.bc" -o "$stem.obj"; if ($LASTEXITCODE -ne 0) { throw "llc failed" }
-    & clang.exe -O3 "$stem.obj" -lws2_32 -ladvapi32 -o $OutExe; if ($LASTEXITCODE -ne 0) { throw "clang link failed" }
+    & clang.exe -O3 "$stem.obj" -lws2_32 -ladvapi32 -lcrypt32 -o $OutExe; if ($LASTEXITCODE -ne 0) { throw "clang link failed" }
 }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("stone-standalone-" + [System.Guid]::NewGuid().ToString("N"))

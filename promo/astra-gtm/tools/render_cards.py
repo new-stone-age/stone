@@ -678,8 +678,8 @@ def render_architecture() -> None:
     p.text(b1x + b1w - 24, b1y + 19, "0 B DIFF", "mono_bold", 15, OK, right=True)
 
     b1_rows = [
-        ("Compiler seed", "18,380,117 B · 835 fns · SHA 78b72cb3...", OK),
-        ("Runtime seed", "3,885,739 B · 872 fns · SHA 2606e67a...", OK),
+        ("Compiler seed", "18,719,606 B · 843 fns · SHA 4267a66f...", OK),
+        ("Runtime seed", "4,130,927 B · 910 fns · SHA 83a6ef91...", OK),
         ("3-OS RT seeds", "Linux 550K · macOS 544/549K · Win 552K", SAND),
         ("Stripped bin", "4.9 MB (9.2× smaller than blood 0.0.20)", AMBER),
     ]
@@ -726,7 +726,7 @@ def render_architecture() -> None:
     p.text(
         220,
         774,
-        "Seeds: 100% pure LLVM 23 IR (stonec_seed.ll.gz 1.9 MB + 4 OS runtime seeds 544–552 KB). Zero .rs, zero .c, zero .h in compiler, runtime & bootstrap.",
+        "Seeds: 100% pure LLVM 23 IR (stonec_seed.ll.gz 1.9 MB + 4 OS runtime seeds 544–589 KB). Zero .rs, zero .c, zero .h in compiler, runtime & bootstrap.",
         "body",
         17.5,
         SAND,
@@ -780,8 +780,8 @@ def render_announcement() -> None:
             "4.9 MB",
             AMBER,
             [
-                ("Compiler seed", "1.9 MB gz (18.38 MB raw, 835 fns) · 78b72cb3..."),
-                ("Runtime seed", "550 KB gz (3.89 MB raw, 872 fns) · 2606e67a..."),
+                ("Compiler seed", "2.0 MB gz (18.72 MB raw, 843 fns) · 4267a66f..."),
+                ("Runtime seed", "584 KB gz (4.13 MB raw, 910 fns) · 83a6ef91..."),
                 ("3-OS RT seeds", "Linux 550K · macOS 544/549K · Win 552K · 0 B diff"),
                 ("Footprint & gates", "4.9 MB (9.2× < blood) · 8/8 suites · 65/65 pkg"),
             ],

@@ -143,6 +143,7 @@ pub extern "C" {
     fn realloc(p: ptr, n: i64) -> ptr
     fn free(p: ptr)
     fn exit(code: i32)
+    fn _exit(code: i32)
     fn abort()
     fn getenv(name: ptr) -> ptr
     fn setenv(name: ptr, val: ptr, overwrite: i32) -> i32
@@ -192,6 +193,7 @@ pub extern "C" {
     fn _setjmp(env: ptr) -> i32
     fn _longjmp(env: ptr, val: i32)
     fn fflush(stream: ptr) -> i32
+    fn getrandom(buf: ptr, buflen: i64, flags: i32) -> i64
     // macOS Darwin libSystem additions
     fn arc4random_buf(buf: ptr, nbytes: i64)
     fn _NSGetExecutablePath(buf: ptr, bufsize: ptr) -> i32
@@ -231,7 +233,11 @@ pub extern "C" {
     fn GetExitCodeProcess(h: ptr, code: ptr) -> i32
     fn ReadFile(h: ptr, buf: ptr, n: i32, got: ptr, ov: ptr) -> i32
     fn GetStdHandle(nstd: i32) -> ptr
-    fn SystemFunction036(buf: ptr, len: i32) -> i32
+    fn GetFileAttributesA(path: ptr) -> i32
+    fn SystemFunction036(buf: ptr, len: i32) -> u8
+    fn CertOpenSystemStoreA(hprov: ptr, store_name: ptr) -> ptr
+    fn CertEnumCertificatesInStore(hstore: ptr, prev_ctx: ptr) -> ptr
+    fn CertCloseStore(hstore: ptr, flags: i32) -> i32
     fn WSAStartup(ver: i16, data: ptr) -> i32
     fn closesocket(s: i64) -> i32
     fn win_socket(af: i32, ty: i32, proto: i32) -> i64
@@ -417,6 +423,7 @@ pub fn os_close(fd: i32) -> i32 {
 }
 
 pub fn os_read(fd: i32, buf: ptr, count: i64) -> i64 {
+    if count <= 0 { return 0 }
     if Ptr.target_os() == OS_WINDOWS {
         let chunk = if count > 1073741824 { 1073741824 } else { count }
         return _read(fd, buf, chunk as i32) as i64
@@ -425,6 +432,7 @@ pub fn os_read(fd: i32, buf: ptr, count: i64) -> i64 {
 }
 
 pub fn os_write(fd: i32, buf: ptr, count: i64) -> i64 {
+    if count <= 0 { return 0 }
     if Ptr.target_os() == OS_WINDOWS {
         let chunk = if count > 1073741824 { 1073741824 } else { count }
         return _write(fd, buf, chunk as i32) as i64
@@ -549,10 +557,19 @@ pub fn os_clock_mono_ns() -> i64 {
         if QueryPerformanceCounter(cnt) == 0 || QueryPerformanceFrequency(freq) == 0 { return 0 }
         let c = Ptr.read_i64(cnt, 0)
         let f = Ptr.read_i64(freq, 0)
-        if f <= 0 { return 0 }
-        let secs = c / f
-        let rem = c % f
-        return secs * 1000000000 + (rem * 1000000000) / f
+        if c <= 0 || f <= 0 { return 0 }
+        let cu: u64 = c as u64
+        let fu: u64 = f as u64
+        let secs: u64 = cu / fu
+        let mut r: u64 = cu % fu
+        // 3-step x1000 scaling avoids u64 overflow for any QPC frequency <= 1.8e16 Hz
+        let q1: u64 = (r * 1000u64) / fu
+        r = (r * 1000u64) % fu
+        let q2: u64 = (r * 1000u64) / fu
+        r = (r * 1000u64) % fu
+        let q3: u64 = (r * 1000u64) / fu
+        let ns: u64 = secs * 1000000000u64 + q1 * 1000000u64 + q2 * 1000u64 + q3
+        return if ns > 0x7FFFFFFFFFFFFFFFu64 { 0x7FFFFFFFFFFFFFFF } else { ns as i64 }
     }
     let ts = Ptr.stack_buf(16)
     let clk: i32 = if Ptr.target_os() == OS_MACOS { 6 } else { 1 }
@@ -578,7 +595,12 @@ pub fn os_clock_unix_ms() -> i64 {
 pub fn os_sleep_ms(ms: i64) {
     if ms <= 0 { return }
     if Ptr.target_os() == OS_WINDOWS {
-        Sleep(ms as i32)
+        let mut rem = ms
+        while rem > 0 {
+            let chunk = if rem > 2147483647 { 2147483647 } else { rem }
+            Sleep(chunk as i32)
+            rem -= chunk
+        }
         return
     }
     let req = Ptr.stack_buf(16)
@@ -590,10 +612,17 @@ pub fn os_sleep_ms(ms: i64) {
 pub fn os_sock_ensure_init() {
     if Ptr.target_os() == OS_WINDOWS {
         let st = Ptr.global_slot("os_wsa_inited", 8)
-        if Ptr.read_i64(st, 0) == 0 {
-            let wsa = Ptr.stack_buf(512)
-            let _ = WSAStartup(514, wsa)
-            Ptr.write_i64(st, 0, 1)
+        while Ptr.atomic_load_i64(st) != 2 {
+            if Ptr.atomic_cas_i64(st, 0, 1) {
+                let wsa = Ptr.stack_buf(512)
+                let rc = WSAStartup(514, wsa)
+                if rc == 0 {
+                    Ptr.atomic_store_i64(st, 2)
+                } else {
+                    Ptr.atomic_store_i64(st, 0)
+                    return
+                }
+            }
         }
     }
 }
@@ -609,7 +638,13 @@ pub fn os_sock_socket(af: i32, ty: i32, proto: i32) -> i64 {
         return win_socket(af, ty, proto)
     }
     let fd = socket(af, ty, proto)
-    if fd < 0 { -1 } else { fd as i64 }
+    if fd < 0 { return -1 }
+    if Ptr.target_os() == OS_MACOS {
+        let nosig = Ptr.stack_buf(4)
+        Ptr.write_i32(nosig, 0, 1)
+        let _ = setsockopt(fd, 65535, 4130, nosig, 4)
+    }
+    fd as i64
 }
 
 pub fn os_sock_set_reuseaddr(s: i64) {
@@ -668,7 +703,13 @@ pub fn os_sock_accept(s: i64) -> i64 {
         return win_accept(s, Ptr.null(), Ptr.null())
     }
     let cfd = accept(s as i32, Ptr.null(), Ptr.null())
-    if cfd < 0 { -1 } else { cfd as i64 }
+    if cfd < 0 { return -1 }
+    if Ptr.target_os() == OS_MACOS {
+        let nosig = Ptr.stack_buf(4)
+        Ptr.write_i32(nosig, 0, 1)
+        let _ = setsockopt(cfd, 65535, 4130, nosig, 4)
+    }
+    cfd as i64
 }
 
 pub fn os_sock_connect(s: i64, addr: ptr, addrlen: i32) -> i32 {
@@ -679,6 +720,7 @@ pub fn os_sock_connect(s: i64, addr: ptr, addrlen: i32) -> i32 {
 }
 
 pub fn os_sock_send(s: i64, buf: ptr, len: i64, nosignal: bool) -> i64 {
+    if len <= 0 { return 0 }
     if Ptr.target_os() == OS_WINDOWS {
         let chunk = if len > 1073741824 { 1073741824 } else { len }
         return win_send(s, buf, chunk as i32, 0) as i64
@@ -688,6 +730,7 @@ pub fn os_sock_send(s: i64, buf: ptr, len: i64, nosignal: bool) -> i64 {
 }
 
 pub fn os_sock_recv(s: i64, buf: ptr, len: i64) -> i64 {
+    if len <= 0 { return 0 }
     if Ptr.target_os() == OS_WINDOWS {
         let chunk = if len > 1073741824 { 1073741824 } else { len }
         return win_recv(s, buf, chunk as i32, 0) as i64
@@ -716,10 +759,12 @@ pub fn os_sock_fill_ipv4(saddr: ptr, port: i64) {
     Ptr.write_u8(saddr, 3, port & 255)
 }
 
-// Fill `buf[0..len)` from OS CSPRNG (`/dev/urandom` on Linux, `arc4random_buf` on macOS,
-// `RtlGenRandom` / `SystemFunction036` on Windows 11).
+// Fill `buf[0..len)` from OS CSPRNG (`getrandom(2)` + `/dev/urandom` on Linux,
+// `arc4random_buf` on macOS, `RtlGenRandom` / `SystemFunction036` on Windows 11).
+// FAIL-CLOSED: never falls back to a predictable PRNG; returns `false` on OS CSPRNG failure.
 pub fn rt_random_bytes(buf: ptr, len: i64) -> bool {
     if len <= 0 { return true }
+    if Ptr.is_null(buf) { return false }
     if Ptr.target_os() == OS_MACOS {
         arc4random_buf(buf, len)
         return true
@@ -728,42 +773,41 @@ pub fn rt_random_bytes(buf: ptr, len: i64) -> bool {
         let mut off: i64 = 0
         while off < len {
             let chunk = if len - off > 1073741824 { 1073741824 } else { len - off }
-            if SystemFunction036(Ptr.add(buf, off), chunk as i32) == 0 { break }
+            if SystemFunction036(Ptr.add(buf, off), chunk as i32) == 0u8 { return false }
             off += chunk
         }
-        if off == len { return true }
-    } else {
-        let fd = open(Ptr.cstr("/dev/urandom"), 0, 0)
-        if fd >= 0 {
-            let mut got: i64 = 0
-            let mut retries: i64 = 0
-            while got < len && retries < 64 {
-                let r = read(fd, Ptr.add(buf, got), len - got)
-                if r > 0 {
-                    got += r
-                    retries = 0
-                } else {
-                    retries += 1
-                }
-            }
-            let _ = close(fd)
-            if got == len { return true }
+        return true
+    }
+    // Linux: prefer getrandom(2) (immune to FD exhaustion), fallback to /dev/urandom
+    let mut got_gr: i64 = 0
+    let mut retries_gr: i64 = 0
+    while got_gr < len && retries_gr < 64 {
+        let r = getrandom(Ptr.add(buf, got_gr), len - got_gr, 0)
+        if r > 0 {
+            got_gr += r
+            retries_gr = 0
+        } else {
+            retries_gr += 1
         }
     }
-    // Fallback SplitMix64 seeded from OS clock + pid
-    let mut s: u64 = (os_clock_mono_ns() as u64) ^ ((os_getpid() as u64) * 0x9E3779B97F4A7C15u64)
-    if s == 0u64 { s = 0xD1B54A32D192ED03u64 }
-    let mut i: i64 = 0
-    while i < len {
-        s = s + 0x9E3779B97F4A7C15u64
-        let mut z: u64 = s
-        z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
-        z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
-        z = z ^ (z >> 31u64)
-        Ptr.write_u8(buf, i, (z & 255u64) as i64)
-        i += 1
+    if got_gr == len { return true }
+    let fd = open(Ptr.cstr("/dev/urandom"), 0, 0)
+    if fd >= 0 {
+        let mut got: i64 = 0
+        let mut retries: i64 = 0
+        while got < len && retries < 64 {
+            let r = read(fd, Ptr.add(buf, got), len - got)
+            if r > 0 {
+                got += r
+                retries = 0
+            } else {
+                retries += 1
+            }
+        }
+        let _ = close(fd)
+        if got == len { return true }
     }
-    true
+    false
 }
 
 pub fn rt_write_all(fd: i32, buf: ptr, len: i64) -> bool {

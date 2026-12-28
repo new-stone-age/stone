@@ -61,8 +61,13 @@ if [ "$OS_NAME" = "Darwin" ]; then
         RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed_macos_x64.ll.gz"
     fi
 else
-    TARGET_TRIPLE="x86_64-unknown-linux-gnu"
-    RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed.ll.gz"
+    if [ "$ARCH_NAME" = "aarch64" ] || [ "$ARCH_NAME" = "arm64" ]; then
+        TARGET_TRIPLE="aarch64-unknown-linux-gnu"
+        RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed_linux_arm64.ll.gz"
+    else
+        TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+        RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed.ll.gz"
+    fi
 fi
 
 for tool in "$CC" "$LLVM_AS" "$LLVM_LINK" "$OPT" "$LLC" gzip; do

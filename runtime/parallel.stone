@@ -17,16 +17,24 @@ const PR_SC_NPROCESSORS_ONLN: i32 = 84
 const PR_MAX_THREADS: i64         = 64
 
 // Task struct layouts (64-bit aligned):
-// PrReduceTask (40B): cl_ptr@0 (ptr), lo@8 (i64), count@16 (u64), acc@24 (i64/f64), is_worker@32 (i64)
-const PR_RED_SIZE: i64      = 40
+// PrErrState (24B): state@0 (i64: 0=none, 1=storing, 2=stored), err_val@8 (16B StoneVal)
+const PR_ERR_STATE: i64     = 0
+const PR_ERR_VAL: i64       = 8
+
+// PrReduceTask (72B): cl_ptr@0, lo@8, count@16, acc@24, is_worker@32, err_ptr@40, memfs_root@48, fixed_clk_on@56, fixed_clk_ms@64
+const PR_RED_SIZE: i64      = 72
 const PR_RED_CL: i64        = 0
 const PR_RED_LO: i64        = 8
 const PR_RED_COUNT: i64     = 16
 const PR_RED_ACC: i64       = 24
 const PR_RED_IS_WORKER: i64 = 32
+const PR_RED_ERR: i64       = 40
+const PR_RED_MEMFS: i64     = 48
+const PR_RED_CLK_ON: i64    = 56
+const PR_RED_CLK_MS: i64    = 64
 
-// PrChunkTask (56B): cl_ptr@0, total@8, total_chunks@16, next_chunk_ptr@24, use_atomic@32, results@40, is_worker@48
-const PR_CHK_SIZE: i64       = 56
+// PrChunkTask (88B): cl_ptr@0, total@8, total_chunks@16, next_chunk_ptr@24, use_atomic@32, results@40, is_worker@48, err_ptr@56, memfs_root@64, fixed_clk_on@72, fixed_clk_ms@80
+const PR_CHK_SIZE: i64       = 88
 const PR_CHK_CL: i64         = 0
 const PR_CHK_TOTAL: i64      = 8
 const PR_CHK_NCHUNKS: i64    = 16
@@ -34,26 +42,50 @@ const PR_CHK_NEXT_PTR: i64   = 24
 const PR_CHK_ATOMIC: i64     = 32
 const PR_CHK_RESULTS: i64    = 40
 const PR_CHK_IS_WORKER: i64  = 48
+const PR_CHK_ERR: i64        = 56
+const PR_CHK_MEMFS: i64      = 64
+const PR_CHK_CLK_ON: i64     = 72
+const PR_CHK_CLK_MS: i64     = 80
 
-// --- Internal Worker Executors ---
+// --- Internal Worker Executors & Exception-Safe Wrappers ---
+
+fn pr_record_err(err_st: ptr, err_val: ptr) {
+    if Ptr.is_null(err_st) { return }
+    if Ptr.atomic_cas_i64(err_st, 0, 1) {
+        stone_ll_retain(err_val)
+        rt_val_copy(Ptr.add(err_st, PR_ERR_VAL), err_val)
+        Ptr.atomic_store_i64(err_st, 2)
+    }
+}
+
+fn pr_rethrow_if_err(err_st: ptr) {
+    if Ptr.is_null(err_st) { return }
+    if Ptr.atomic_load_i64(err_st) == 2 {
+        let ev = Ptr.stack_buf(16)
+        rt_val_copy(ev, Ptr.add(err_st, PR_ERR_VAL))
+        rt_val_set_i64(Ptr.add(err_st, PR_ERR_VAL), SV_UNIT, 0)
+        stone_ll_tmp_push(ev)
+        stone_ll_throw(ev)
+    }
+}
 
 fn pr_exec_reduce_i64(task: ptr) {
     let cl = Ptr.read_ptr(task, PR_RED_CL)
     let lo: u64 = Ptr.read_i64(task, PR_RED_LO) as u64
     let count: u64 = Ptr.read_u64(task, PR_RED_COUNT)
-    let is_worker = Ptr.read_i64(task, PR_RED_IS_WORKER)
+    let err_st = Ptr.read_ptr(task, PR_RED_ERR)
     let arg = Ptr.stack_buf(16)
     let res = Ptr.stack_buf(16)
     let mut sum: u64 = 0u64
     let mut k: u64 = 0u64
     while k < count {
+        if !Ptr.is_null(err_st) && Ptr.atomic_load_i64(err_st) != 0 { break }
+        let tp = stone_ll_tmp_top()
         rt_val_set_i64(arg, SV_INT, (lo + k) as i64)
         rt_val_set_i64(res, SV_UNIT, 0)
         stone_ll_closure_call(res, cl, arg, 1)
         sum = sum + (stone_ll_as_i64(res) as u64)
-        if is_worker != 0 {
-            stone_ll_tmp_flush(0)
-        }
+        stone_ll_tmp_flush(tp)
         k = k + 1u64
     }
     Ptr.write_i64(task, PR_RED_ACC, sum as i64)
@@ -63,19 +95,19 @@ fn pr_exec_reduce_f64(task: ptr) {
     let cl = Ptr.read_ptr(task, PR_RED_CL)
     let lo: u64 = Ptr.read_i64(task, PR_RED_LO) as u64
     let count: u64 = Ptr.read_u64(task, PR_RED_COUNT)
-    let is_worker = Ptr.read_i64(task, PR_RED_IS_WORKER)
+    let err_st = Ptr.read_ptr(task, PR_RED_ERR)
     let arg = Ptr.stack_buf(16)
     let res = Ptr.stack_buf(16)
     let mut sum: f64 = 0.0
     let mut k: u64 = 0u64
     while k < count {
+        if !Ptr.is_null(err_st) && Ptr.atomic_load_i64(err_st) != 0 { break }
+        let tp = stone_ll_tmp_top()
         rt_val_set_i64(arg, SV_INT, (lo + k) as i64)
         rt_val_set_i64(res, SV_UNIT, 0)
         stone_ll_closure_call(res, cl, arg, 1)
         sum = sum + stone_ll_as_f64(res)
-        if is_worker != 0 {
-            stone_ll_tmp_flush(0)
-        }
+        stone_ll_tmp_flush(tp)
         k = k + 1u64
     }
     Ptr.write_f64(task, PR_RED_ACC, sum)
@@ -98,7 +130,7 @@ fn pr_exec_chunks(task: ptr) {
     let next_p = Ptr.read_ptr(task, PR_CHK_NEXT_PTR)
     let use_atomic = Ptr.read_i64(task, PR_CHK_ATOMIC)
     let results = Ptr.read_ptr(task, PR_CHK_RESULTS)
-    let is_worker = Ptr.read_i64(task, PR_CHK_IS_WORKER)
+    let err_st = Ptr.read_ptr(task, PR_CHK_ERR)
 
     let q: u64 = total / ncu
     let r: u64 = total % ncu
@@ -106,64 +138,124 @@ fn pr_exec_chunks(task: ptr) {
     let res = Ptr.stack_buf(16)
 
     while true {
+        if !Ptr.is_null(err_st) && Ptr.atomic_load_i64(err_st) != 0 { break }
         let c = pr_claim_chunk(next_p, use_atomic)
         if c >= nc { break }
         let cu: u64 = c as u64
         let lo: u64 = cu * q + (if cu < r { cu } else { r })
         let hi: u64 = lo + q + (if cu < r { 1u64 } else { 0u64 })
+        let tp = stone_ll_tmp_top()
         rt_val_set_i64(args, SV_INT, lo as i64)
         rt_val_set_i64(Ptr.add(args, VAL_SIZE), SV_INT, hi as i64)
         rt_val_set_i64(res, SV_UNIT, 0)
         stone_ll_closure_call(res, cl, args, 2)
         stone_ll_retain(res)
-        if is_worker != 0 {
-            stone_ll_tmp_flush(0)
-        }
+        stone_ll_tmp_flush(tp)
         rt_val_copy(Ptr.add(results, c * VAL_SIZE), res)
     }
+}
+
+@export fn pr_thunk_reduce_i64(task: ptr, _out: ptr) {
+    pr_exec_reduce_i64(task)
+}
+
+@export fn pr_thunk_reduce_f64(task: ptr, _out: ptr) {
+    pr_exec_reduce_f64(task)
+}
+
+@export fn pr_thunk_chunks(task: ptr, _out: ptr) {
+    pr_exec_chunks(task)
+}
+
+fn pr_run_task_safe(thunk_name: ptr, task: ptr, err_st: ptr) {
+    let err_out = Ptr.stack_buf(16)
+    rt_val_set_i64(err_out, SV_UNIT, 0)
+    let tp = stone_ll_tmp_top()
+    if !stone_ll_try_invoke(thunk_name, task, Ptr.null(), err_out) {
+        pr_record_err(err_st, err_out)
+    }
+    stone_ll_tmp_flush(tp)
+}
+
+fn pr_worker_enter_ctx(memfs_root: ptr, clk_on: i64, clk_ms: i64) {
+    stone_ll_tls_set_worker(true)
+    if !Ptr.is_null(memfs_root) {
+        stone_ll_memfs_push(memfs_root)
+    }
+    if clk_on != 0 {
+        stone_ll_clock_push_fixed(clk_ms)
+    }
+}
+
+fn pr_worker_leave_ctx(memfs_root: ptr, clk_on: i64) {
+    if clk_on != 0 {
+        stone_ll_clock_pop_fixed()
+    }
+    if !Ptr.is_null(memfs_root) {
+        stone_ll_memfs_pop()
+    }
+    stone_ll_tls_cleanup()
 }
 
 // --- C-ABI Thread Entrypoints (POSIX `void *(*)(void *)` & Win32 `DWORD WINAPI`) ---
 
 @export fn pr_reduce_i64_worker(task: ptr) -> ptr {
-    pr_exec_reduce_i64(task)
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
+    let mfs = Ptr.read_ptr(task, PR_RED_MEMFS)
+    let clk_on = Ptr.read_i64(task, PR_RED_CLK_ON)
+    let clk_ms = Ptr.read_i64(task, PR_RED_CLK_MS)
+    pr_worker_enter_ctx(mfs, clk_on, clk_ms)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_i64"), task, Ptr.read_ptr(task, PR_RED_ERR))
+    pr_worker_leave_ctx(mfs, clk_on)
     Ptr.null()
 }
 
 @export fn pr_reduce_f64_worker(task: ptr) -> ptr {
-    pr_exec_reduce_f64(task)
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
+    let mfs = Ptr.read_ptr(task, PR_RED_MEMFS)
+    let clk_on = Ptr.read_i64(task, PR_RED_CLK_ON)
+    let clk_ms = Ptr.read_i64(task, PR_RED_CLK_MS)
+    pr_worker_enter_ctx(mfs, clk_on, clk_ms)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_f64"), task, Ptr.read_ptr(task, PR_RED_ERR))
+    pr_worker_leave_ctx(mfs, clk_on)
     Ptr.null()
 }
 
 @export fn pr_collect_worker(task: ptr) -> ptr {
-    pr_exec_chunks(task)
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
+    let mfs = Ptr.read_ptr(task, PR_CHK_MEMFS)
+    let clk_on = Ptr.read_i64(task, PR_CHK_CLK_ON)
+    let clk_ms = Ptr.read_i64(task, PR_CHK_CLK_MS)
+    pr_worker_enter_ctx(mfs, clk_on, clk_ms)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_chunks"), task, Ptr.read_ptr(task, PR_CHK_ERR))
+    pr_worker_leave_ctx(mfs, clk_on)
     Ptr.null()
 }
 
 @export fn pr_win_reduce_i64_worker(task: ptr) -> i32 {
-    pr_exec_reduce_i64(task)
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
+    let mfs = Ptr.read_ptr(task, PR_RED_MEMFS)
+    let clk_on = Ptr.read_i64(task, PR_RED_CLK_ON)
+    let clk_ms = Ptr.read_i64(task, PR_RED_CLK_MS)
+    pr_worker_enter_ctx(mfs, clk_on, clk_ms)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_i64"), task, Ptr.read_ptr(task, PR_RED_ERR))
+    pr_worker_leave_ctx(mfs, clk_on)
     0
 }
 
 @export fn pr_win_reduce_f64_worker(task: ptr) -> i32 {
-    pr_exec_reduce_f64(task)
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
+    let mfs = Ptr.read_ptr(task, PR_RED_MEMFS)
+    let clk_on = Ptr.read_i64(task, PR_RED_CLK_ON)
+    let clk_ms = Ptr.read_i64(task, PR_RED_CLK_MS)
+    pr_worker_enter_ctx(mfs, clk_on, clk_ms)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_f64"), task, Ptr.read_ptr(task, PR_RED_ERR))
+    pr_worker_leave_ctx(mfs, clk_on)
     0
 }
 
 @export fn pr_win_collect_worker(task: ptr) -> i32 {
-    pr_exec_chunks(task)
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
+    let mfs = Ptr.read_ptr(task, PR_CHK_MEMFS)
+    let clk_on = Ptr.read_i64(task, PR_CHK_CLK_ON)
+    let clk_ms = Ptr.read_i64(task, PR_CHK_CLK_MS)
+    pr_worker_enter_ctx(mfs, clk_on, clk_ms)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_chunks"), task, Ptr.read_ptr(task, PR_CHK_ERR))
+    pr_worker_leave_ctx(mfs, clk_on)
     0
 }
 
@@ -204,16 +296,23 @@ fn pr_exec_chunks(task: ptr) {
     if nt > PR_MAX_THREADS { nt = PR_MAX_THREADS }
     if (nt as u64) > total { nt = total as i64 }
 
-    let tasks = Ptr.stack_buf(2560)
+    let tasks = Ptr.stack_buf(4608) // 64 * 72B
+    let err_st = Ptr.stack_buf(24)
+    Ptr.memset(err_st, 0, 24)
     if nt <= 1 {
         Ptr.write_ptr(tasks, PR_RED_CL, cl)
         Ptr.write_i64(tasks, PR_RED_LO, start)
         Ptr.write_u64(tasks, PR_RED_COUNT, total)
         Ptr.write_i64(tasks, PR_RED_ACC, 0)
         Ptr.write_i64(tasks, PR_RED_IS_WORKER, 0)
+        Ptr.write_ptr(tasks, PR_RED_ERR, Ptr.null())
         pr_exec_reduce_i64(tasks)
         return Ptr.read_i64(tasks, PR_RED_ACC)
     }
+
+    let mfs_root = stone_ll_memfs_top_root()
+    let clk_on: i64 = if stone_ll_clock_has_fixed() { 1 } else { 0 }
+    let clk_ms = if clk_on != 0 { stone_ll_clock_get_fixed_ms() } else { 0 }
 
     let ntu: u64 = nt as u64
     let q: u64 = total / ntu
@@ -228,12 +327,17 @@ fn pr_exec_chunks(task: ptr) {
         Ptr.write_u64(t, PR_RED_COUNT, sz)
         Ptr.write_i64(t, PR_RED_ACC, 0)
         Ptr.write_i64(t, PR_RED_IS_WORKER, if i == 0 { 0 } else { 1 })
+        Ptr.write_ptr(t, PR_RED_ERR, err_st)
+        Ptr.write_ptr(t, PR_RED_MEMFS, mfs_root)
+        Ptr.write_i64(t, PR_RED_CLK_ON, clk_on)
+        Ptr.write_i64(t, PR_RED_CLK_MS, clk_ms)
         cur = cur + sz
         i += 1
     }
 
     let tids = Ptr.stack_buf(512)
     let spawned = Ptr.stack_buf(64)
+    stone_ll_gc_enter_parallel()
 
     if Ptr.target_os() == OS_WINDOWS {
         let wfn = Ptr.fn_ptr("pr_win_reduce_i64_worker")
@@ -256,14 +360,14 @@ fn pr_exec_chunks(task: ptr) {
         }
     }
 
-    pr_exec_reduce_i64(tasks)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_i64"), tasks, err_st)
 
     i = 1
     while i < nt {
-        if Ptr.read_u8(spawned, i) == 0 {
+        if Ptr.read_u8(spawned, i) == 0 && Ptr.atomic_load_i64(err_st) == 0 {
             let t = Ptr.add(tasks, i * PR_RED_SIZE)
             Ptr.write_i64(t, PR_RED_IS_WORKER, 0)
-            pr_exec_reduce_i64(t)
+            pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_i64"), t, err_st)
         }
         i += 1
     }
@@ -288,6 +392,9 @@ fn pr_exec_chunks(task: ptr) {
         }
     }
 
+    stone_ll_gc_leave_parallel()
+    pr_rethrow_if_err(err_st)
+
     let mut total_acc: u64 = 0u64
     i = 0
     while i < nt {
@@ -307,16 +414,23 @@ fn pr_exec_chunks(task: ptr) {
     if nt > PR_MAX_THREADS { nt = PR_MAX_THREADS }
     if (nt as u64) > total { nt = total as i64 }
 
-    let tasks = Ptr.stack_buf(2560)
+    let tasks = Ptr.stack_buf(4608) // 64 * 72B
+    let err_st = Ptr.stack_buf(24)
+    Ptr.memset(err_st, 0, 24)
     if nt <= 1 {
         Ptr.write_ptr(tasks, PR_RED_CL, cl)
         Ptr.write_i64(tasks, PR_RED_LO, start)
         Ptr.write_u64(tasks, PR_RED_COUNT, total)
         Ptr.write_f64(tasks, PR_RED_ACC, 0.0)
         Ptr.write_i64(tasks, PR_RED_IS_WORKER, 0)
+        Ptr.write_ptr(tasks, PR_RED_ERR, Ptr.null())
         pr_exec_reduce_f64(tasks)
         return Ptr.read_f64(tasks, PR_RED_ACC)
     }
+
+    let mfs_root = stone_ll_memfs_top_root()
+    let clk_on: i64 = if stone_ll_clock_has_fixed() { 1 } else { 0 }
+    let clk_ms = if clk_on != 0 { stone_ll_clock_get_fixed_ms() } else { 0 }
 
     let ntu: u64 = nt as u64
     let q: u64 = total / ntu
@@ -331,12 +445,17 @@ fn pr_exec_chunks(task: ptr) {
         Ptr.write_u64(t, PR_RED_COUNT, sz)
         Ptr.write_f64(t, PR_RED_ACC, 0.0)
         Ptr.write_i64(t, PR_RED_IS_WORKER, if i == 0 { 0 } else { 1 })
+        Ptr.write_ptr(t, PR_RED_ERR, err_st)
+        Ptr.write_ptr(t, PR_RED_MEMFS, mfs_root)
+        Ptr.write_i64(t, PR_RED_CLK_ON, clk_on)
+        Ptr.write_i64(t, PR_RED_CLK_MS, clk_ms)
         cur = cur + sz
         i += 1
     }
 
     let tids = Ptr.stack_buf(512)
     let spawned = Ptr.stack_buf(64)
+    stone_ll_gc_enter_parallel()
 
     if Ptr.target_os() == OS_WINDOWS {
         let wfn = Ptr.fn_ptr("pr_win_reduce_f64_worker")
@@ -359,14 +478,14 @@ fn pr_exec_chunks(task: ptr) {
         }
     }
 
-    pr_exec_reduce_f64(tasks)
+    pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_f64"), tasks, err_st)
 
     i = 1
     while i < nt {
-        if Ptr.read_u8(spawned, i) == 0 {
+        if Ptr.read_u8(spawned, i) == 0 && Ptr.atomic_load_i64(err_st) == 0 {
             let t = Ptr.add(tasks, i * PR_RED_SIZE)
             Ptr.write_i64(t, PR_RED_IS_WORKER, 0)
-            pr_exec_reduce_f64(t)
+            pr_run_task_safe(Ptr.fn_ptr("pr_thunk_reduce_f64"), t, err_st)
         }
         i += 1
     }
@@ -391,6 +510,9 @@ fn pr_exec_chunks(task: ptr) {
         }
     }
 
+    stone_ll_gc_leave_parallel()
+    pr_rethrow_if_err(err_st)
+
     let mut total_acc: f64 = 0.0
     i = 0
     while i < nt {
@@ -410,6 +532,10 @@ fn pr_exec_chunks(task: ptr) {
     let mut nc = if num_chunks > 0 { num_chunks } else { stone_ll_parallel_num_threads() }
     if nc > total_work { nc = total_work }
     if nc < 1 { nc = 1 }
+    if nc > 9223372036854775807 / VAL_SIZE {
+        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+        exit(1)
+    }
 
     let results = rt_alloc_zero(nc * VAL_SIZE)
     let mut nt = stone_ll_parallel_num_threads()
@@ -419,8 +545,13 @@ fn pr_exec_chunks(task: ptr) {
 
     let next_chunk_slot = Ptr.stack_buf(16)
     Ptr.write_i64(next_chunk_slot, 0, 0)
-    let tasks = Ptr.stack_buf(3584)
+    let err_st = Ptr.stack_buf(24)
+    Ptr.memset(err_st, 0, 24)
+    let tasks = Ptr.stack_buf(5632) // 64 * 88B
     let use_atomic: i64 = if nt > 1 { 1 } else { 0 }
+    let mfs_root = stone_ll_memfs_top_root()
+    let clk_on: i64 = if stone_ll_clock_has_fixed() { 1 } else { 0 }
+    let clk_ms = if clk_on != 0 { stone_ll_clock_get_fixed_ms() } else { 0 }
 
     let mut i: i64 = 0
     while i < nt {
@@ -432,11 +563,18 @@ fn pr_exec_chunks(task: ptr) {
         Ptr.write_i64(t, PR_CHK_ATOMIC, use_atomic)
         Ptr.write_ptr(t, PR_CHK_RESULTS, results)
         Ptr.write_i64(t, PR_CHK_IS_WORKER, if i == 0 { 0 } else { 1 })
+        Ptr.write_ptr(t, PR_CHK_ERR, err_st)
+        Ptr.write_ptr(t, PR_CHK_MEMFS, mfs_root)
+        Ptr.write_i64(t, PR_CHK_CLK_ON, clk_on)
+        Ptr.write_i64(t, PR_CHK_CLK_MS, clk_ms)
         i += 1
     }
 
+    // Keep cycle-GC suppressed while `results[]` holds unrooted heap StoneVals across threads
+    stone_ll_gc_enter_parallel()
+
     if nt <= 1 {
-        pr_exec_chunks(tasks)
+        pr_run_task_safe(Ptr.fn_ptr("pr_thunk_chunks"), tasks, err_st)
     } else {
         let tids = Ptr.stack_buf(512)
         let spawned = Ptr.stack_buf(64)
@@ -462,7 +600,7 @@ fn pr_exec_chunks(task: ptr) {
             }
         }
 
-        pr_exec_chunks(tasks)
+        pr_run_task_safe(Ptr.fn_ptr("pr_thunk_chunks"), tasks, err_st)
 
         if Ptr.target_os() == OS_WINDOWS {
             i = 1
@@ -483,6 +621,18 @@ fn pr_exec_chunks(task: ptr) {
                 i += 1
             }
         }
+    }
+
+    if Ptr.atomic_load_i64(err_st) != 0 {
+        let mut rc_i: i64 = 0
+        while rc_i < nc {
+            stone_ll_release(Ptr.add(results, rc_i * VAL_SIZE))
+            rc_i += 1
+        }
+        free(results)
+        stone_ll_gc_leave_parallel()
+        pr_rethrow_if_err(err_st)
+        return
     }
 
     let mut all_f64 = true
@@ -679,4 +829,5 @@ fn pr_exec_chunks(task: ptr) {
         c += 1
     }
     free(results)
+    stone_ll_gc_leave_parallel()
 }

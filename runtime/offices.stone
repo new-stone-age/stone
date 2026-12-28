@@ -70,9 +70,37 @@ fn of_rng_slot() -> ptr {
 // --- Shared Low-Level Office Helpers ---
 
 fn of_throw_cstr(msg: ptr) {
+    let fnames = Ptr.stack_buf(8)
+    let fvals = Ptr.stack_buf(16)
     let err = Ptr.stack_buf(16)
-    stone_ll_str_new(err, msg, rt_cstrlen(msg))
+    Ptr.write_ptr(fnames, 0, Ptr.cstr("message"))
+    stone_ll_str_new(fvals, msg, rt_cstrlen(msg))
+    stone_ll_struct_new(err, Ptr.cstr("IoError"), fnames, fvals, 1)
     stone_ll_throw(err)
+}
+
+@export fn stone_ll_temp_dir(out: ptr) {
+    if Ptr.is_null(out) { return }
+    let t1 = getenv(Ptr.cstr("TMPDIR"))
+    if !Ptr.is_null(t1) && Ptr.read_u8(t1, 0) != 0 {
+        stone_ll_str_new(out, t1, rt_cstrlen(t1))
+        return
+    }
+    let t2 = getenv(Ptr.cstr("TEMP"))
+    if !Ptr.is_null(t2) && Ptr.read_u8(t2, 0) != 0 {
+        stone_ll_str_new(out, t2, rt_cstrlen(t2))
+        return
+    }
+    let t3 = getenv(Ptr.cstr("TMP"))
+    if !Ptr.is_null(t3) && Ptr.read_u8(t3, 0) != 0 {
+        stone_ll_str_new(out, t3, rt_cstrlen(t3))
+        return
+    }
+    if Ptr.target_os() == OS_WINDOWS {
+        stone_ll_str_new(out, Ptr.cstr("."), 1)
+    } else {
+        stone_ll_str_new(out, Ptr.cstr("/tmp"), 4)
+    }
 }
 
 fn of_val_as_str(v: ptr, tmp_slot: ptr) -> ptr {
@@ -276,21 +304,46 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
     if Ptr.is_null(path) || Ptr.read_u8(path, 0) == 0 {
         return false
     }
-    if Ptr.target_os() != OS_WINDOWS {
+    let raw_pl = rt_cstrlen(path)
+    let mut pl = raw_pl
+    while pl > 1 && of_is_sep(Ptr.read_u8(path, pl - 1)) {
+        if Ptr.target_os() == OS_WINDOWS && pl == 3 && Ptr.read_u8(path, 1) == 58 { break }
+        pl -= 1
+    }
+    let mut use_path = path
+    let mut trimmed = Ptr.null()
+    if pl != raw_pl {
+        trimmed = rt_alloc(pl + 1)
+        Ptr.memcpy(trimmed, path, pl)
+        Ptr.write_u8(trimmed, pl, 0)
+        use_path = trimmed
+    }
+    let mut res = false
+    if Ptr.target_os() == OS_WINDOWS {
+        let attrs = GetFileAttributesA(use_path)
+        if attrs != -1 && (attrs & 0x400) != 0 {
+            // FILE_ATTRIBUTE_REPARSE_POINT (symlink/junction): remove link itself, never traverse!
+            res = if (attrs & 0x10) != 0 { os_rmdir(use_path) == 0 } else { os_unlink(use_path) == 0 }
+            if !Ptr.is_null(trimmed) { free(trimmed) }
+            return res
+        }
+    } else {
         let lbuf = Ptr.stack_buf(8)
-        if readlink(path, lbuf, 1) >= 0 {
-            return os_unlink(path) == 0
+        if readlink(use_path, lbuf, 1) >= 0 {
+            res = os_unlink(use_path) == 0
+            if !Ptr.is_null(trimmed) { free(trimmed) }
+            return res
         }
     }
     let info = Ptr.stack_buf(24)
-    if !os_stat_info(path, info) {
+    if !os_stat_info(use_path, info) {
+        if !Ptr.is_null(trimmed) { free(trimmed) }
         return false
     }
     if (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR {
-        let pl = rt_cstrlen(path)
         if Ptr.target_os() == OS_WINDOWS {
             let pat = rt_alloc(pl + 4)
-            Ptr.memcpy(pat, path, pl)
+            Ptr.memcpy(pat, use_path, pl)
             Ptr.write_u8(pat, pl, 92)
             Ptr.write_u8(pat, pl + 1, 42)
             Ptr.write_u8(pat, pl + 2, 0)
@@ -304,7 +357,7 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
                     if !of_is_dot_or_dotdot(dname) {
                         let nl = rt_cstrlen(dname)
                         let sub = rt_alloc(pl + nl + 2)
-                        Ptr.memcpy(sub, path, pl)
+                        Ptr.memcpy(sub, use_path, pl)
                         Ptr.write_u8(sub, pl, 92)
                         Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
                         let _ = of_rm_rf_cstr(sub)
@@ -314,9 +367,11 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
                 }
                 let _ = FindClose(h)
             }
-            return os_rmdir(path) == 0
+            res = os_rmdir(use_path) == 0
+            if !Ptr.is_null(trimmed) { free(trimmed) }
+            return res
         }
-        let d = opendir(path)
+        let d = opendir(use_path)
         if !Ptr.is_null(d) {
             let d_off = of_posix_dname_off()
             while true {
@@ -326,7 +381,7 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
                 if of_is_dot_or_dotdot(dname) { continue }
                 let nl = rt_cstrlen(dname)
                 let sub = rt_alloc(pl + nl + 2)
-                Ptr.memcpy(sub, path, pl)
+                Ptr.memcpy(sub, use_path, pl)
                 Ptr.write_u8(sub, pl, 47)
                 Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
                 let _ = of_rm_rf_cstr(sub)
@@ -334,9 +389,13 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
             }
             let _ = closedir(d)
         }
-        return os_rmdir(path) == 0
+        res = os_rmdir(use_path) == 0
+        if !Ptr.is_null(trimmed) { free(trimmed) }
+        return res
     }
-    os_unlink(path) == 0
+    res = os_unlink(use_path) == 0
+    if !Ptr.is_null(trimmed) { free(trimmed) }
+    res
 }
 
 fn of_build_argv(cmd_c: ptr, args_vec: ptr, out_argc_ptr: ptr) -> ptr {
@@ -448,6 +507,24 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // Extra Exported Helper: MemFs Sandbox Path Resolver (shared with net_media)
 // ============================================================================
 
+@export fn stone_ll_memfs_top_root() -> ptr {
+    let depth = Ptr.read_i64(of_memfs_depth_slot(), 0)
+    if depth <= 0 { return Ptr.null() }
+    let mut top_idx = depth - 1
+    if top_idx >= OF_MEMFS_MAX_DEPTH { top_idx = OF_MEMFS_MAX_DEPTH - 1 }
+    let root = Ptr.add(of_memfs_roots_slot(), top_idx * OF_MEMFS_ROOT_CAP)
+    if Ptr.read_u8(root, 0) == 0 { return Ptr.null() }
+    root
+}
+
+@export fn stone_ll_clock_has_fixed() -> bool {
+    Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0
+}
+
+@export fn stone_ll_clock_get_fixed_ms() -> i64 {
+    of_fixed_clock_current_ms()
+}
+
 @export fn stone_ll_memfs_resolve(raw_path: ptr, out_buf: ptr, out_cap: i64) -> ptr {
     let depth = Ptr.read_i64(of_memfs_depth_slot(), 0)
     if depth <= 0 || Ptr.is_null(raw_path) || Ptr.is_null(out_buf) || out_cap <= 0 {
@@ -464,11 +541,7 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 
     let root_len = rt_cstrlen(root)
     if root_len >= out_cap {
-        let n = out_cap - 1
-        if n > 0 {
-            Ptr.memcpy(out_buf, root, n)
-        }
-        Ptr.write_u8(out_buf, n, 0)
+        of_throw_cstr(Ptr.cstr("MemFs: sandbox root exceeds maximum path length"))
         return out_buf
     }
 
@@ -477,8 +550,16 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
     let mut pos = root_len
     let mut pi: i64 = 0
 
+    // Strip leading Windows drive prefix like "C:" or "C:\" so it cannot escape the sandbox
+    if Ptr.target_os() == OS_WINDOWS {
+        let c0 = Ptr.read_u8(raw_path, 0)
+        if ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && Ptr.read_u8(raw_path, 1) == 58 {
+            pi = 2
+        }
+    }
+
     while true {
-        while Ptr.read_u8(raw_path, pi) == 47 {
+        while of_is_sep(Ptr.read_u8(raw_path, pi)) {
             pi += 1
         }
         if Ptr.read_u8(raw_path, pi) == 0 {
@@ -487,7 +568,11 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         let seg_start = pi
         while true {
             let ch = Ptr.read_u8(raw_path, pi)
-            if ch == 0 || ch == 47 { break }
+            if ch == 0 || of_is_sep(ch) { break }
+            if Ptr.target_os() == OS_WINDOWS && ch == 58 {
+                of_throw_cstr(Ptr.cstr("MemFs: invalid ':' in sandboxed path"))
+                return out_buf
+            }
             pi += 1
         }
         let slen = pi - seg_start
@@ -496,19 +581,20 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         }
         if slen == 2 && Ptr.read_u8(raw_path, seg_start) == 46 && Ptr.read_u8(raw_path, seg_start + 1) == 46 {
             if pos > base_pos {
-                while pos > base_pos && Ptr.read_u8(out_buf, pos - 1) != 47 {
+                while pos > base_pos && !of_is_sep(Ptr.read_u8(out_buf, pos - 1)) {
                     pos -= 1
                 }
-                if pos > base_pos && Ptr.read_u8(out_buf, pos - 1) == 47 {
+                if pos > base_pos && of_is_sep(Ptr.read_u8(out_buf, pos - 1)) {
                     pos -= 1
                 }
             }
             continue
         }
-        let need_sep = pos > 0 && Ptr.read_u8(out_buf, pos - 1) != 47
+        let need_sep = pos > 0 && !of_is_sep(Ptr.read_u8(out_buf, pos - 1))
         let add_len = slen + (if need_sep { 1 } else { 0 })
         if pos + add_len >= out_cap {
-            break
+            of_throw_cstr(Ptr.cstr("MemFs: resolved path exceeds maximum length"))
+            return out_buf
         }
         if need_sep {
             Ptr.write_u8(out_buf, pos, 47)
@@ -594,6 +680,10 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         stone_ll_str_new(out, Ptr.cstr(""), 0)
         return
     }
+    if n >= OF_I64_MAX {
+        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+        exit(1)
+    }
     let buf = rt_alloc(n + 1)
     let got = of_read_fd_exact(0, buf, n)
     Ptr.write_u8(buf, got, 0)
@@ -616,36 +706,44 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         of_throw_cstr(Ptr.cstr("Fs.read_text: unable to open file"))
         return
     }
-    if os_fstat_info(fd, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG {
-        let fsize = Ptr.read_i64(info, 8)
-        if fsize >= 0 {
-            if Ptr.is_null(out) {
-                let _ = os_close(fd)
-                return
-            }
-            if fsize == 0 {
-                let _ = os_close(fd)
-                stone_ll_str_new(out, Ptr.cstr(""), 0)
-                return
-            }
-            stone_ll_str_with_cap(out, fsize + 1)
-            let sobj = rt_val_ptr(out)
-            let sdata = if Ptr.is_null(sobj) { Ptr.null() } else { Ptr.read_ptr(sobj, BUF_DATA) }
-            let scap = if Ptr.is_null(sobj) { 0 } else { Ptr.read_i64(sobj, BUF_CAP) }
-            if !Ptr.is_null(sdata) && scap > fsize {
-                let got = of_read_fd_exact(fd, sdata, fsize)
-                Ptr.write_i64(sobj, BUF_LEN, got)
-                Ptr.write_u8(sdata, got, 0)
-                let _ = os_close(fd)
-                return
-            }
-            let buf = rt_alloc(fsize + 1)
-            let got = of_read_fd_exact(fd, buf, fsize)
-            Ptr.write_u8(buf, got, 0)
+    if os_fstat_info(fd, info) {
+        let fmode = Ptr.read_i64(info, 0) & OF_S_IFMT
+        if fmode == OF_S_IFDIR {
             let _ = os_close(fd)
-            stone_ll_str_new(out, buf, got)
-            free(buf)
+            of_throw_cstr(Ptr.cstr("Fs.read_text: path is a directory"))
             return
+        }
+        if fmode == OF_S_IFREG {
+            let fsize = Ptr.read_i64(info, 8)
+            if fsize > 0 {
+                if fsize >= OF_I64_MAX {
+                    let _ = os_close(fd)
+                    rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+                    exit(1)
+                }
+                if Ptr.is_null(out) {
+                    let _ = os_close(fd)
+                    return
+                }
+                stone_ll_str_with_cap(out, fsize + 1)
+                let sobj = rt_val_ptr(out)
+                let sdata = if Ptr.is_null(sobj) { Ptr.null() } else { Ptr.read_ptr(sobj, BUF_DATA) }
+                let scap = if Ptr.is_null(sobj) { 0 } else { Ptr.read_i64(sobj, BUF_CAP) }
+                if !Ptr.is_null(sdata) && scap > fsize {
+                    let got = of_read_fd_exact(fd, sdata, fsize)
+                    Ptr.write_i64(sobj, BUF_LEN, got)
+                    Ptr.write_u8(sdata, got, 0)
+                    let _ = os_close(fd)
+                    return
+                }
+                let buf = rt_alloc(fsize + 1)
+                let got = of_read_fd_exact(fd, buf, fsize)
+                Ptr.write_u8(buf, got, 0)
+                let _ = os_close(fd)
+                stone_ll_str_new(out, buf, got)
+                free(buf)
+                return
+            }
         }
     }
     let mut cap: i64 = 4096
@@ -742,57 +840,58 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         of_throw_cstr(Ptr.cstr("Fs.read_bytes: unable to open file"))
         return
     }
-    if os_fstat_info(fd, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG {
-        let fsize = Ptr.read_i64(info, 8)
-        if fsize >= 0 {
-            if Ptr.target_os() != OS_WINDOWS {
-                if fsize >= OF_MMAP_THRESHOLD {
-                    let mut mapped = mmap(Ptr.null(), fsize, OF_PROT_RW, OF_MAP_PRIVATE, fd, 0)
-                    if Ptr.to_i64(mapped) == -1 {
-                        mapped = mmap(Ptr.null(), fsize, OF_PROT_READ, OF_MAP_PRIVATE, fd, 0)
-                    }
-                    if Ptr.to_i64(mapped) != -1 {
-                        let _ = os_close(fd)
-                        if !Ptr.is_null(out) {
-                            stone_ll_bytes_from_mmap(out, mapped, fsize)
-                        } else {
-                            let _ = munmap(mapped, fsize)
+    if os_fstat_info(fd, info) {
+        let fmode = Ptr.read_i64(info, 0) & OF_S_IFMT
+        if fmode == OF_S_IFDIR {
+            let _ = os_close(fd)
+            of_throw_cstr(Ptr.cstr("Fs.read_bytes: path is a directory"))
+            return
+        }
+        if fmode == OF_S_IFREG {
+            let fsize = Ptr.read_i64(info, 8)
+            if fsize > 0 {
+                if Ptr.target_os() != OS_WINDOWS {
+                    if fsize >= OF_MMAP_THRESHOLD {
+                        // Only map copy-on-write RW pages; never wrap PROT_READ pages in mutable StoneBytes!
+                        let mapped = mmap(Ptr.null(), fsize, OF_PROT_RW, OF_MAP_PRIVATE, fd, 0)
+                        if Ptr.to_i64(mapped) != -1 {
+                            let _ = os_close(fd)
+                            if !Ptr.is_null(out) {
+                                stone_ll_bytes_from_mmap(out, mapped, fsize)
+                            } else {
+                                let _ = munmap(mapped, fsize)
+                            }
+                            return
                         }
-                        return
                     }
                 }
-            }
-            if Ptr.is_null(out) {
+                if Ptr.is_null(out) {
+                    let _ = os_close(fd)
+                    return
+                }
+                stone_ll_bytes_with_cap(out, fsize)
+                let bobj = rt_val_ptr(out)
+                let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+                let bcap = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_CAP) }
+                if !Ptr.is_null(bdata) && bcap >= fsize {
+                    let got = of_read_fd_exact(fd, bdata, fsize)
+                    Ptr.write_i64(bobj, BUF_LEN, got)
+                    let _ = os_close(fd)
+                    return
+                }
+                let buf = rt_alloc(fsize)
+                let got = of_read_fd_exact(fd, buf, fsize)
                 let _ = os_close(fd)
+                stone_ll_bytes_with_cap(out, if got > 0 { got } else { 1 })
+                let bobj2 = rt_val_ptr(out)
+                let bdata2 = Ptr.read_ptr(bobj2, BUF_DATA)
+                if got > 0 && !Ptr.is_null(bdata2) {
+                    Ptr.memcpy(bdata2, buf, got)
+                }
+                Ptr.write_i64(bobj2, BUF_LEN, got)
+                free(buf)
                 return
             }
-            if fsize == 0 {
-                let _ = os_close(fd)
-                stone_ll_bytes_zeros(out, 0)
-                return
-            }
-            stone_ll_bytes_with_cap(out, fsize)
-            let bobj = rt_val_ptr(out)
-            let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
-            let bcap = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_CAP) }
-            if !Ptr.is_null(bdata) && bcap >= fsize {
-                let got = of_read_fd_exact(fd, bdata, fsize)
-                Ptr.write_i64(bobj, BUF_LEN, got)
-                let _ = os_close(fd)
-                return
-            }
-            let buf = rt_alloc(fsize)
-            let got = of_read_fd_exact(fd, buf, fsize)
-            let _ = os_close(fd)
-            stone_ll_bytes_with_cap(out, if got > 0 { got } else { 1 })
-            let bobj2 = rt_val_ptr(out)
-            let bdata2 = Ptr.read_ptr(bobj2, BUF_DATA)
-            if got > 0 && !Ptr.is_null(bdata2) {
-                Ptr.memcpy(bdata2, buf, got)
-            }
-            Ptr.write_i64(bobj2, BUF_LEN, got)
-            free(buf)
-            return
         }
     }
     let mut cap: i64 = 4096
@@ -1030,8 +1129,10 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
     let depth_slot = of_memfs_depth_slot()
     let roots_slot = of_memfs_roots_slot()
     let slot = Ptr.read_i64(depth_slot, 0)
-    Ptr.write_i64(depth_slot, 0, slot + 1)
-    if slot < 0 || slot >= OF_MEMFS_MAX_DEPTH { return }
+    if slot < 0 || slot >= OF_MEMFS_MAX_DEPTH {
+        of_throw_cstr(Ptr.cstr("MemFs: maximum nesting depth (32) exceeded"))
+        return
+    }
     let dst = Ptr.add(roots_slot, slot * OF_MEMFS_ROOT_CAP)
     if Ptr.is_null(root_cstr) || Ptr.read_u8(root_cstr, 0) == 0 {
         if slot > 0 {
@@ -1039,17 +1140,21 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         } else {
             Ptr.write_u8(dst, 0, 0)
         }
+        Ptr.write_i64(depth_slot, 0, slot + 1)
         return
     }
     let mut len = rt_cstrlen(root_cstr)
-    while len > 1 && Ptr.read_u8(root_cstr, len - 1) == 47 {
+    while len > 1 && of_is_sep(Ptr.read_u8(root_cstr, len - 1)) {
+        if Ptr.target_os() == OS_WINDOWS && len == 3 && Ptr.read_u8(root_cstr, 1) == 58 { break }
         len -= 1
     }
     if len >= OF_MEMFS_ROOT_CAP {
-        len = OF_MEMFS_ROOT_CAP - 1
+        of_throw_cstr(Ptr.cstr("MemFs: sandbox root path exceeds 511 bytes"))
+        return
     }
     Ptr.memcpy(dst, root_cstr, len)
     Ptr.write_u8(dst, len, 0)
+    Ptr.write_i64(depth_slot, 0, slot + 1)
     let _ = of_mkdir_all_cstr(dst)
 }
 
@@ -1200,10 +1305,12 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 @export fn stone_ll_clock_push_fixed(ms: i64) {
     let depth_slot = of_fixed_clock_depth_slot()
     let slot = Ptr.read_i64(depth_slot, 0)
-    Ptr.write_i64(depth_slot, 0, slot + 1)
-    if slot >= 0 && slot < OF_FIXED_CLOCK_MAX_DEPTH {
-        Ptr.write_i64(of_fixed_clock_ms_slot(), slot * 8, ms)
+    if slot < 0 || slot >= OF_FIXED_CLOCK_MAX_DEPTH {
+        of_throw_cstr(Ptr.cstr("FixedClock: maximum nesting depth (32) exceeded"))
+        return
     }
+    Ptr.write_i64(of_fixed_clock_ms_slot(), slot * 8, ms)
+    Ptr.write_i64(depth_slot, 0, slot + 1)
 }
 
 @export fn stone_ll_clock_pop_fixed() {
@@ -1234,9 +1341,10 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
         let mut j: i64 = 0
         while !need_q && j < alen {
             let c = Ptr.read_u8(a, j)
-            if c == 32 || c == 9 || c == 34 { need_q = true }
+            if c == 32 || c == 9 || c == 10 || c == 11 || c == 13 || c == 34 { need_q = true }
             j += 1
         }
+        // Worst case: every char is backslash doubled + quote + delimiters
         let need_space = len + alen * 2 + 8
         if need_space > cap {
             while cap < need_space { cap = cap * 2 }
@@ -1246,22 +1354,52 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
             Ptr.write_u8(buf, len, 32)
             len += 1
         }
-        if need_q {
+        if !need_q {
+            if alen > 0 {
+                Ptr.memcpy(Ptr.add(buf, len), a, alen)
+                len += alen
+            }
+        } else {
             Ptr.write_u8(buf, len, 34)
             len += 1
-        }
-        j = 0
-        while j < alen {
-            let c = Ptr.read_u8(a, j)
-            if c == 34 {
-                Ptr.write_u8(buf, len, 92)
-                len += 1
+            j = 0
+            while j < alen {
+                let mut bs: i64 = 0
+                while j < alen && Ptr.read_u8(a, j) == 92 {
+                    bs += 1
+                    j += 1
+                }
+                if j == alen {
+                    // Double all trailing backslashes before closing quote
+                    let mut b: i64 = 0
+                    while b < bs * 2 {
+                        Ptr.write_u8(buf, len, 92)
+                        len += 1
+                        b += 1
+                    }
+                    break
+                } else if Ptr.read_u8(a, j) == 34 {
+                    // Double all backslashes + 1 escape backslash before literal quote
+                    let mut b: i64 = 0
+                    while b < bs * 2 + 1 {
+                        Ptr.write_u8(buf, len, 92)
+                        len += 1
+                        b += 1
+                    }
+                    Ptr.write_u8(buf, len, 34)
+                    len += 1
+                } else {
+                    let mut b: i64 = 0
+                    while b < bs {
+                        Ptr.write_u8(buf, len, 92)
+                        len += 1
+                        b += 1
+                    }
+                    Ptr.write_u8(buf, len, Ptr.read_u8(a, j))
+                    len += 1
+                }
+                j += 1
             }
-            Ptr.write_u8(buf, len, c)
-            len += 1
-            j += 1
-        }
-        if need_q {
             Ptr.write_u8(buf, len, 34)
             len += 1
         }
@@ -1317,7 +1455,7 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
         let pid = fork()
         if pid == 0 {
             let _ = execvp(cmd_c, argv)
-            exit(127)
+            _exit(127)
         } else if pid > 0 {
             rc = of_wait_exit_code(pid)
         }
@@ -1391,7 +1529,9 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
                         buf = rt_realloc(buf, cap)
                     }
                     Ptr.write_i32(got_slot, 0, 0)
-                    let ok_r = ReadFile(hread, Ptr.add(buf, len), (cap - len - 1) as i32, got_slot, Ptr.null())
+                    let rem_w = cap - len - 1
+                    let rchunk = if rem_w > 1048576 { 1048576 } else { rem_w }
+                    let ok_r = ReadFile(hread, Ptr.add(buf, len), rchunk as i32, got_slot, Ptr.null())
                     let n = Ptr.read_u32(got_slot, 0)
                     if ok_r == 0 || n == 0 { break }
                     len += n
@@ -1418,9 +1558,11 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
                 let _ = close(rfd)
                 let _ = dup2(wfd, 1)
                 let _ = dup2(wfd, 2)
-                let _ = close(wfd)
+                if wfd != 1 && wfd != 2 {
+                    let _ = close(wfd)
+                }
                 let _ = execvp(cmd_c, argv)
-                exit(127)
+                _exit(127)
             } else if pid > 0 {
                 let _ = close(wfd)
                 let mut retries: i64 = 0
@@ -1632,13 +1774,18 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
     }
     let cap = if n > 0 { n } else { 0 }
     let len: i64 = if cap > 0 {
-        ((stone_ll_tape_next_u64(t) as u64) % ((cap + 1) as u64)) as i64
+        let cap_u: u64 = (cap as u64) + 1u64
+        ((stone_ll_tape_next_u64(t) as u64) % cap_u) as i64
     } else {
         0
     }
     if len <= 0 {
         stone_ll_str_new(out, Ptr.cstr(""), 0)
         return
+    }
+    if len >= OF_I64_MAX {
+        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+        exit(1)
     }
     let alpha = Ptr.cstr("abcdefghijklmnopqrstuvwxyz0123456789_-")
     let alen: u64 = 38u64

@@ -12,9 +12,9 @@ Stone's compiler spans six Stone modules (`main.stone`, `arm64.stone`, `driver.s
 
 Running `sh bootstrap/build-standalone.sh` with zero Rust and zero C/H runtime source verifies a **double 3-way bit-for-bit pure LLVM 23 IR fixed point** (`0 B` diff):
 
-- **Compiler 3-way fixed point:** `bootstrap/stonec_seed.ll.gz` (`1.9 MB` gz, `18,380,117 B` raw LLVM 23 IR, `835` functions) converges `seed.ll == stage2.ll == stage3.ll` (`0 B` diff, SHA-256 `78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9`).
-- **Runtime 3-way fixed point (Linux):** `bootstrap/stone_rt_seed.ll.gz` (`550 KB` gz, `3,885,739 B` raw LLVM 23 IR, `872` functions) converges `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` (`0 B` diff, SHA-256 `2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e`).
-- **Cross-OS runtime seeds:** `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`544 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`549 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`552 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
+- **Compiler 3-way fixed point:** `bootstrap/stonec_seed.ll.gz` (`2.0 MB` gz, `18,719,606 B` raw LLVM 23 IR, `843` functions) converges `seed.ll == stage2.ll == stage3.ll` (`0 B` diff, SHA-256 `4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8`).
+- **Runtime 3-way fixed point (Linux):** `bootstrap/stone_rt_seed.ll.gz` (`584 KB` gz, `4,130,927 B` raw LLVM 23 IR, `910` functions) converges `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` (`0 B` diff, SHA-256 `83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27`).
+- **Cross-OS runtime seeds:** `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`580 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`584 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`589 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 - **Compiler footprint:** `4.9 MB` stripped binary (`9.2×` smaller than `blood 0.0.20` at `45.0 MB`).
 - **Verification gates:** `8/8` `tests/stone/*.stone` suites (`38/38` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) and `pkg/` (60) modules passing `stone test` with `0` failures, `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` native targets, and `8/8` stages in `bash compiler-stone/bootstrap.sh`.
 
@@ -70,9 +70,9 @@ Without linking OpenSSL or `libzstd` — and with zero C files — Stone's pure-
 - **Repository:** `https://github.com/ModularDevLabs/stone`
 - **Compiler & Freestanding Runtime:** 100% pure Stone (`compiler-stone/` 6 modules + `runtime/` 14 freestanding modules; `0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `4.9 MB` stripped compiler, `9.2×` smaller than `blood 0.0.20` at `45.0 MB`)
 - **Double 3-Way LLVM 23 Fixed Point (`0 B` diff):**
-  - Compiler (`bootstrap/stonec_seed.ll.gz`, `1.9 MB` gz, `18,380,117 B` raw, `835` fns): `78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9`
-  - Runtime Linux (`bootstrap/stone_rt_seed.ll.gz`, `550 KB` gz, `3,885,739 B` raw, `872` fns): `2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e`
-  - Cross-OS Runtime Seeds: `stone_rt_seed_macos_arm64.ll.gz` (`544 KB`), `stone_rt_seed_macos_x64.ll.gz` (`549 KB`), `stone_rt_seed_windows.ll.gz` (`552 KB`) — Mach-O / COFF `.obj` verified, zero POSIX leaks on Windows
+  - Compiler (`bootstrap/stonec_seed.ll.gz`, `2.0 MB` gz, `18,719,606 B` raw, `843` fns): `4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8`
+  - Runtime Linux (`bootstrap/stone_rt_seed.ll.gz`, `584 KB` gz, `4,130,927 B` raw, `910` fns): `83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27`
+  - Cross-OS Runtime Seeds: `stone_rt_seed_macos_arm64.ll.gz` (`580 KB`), `stone_rt_seed_macos_x64.ll.gz` (`584 KB`), `stone_rt_seed_windows.ll.gz` (`589 KB`) — Mach-O / COFF `.obj` verified, zero POSIX leaks on Windows
 - **1BRC #1 Overall (`bench/1brc/stone_1brc.stone`):** `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` RSS, `361 KiB` stripped, 5/5 SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`)
 - **Hardware AES-NI & PQ Crypto (100% Pure Stone, zero OpenSSL/libzstd):** `2,695.44 MiB/s` AES-256-GCM encrypt / `3,246.39 MiB/s` decrypt, ML-KEM-768, WOTS+/XMSS, SHA3-256, live PQ-TLS 1.3 (`example.com` 200, `cloudflare.com` 301), `55/55` `zstd` CLI interop; independent third-party human crypto audit pending (`SECURITY.md`)
 - **Zero-LLVM Native Targets (`env -i`):** Linux `x86_64` ELF64 (`1,598 B` / `2,081 B`), Linux `ARM64` ELF64 (`2,920 B`), Windows 11 `x86_64` PE32+ (`2,560 B` / `3,072 B`), macOS `x86_64` Mach-O (`4,244 B`), Apple Silicon `ARM64` Mach-O (`16,628 B`)
