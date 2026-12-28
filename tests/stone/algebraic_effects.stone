@@ -1,0 +1,325 @@
+// ============================================================================
+// Pure-Stone Algebraic Effect Handlers Test Suite
+// Tests single-shot, 0-shot abort, true multi-shot `resume`, nested handlers,
+// cross-function dynamic dispatch, `return(v)` transforms, and @sanctuary
+// algebraic effect encapsulation.
+// ============================================================================
+
+pub effect Choice {
+    fn flip() -> bool
+}
+
+pub effect State {
+    fn get() -> i64
+    fn put(v: i64) -> ()
+}
+
+pub effect Abort {
+    fn raise(code: i64) -> i64
+}
+
+pub fn bump() {
+    let cur = perform State.get()
+    perform State.put(cur + 1)
+}
+
+pub fn add_delta(delta: i64) -> i64 {
+    let cur = perform State.get()
+    let next = cur + delta
+    perform State.put(next)
+    next
+}
+
+@sanctuary
+pub fn pure_nondet_sum() -> i64 {
+    handle {
+        let a = perform Choice.flip()
+        let b = perform Choice.flip()
+        let c = perform Choice.flip()
+        let v0 = if a { 4 } else { 0 }
+        let v1 = if b { 2 } else { 0 }
+        let v2 = if c { 1 } else { 0 }
+        v0 + v1 + v2
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+}
+
+@sanctuary
+pub fn pure_encapsulated_state(init: i64) -> i64 {
+    let mut s = init
+    let out = handle {
+        let a = perform State.get()
+        perform State.put(a + 7)
+        let b = perform State.get()
+        perform State.put(b * 3)
+        perform State.get()
+    } with {
+        State.get(resume) => resume(s),
+        State.put(v, resume) => { s = v; resume(()) }
+    }
+    out + s
+}
+
+test "multi-shot Choice.flip() 2 flips (4 paths) and 3 flips (8 paths)" {
+    let total2 = handle {
+        let a = perform Choice.flip()
+        let b = perform Choice.flip()
+        if a && b { 10 } else if a || b { 3 } else { 1 }
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    // (T,T)=10 + (T,F)=3 + (F,T)=3 + (F,F)=1 == 17
+    assert total2 == 17
+
+    let total3 = handle {
+        let a = perform Choice.flip()
+        let b = perform Choice.flip()
+        let c = perform Choice.flip()
+        (if a { 4 } else { 0 }) + (if b { 2 } else { 0 }) + (if c { 1 } else { 0 })
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    // sum(0..=7) == 28
+    assert total3 == 28
+
+    let path_count = handle {
+        let _a = perform Choice.flip()
+        let _b = perform Choice.flip()
+        let _c = perform Choice.flip()
+        1
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    assert path_count == 8
+}
+
+test "multi-shot Choice.flip() in expressions, backtracking locals, and while loop" {
+    // Perform inside sub-expressions of `+` and `if` condition
+    let expr_sum = handle {
+        (if perform Choice.flip() { 10 } else { 0 }) + (if perform Choice.flip() { 5 } else { 1 })
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    // (10+5) + (10+1) + (0+5) + (0+1) == 15 + 11 + 5 + 1 == 32
+    assert expr_sum == 32
+
+    // Inner mutable local backtracks independently across branches
+    let backtrack_sum = handle {
+        let mut x = 1
+        let a = perform Choice.flip()
+        if a { x += 10 } else { x += 2 }
+        x
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    // 11 + 3 == 14
+    assert backtrack_sum == 14
+
+    // Multi-shot perform inside a while loop (2^3 = 8 paths, sum of bitcounts = 12)
+    let loop_sum = handle {
+        let mut i = 0
+        let mut ones = 0
+        while i < 3 {
+            let b = perform Choice.flip()
+            if b { ones += 1 }
+            i += 1
+        }
+        ones
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    assert loop_sum == 12
+}
+
+test "stateful State.get()/State.put() direct and cross-function" {
+    let mut st = 10
+    let res = handle {
+        let x = perform State.get()
+        perform State.put(x + 5)
+        let y = perform State.get()
+        y * 2
+    } with {
+        State.get(resume) => resume(st),
+        State.put(v, resume) => { st = v; resume(()) }
+    }
+    assert res == 30
+    assert st == 15
+
+    // Nested perform inside perform argument + cross-function helper calls
+    let mut acc = 100
+    let cross = handle {
+        bump()
+        bump()
+        let mid = add_delta(8)
+        perform State.put(perform State.get() + 5)
+        mid + perform State.get()
+    } with {
+        State.get(resume) => resume(acc),
+        State.put(v, resume) => { acc = v; resume(()) }
+    }
+    // acc: 100 -> 101 -> 102 -> 110 (mid) -> 115; mid + acc = 225
+    assert acc == 115
+    assert cross == 225
+}
+
+test "0-shot early Abort.raise() skips remaining code" {
+    let mut ran_after = false
+    let safe = handle {
+        let x = perform Abort.raise(404)
+        ran_after = true
+        x + 1
+    } with {
+        Abort.raise(code, resume) => code * -1
+    }
+    assert safe == -404
+    assert !ran_after
+
+    // Conditional abort inside `if` branch
+    let mut ran_after2 = false
+    let cond_abort = handle {
+        let x = 10
+        if x > 5 {
+            let _ = perform Abort.raise(99)
+            ran_after2 = true
+        }
+        ran_after2 = true
+        x + 1
+    } with {
+        Abort.raise(code, resume) => code * -1
+    }
+    assert cond_abort == -99
+    assert !ran_after2
+
+    // Non-aborting path completes normally
+    let ok_val = handle {
+        let x = 3
+        if x > 5 {
+            let _ = perform Abort.raise(99)
+        }
+        x * 7
+    } with {
+        Abort.raise(code, resume) => code * -1
+    }
+    assert ok_val == 21
+}
+
+test "nested handle blocks (State + Choice, Choice + Choice, Choice + Abort)" {
+    // 1. Outer State + Inner multi-shot Choice (4 paths each increment outer State!)
+    let mut steps = 0
+    let nested_sc = handle {
+        handle {
+            let a = perform Choice.flip()
+            let b = perform Choice.flip()
+            perform State.put(perform State.get() + 1)
+            if a && b { 10 } else if a || b { 3 } else { 1 }
+        } with {
+            Choice.flip(resume) => resume(true) + resume(false)
+        }
+    } with {
+        State.get(resume) => resume(steps),
+        State.put(v, resume) => { steps = v; resume(()) }
+    }
+    assert nested_sc == 17
+    assert steps == 4
+
+    // 2. Outer State + Inner Choice calling helper `bump()`
+    let mut calls = 0
+    let nested_helper = handle {
+        handle {
+            let _a = perform Choice.flip()
+            let _b = perform Choice.flip()
+            let _c = perform Choice.flip()
+            bump()
+            1
+        } with {
+            Choice.flip(resume) => resume(true) + resume(false)
+        }
+    } with {
+        State.get(resume) => resume(calls),
+        State.put(v, resume) => { calls = v; resume(()) }
+    }
+    assert nested_helper == 8
+    assert calls == 8
+
+    // 3. Nested Choice + Choice (inner shadows & restores outer!)
+    let nested_cc = handle {
+        let outer_b = perform Choice.flip()
+        let inner_val = handle {
+            let inner_b = perform Choice.flip()
+            if inner_b { 10 } else { 1 }
+        } with {
+            Choice.flip(resume) => resume(true) + resume(false)
+        }
+        if outer_b { inner_val * 2 } else { inner_val }
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    // inner_val == 11; outer true -> 22, outer false -> 11; total == 33
+    assert nested_cc == 33
+
+    // 4. Outer Choice + Inner Abort
+    let nested_ca = handle {
+        let a = perform Choice.flip()
+        handle {
+            if a { perform Abort.raise(50) } else { 7 }
+        } with {
+            Abort.raise(code, resume) => code
+        }
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false)
+    }
+    assert nested_ca == 57
+}
+
+test "optional return(v) value-transform arm" {
+    // Multi-shot + return(v) applies to every normal leaf outcome
+    let scaled = handle {
+        let _a = perform Choice.flip()
+        let _b = perform Choice.flip()
+        let _c = perform Choice.flip()
+        1
+    } with {
+        Choice.flip(resume) => resume(true) + resume(false),
+        return(v) => v * 10
+    }
+    assert scaled == 80
+
+    // Normal return transformed; 0-shot abort bypasses return(v)
+    let normal_tr = handle {
+        42
+    } with {
+        Abort.raise(code, resume) => code * -1,
+        return(v) => v + 1000
+    }
+    assert normal_tr == 1042
+
+    let abort_tr = handle {
+        let x = perform Abort.raise(404)
+        x + 1
+    } with {
+        Abort.raise(code, resume) => code * -1,
+        return(v) => v + 1000
+    }
+    assert abort_tr == -404
+
+    // Type-changing return(v): i64 -> str
+    let mut s = 5
+    let label = handle {
+        let x = perform State.get()
+        perform State.put(x + 3)
+        perform State.get()
+    } with {
+        State.get(resume) => resume(s),
+        State.put(v, resume) => { s = v; resume(()) },
+        return(v) => "state=" + v.to_str()
+    }
+    assert s == 8
+    assert label == "state=8"
+}
+
+test "@sanctuary pure encapsulation of algebraic effect handlers" {
+    assert pure_nondet_sum() == 28
+    // init=5 -> a=5 -> put 12 -> b=12 -> put 36 -> out=36, s=36 -> 72
+    assert pure_encapsulated_state(5) == 72
+}

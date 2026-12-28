@@ -1,0 +1,713 @@
+/// Stone First-Party Package — gRPC Wire Framing & Unary/Streaming Router (`pkg.grpc`)
+///
+/// Pure-Stone gRPC over HTTP/2-style binary wire framing & RPC dispatcher:
+/// - **5-Byte Length-Prefixed gRPC Frame Codec** (`1B compressed` + `4B BE length`
+///   + payload `Bytes`), supporting single frames and multi-frame streams
+/// - **All 17 Standard gRPC Status Codes** (`0 OK` .. `16 UNAUTHENTICATED`)
+/// - **Metadata & Trailer Framing** (`grpc-status`, `grpc-message`, custom metadata)
+/// - **Service Method Router** (`/package.Service/Method`) supporting both Unary
+///   and Server-Streaming RPC handlers
+/// - **Deterministic `LoopbackNet` Wire Harness**: full client -> TCP -> router ->
+///   client RPC roundtrips verified with Demonstratio contracts and property tests.
+
+// ============================================================================
+// Standard gRPC Status Codes (0..=16)
+// ============================================================================
+
+pub const GRPC_OK: i64 = 0
+pub const GRPC_CANCELLED: i64 = 1
+pub const GRPC_UNKNOWN: i64 = 2
+pub const GRPC_INVALID_ARGUMENT: i64 = 3
+pub const GRPC_DEADLINE_EXCEEDED: i64 = 4
+pub const GRPC_NOT_FOUND: i64 = 5
+pub const GRPC_ALREADY_EXISTS: i64 = 6
+pub const GRPC_PERMISSION_DENIED: i64 = 7
+pub const GRPC_RESOURCE_EXHAUSTED: i64 = 8
+pub const GRPC_FAILED_PRECONDITION: i64 = 9
+pub const GRPC_ABORTED: i64 = 10
+pub const GRPC_OUT_OF_RANGE: i64 = 11
+pub const GRPC_UNIMPLEMENTED: i64 = 12
+pub const GRPC_INTERNAL: i64 = 13
+pub const GRPC_UNAVAILABLE: i64 = 14
+pub const GRPC_DATA_LOSS: i64 = 15
+pub const GRPC_UNAUTHENTICATED: i64 = 16
+
+@sanctuary
+pub fn is_valid_status(code: i64) -> bool {
+    code >= GRPC_OK && code <= GRPC_UNAUTHENTICATED
+}
+
+@sanctuary
+pub fn status_name(code: i64) -> str
+    requires { code >= 0, code <= 16 }
+{
+    if code == 0 { "OK" }
+    else if code == 1 { "CANCELLED" }
+    else if code == 2 { "UNKNOWN" }
+    else if code == 3 { "INVALID_ARGUMENT" }
+    else if code == 4 { "DEADLINE_EXCEEDED" }
+    else if code == 5 { "NOT_FOUND" }
+    else if code == 6 { "ALREADY_EXISTS" }
+    else if code == 7 { "PERMISSION_DENIED" }
+    else if code == 8 { "RESOURCE_EXHAUSTED" }
+    else if code == 9 { "FAILED_PRECONDITION" }
+    else if code == 10 { "ABORTED" }
+    else if code == 11 { "OUT_OF_RANGE" }
+    else if code == 12 { "UNIMPLEMENTED" }
+    else if code == 13 { "INTERNAL" }
+    else if code == 14 { "UNAVAILABLE" }
+    else if code == 15 { "DATA_LOSS" }
+    else { "UNAUTHENTICATED" }
+}
+
+// ============================================================================
+// Pure Binary Helpers
+// ============================================================================
+
+fn push_u8(mut out: Bytes, v: i64) {
+    let m = v % 256
+    let n = if m < 0 { m + 256 } else { m }
+    out.push(n.to_u8())
+}
+
+fn push_u32_be(mut out: Bytes, v: i64)
+    requires { v >= 0 }
+{
+    push_u8(mut out, (v / 16777216) % 256)
+    push_u8(mut out, (v / 65536) % 256)
+    push_u8(mut out, (v / 256) % 256)
+    push_u8(mut out, v % 256)
+}
+
+fn push_bytes(mut out: Bytes, src: Bytes) {
+    let n = src.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push(src[i])
+        i += 1
+    }
+}
+
+fn push_len_str(mut out: Bytes, s: str) {
+    let raw = Bytes.from_str(s)
+    let n = raw.len().to_i64()
+    if n >= 0 {
+        push_u32_be(mut out, n)
+        push_bytes(mut out, raw)
+    }
+}
+
+@sanctuary
+fn read_u32_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 4 > total {
+        return .Err("grpc: truncated u32")
+    }
+    let b0 = data[pos].to_i64()
+    let b1 = data[pos + 1].to_i64()
+    let b2 = data[pos + 2].to_i64()
+    let b3 = data[pos + 3].to_i64()
+    .Ok(((b0 * 256 + b1) * 256 + b2) * 256 + b3)
+}
+
+@sanctuary
+fn slice_bytes(data: Bytes, start: i64, len: i64) -> Result<Bytes, str>
+    requires { start >= 0, len >= 0 }
+{
+    let total = data.len().to_i64()
+    if start + len > total {
+        return .Err("grpc: truncated payload")
+    }
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        out.push(data[start + i])
+        i += 1
+    }
+    .Ok(out)
+}
+
+@derive(Clone, Eq, Show)
+struct StrStep {
+    value: str,
+    next_pos: i64,
+}
+
+@sanctuary
+fn read_len_str(data: Bytes, pos: i64) -> Result<StrStep, str>
+    requires { pos >= 0 }
+{
+    let slen = match read_u32_be(data, pos) {
+        .Ok(n) => n,
+        .Err(e) => { return .Err(e) }
+    }
+    let start = pos + 4
+    let total = data.len().to_i64()
+    if slen < 0 || start + slen > total {
+        return .Err("grpc: truncated string field")
+    }
+    let mut out = ""
+    let mut i = 0
+    while i < slen invariant { i >= 0 && i <= slen } {
+        out.push_str(data[start + i].to_i64().to_char().to_str())
+        i += 1
+    }
+    .Ok(StrStep { value: out, next_pos: start + slen })
+}
+
+// ============================================================================
+// Real gRPC 5-Byte Length-Prefixed Frame Codec
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct GrpcFrame {
+    pub compressed: bool,
+    pub payload: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DecodedGrpcFrame {
+    pub frame: GrpcFrame,
+    pub next_pos: i64,
+}
+
+/// Encodes a single gRPC Length-Prefixed-Message:
+/// `[1B compressed (0 or 1)][4B big-endian length][payload bytes]`.
+pub fn encode_grpc_frame(frame: GrpcFrame) -> Bytes {
+    let mut out = Bytes.new()
+    let flag = if frame.compressed { 1 } else { 0 }
+    push_u8(mut out, flag)
+    let plen = frame.payload.len().to_i64()
+    if plen >= 0 {
+        push_u32_be(mut out, plen)
+        push_bytes(mut out, frame.payload)
+    }
+    out
+}
+
+/// Decodes a single 5-byte length-prefixed gRPC frame starting at `pos`.
+@sanctuary
+pub fn decode_grpc_frame_at(data: Bytes, pos: i64) -> Result<DecodedGrpcFrame, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 5 > total {
+        return .Err("grpc: truncated 5-byte frame header")
+    }
+    let flag = data[pos].to_i64()
+    if flag != 0 && flag != 1 {
+        return .Err("grpc: invalid compression flag ${flag}")
+    }
+    let plen = match read_u32_be(data, pos + 1) {
+        .Ok(n) => n,
+        .Err(e) => { return .Err(e) }
+    }
+    if plen < 0 || pos + 5 + plen > total {
+        return .Err("grpc: truncated frame payload")
+    }
+    let payload = match slice_bytes(data, pos + 5, plen) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(DecodedGrpcFrame {
+        frame: GrpcFrame { compressed: flag == 1, payload: payload },
+        next_pos: pos + 5 + plen,
+    })
+}
+
+/// Encodes a sequence of gRPC frames (used by streaming RPCs).
+pub fn encode_grpc_stream(frames: Vec<GrpcFrame>) -> Bytes {
+    let mut out = Bytes.new()
+    let n = frames.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        push_bytes(mut out, encode_grpc_frame(frames[i]))
+        i += 1
+    }
+    out
+}
+
+/// Decodes all length-prefixed gRPC frames in a concatenated byte stream.
+@sanctuary
+pub fn decode_grpc_stream(data: Bytes) -> Result<Vec<GrpcFrame>, str> {
+    let total = data.len().to_i64()
+    let mut pos = 0
+    let mut out: Vec<GrpcFrame> = Vec.new()
+    while pos < total invariant { pos >= 0 } {
+        let step = match decode_grpc_frame_at(data, pos) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        out.push(step.frame)
+        pos = step.next_pos + 0
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Service Method Path Parser (`/package.Service/Method`)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct GrpcMethodPath {
+    pub service: str,
+    pub method: str,
+}
+
+/// Strictly parses a gRPC HTTP/2 `:path` of form `/package.Service/Method`.
+@sanctuary
+pub fn parse_method_path(path: str) -> Result<GrpcMethodPath, str> {
+    if !path.starts_with("/") {
+        return .Err("grpc: method path must start with '/'")
+    }
+    let parts = path.split("/")
+    if parts.len().to_i64() != 3 {
+        return .Err("grpc: method path must be /package.Service/Method")
+    }
+    let svc = parts[1].clone()
+    let meth = parts[2].clone()
+    if svc.is_empty() || meth.is_empty() || !svc.contains(".") {
+        return .Err("grpc: invalid service or method identifier")
+    }
+    .Ok(GrpcMethodPath { service: svc, method: meth })
+}
+
+// ============================================================================
+// Metadata, Trailers & RPC Wire Envelopes
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct MetadataEntry {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct GrpcRequest {
+    pub path: str,
+    pub metadata: Vec<MetadataEntry>,
+    pub frames: Vec<GrpcFrame>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct GrpcResponse {
+    pub status: i64,
+    pub message: str,
+    pub metadata: Vec<MetadataEntry>,
+    pub trailers: Vec<MetadataEntry>,
+    pub frames: Vec<GrpcFrame>,
+}
+
+impl GrpcRequest {
+    @sanctuary
+    pub fn unary(path: str, payload: Bytes) -> GrpcRequest {
+        let mut fs: Vec<GrpcFrame> = Vec.new()
+        fs.push(GrpcFrame { compressed: false, payload: payload.clone() })
+        GrpcRequest {
+            path: path.clone(),
+            metadata: Vec.new(),
+            frames: fs,
+        }
+    }
+
+    @sanctuary
+    pub fn with_meta(self, key: str, value: str) -> GrpcRequest {
+        let mut out = self.clone()
+        out.metadata.push(MetadataEntry { key: key.to_lower(), value: value.clone() })
+        out
+    }
+
+    @sanctuary
+    pub fn get_meta(self, key: str) -> Option<str> {
+        let target = key.to_lower()
+        let n = self.metadata.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if self.metadata[i].key == target {
+                return .Some(self.metadata[i].value.clone())
+            }
+            i += 1
+        }
+        .None
+    }
+}
+
+impl GrpcResponse {
+    @sanctuary
+    pub fn ok_unary(payload: Bytes) -> GrpcResponse {
+        let mut fs: Vec<GrpcFrame> = Vec.new()
+        fs.push(GrpcFrame { compressed: false, payload: payload.clone() })
+        let mut tr: Vec<MetadataEntry> = Vec.new()
+        tr.push(MetadataEntry { key: "grpc-status", value: "0" })
+        tr.push(MetadataEntry { key: "grpc-message", value: "" })
+        GrpcResponse {
+            status: GRPC_OK,
+            message: "",
+            metadata: Vec.new(),
+            trailers: tr,
+            frames: fs,
+        }
+    }
+
+    @sanctuary
+    pub fn ok_stream(frames: Vec<GrpcFrame>) -> GrpcResponse {
+        let mut tr: Vec<MetadataEntry> = Vec.new()
+        tr.push(MetadataEntry { key: "grpc-status", value: "0" })
+        tr.push(MetadataEntry { key: "grpc-message", value: "" })
+        GrpcResponse {
+            status: GRPC_OK,
+            message: "",
+            metadata: Vec.new(),
+            trailers: tr,
+            frames: frames.clone(),
+        }
+    }
+
+    @sanctuary
+    pub fn err_status(code: i64, msg: str) -> GrpcResponse
+        requires { code >= 0, code <= 16 }
+    {
+        let mut tr: Vec<MetadataEntry> = Vec.new()
+        tr.push(MetadataEntry { key: "grpc-status", value: code.to_str() })
+        tr.push(MetadataEntry { key: "grpc-message", value: msg.clone() })
+        GrpcResponse {
+            status: code,
+            message: msg.clone(),
+            metadata: Vec.new(),
+            trailers: tr,
+            frames: Vec.new(),
+        }
+    }
+
+    @sanctuary
+    pub fn with_trailer(self, key: str, value: str) -> GrpcResponse {
+        let mut out = self.clone()
+        out.trailers.push(MetadataEntry { key: key.to_lower(), value: value.clone() })
+        out
+    }
+
+    @sanctuary
+    pub fn get_trailer(self, key: str) -> Option<str> {
+        let target = key.to_lower()
+        let n = self.trailers.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if self.trailers[i].key == target {
+                return .Some(self.trailers[i].value.clone())
+            }
+            i += 1
+        }
+        .None
+    }
+}
+
+fn push_meta_list(mut out: Bytes, entries: Vec<MetadataEntry>) {
+    let n = entries.len().to_i64()
+    if n >= 0 {
+        push_u32_be(mut out, n)
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            push_len_str(mut out, entries[i].key)
+            push_len_str(mut out, entries[i].value)
+            i += 1
+        }
+    }
+}
+
+@derive(Clone, Eq, Show)
+struct MetaStep {
+    entries: Vec<MetadataEntry>,
+    next_pos: i64,
+}
+
+@sanctuary
+fn read_meta_list(data: Bytes, pos: i64) -> Result<MetaStep, str>
+    requires { pos >= 0 }
+{
+    let count = match read_u32_be(data, pos) {
+        .Ok(n) => n,
+        .Err(e) => { return .Err(e) }
+    }
+    let mut cur = pos + 4
+    let mut out: Vec<MetadataEntry> = Vec.new()
+    let mut i = 0
+    while i < count invariant { i >= 0 } {
+        if cur < 0 { return .Err("grpc: bad metadata cursor") }
+        let ks = match read_len_str(data, cur) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        cur = ks.next_pos + 0
+        if cur < 0 { return .Err("grpc: bad metadata value cursor") }
+        let vs = match read_len_str(data, cur) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        cur = vs.next_pos + 0
+        out.push(MetadataEntry { key: ks.value, value: vs.value })
+        i += 1
+    }
+    .Ok(MetaStep { entries: out, next_pos: cur })
+}
+
+/// Encodes a complete gRPC request envelope (path + metadata + length-prefixed frames).
+pub fn encode_rpc_request(req: GrpcRequest) -> Bytes {
+    let mut out = Bytes.new()
+    push_len_str(mut out, req.path)
+    push_meta_list(mut out, req.metadata)
+    let body = encode_grpc_stream(req.frames)
+    let blen = body.len().to_i64()
+    if blen >= 0 {
+        push_u32_be(mut out, blen)
+        push_bytes(mut out, body)
+    }
+    out
+}
+
+/// Decodes a complete gRPC request envelope from wire `Bytes`.
+@sanctuary
+pub fn decode_rpc_request(data: Bytes) -> Result<GrpcRequest, str> {
+    let pstep = match read_len_str(data, 0) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+    if pstep.next_pos < 0 { return .Err("grpc: bad cursor") }
+    let mstep = match read_meta_list(data, pstep.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+    if mstep.next_pos < 0 { return .Err("grpc: bad cursor") }
+    let blen = match read_u32_be(data, mstep.next_pos) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    if blen < 0 { return .Err("grpc: negative body length") }
+    let body = match slice_bytes(data, mstep.next_pos + 4, blen) { .Ok(b) => b, .Err(e) => { return .Err(e) } }
+    let frames = match decode_grpc_stream(body) { .Ok(fs) => fs, .Err(e) => { return .Err(e) } }
+    .Ok(GrpcRequest { path: pstep.value, metadata: mstep.entries, frames: frames })
+}
+
+/// Encodes a complete gRPC response envelope (status + message + metadata + frames + trailers).
+pub fn encode_rpc_response(resp: GrpcResponse) -> Bytes {
+    let mut out = Bytes.new()
+    let st = if resp.status < 0 { 2 } else { resp.status }
+    push_u32_be(mut out, st)
+    push_len_str(mut out, resp.message)
+    push_meta_list(mut out, resp.metadata)
+    let body = encode_grpc_stream(resp.frames)
+    let blen = body.len().to_i64()
+    if blen >= 0 {
+        push_u32_be(mut out, blen)
+        push_bytes(mut out, body)
+    }
+    push_meta_list(mut out, resp.trailers)
+    out
+}
+
+/// Decodes a complete gRPC response envelope from wire `Bytes`.
+@sanctuary
+pub fn decode_rpc_response(data: Bytes) -> Result<GrpcResponse, str> {
+    let status = match read_u32_be(data, 0) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    let msg_s = match read_len_str(data, 4) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+    if msg_s.next_pos < 0 { return .Err("grpc: bad cursor") }
+    let mstep = match read_meta_list(data, msg_s.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+    if mstep.next_pos < 0 { return .Err("grpc: bad cursor") }
+    let blen = match read_u32_be(data, mstep.next_pos) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    if blen < 0 { return .Err("grpc: negative response body length") }
+    let body_start = mstep.next_pos + 4
+    let body = match slice_bytes(data, body_start, blen) { .Ok(b) => b, .Err(e) => { return .Err(e) } }
+    let frames = match decode_grpc_stream(body) { .Ok(fs) => fs, .Err(e) => { return .Err(e) } }
+    let tstep = match read_meta_list(data, body_start + blen) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+    .Ok(GrpcResponse {
+        status: status,
+        message: msg_s.value,
+        metadata: mstep.entries,
+        trailers: tstep.entries,
+        frames: frames,
+    })
+}
+
+// ============================================================================
+// Unary & Streaming gRPC Router + `LoopbackNet` Harness
+// ============================================================================
+
+pub struct GrpcRoute {
+    pub path: str,
+    pub is_streaming: bool,
+    pub handler: fn(GrpcRequest) -> GrpcResponse,
+}
+
+pub struct GrpcRouter {
+    pub routes: Vec<GrpcRoute>,
+}
+
+impl GrpcRouter {
+    @sanctuary
+    pub fn new() -> GrpcRouter {
+        GrpcRouter { routes: Vec.new() }
+    }
+
+    pub fn on_unary(mut self, path: str, move handler: fn(GrpcRequest) -> GrpcResponse) {
+        self.routes.push(GrpcRoute {
+            path: path.clone(),
+            is_streaming: false,
+            handler: handler,
+        })
+    }
+
+    pub fn on_server_stream(mut self, path: str, move handler: fn(GrpcRequest) -> GrpcResponse) {
+        self.routes.push(GrpcRoute {
+            path: path.clone(),
+            is_streaming: true,
+            handler: handler,
+        })
+    }
+
+    pub fn dispatch(self, req: GrpcRequest) -> GrpcResponse {
+        match parse_method_path(req.path) {
+            .Ok(_) => {}
+            .Err(e) => { return GrpcResponse.err_status(GRPC_INVALID_ARGUMENT, e) }
+        }
+        let n = self.routes.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let route = self.routes[i]
+            if route.path == req.path {
+                let h = route.handler
+                return h(req)
+            }
+            i += 1
+        }
+        GrpcResponse.err_status(GRPC_UNIMPLEMENTED, "method not found: " + req.path)
+    }
+}
+
+/// Runs a full gRPC client -> TCP (`LoopbackNet`) -> `GrpcRouter` -> client exchange.
+pub fn grpc_loopback_call(
+    router: GrpcRouter,
+    host: str,
+    port: i64,
+    req: GrpcRequest,
+) -> Result<GrpcResponse, str> needs { Net } {
+    let lfd = Net.tcp_listen(host, port)
+    if lfd < 0 {
+        return .Err("grpc: tcp_listen failed")
+    }
+    let cfd = Net.tcp_connect(host, port)
+    if cfd < 0 {
+        Net.tcp_close(lfd)
+        return .Err("grpc: tcp_connect failed")
+    }
+    let _ = Net.send(cfd, encode_rpc_request(req)) ?? 0
+    let sfd = Net.tcp_accept(lfd)
+    let raw_req = Net.recv(sfd, 65536) ?? Bytes.new()
+    let resp = match decode_rpc_request(raw_req) {
+        .Ok(r) => router.dispatch(r),
+        .Err(e) => GrpcResponse.err_status(GRPC_INVALID_ARGUMENT, e),
+    }
+    let _ = Net.send(sfd, encode_rpc_response(resp)) ?? 0
+    let raw_resp = Net.recv(cfd, 65536) ?? Bytes.new()
+    Net.tcp_close(sfd)
+    Net.tcp_close(cfd)
+    Net.tcp_close(lfd)
+    decode_rpc_response(raw_resp)
+}
+
+// ============================================================================
+// Unit, LoopbackNet & Property Tests
+// ============================================================================
+
+test "gRPC 5-byte length-prefixed frame codec and all 17 status codes" {
+    let frame = GrpcFrame { compressed: false, payload: Bytes.from_str("hello") }
+    let wire = encode_grpc_frame(frame.clone())
+    // Exact 5-byte header: [0x00, 0x00, 0x00, 0x00, 0x05] + "hello"
+    assert wire.len().to_i64() == 10
+    assert wire[0].to_i64() == 0
+    assert wire[1].to_i64() == 0 && wire[2].to_i64() == 0 && wire[3].to_i64() == 0 && wire[4].to_i64() == 5
+    let dec = decode_grpc_frame_at(wire, 0).unwrap()
+    assert dec.frame == frame && dec.next_pos == 10
+
+    let comp = GrpcFrame { compressed: true, payload: Bytes.from_str("gz-payload") }
+    let cw = encode_grpc_frame(comp.clone())
+    assert cw[0].to_i64() == 1
+    assert decode_grpc_frame_at(cw, 0).unwrap().frame == comp
+
+    // Status registry 0..16
+    assert status_name(GRPC_OK) == "OK"
+    assert status_name(GRPC_NOT_FOUND) == "NOT_FOUND"
+    assert status_name(GRPC_UNIMPLEMENTED) == "UNIMPLEMENTED"
+    assert status_name(GRPC_UNAUTHENTICATED) == "UNAUTHENTICATED"
+    assert is_valid_status(0) && is_valid_status(16) && !is_valid_status(17)
+
+    // Path parser
+    let mp = parse_method_path("/stone.ledger.Vault/GetBalance").unwrap()
+    assert mp.service == "stone.ledger.Vault" && mp.method == "GetBalance"
+    assert parse_method_path("invalid/path").is_err()
+    assert parse_method_path("/NoPackage/Method").is_err()
+}
+
+test "gRPC unary, server-streaming, metadata/trailers, and status errors over LoopbackNet" {
+    entrust { LoopbackNet } {
+        let mut router = GrpcRouter.new()
+
+        // Unary RPC requiring bearer auth metadata
+        router.on_unary("/stone.greeter.Greeter/SayHello", |req: GrpcRequest| {
+            match req.get_meta("authorization") {
+                .Some(tok) => {
+                    if tok != "Bearer secret" {
+                        return GrpcResponse.err_status(GRPC_UNAUTHENTICATED, "bad token")
+                    }
+                    let mut out = Bytes.from_str("Hello, ")
+                    if !req.frames.is_empty() {
+                        push_bytes(mut out, req.frames[0].payload)
+                    }
+                    GrpcResponse.ok_unary(out).with_trailer("x-server", "stone-grpc")
+                }
+                .None => GrpcResponse.err_status(GRPC_UNAUTHENTICATED, "missing authorization"),
+            }
+        })
+
+        // Server-streaming RPC returning 3 length-prefixed frames
+        router.on_server_stream("/stone.telemetry.Stream/Subscribe", |req: GrpcRequest| {
+            let mut fs: Vec<GrpcFrame> = Vec.new()
+            fs.push(GrpcFrame { compressed: false, payload: Bytes.from_str("chunk-1") })
+            fs.push(GrpcFrame { compressed: false, payload: Bytes.from_str("chunk-2") })
+            fs.push(GrpcFrame { compressed: true, payload: Bytes.from_str("chunk-3") })
+            GrpcResponse.ok_stream(fs).with_trailer("x-count", "3")
+        })
+
+        // 1. Authorized Unary call
+        let req1 = GrpcRequest.unary("/stone.greeter.Greeter/SayHello", Bytes.from_str("Aquinas"))
+            .with_meta("Authorization", "Bearer secret")
+        let r1 = grpc_loopback_call(router, "127.0.0.1", 15005, req1).unwrap()
+        assert r1.status == GRPC_OK
+        assert r1.frames.len().to_i64() == 1
+        assert r1.frames[0].payload == Bytes.from_str("Hello, Aquinas")
+        assert r1.get_trailer("x-server") == .Some("stone-grpc")
+        assert r1.get_trailer("grpc-status") == .Some("0")
+
+        // 2. Unauthorized Unary call -> 16 UNAUTHENTICATED
+        let req2 = GrpcRequest.unary("/stone.greeter.Greeter/SayHello", Bytes.from_str("Anon"))
+        let r2 = grpc_loopback_call(router, "127.0.0.1", 15006, req2).unwrap()
+        assert r2.status == GRPC_UNAUTHENTICATED
+        assert r2.get_trailer("grpc-status") == .Some("16")
+
+        // 3. Server-streaming multi-frame RPC
+        let req3 = GrpcRequest.unary("/stone.telemetry.Stream/Subscribe", Bytes.from_str("topic-a"))
+        let r3 = grpc_loopback_call(router, "127.0.0.1", 15007, req3).unwrap()
+        assert r3.status == GRPC_OK
+        assert r3.frames.len().to_i64() == 3
+        assert r3.frames[0].payload == Bytes.from_str("chunk-1")
+        assert r3.frames[2].compressed && r3.frames[2].payload == Bytes.from_str("chunk-3")
+        assert r3.get_trailer("x-count") == .Some("3")
+
+        // 4. Unknown method -> 12 UNIMPLEMENTED
+        let req4 = GrpcRequest.unary("/stone.greeter.Greeter/NoSuchMethod", Bytes.new())
+        let r4 = grpc_loopback_call(router, "127.0.0.1", 15008, req4).unwrap()
+        assert r4.status == GRPC_UNIMPLEMENTED
+    }
+}
+
+test "prop: gRPC multi-frame stream codec roundtrips arbitrarily" (seed: u64, mut rng: Tape) {
+    let n = rng.range(0, 8)
+    let mut frames: Vec<GrpcFrame> = Vec.new()
+    let mut i = 0
+    while i < n {
+        frames.push(GrpcFrame {
+            compressed: rng.next_bool(),
+            payload: rng.next_bytes(10),
+        })
+        i += 1
+    }
+    let wire = encode_grpc_stream(frames.clone())
+    let dec = decode_grpc_stream(wire.clone()).unwrap()
+    assert dec == frames
+    assert encode_grpc_stream(dec) == wire
+}

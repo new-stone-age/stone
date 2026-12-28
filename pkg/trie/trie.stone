@@ -1,0 +1,647 @@
+/// Stone First-Party Package — Compressed Radix / Prefix Trie (`pkg.trie`)
+///
+/// Pure `@sanctuary` arena-backed compressed Radix Tree (Patricia-style prefix
+/// trie) supporting path-compressed edge labels, lexicographically sorted
+/// `prefix_search` (autocomplete), and `longest_prefix_match` (IP/CIDR/HTTP
+/// route matching):
+/// - `insert(key, val)`, `get(key)`, `contains(key)`, `remove(key)`
+/// - `prefix_search(prefix) -> Vec<str>` (sorted autocomplete results)
+/// - `longest_prefix_match(query) -> Option<PrefixMatch>`
+/// - Verified with Demonstratio contracts and randomized model-equivalence
+///   property tests against `Map<str, i64>`.
+
+// ============================================================================
+// String Prefix & Slice Helpers (Pure @sanctuary)
+// ============================================================================
+
+@sanctuary
+fn chars_common_prefix_len(a: Vec<char>, b: Vec<char>) -> i64
+    ensures { r => r >= 0 }
+{
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    let lim = if na < nb { na } else { nb }
+    let mut i = 0
+    while i < lim invariant { i >= 0 && i <= lim } {
+        if a[i] != b[i] {
+            return i
+        }
+        i += 1
+    }
+    if lim < 0 { 0 } else { lim }
+}
+
+@sanctuary
+fn chars_slice_to_str(cs: Vec<char>, start: i64, end: i64) -> str
+    requires { start >= 0 }
+{
+    let n = cs.len().to_i64()
+    let clamped_end = if end > n { n } else { end }
+    let mut out = ""
+    let mut i = start
+    while i < clamped_end invariant { i >= start } {
+        out.push_str(cs[i].to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn str_lt(a: str, b: str) -> bool {
+    let ca = a.chars()
+    let cb = b.chars()
+    let na: i64 = ca.len().to_i64()
+    let nb: i64 = cb.len().to_i64()
+    let lim = if na < nb { na } else { nb }
+    let mut i = 0
+    while i < lim invariant { i >= 0 } {
+        let va = ca[i].to_i64()
+        let vb = cb[i].to_i64()
+        if va != vb {
+            return va < vb
+        }
+        i += 1
+    }
+    na < nb
+}
+
+@sanctuary
+fn sort_strings(xs: Vec<str>) -> Vec<str> {
+    let mut out = xs.clone()
+    let n = out.len().to_i64()
+    let mut i = 1
+    while i < n invariant { i >= 1 } {
+        let key = out[i].clone()
+        let mut j = i
+        while j > 0 && str_lt(key, out[j - 1]) invariant { j >= 0 } {
+            let prev = out[j - 1].clone()
+            out.set(j, prev)
+            j -= 1
+        }
+        out.set(j, key)
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Arena-Backed Compressed Radix Trie
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct RadixEdge {
+    pub label: str,
+    pub child: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct RadixNode {
+    pub has_value: bool,
+    pub value: i64,
+    pub edges: Vec<RadixEdge>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct PrefixMatch {
+    pub matched_key: str,
+    pub value: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct RadixTrie {
+    pub nodes: Vec<RadixNode>,
+    pub size: i64,
+}
+
+impl RadixTrie {
+    @sanctuary
+    pub fn new() -> RadixTrie {
+        let mut nodes: Vec<RadixNode> = Vec.new()
+        nodes.push(RadixNode {
+            has_value: false,
+            value: 0,
+            edges: Vec.new(),
+        })
+        RadixTrie { nodes: nodes, size: 0 }
+    }
+
+    @sanctuary
+    pub fn len(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        if self.size < 0 { 0 } else { self.size }
+    }
+
+    @sanctuary
+    pub fn is_empty(self) -> bool {
+        self.size <= 0
+    }
+
+    fn alloc_node(mut self, has_value: bool, value: i64) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(RadixNode {
+            has_value: has_value,
+            value: value,
+            edges: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    /// Inserts or updates `key -> value`, splitting compressed radix edges as needed.
+    /// Returns the previous value if `key` already existed.
+    pub fn insert(mut self, key: str, value: i64) -> Option<i64> {
+        let mut cur_id = 0
+        let mut rem = key.clone()
+
+        loop {
+            let rem_chars = rem.chars()
+            let rem_len = rem_chars.len().to_i64()
+            if rem_len == 0 {
+                let mut node = self.nodes[cur_id].clone()
+                let prev = if node.has_value {
+                    Option.Some(node.value)
+                } else {
+                    self.size += 1
+                    Option.None
+                }
+                node.has_value = true
+                node.value = value
+                self.nodes.set(cur_id, node)
+                return prev
+            }
+
+            let cur_node = self.nodes[cur_id].clone()
+            let ne = cur_node.edges.len().to_i64()
+            let first_ch = rem_chars[0]
+            let mut matched_edge_idx = -1
+            let mut ei = 0
+            while ei < ne invariant { ei >= 0 } {
+                let ec = cur_node.edges[ei].label.chars()
+                if !ec.is_empty() && ec[0] == first_ch {
+                    matched_edge_idx = ei
+                    break
+                }
+                ei += 1
+            }
+
+            if matched_edge_idx < 0 {
+                // No outgoing edge starts with first_ch: attach new compressed leaf edge
+                let leaf_id = self.alloc_node(true, value)
+                let mut parent = self.nodes[cur_id].clone()
+                parent.edges.push(RadixEdge { label: rem.clone(), child: leaf_id })
+                self.nodes.set(cur_id, parent)
+                self.size += 1
+                return Option.None
+            }
+
+            let edge = cur_node.edges[matched_edge_idx].clone()
+            let edge_chars = edge.label.chars()
+            let edge_len = edge_chars.len().to_i64()
+            let common = chars_common_prefix_len(rem_chars, edge_chars)
+
+            if common == edge_len {
+                // Full edge matched: descend into child with remaining suffix
+                cur_id = edge.child
+                rem = chars_slice_to_str(rem_chars, common, rem_len)
+            } else {
+                // Split edge at `common`:
+                //   parent --prefix--> split_node --edge_suffix--> old_child
+                //                                 --rem_suffix---> new_leaf (or value at split_node)
+                let prefix_str = chars_slice_to_str(edge_chars, 0, common)
+                let edge_suffix = chars_slice_to_str(edge_chars, common, edge_len)
+                let rem_suffix = chars_slice_to_str(rem_chars, common, rem_len)
+
+                let split_id = self.alloc_node(common == rem_len, if common == rem_len { value } else { 0 })
+                let mut split_node = self.nodes[split_id].clone()
+                split_node.edges.push(RadixEdge { label: edge_suffix, child: edge.child })
+
+                if common < rem_len {
+                    let leaf_id = self.alloc_node(true, value)
+                    split_node.edges.push(RadixEdge { label: rem_suffix, child: leaf_id })
+                }
+                self.nodes.set(split_id, split_node)
+
+                let mut parent = self.nodes[cur_id].clone()
+                parent.edges.set(matched_edge_idx, RadixEdge { label: prefix_str, child: split_id })
+                self.nodes.set(cur_id, parent)
+                self.size += 1
+                return Option.None
+            }
+        }
+    }
+
+    @sanctuary
+    pub fn get(self, key: str) -> Option<i64> {
+        let mut cur_id = 0
+        let mut rem = key.clone()
+
+        loop {
+            let rem_chars = rem.chars()
+            let rem_len = rem_chars.len().to_i64()
+            if rem_len == 0 {
+                let node = self.nodes[cur_id]
+                if node.has_value {
+                    return Option.Some(node.value)
+                } else {
+                    return Option.None
+                }
+            }
+            let node = self.nodes[cur_id]
+            let ne = node.edges.len().to_i64()
+            let mut advanced = false
+            let mut ei = 0
+            while ei < ne invariant { ei >= 0 } {
+                let edge = node.edges[ei]
+                let ec = edge.label.chars()
+                let elen = ec.len().to_i64()
+                if elen <= rem_len {
+                    let common = chars_common_prefix_len(rem_chars, ec)
+                    if common == elen {
+                        cur_id = edge.child
+                        rem = chars_slice_to_str(rem_chars, elen, rem_len)
+                        advanced = true
+                        break
+                    }
+                }
+                ei += 1
+            }
+            if !advanced {
+                return Option.None
+            }
+        }
+    }
+
+    @sanctuary
+    pub fn contains(self, key: str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Removes `key` from the trie, returning its previous value and pruning/re-compressing
+    /// redundant internal nodes along the path.
+    pub fn remove(mut self, key: str) -> Option<i64> {
+        let mut path_nodes: Vec<i64> = Vec.new()
+        let mut path_edges: Vec<i64> = Vec.new()
+        let mut cur_id = 0
+        let mut rem = key.clone()
+
+        loop {
+            let rem_chars = rem.chars()
+            let rem_len = rem_chars.len().to_i64()
+            if rem_len == 0 {
+                break
+            }
+            let node = self.nodes[cur_id]
+            let ne = node.edges.len().to_i64()
+            let mut found_idx = -1
+            let mut ei = 0
+            while ei < ne invariant { ei >= 0 } {
+                let ec = node.edges[ei].label.chars()
+                let elen = ec.len().to_i64()
+                if elen <= rem_len && chars_common_prefix_len(rem_chars, ec) == elen {
+                    found_idx = ei
+                    break
+                }
+                ei += 1
+            }
+            if found_idx < 0 {
+                return Option.None
+            }
+            path_nodes.push(cur_id)
+            path_edges.push(found_idx)
+            let edge = node.edges[found_idx]
+            let elen = edge.label.chars().len().to_i64()
+            cur_id = edge.child
+            rem = chars_slice_to_str(rem_chars, elen, rem_len)
+        }
+
+        let mut target = self.nodes[cur_id].clone()
+        if !target.has_value {
+            return Option.None
+        }
+        let old_val = target.value
+        target.has_value = false
+        target.value = 0
+        self.nodes.set(cur_id, target)
+        self.size -= 1
+
+        // Walk back up the path to prune dead leaf branches and re-merge 1-child internal nodes
+        let mut depth = path_nodes.len().to_i64() - 1
+        while depth >= 0 {
+            let pid = path_nodes[depth]
+            let eidx = path_edges[depth]
+            let child_id = self.nodes[pid].edges[eidx].child + 0
+            let child = self.nodes[child_id].clone()
+            let child_edges = child.edges.len().to_i64()
+
+            if !child.has_value && child_edges == 0 {
+                // Remove dead edge from parent
+                let mut parent = self.nodes[pid].clone()
+                let mut next_edges: Vec<RadixEdge> = Vec.new()
+                let pe_len = parent.edges.len().to_i64()
+                let mut k = 0
+                while k < pe_len invariant { k >= 0 } {
+                    if k != eidx {
+                        next_edges.push(parent.edges[k].clone())
+                    }
+                    k += 1
+                }
+                parent.edges = next_edges
+                self.nodes.set(pid, parent)
+            } else if !child.has_value && child_edges == 1 {
+                // Compress parent -> child -> grandchild into parent -> grandchild
+                let mut parent = self.nodes[pid].clone()
+                let old_edge = parent.edges[eidx].clone()
+                let grand_edge = child.edges[0].clone()
+                parent.edges.set(eidx, RadixEdge {
+                    label: old_edge.label + grand_edge.label,
+                    child: grand_edge.child,
+                })
+                self.nodes.set(pid, parent)
+            } else {
+                break
+            }
+            depth -= 1
+        }
+
+        Option.Some(old_val)
+    }
+
+    /// Returns all stored keys beginning with `prefix`, sorted lexicographically (autocomplete).
+    @sanctuary
+    pub fn prefix_search(self, prefix: str) -> Vec<str> {
+        let mut cur_id = 0
+        let mut rem = prefix.clone()
+        let mut built_prefix = ""
+
+        loop {
+            let rem_chars = rem.chars()
+            let rem_len = rem_chars.len().to_i64()
+            if rem_len == 0 {
+                break
+            }
+            let node = self.nodes[cur_id]
+            let ne = node.edges.len().to_i64()
+            let mut matched = false
+            let mut ei = 0
+            while ei < ne invariant { ei >= 0 } {
+                let edge = node.edges[ei]
+                let ec = edge.label.chars()
+                let elen = ec.len().to_i64()
+                let common = chars_common_prefix_len(rem_chars, ec)
+                if common == rem_len {
+                    // Query prefix ends inside (or at end of) this compressed edge!
+                    built_prefix = built_prefix + edge.label
+                    cur_id = edge.child
+                    rem = ""
+                    matched = true
+                    break
+                } else if common == elen {
+                    built_prefix = built_prefix + edge.label
+                    cur_id = edge.child
+                    rem = chars_slice_to_str(rem_chars, elen, rem_len)
+                    matched = true
+                    break
+                }
+                ei += 1
+            }
+            if !matched {
+                return Vec.new()
+            }
+        }
+
+        // Iterative DFS collecting all keys in subtree rooted at `cur_id`
+        let mut results: Vec<str> = Vec.new()
+        let mut stack_nodes: Vec<i64> = Vec.new()
+        let mut stack_prefixes: Vec<str> = Vec.new()
+        stack_nodes.push(cur_id)
+        stack_prefixes.push(built_prefix)
+
+        while !stack_nodes.is_empty() {
+            let nid = stack_nodes.pop().unwrap_or(0)
+            let pfx = stack_prefixes.pop().unwrap_or("")
+            let node = self.nodes[nid]
+            if node.has_value {
+                results.push(pfx.clone())
+            }
+            let ne = node.edges.len().to_i64()
+            let mut i = 0
+            while i < ne invariant { i >= 0 } {
+                let e = node.edges[i]
+                stack_nodes.push(e.child)
+                stack_prefixes.push(pfx + e.label)
+                i += 1
+            }
+        }
+
+        sort_strings(results)
+    }
+
+    /// Finds the longest stored key that is a prefix of `query` (e.g. IP/CIDR/HTTP routing).
+    @sanctuary
+    pub fn longest_prefix_match(self, query: str) -> Option<PrefixMatch> {
+        let mut cur_id = 0
+        let mut rem = query.clone()
+        let mut matched_so_far = ""
+        let mut best: Option<PrefixMatch> = Option.None
+
+        loop {
+            let node = self.nodes[cur_id]
+            if node.has_value {
+                best = Option.Some(PrefixMatch {
+                    matched_key: matched_so_far.clone(),
+                    value: node.value + 0,
+                })
+            }
+            let rem_chars = rem.chars()
+            let rem_len = rem_chars.len().to_i64()
+            if rem_len == 0 {
+                break
+            }
+            let ne = node.edges.len().to_i64()
+            let mut advanced = false
+            let mut ei = 0
+            while ei < ne invariant { ei >= 0 } {
+                let edge = node.edges[ei]
+                let ec = edge.label.chars()
+                let elen = ec.len().to_i64()
+                if elen <= rem_len && chars_common_prefix_len(rem_chars, ec) == elen {
+                    matched_so_far = matched_so_far + edge.label
+                    cur_id = edge.child
+                    rem = chars_slice_to_str(rem_chars, elen, rem_len)
+                    advanced = true
+                    break
+                }
+                ei += 1
+            }
+            if !advanced {
+                break
+            }
+        }
+
+        best
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "radix trie insert get contains overwrite and remove with path recompression" {
+    let mut t = RadixTrie.new()
+    assert t.is_empty()
+    assert t.insert("romane", 1).is_none()
+    assert t.insert("romanus", 2).is_none()
+    assert t.insert("romulus", 3).is_none()
+    assert t.insert("rubens", 4).is_none()
+    assert t.insert("ruber", 5).is_none()
+    assert t.insert("rubicon", 6).is_none()
+    assert t.insert("rubicundus", 7).is_none()
+    assert t.len() == 7
+
+    assert t.get("romane") == Option.Some(1)
+    assert t.get("romanus") == Option.Some(2)
+    assert t.get("rubicon") == Option.Some(6)
+    assert t.get("roman").is_none()
+    assert t.contains("rubicundus")
+    assert !t.contains("rubic")
+
+    // Overwrite existing key returns previous value
+    assert t.insert("rubicon", 60) == Option.Some(6)
+    assert t.get("rubicon") == Option.Some(60)
+    assert t.len() == 7
+
+    // Prefix search (autocomplete) returns sorted matches
+    let rom = t.prefix_search("rom")
+    assert rom == ["romane", "romanus", "romulus"].to_vec()
+    let rubi = t.prefix_search("rubi")
+    assert rubi == ["rubicon", "rubicundus"].to_vec()
+    assert t.prefix_search("xyz").is_empty()
+
+    // Remove and verify remaining keys intact
+    assert t.remove("rubicon") == Option.Some(60)
+    assert t.remove("rubicon").is_none()
+    assert !t.contains("rubicon")
+    assert t.get("rubicundus") == Option.Some(7)
+    assert t.len() == 6
+    assert t.prefix_search("rubi") == ["rubicundus"].to_vec()
+}
+
+test "radix trie longest_prefix_match for HTTP and IP/CIDR routing" {
+    let mut routes = RadixTrie.new()
+    let _ = routes.insert("/", 1)
+    let _ = routes.insert("/api", 2)
+    let _ = routes.insert("/api/v1/users", 3)
+    let _ = routes.insert("/api/v2", 4)
+    let _ = routes.insert("/static/assets/", 5)
+
+    let m1 = routes.longest_prefix_match("/api/v1/users/42/profile").unwrap()
+    assert m1.matched_key == "/api/v1/users"
+    assert m1.value == 3
+
+    let m2 = routes.longest_prefix_match("/api/v1/posts").unwrap()
+    assert m2.matched_key == "/api"
+    assert m2.value == 2
+
+    let m3 = routes.longest_prefix_match("/healthz").unwrap()
+    assert m3.matched_key == "/"
+    assert m3.value == 1
+
+    assert routes.longest_prefix_match("other").is_none()
+
+    // Binary IP prefix routing
+    let mut ip_table = RadixTrie.new()
+    let _ = ip_table.insert("10.", 100)
+    let _ = ip_table.insert("10.0.", 200)
+    let _ = ip_table.insert("10.0.1.", 300)
+    assert ip_table.longest_prefix_match("10.0.1.55").unwrap().value == 300
+    assert ip_table.longest_prefix_match("10.0.2.55").unwrap().value == 200
+    assert ip_table.longest_prefix_match("10.9.0.1").unwrap().value == 100
+}
+
+test "prop: radix trie matches reference Map across insert remove prefix_search and longest_prefix_match" (seed: u64, mut rng: Tape) {
+    let vocab = [
+        "", "a", "ab", "abc", "abd", "ac", "b", "ba", "bat", "batch",
+        "c", "ca", "car", "card", "care", "cat", "dog", "door", "dot", "do"
+    ].to_vec()
+    let vlen = vocab.len().to_i64()
+
+    let mut trie = RadixTrie.new()
+    let mut model: Map<str, i64> = Map.new()
+
+    let ops = rng.range(5, 35)
+    let mut i = 0
+    while i < ops {
+        let k = vocab[rng.range(0, vlen)]
+        let do_insert = rng.next_bool()
+        if do_insert {
+            let val = rng.range(-100, 100)
+            let prev_t = trie.insert(k, val)
+            let prev_m = model.get(k)
+            assert prev_t == prev_m
+            let _ = model.insert(k, val)
+        } else {
+            let rem_t = trie.remove(k)
+            let rem_m = model.remove(k)
+            assert rem_t == rem_m
+        }
+        assert trie.len() == model.len().to_i64()
+        i += 1
+    }
+
+    // Verify exact lookup equality across entire vocabulary
+    let mut j = 0
+    while j < vlen {
+        let k = vocab[j]
+        assert trie.get(k) == model.get(k)
+        j += 1
+    }
+
+    // Verify prefix_search matches model keys starting with prefix
+    let pfx = vocab[rng.range(0, vlen)]
+    let found = trie.prefix_search(pfx)
+    let mut expected: Vec<str> = Vec.new()
+    let mut m = 0
+    while m < vlen {
+        let k = vocab[m]
+        if model.contains_key(k) && k.starts_with(pfx) {
+            expected.push(k)
+        }
+        m += 1
+    }
+    assert found == sort_strings(expected)
+
+    // Verify longest_prefix_match matches longest key in model that is a prefix of query
+    let query = vocab[rng.range(0, vlen)] + "xyz"
+    let mut best_k = ""
+    let mut best_v = 0
+    let mut has_best = false
+    let mut p = 0
+    while p < vlen {
+        let k = vocab[p]
+        match model.get(k) {
+            Option.Some(v) => {
+                if query.starts_with(k) {
+                    if !has_best || k.len() > best_k.len() {
+                        best_k = k
+                        best_v = v
+                        has_best = true
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        p += 1
+    }
+    match trie.longest_prefix_match(query) {
+        Option.Some(pm) => {
+            assert has_best
+            assert pm.matched_key == best_k
+            assert pm.value == best_v
+        }
+        Option.None => {
+            assert !has_best
+        }
+    }
+}

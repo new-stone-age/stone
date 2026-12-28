@@ -1,0 +1,562 @@
+/// Stone First-Party Package — Rate Limiters (`pkg.ratelimit`)
+///
+/// Deterministic, `Clock`-office rate limiting primitives verified with
+/// Demonstratio static proofs, `FixedClock` unit/property tests, and BFS
+/// finite-state model checking (`verify`):
+/// - **Token Bucket** (`TokenBucket`): burst-tolerant rate limiter with exact
+///   fractional-millisecond refill carry and `retry_after_ms` calculation.
+/// - **Sliding Window Log** (`SlidingWindow`): exact rolling-window limiter
+///   eliminating fixed-window boundary bursts.
+/// - **Keyed Multi-Tenant Limiter** (`KeyedTokenBucket`): per-client isolated
+///   token buckets keyed by `str`.
+
+// ============================================================================
+// Pure @sanctuary Refill & Quota Math (Demonstratio Verified)
+// ============================================================================
+
+@sanctuary
+pub fn clamp_tokens(tokens: i64, capacity: i64) -> i64
+    requires { capacity > 0 }
+    ensures { r => r >= 0 && r <= capacity }
+{
+    if tokens < 0 {
+        0
+    } else if tokens > capacity {
+        capacity
+    } else {
+        tokens
+    }
+}
+
+/// Computes whole tokens accrued over `elapsed_ms` at `refill_per_sec` tokens/sec.
+@sanctuary
+pub fn compute_refill_tokens(elapsed_ms: i64, refill_per_sec: i64) -> i64
+    requires { elapsed_ms >= 0, refill_per_sec > 0 }
+    ensures { r => r >= 0 }
+{
+    (elapsed_ms * refill_per_sec) / 1000
+}
+
+/// Computes minimum wait time in milliseconds until `deficit` tokens accrue.
+@sanctuary
+pub fn compute_retry_after_ms(deficit: i64, refill_per_sec: i64) -> i64
+    requires { deficit >= 0, refill_per_sec > 0 }
+    ensures { r => r >= 0 }
+{
+    if deficit == 0 {
+        0
+    } else {
+        // Ceiling division: ceil(deficit * 1000 / refill_per_sec)
+        (deficit * 1000 + refill_per_sec - 1) / refill_per_sec
+    }
+}
+
+// ============================================================================
+// Token Bucket Rate Limiter
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct TokenBucket {
+    pub capacity: i64,
+    pub tokens: i64,
+    pub refill_per_sec: i64,
+    pub last_refill_ms: i64,
+    pub allowed_count: i64,
+    pub rejected_count: i64,
+}
+
+impl TokenBucket {
+    @sanctuary
+    pub fn new(capacity: i64, refill_per_sec: i64, now_ms: i64) -> TokenBucket
+        requires { capacity > 0, refill_per_sec > 0, now_ms >= 0 }
+    {
+        TokenBucket {
+            capacity: capacity,
+            tokens: capacity,
+            refill_per_sec: refill_per_sec,
+            last_refill_ms: now_ms,
+            allowed_count: 0,
+            rejected_count: 0,
+        }
+    }
+
+    pub fn with_clock(capacity: i64, refill_per_sec: i64) -> TokenBucket
+        requires { capacity > 0, refill_per_sec > 0 }
+        needs { Clock }
+    {
+        let now_ms = Clock.now_ms()
+        let start_ms = if now_ms < 0 { 0 } else { now_ms }
+        TokenBucket.new(capacity, refill_per_sec, start_ms)
+    }
+
+    /// Advances the bucket state to `now_ms`, preserving fractional refill remainder.
+    pub fn refill_at(mut self, now_ms: i64) {
+        if now_ms <= self.last_refill_ms {
+            return
+        }
+        let elapsed = now_ms - self.last_refill_ms
+        if self.refill_per_sec <= 0 || self.capacity <= 0 {
+            return
+        }
+        let added = compute_refill_tokens(elapsed, self.refill_per_sec)
+        if added > 0 {
+            let next_tokens = self.tokens + added
+            if next_tokens >= self.capacity {
+                self.tokens = self.capacity
+                self.last_refill_ms = now_ms
+            } else {
+                self.tokens = next_tokens
+                // Advance timestamp only by the whole-token interval consumed
+                let consumed_ms = (added * 1000) / self.refill_per_sec
+                self.last_refill_ms += consumed_ms
+            }
+        }
+    }
+
+    /// Attempts to consume `cost` tokens at timestamp `now_ms`.
+    /// Never allows `tokens` to drop below 0 or exceed `capacity`.
+    pub fn try_acquire_at(mut self, cost: i64, now_ms: i64) -> bool
+        requires { cost > 0 }
+    {
+        self.refill_at(now_ms)
+        if self.tokens >= cost {
+            self.tokens -= cost
+            self.allowed_count += 1
+            true
+        } else {
+            self.rejected_count += 1
+            false
+        }
+    }
+
+    /// Consumes 1 token using the active `Clock` office.
+    pub fn allow(mut self) -> bool needs { Clock } {
+        self.try_acquire_at(1, Clock.now_ms())
+    }
+
+    /// Consumes `cost` tokens using the active `Clock` office.
+    pub fn allow_n(mut self, cost: i64) -> bool
+        requires { cost > 0 }
+        needs { Clock }
+    {
+        self.try_acquire_at(cost, Clock.now_ms())
+    }
+
+    /// Pure inspection of available tokens at `now_ms` without mutating state.
+    @sanctuary
+    pub fn available_at(self, now_ms: i64) -> i64
+        ensures { r => r >= 0 }
+    {
+        if self.capacity <= 0 {
+            return 0
+        }
+        if now_ms <= self.last_refill_ms || self.refill_per_sec <= 0 {
+            return clamp_tokens(self.tokens, self.capacity)
+        }
+        let elapsed = now_ms - self.last_refill_ms
+        let added = compute_refill_tokens(elapsed, self.refill_per_sec)
+        clamp_tokens(self.tokens + added, self.capacity)
+    }
+
+    /// Milliseconds to wait before `cost` tokens become available (0 if ready now).
+    @sanctuary
+    pub fn retry_after_ms(self, cost: i64, now_ms: i64) -> i64
+        requires { cost > 0 }
+        ensures { r => r >= 0 }
+    {
+        if self.refill_per_sec <= 0 {
+            return 0
+        }
+        let avail = self.available_at(now_ms)
+        if avail >= cost {
+            0
+        } else {
+            compute_retry_after_ms(cost - avail, self.refill_per_sec)
+        }
+    }
+}
+
+// ============================================================================
+// Sliding Window Log Rate Limiter
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct SlidingWindow {
+    pub max_requests: i64,
+    pub window_ms: i64,
+    pub timestamps: Vec<i64>,
+    pub allowed_count: i64,
+    pub rejected_count: i64,
+}
+
+impl SlidingWindow {
+    @sanctuary
+    pub fn new(max_requests: i64, window_ms: i64) -> SlidingWindow
+        requires { max_requests > 0, window_ms > 0 }
+    {
+        SlidingWindow {
+            max_requests: max_requests,
+            window_ms: window_ms,
+            timestamps: Vec.new(),
+            allowed_count: 0,
+            rejected_count: 0,
+        }
+    }
+
+    /// Removes entries strictly outside the active `(now_ms - window_ms, now_ms]` window.
+    pub fn prune_at(mut self, now_ms: i64) {
+        let cutoff = now_ms - self.window_ms
+        let n = self.timestamps.len().to_i64()
+        let mut kept: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let ts = self.timestamps[i]
+            if ts > cutoff {
+                kept.push(ts)
+            }
+            i += 1
+        }
+        self.timestamps = kept
+    }
+
+    /// Attempts to admit 1 request at timestamp `now_ms`.
+    pub fn try_acquire_at(mut self, now_ms: i64) -> bool {
+        self.prune_at(now_ms)
+        if self.timestamps.len().to_i64() < self.max_requests {
+            self.timestamps.push(now_ms)
+            self.allowed_count += 1
+            true
+        } else {
+            self.rejected_count += 1
+            false
+        }
+    }
+
+    /// Attempts to admit 1 request using the active `Clock` office.
+    pub fn allow(mut self) -> bool needs { Clock } {
+        self.try_acquire_at(Clock.now_ms())
+    }
+
+    /// Pure count of remaining slots in the active window at `now_ms`.
+    @sanctuary
+    pub fn remaining_at(self, now_ms: i64) -> i64
+        ensures { r => r >= 0 }
+    {
+        let cutoff = now_ms - self.window_ms
+        let n = self.timestamps.len().to_i64()
+        let mut active = 0
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n && active >= 0 } {
+            if self.timestamps[i] > cutoff {
+                active += 1
+            }
+            i += 1
+        }
+        if active >= self.max_requests {
+            0
+        } else {
+            self.max_requests - active
+        }
+    }
+
+    /// Milliseconds until the oldest active timestamp exits the window (0 if space available).
+    @sanctuary
+    pub fn retry_after_ms(self, now_ms: i64) -> i64
+        ensures { r => r >= 0 }
+    {
+        let cutoff = now_ms - self.window_ms
+        let n = self.timestamps.len().to_i64()
+        let mut active = 0
+        let mut oldest = now_ms + 0
+        let mut has_oldest = false
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n && active >= 0 } {
+            let ts = self.timestamps[i]
+            if ts > cutoff {
+                active += 1
+                if !has_oldest || ts < oldest {
+                    oldest = ts
+                    has_oldest = true
+                }
+            }
+            i += 1
+        }
+        if active < self.max_requests || !has_oldest {
+            0
+        } else {
+            let wait = (oldest + self.window_ms) - now_ms
+            if wait < 0 { 0 } else { wait }
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Tenant Keyed Token Bucket Registry
+// ============================================================================
+
+pub struct KeyedTokenBucket {
+    pub capacity: i64,
+    pub refill_per_sec: i64,
+    pub buckets: Map<str, TokenBucket>,
+}
+
+impl KeyedTokenBucket {
+    @sanctuary
+    pub fn new(capacity: i64, refill_per_sec: i64) -> KeyedTokenBucket
+        requires { capacity > 0, refill_per_sec > 0 }
+    {
+        KeyedTokenBucket {
+            capacity: capacity,
+            refill_per_sec: refill_per_sec,
+            buckets: Map.new(),
+        }
+    }
+
+    pub fn allow_key(mut self, key: str) -> bool needs { Clock } {
+        let now_ms = Clock.now_ms()
+        let start_ms = if now_ms < 0 { 0 } else { now_ms }
+        let mut bucket = match self.buckets.get(key) {
+            .Some(existing) => existing,
+            .None => TokenBucket.new(self.capacity, self.refill_per_sec, start_ms),
+        }
+        let ok = bucket.try_acquire_at(1, start_ms)
+        let _ = self.buckets.insert(key, bucket)
+        ok
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests (Deterministic `FixedClock`)
+// ============================================================================
+
+test "token bucket burst, exhaustion, gradual refill, clamping, and retry_after" {
+    let mut tb = TokenBucket.new(3, 2, 1000)
+
+    entrust { FixedClock(1000) } {
+        // Capacity 3 tokens, refill 2 tokens/sec (1 token every 500ms)
+        let mut tb0 = TokenBucket.with_clock(3, 2)
+        assert tb0.available_at(Clock.now_ms()) == 3
+        assert tb0.allow()
+        assert tb0.tokens == 2
+
+        assert tb.available_at(Clock.now_ms()) == 3
+
+        // Consume full burst of 3
+        assert tb.allow()
+        assert tb.allow()
+        assert tb.allow()
+        assert tb.tokens == 0
+        assert !tb.allow()
+        assert tb.allowed_count == 3
+        assert tb.rejected_count == 1
+        assert tb.retry_after_ms(1, Clock.now_ms()) == 500
+        assert tb.retry_after_ms(2, Clock.now_ms()) == 1000
+    }
+
+    // Advance 300ms (t=1300): not enough for 1 token yet, fractional time preserved
+    entrust { FixedClock(1300) } {
+        assert !tb.allow()
+        assert tb.tokens == 0
+    }
+
+    // Advance another 200ms (t=1500, total 500ms): exactly 1 token refilled!
+    entrust { FixedClock(1500) } {
+        assert tb.available_at(Clock.now_ms()) == 1
+        assert tb.allow()
+        assert !tb.allow()
+    }
+
+    // Advance 10 seconds (t=11500): refills MUST clamp at capacity == 3, never overflow
+    entrust { FixedClock(11500) } {
+        assert tb.available_at(Clock.now_ms()) == 3
+        assert tb.allow_n(2)
+        assert tb.tokens == 1
+        assert !tb.allow_n(2)
+        assert tb.allow_n(1)
+        assert tb.tokens == 0
+    }
+}
+
+test "sliding window rolling expiry eliminates boundary bursts" {
+    // Allow max 3 requests per 1000ms sliding window
+    let mut sw = SlidingWindow.new(3, 1000)
+
+    entrust { FixedClock(5000) } {
+        assert sw.remaining_at(Clock.now_ms()) == 3
+        assert sw.allow() // t=5000
+    }
+    entrust { FixedClock(5200) } {
+        assert sw.allow() // t=5200
+    }
+    entrust { FixedClock(5500) } {
+        assert sw.allow() // t=5500
+        assert sw.remaining_at(Clock.now_ms()) == 0
+    }
+
+    // At t=5600, all 3 timestamps are within (4600, 5600] -> rejected
+    entrust { FixedClock(5600) } {
+        assert !sw.allow()
+        assert sw.retry_after_ms(Clock.now_ms()) == 400
+    }
+
+    // At t=6000, cutoff=5000 -> first request (t=5000) expires -> 1 slot opens!
+    entrust { FixedClock(6000) } {
+        assert sw.remaining_at(Clock.now_ms()) == 1
+        assert sw.allow() // t=6000
+        assert !sw.allow()
+    }
+
+    // At t=7500, all old requests expired -> full quota restored
+    entrust { FixedClock(7500) } {
+        assert sw.remaining_at(Clock.now_ms()) == 3
+    }
+}
+
+test "keyed multi-tenant rate limiter isolates clients" {
+    let mut lim = KeyedTokenBucket.new(2, 1)
+
+    entrust { FixedClock(0) } {
+        assert lim.allow_key("tenant-alpha")
+        assert lim.allow_key("tenant-alpha")
+        assert !lim.allow_key("tenant-alpha")
+
+        // tenant-beta still has full independent quota
+        assert lim.allow_key("tenant-beta")
+        assert lim.allow_key("tenant-beta")
+        assert !lim.allow_key("tenant-beta")
+    }
+
+    // After 1000ms both tenants refill 1 token independently
+    entrust { FixedClock(1000) } {
+        assert lim.allow_key("tenant-alpha")
+        assert lim.allow_key("tenant-beta")
+    }
+}
+
+test "prop: token bucket invariant [0, capacity] and exact accounting" (seed: u64, mut rng: Tape) {
+    let cap = rng.range(1, 10)
+    let rate = rng.range(1, 20)
+    let mut now = 0
+    let mut tb = TokenBucket.new(cap, rate, now)
+
+    let steps = rng.range(5, 25)
+    let mut i = 0
+    while i < steps invariant { i >= 0 && i <= steps } {
+        now += rng.range(0, 1500)
+        let cost = rng.range(1, cap + 2)
+        let _ = tb.try_acquire_at(cost, now)
+        assert tb.tokens >= 0
+        assert tb.tokens <= tb.capacity
+        i += 1
+    }
+    assert tb.allowed_count + tb.rejected_count == steps
+}
+
+// ============================================================================
+// BFS Finite-State Model Checks (`verify`)
+// ============================================================================
+
+/// Exhaustively verifies Token Bucket safety across all reachable interleavings
+/// of single requests, burst requests, rejections, and time-tick refills:
+/// - `tokens` is ALWAYS in `[0, capacity]`
+/// - Rate limit is NEVER bypassed (`bypassed == 0` and `total_consumed <= initial + total_refilled`)
+/// - Request accounting is exact (`total_requests == allowed_ops + rejected_ops`)
+verify "token_bucket_rate_limit_safety" {
+    state capacity: i64 = 4
+    state initial_tokens: i64 = 4
+    state tokens: i64 = 4
+    state ticks: i64 = 0
+    state total_refilled: i64 = 0
+    state total_consumed: i64 = 0
+    state allowed_ops: i64 = 0
+    state rejected_ops: i64 = 0
+    state total_requests: i64 = 0
+    state bypassed: i64 = 0
+
+    // Admit single-token request when available
+    action allow_one when tokens >= 1 && total_requests < 8 {
+        tokens -= 1
+        total_consumed += 1
+        allowed_ops += 1
+        total_requests += 1
+    }
+
+    // Admit 2-token burst request when available
+    action allow_burst_two when tokens >= 2 && total_requests < 8 {
+        tokens -= 2
+        total_consumed += 2
+        allowed_ops += 1
+        total_requests += 1
+    }
+
+    // Reject request when bucket has insufficient tokens
+    action reject_empty when tokens == 0 && total_requests < 8 {
+        rejected_ops += 1
+        total_requests += 1
+    }
+
+    // Reject 2-token burst when only 1 token remains
+    action reject_burst_insufficient when tokens == 1 && total_requests < 8 {
+        rejected_ops += 1
+        total_requests += 1
+    }
+
+    // Clock tick refills 1 token, strictly clamped to capacity
+    action clock_tick_refill when ticks < 5 {
+        ticks += 1
+        if tokens < capacity {
+            tokens += 1
+            total_refilled += 1
+        }
+    }
+
+    invariant { tokens >= 0 && tokens <= capacity }
+    invariant { bypassed == 0 }
+    invariant { total_consumed <= initial_tokens + total_refilled }
+    invariant { tokens == initial_tokens + total_refilled - total_consumed }
+    invariant { total_requests == allowed_ops + rejected_ops }
+    invariant { ticks >= 0 && ticks <= 5 }
+    max_states = 8192
+}
+
+/// Exhaustively verifies Sliding Window quota enforcement over a 3-tick rolling
+/// window with max quota 2: active window sum NEVER exceeds `max_per_window`.
+verify "sliding_window_rate_limit_safety" {
+    state max_per_window: i64 = 2
+    state slot0: i64 = 0
+    state slot1: i64 = 0
+    state slot2: i64 = 0
+    state ticks: i64 = 0
+    state admitted: i64 = 0
+    state rejected: i64 = 0
+    state total_requests: i64 = 0
+    state bypassed: i64 = 0
+
+    // Admit request in current tick slot when active window sum < max_per_window
+    action admit when (slot0 + slot1 + slot2) < max_per_window && total_requests < 7 {
+        slot0 += 1
+        admitted += 1
+        total_requests += 1
+    }
+
+    // Reject request when active window is saturated
+    action reject when (slot0 + slot1 + slot2) >= max_per_window && total_requests < 7 {
+        rejected += 1
+        total_requests += 1
+    }
+
+    // Advance rolling window by 1 tick (evicts oldest slot2)
+    action advance_tick when ticks < 5 {
+        ticks += 1
+        slot2 = slot1
+        slot1 = slot0
+        slot0 = 0
+    }
+
+    invariant { slot0 >= 0 && slot1 >= 0 && slot2 >= 0 }
+    invariant { slot0 + slot1 + slot2 <= max_per_window }
+    invariant { bypassed == 0 }
+    invariant { total_requests == admitted + rejected }
+    invariant { ticks >= 0 && ticks <= 5 }
+    max_states = 4096
+}

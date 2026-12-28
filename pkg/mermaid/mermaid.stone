@@ -1,0 +1,961 @@
+/// Stone First-Party Package — Mermaid Diagram Parser & SVG Renderer (`pkg.mermaid`)
+///
+/// Pure `@sanctuary` Mermaid diagram parser, topological layered layout engine,
+/// and standalone SVG 1.1 renderer supporting:
+/// - **Flowcharts**: `flowchart LR` / `flowchart TD` / `graph LR` / `graph TD`
+///   - Shapes: `A[Rect]`, `B{Decision}`, `C(Rounded)`, `D((Circle))`, bare `E`
+///   - Edges: `-->`, `-.->`, `==>`, `---`, labeled `-->|text|` and `-- text -->`
+///   - Topological longest-path layered layout (cycle-safe fallback)
+/// - **Sequence Diagrams**: `sequenceDiagram`
+///   - `participant Id` / `participant Id as Display Name` + auto-discovered actors
+///   - Messages: `->>`, `-->>`, `->`, `-->` (forward, backward, and self-calls)
+///   - Lifelines, top/bottom actor headers, arrowheads, and message labels
+
+// ============================================================================
+// Core AST & Layout Types
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub enum FlowDir {
+    LR,
+    TD,
+}
+
+@derive(Clone, Eq, Show)
+pub enum NodeShape {
+    Rect,
+    Diamond,
+    Rounded,
+    Circle,
+}
+
+@derive(Clone, Eq, Show)
+pub enum EdgeStyle {
+    SolidArrow,
+    DashedArrow,
+    ThickArrow,
+    SolidLine,
+}
+
+@derive(Clone, Eq, Show)
+pub struct FlowNode {
+    pub id: str,
+    pub label: str,
+    pub shape: NodeShape,
+    pub layer: i64,
+    pub order: i64,
+    pub cx: i64,
+    pub cy: i64,
+    pub width: i64,
+    pub height: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct FlowEdge {
+    pub from: i64,
+    pub to: i64,
+    pub label: str,
+    pub style: EdgeStyle,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Flowchart {
+    pub dir: FlowDir,
+    pub nodes: Vec<FlowNode>,
+    pub edges: Vec<FlowEdge>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct SeqParticipant {
+    pub id: str,
+    pub label: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct SeqMessage {
+    pub from: i64,
+    pub to: i64,
+    pub text: str,
+    pub dashed: bool,
+    pub filled_head: bool,
+}
+
+@derive(Clone, Eq, Show)
+pub struct SequenceDiagram {
+    pub participants: Vec<SeqParticipant>,
+    pub messages: Vec<SeqMessage>,
+}
+
+@derive(Clone, Eq, Show)
+struct ParsedNodeRef {
+    id: str,
+    label: str,
+    shape: NodeShape,
+    has_explicit_shape: bool,
+}
+
+@derive(Clone, Eq, Show)
+struct EdgeMatch {
+    pos: i64,
+    end_pos: i64,
+    style: EdgeStyle,
+    label: str,
+}
+
+// ============================================================================
+// Escaping & String Helpers (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn escape_svg(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn chars_slice(chars: Vec<char>, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn max_i64(a: i64, b: i64) -> i64
+    ensures { r => r >= a && r >= b }
+{
+    if a >= b { a } else { b }
+}
+
+@sanctuary
+fn parse_node_token(raw: str) -> ParsedNodeRef {
+    let t = raw.trim()
+    let chars = t.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '[' || c == '{' || c == '(' {
+            break
+        }
+        i += 1
+    }
+    if i == n || i == 0 {
+        return ParsedNodeRef {
+            id: t.clone(),
+            label: t,
+            shape: NodeShape.Rect,
+            has_explicit_shape: false,
+        }
+    }
+    let id = chars_slice(chars.clone(), 0, i).trim()
+    let open = chars[i]
+    if open == '[' && chars[n - 1] == ']' {
+        let lbl = chars_slice(chars, i + 1, n - 1).trim()
+        ParsedNodeRef { id: id, label: lbl, shape: NodeShape.Rect, has_explicit_shape: true }
+    } else if open == '{' && chars[n - 1] == '}' {
+        let lbl = chars_slice(chars, i + 1, n - 1).trim()
+        ParsedNodeRef { id: id, label: lbl, shape: NodeShape.Diamond, has_explicit_shape: true }
+    } else if open == '(' && i + 1 < n && chars[i + 1] == '(' && n >= i + 4 && chars[n - 1] == ')' && chars[n - 2] == ')' {
+        let lbl = chars_slice(chars, i + 2, n - 2).trim()
+        ParsedNodeRef { id: id, label: lbl, shape: NodeShape.Circle, has_explicit_shape: true }
+    } else if open == '(' && chars[n - 1] == ')' {
+        let lbl = chars_slice(chars, i + 1, n - 1).trim()
+        ParsedNodeRef { id: id, label: lbl, shape: NodeShape.Rounded, has_explicit_shape: true }
+    } else {
+        ParsedNodeRef { id: t.clone(), label: t, shape: NodeShape.Rect, has_explicit_shape: false }
+    }
+}
+
+/// Finds the first flowchart edge operator outside brackets (`-->`, `-.->`, `==>`, `---`)
+/// and extracts optional `|label|` syntax.
+@sanctuary
+fn find_edge_operator(line: str, start: i64) -> Option<EdgeMatch>
+    requires { start >= 0 }
+{
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    let mut depth = 0
+    let mut i = start + 0
+
+    while i < n invariant { i >= start && i <= n } {
+        let c = chars[i]
+        if c == '[' || c == '{' || c == '(' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if c == ']' || c == '}' || c == ')' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 {
+            let mut matched = false
+            let mut style = EdgeStyle.SolidArrow
+            let mut op_end = i + 0
+
+            if i + 3 < n && chars[i] == '-' && chars[i + 1] == '.' && chars[i + 2] == '-' && chars[i + 3] == '>' {
+                matched = true
+                style = EdgeStyle.DashedArrow
+                op_end = i + 4
+            } else if i + 2 < n && chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '>' {
+                matched = true
+                style = EdgeStyle.SolidArrow
+                op_end = i + 3
+            } else if i + 2 < n && chars[i] == '=' && chars[i + 1] == '=' && chars[i + 2] == '>' {
+                matched = true
+                style = EdgeStyle.ThickArrow
+                op_end = i + 3
+            } else if i + 2 < n && chars[i] == '-' && chars[i + 1] == '-' && chars[i + 2] == '-' {
+                matched = true
+                style = EdgeStyle.SolidLine
+                op_end = i + 3
+            }
+
+            if matched {
+                // Check for optional |label| right after operator
+                let mut k = op_end + 0
+                while k < n && chars[k] == ' ' invariant { k >= op_end && k <= n } {
+                    k += 1
+                }
+                let mut label = ""
+                let mut final_end = op_end + 0
+                if k < n && chars[k] == '|' {
+                    let mut p = k + 1
+                    while p < n && chars[p] != '|' invariant { p >= k && p <= n } {
+                        p += 1
+                    }
+                    if p < n && chars[p] == '|' {
+                        label = chars_slice(chars, k + 1, p).trim()
+                        final_end = p + 1
+                    }
+                }
+                return Option.Some(EdgeMatch {
+                    pos: i,
+                    end_pos: final_end,
+                    style: style,
+                    label: label,
+                })
+            }
+        }
+        i += 1
+    }
+    Option.None
+}
+
+// ============================================================================
+// Flowchart Parser & Topological Layered Layout Engine
+// ============================================================================
+
+impl Flowchart {
+    fn find_or_add_node(mut self, spec: ParsedNodeRef) -> i64 {
+        let n = self.nodes.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let cur = self.nodes[i]
+            if cur.id == spec.id {
+                if spec.has_explicit_shape {
+                    let w = max_i64(110, spec.label.chars().len().to_i64() * 9 + 36)
+                    let h = match spec.shape {
+                        NodeShape.Diamond => 64,
+                        NodeShape.Circle => 64,
+                        _ => 44,
+                    }
+                    self.nodes.set(i, FlowNode {
+                        id: cur.id,
+                        label: spec.label.clone(),
+                        shape: spec.shape.clone(),
+                        layer: cur.layer + 0,
+                        order: cur.order + 0,
+                        cx: cur.cx + 0,
+                        cy: cur.cy + 0,
+                        width: w,
+                        height: h,
+                    })
+                }
+                return i
+            }
+            i += 1
+        }
+        let w = max_i64(110, spec.label.chars().len().to_i64() * 9 + 36)
+        let h = match spec.shape {
+            NodeShape.Diamond => 64,
+            NodeShape.Circle => 64,
+            _ => 44,
+        }
+        self.nodes.push(FlowNode {
+            id: spec.id.clone(),
+            label: spec.label.clone(),
+            shape: spec.shape.clone(),
+            layer: 0,
+            order: 0,
+            cx: 0,
+            cy: 0,
+            width: w,
+            height: h,
+        })
+        n + 0
+    }
+
+    /// Parses Mermaid `flowchart LR` / `flowchart TD` / `graph LR` / `graph TD`.
+    @sanctuary
+    pub fn parse(src: str) -> Result<Flowchart, str> {
+        let lines = src.lines()
+        let ln = lines.len().to_i64()
+        let mut dir = FlowDir.TD
+        let mut found_header = false
+        let mut start_line = 0
+
+        let mut i = 0
+        while i < ln invariant { i >= 0 && i <= ln } {
+            let t = lines[i].trim()
+            if t.is_empty() || t.starts_with("%%") {
+                i += 1
+                continue
+            }
+            if t.starts_with("flowchart ") || t.starts_with("graph ") {
+                if t.ends_with("LR") || t.ends_with("RL") {
+                    dir = FlowDir.LR
+                } else {
+                    dir = FlowDir.TD
+                }
+                found_header = true
+                start_line = i + 1
+                break
+            } else {
+                return Result.Err("mermaid: expected 'flowchart LR/TD' or 'graph LR/TD' header")
+            }
+        }
+        if !found_header {
+            return Result.Err("mermaid: empty flowchart input")
+        }
+
+        let mut fc = Flowchart {
+            dir: dir,
+            nodes: Vec.new(),
+            edges: Vec.new(),
+        }
+
+        let mut li = start_line + 0
+        while li < ln invariant { li >= start_line && li <= ln } {
+            let line = lines[li].trim()
+            if line.is_empty() || line.starts_with("%%") {
+                li += 1
+                continue
+            }
+            // Strip optional trailing semicolon
+            let lchars = line.chars()
+            let llen = lchars.len().to_i64()
+            let clean_line = if llen > 0 && lchars[llen - 1] == ';' {
+                chars_slice(lchars, 0, llen - 1).trim()
+            } else {
+                line
+            }
+
+            // Support chained edges on a single line: A --> B -->|yes| C
+            let cchars = clean_line.chars()
+            let clen = cchars.len().to_i64()
+            match find_edge_operator(clean_line.clone(), 0) {
+                Option.None => {
+                    let single = parse_node_token(clean_line)
+                    if !single.id.is_empty() {
+                        let _ = fc.find_or_add_node(single)
+                    }
+                }
+                Option.Some(first_em) => {
+                    let lhs_str = chars_slice(cchars.clone(), 0, first_em.pos).trim()
+                    let mut prev_id = fc.find_or_add_node(parse_node_token(lhs_str))
+                    let mut cur_em = first_em
+                    let mut walking = true
+                    while walking invariant { prev_id >= 0 } {
+                        match find_edge_operator(clean_line.clone(), cur_em.end_pos) {
+                            Option.Some(next_em) => {
+                                let mid_str = chars_slice(cchars.clone(), cur_em.end_pos, next_em.pos).trim()
+                                let next_id = fc.find_or_add_node(parse_node_token(mid_str))
+                                fc.edges.push(FlowEdge {
+                                    from: prev_id + 0,
+                                    to: next_id + 0,
+                                    label: cur_em.label.clone(),
+                                    style: cur_em.style.clone(),
+                                })
+                                prev_id = next_id
+                                cur_em = next_em
+                            }
+                            Option.None => {
+                                let rhs_str = chars_slice(cchars.clone(), cur_em.end_pos, clen).trim()
+                                let next_id = fc.find_or_add_node(parse_node_token(rhs_str))
+                                fc.edges.push(FlowEdge {
+                                    from: prev_id + 0,
+                                    to: next_id + 0,
+                                    label: cur_em.label.clone(),
+                                    style: cur_em.style.clone(),
+                                })
+                                walking = false
+                            }
+                        }
+                    }
+                }
+            }
+            li += 1
+        }
+
+        fc.compute_layout()
+        Result.Ok(fc)
+    }
+
+    /// Runs Kahn's topological longest-path layered layout (cycle-safe) and assigns SVG coordinates.
+    pub fn compute_layout(mut self) {
+        let n = self.nodes.len().to_i64()
+        let m = self.edges.len().to_i64()
+        if n == 0 {
+            return
+        }
+
+        let mut indeg: Vec<i64> = Vec.new()
+        let mut layer: Vec<i64> = Vec.new()
+        let mut visited: Vec<bool> = Vec.new()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            indeg.push(0)
+            layer.push(0)
+            visited.push(false)
+            i += 1
+        }
+
+        let mut ei = 0
+        while ei < m invariant { ei >= 0 && ei <= m } {
+            let e = self.edges[ei]
+            if e.from != e.to {
+                indeg.set(e.to, indeg[e.to] + 1)
+            }
+            ei += 1
+        }
+
+        // Kahn's topological BFS queue
+        let mut queue: Vec<i64> = Vec.new()
+        let mut qk = 0
+        while qk < n invariant { qk >= 0 && qk <= n } {
+            if indeg[qk] == 0 {
+                queue.push(qk)
+                visited.set(qk, true)
+            }
+            qk += 1
+        }
+
+        let mut head = 0
+        let mut max_layer = 0
+        while head < queue.len().to_i64() invariant { head >= 0 } {
+            let u = queue[head]
+            head += 1
+            let ulayer = layer[u] + 0
+            if ulayer > max_layer {
+                max_layer = ulayer + 0
+            }
+            let mut j = 0
+            while j < m invariant { j >= 0 && j <= m } {
+                let e = self.edges[j]
+                if e.from == u && e.to != u {
+                    let cand_layer = ulayer + 1
+                    if cand_layer > layer[e.to] {
+                        layer.set(e.to, cand_layer)
+                    }
+                    let new_deg = indeg[e.to] - 1
+                    indeg.set(e.to, new_deg)
+                    if new_deg == 0 && !visited[e.to] {
+                        visited.set(e.to, true)
+                        queue.push(e.to)
+                    }
+                }
+                j += 1
+            }
+        }
+
+        // Cycle fallback: place any unvisited cyclic nodes sequentially
+        let mut ci = 0
+        while ci < n invariant { ci >= 0 && ci <= n } {
+            if !visited[ci] {
+                max_layer += 1
+                layer.set(ci, max_layer)
+            }
+            ci += 1
+        }
+
+        // Count nodes per layer and assign within-layer order
+        let num_layers = max_layer + 1
+        let mut layer_counts: Vec<i64> = Vec.new()
+        let mut lc = 0
+        while lc < num_layers invariant { lc >= 0 && lc <= num_layers } {
+            layer_counts.push(0)
+            lc += 1
+        }
+
+        let mut ni = 0
+        while ni < n invariant { ni >= 0 && ni <= n } {
+            let ly = layer[ni]
+            let ord = layer_counts[ly]
+            layer_counts.set(ly, ord + 1)
+
+            let node = self.nodes[ni]
+            let cx = match self.dir {
+                FlowDir.LR => 110 + ly * 220,
+                FlowDir.TD => 130 + ord * 210,
+            }
+            let cy = match self.dir {
+                FlowDir.LR => 90 + ord * 115,
+                FlowDir.TD => 80 + ly * 130,
+            }
+            self.nodes.set(ni, FlowNode {
+                id: node.id,
+                label: node.label,
+                shape: node.shape,
+                layer: ly,
+                order: ord,
+                cx: cx,
+                cy: cy,
+                width: node.width,
+                height: node.height,
+            })
+            ni += 1
+        }
+    }
+
+    /// Renders the laid-out flowchart as a crisp standalone SVG 1.1 document.
+    @sanctuary
+    pub fn render_svg(self) -> str {
+        let n = self.nodes.len().to_i64()
+        let m = self.edges.len().to_i64()
+        let mut max_x: i64 = 320
+        let mut max_y: i64 = 180
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let nd = self.nodes[i]
+            let rx = nd.cx + nd.width / 2 + 60
+            let ry = nd.cy + nd.height / 2 + 60
+            if rx > max_x { max_x = rx }
+            if ry > max_y { max_y = ry }
+            i += 1
+        }
+
+        let mut svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${max_x}\" height=\"${max_y}\" viewBox=\"0 0 ${max_x} ${max_y}\">\n"
+        svg.push_str("  <defs>\n")
+        svg.push_str("    <marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">\n")
+        svg.push_str("      <path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#334155\" />\n")
+        svg.push_str("    </marker>\n")
+        svg.push_str("  </defs>\n")
+        svg.push_str("  <rect width=\"100%\" height=\"100%\" fill=\"#f8fafc\" />\n")
+
+        // Render edges first (behind nodes)
+        let mut ei = 0
+        while ei < m invariant { ei >= 0 && ei <= m } {
+            let e = self.edges[ei]
+            let a = self.nodes[e.from]
+            let b = self.nodes[e.to]
+            let mut x1 = a.cx + 0
+            let mut y1 = a.cy + 0
+            let mut x2 = b.cx + 0
+            let mut y2 = b.cy + 0
+            match self.dir {
+                FlowDir.LR => {
+                    if a.cx < b.cx {
+                        x1 = a.cx + a.width / 2
+                        x2 = b.cx - b.width / 2
+                    } else if a.cx > b.cx {
+                        x1 = a.cx - a.width / 2
+                        x2 = b.cx + b.width / 2
+                    }
+                }
+                FlowDir.TD => {
+                    if a.cy < b.cy {
+                        y1 = a.cy + a.height / 2
+                        y2 = b.cy - b.height / 2
+                    } else if a.cy > b.cy {
+                        y1 = a.cy - a.height / 2
+                        y2 = b.cy + b.height / 2
+                    }
+                }
+            }
+
+            let stroke_w = match e.style {
+                EdgeStyle.ThickArrow => "3",
+                _ => "1.8",
+            }
+            let dash = match e.style {
+                EdgeStyle.DashedArrow => " stroke-dasharray=\"6,4\"",
+                _ => "",
+            }
+            let marker = match e.style {
+                EdgeStyle.SolidLine => "",
+                _ => " marker-end=\"url(#arrow)\"",
+            }
+            svg.push_str("  <line x1=\"${x1}\" y1=\"${y1}\" x2=\"${x2}\" y2=\"${y2}\" stroke=\"#334155\" stroke-width=\"${stroke_w}\"${dash}${marker} />\n")
+
+            if !e.label.is_empty() {
+                let mx = (x1 + x2) / 2
+                let my = (y1 + y2) / 2
+                let lw = max_i64(32, e.label.chars().len().to_i64() * 8 + 12)
+                let lx = mx - lw / 2
+                let ly = my - 11
+                svg.push_str("  <rect x=\"${lx}\" y=\"${ly}\" width=\"${lw}\" height=\"20\" rx=\"4\" fill=\"#ffffff\" stroke=\"#cbd5e1\" stroke-width=\"1\" />\n")
+                svg.push_str("  <text x=\"${mx}\" y=\"${my + 3}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#334155\">${escape_svg(e.label)}</text>\n")
+            }
+            ei += 1
+        }
+
+        // Render nodes
+        let mut ni = 0
+        while ni < n invariant { ni >= 0 && ni <= n } {
+            let nd = self.nodes[ni]
+            let x = nd.cx - nd.width / 2
+            let y = nd.cy - nd.height / 2
+            match nd.shape {
+                NodeShape.Rect => {
+                    svg.push_str("  <rect x=\"${x}\" y=\"${y}\" width=\"${nd.width}\" height=\"${nd.height}\" rx=\"3\" fill=\"#ffffff\" stroke=\"#1e40af\" stroke-width=\"2\" />\n")
+                }
+                NodeShape.Rounded => {
+                    svg.push_str("  <rect x=\"${x}\" y=\"${y}\" width=\"${nd.width}\" height=\"${nd.height}\" rx=\"18\" fill=\"#eff6ff\" stroke=\"#1d4ed8\" stroke-width=\"2\" />\n")
+                }
+                NodeShape.Diamond => {
+                    let top_x = nd.cx + 0
+                    let top_y = nd.cy - nd.height / 2
+                    let right_x = nd.cx + nd.width / 2
+                    let right_y = nd.cy + 0
+                    let bot_x = nd.cx + 0
+                    let bot_y = nd.cy + nd.height / 2
+                    let left_x = nd.cx - nd.width / 2
+                    let left_y = nd.cy + 0
+                    svg.push_str("  <polygon points=\"${top_x},${top_y} ${right_x},${right_y} ${bot_x},${bot_y} ${left_x},${left_y}\" fill=\"#fef3c7\" stroke=\"#b45309\" stroke-width=\"2\" />\n")
+                }
+                NodeShape.Circle => {
+                    let r = nd.height / 2
+                    svg.push_str("  <circle cx=\"${nd.cx}\" cy=\"${nd.cy}\" r=\"${r}\" fill=\"#ecfdf5\" stroke=\"#047857\" stroke-width=\"2\" />\n")
+                }
+            }
+            svg.push_str("  <text x=\"${nd.cx}\" y=\"${nd.cy + 5}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\" fill=\"#0f172a\">${escape_svg(nd.label)}</text>\n")
+            ni += 1
+        }
+
+        svg.push_str("</svg>\n")
+        svg
+    }
+}
+
+// ============================================================================
+// Sequence Diagram Parser & SVG Renderer
+// ============================================================================
+
+impl SequenceDiagram {
+    fn find_or_add_actor(mut self, id: str, label: str) -> i64 {
+        let n = self.participants.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if self.participants[i].id == id {
+                return i
+            }
+            i += 1
+        }
+        self.participants.push(SeqParticipant {
+            id: id.clone(),
+            label: if label.is_empty() { id.clone() } else { label.clone() },
+        })
+        n + 0
+    }
+
+    /// Parses Mermaid `sequenceDiagram` blocks.
+    @sanctuary
+    pub fn parse(src: str) -> Result<SequenceDiagram, str> {
+        let lines = src.lines()
+        let ln = lines.len().to_i64()
+        let mut start_line = -1
+        let mut i = 0
+        while i < ln invariant { i >= 0 && i <= ln } {
+            let t = lines[i].trim()
+            if t.is_empty() || t.starts_with("%%") {
+                i += 1
+                continue
+            }
+            if t == "sequenceDiagram" {
+                start_line = i + 1
+                break
+            } else {
+                return Result.Err("mermaid: expected 'sequenceDiagram' header")
+            }
+        }
+        if start_line < 0 {
+            return Result.Err("mermaid: empty sequenceDiagram input")
+        }
+
+        let mut sd = SequenceDiagram {
+            participants: Vec.new(),
+            messages: Vec.new(),
+        }
+
+        let mut li = start_line + 0
+        while li < ln invariant { li >= start_line && li <= ln } {
+            let t = lines[li].trim()
+            if t.is_empty() || t.starts_with("%%") {
+                li += 1
+                continue
+            }
+            if t.starts_with("participant ") {
+                let chars = t.chars()
+                let rest = chars_slice(chars, 12, chars.len().to_i64()).trim()
+                if rest.contains(" as ") {
+                    let parts = rest.split(" as ")
+                    let pid = parts[0].trim()
+                    let plbl = if parts.len().to_i64() > 1 { parts[1].trim() } else { pid.clone() }
+                    let _ = sd.find_or_add_actor(pid, plbl)
+                } else {
+                    let _ = sd.find_or_add_actor(rest.clone(), rest)
+                }
+                li += 1
+                continue
+            }
+
+            // Parse message: Alice->>Bob: msg | Alice-->>Bob: msg | Alice->Bob: msg | Alice-->Bob: msg
+            let chars = t.chars()
+            let clen = chars.len().to_i64()
+            let mut colon_pos = -1
+            let mut ci = 0
+            while ci < clen invariant { ci >= 0 && ci <= clen } {
+                if chars[ci] == ':' {
+                    colon_pos = ci
+                    break
+                }
+                ci += 1
+            }
+            let head_str = if colon_pos > 0 { chars_slice(chars.clone(), 0, colon_pos).trim() } else { t.clone() }
+            let msg_text = if colon_pos > 0 { chars_slice(chars, colon_pos + 1, clen).trim() } else { "" }
+
+            let hchars = head_str.chars()
+            let hlen = hchars.len().to_i64()
+            let mut arrow_pos = -1
+            let mut arrow_end = -1
+            let mut dashed = false
+            let mut filled = true
+            let mut hi = 0
+            while hi < hlen invariant { hi >= 0 && hi <= hlen } {
+                if hi + 3 < hlen && hchars[hi] == '-' && hchars[hi + 1] == '-' && hchars[hi + 2] == '>' && hchars[hi + 3] == '>' {
+                    arrow_pos = hi
+                    arrow_end = hi + 4
+                    dashed = true
+                    filled = true
+                    break
+                } else if hi + 2 < hlen && hchars[hi] == '-' && hchars[hi + 1] == '>' && hchars[hi + 2] == '>' {
+                    arrow_pos = hi
+                    arrow_end = hi + 3
+                    dashed = false
+                    filled = true
+                    break
+                } else if hi + 2 < hlen && hchars[hi] == '-' && hchars[hi + 1] == '-' && hchars[hi + 2] == '>' {
+                    arrow_pos = hi
+                    arrow_end = hi + 3
+                    dashed = true
+                    filled = false
+                    break
+                } else if hi + 1 < hlen && hchars[hi] == '-' && hchars[hi + 1] == '>' {
+                    arrow_pos = hi
+                    arrow_end = hi + 2
+                    dashed = false
+                    filled = false
+                    break
+                }
+                hi += 1
+            }
+
+            if arrow_pos > 0 && arrow_end < hlen {
+                let from_id = chars_slice(hchars.clone(), 0, arrow_pos).trim()
+                let to_id = chars_slice(hchars, arrow_end, hlen).trim()
+                let fi = sd.find_or_add_actor(from_id.clone(), from_id)
+                let ti = sd.find_or_add_actor(to_id.clone(), to_id)
+                sd.messages.push(SeqMessage {
+                    from: fi,
+                    to: ti,
+                    text: msg_text,
+                    dashed: dashed,
+                    filled_head: filled,
+                })
+            }
+            li += 1
+        }
+
+        Result.Ok(sd)
+    }
+
+    /// Renders the sequence diagram as a standalone SVG 1.1 document.
+    @sanctuary
+    pub fn render_svg(self) -> str {
+        let pcount = self.participants.len().to_i64()
+        let mcount = self.messages.len().to_i64()
+        let spacing = 190
+        let width = max_i64(360, pcount * spacing + 80)
+        let top_y = 24
+        let box_h = 38
+        let life_start = top_y + box_h
+        let life_end = life_start + max_i64(1, mcount) * 52 + 32
+        let height = life_end + box_h + 24
+
+        let mut svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${width}\" height=\"${height}\" viewBox=\"0 0 ${width} ${height}\">\n"
+        svg.push_str("  <defs>\n")
+        svg.push_str("    <marker id=\"seq-arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\">\n")
+        svg.push_str("      <path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#0f172a\" />\n")
+        svg.push_str("    </marker>\n")
+        svg.push_str("  </defs>\n")
+        svg.push_str("  <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\" />\n")
+
+        // Lifelines and actor header/footer boxes
+        let mut pi = 0
+        while pi < pcount invariant { pi >= 0 && pi <= pcount } {
+            let p = self.participants[pi]
+            let cx = 110 + pi * spacing
+            let bw = max_i64(100, p.label.chars().len().to_i64() * 9 + 28)
+            let bx = cx - bw / 2
+            svg.push_str("  <line x1=\"${cx}\" y1=\"${life_start}\" x2=\"${cx}\" y2=\"${life_end}\" stroke=\"#94a3b8\" stroke-width=\"1.5\" stroke-dasharray=\"5,5\" />\n")
+            svg.push_str("  <rect x=\"${bx}\" y=\"${top_y}\" width=\"${bw}\" height=\"${box_h}\" rx=\"6\" fill=\"#eff6ff\" stroke=\"#1d4ed8\" stroke-width=\"2\" />\n")
+            svg.push_str("  <text x=\"${cx}\" y=\"${top_y + 24}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\" fill=\"#0f172a\">${escape_svg(p.label)}</text>\n")
+            svg.push_str("  <rect x=\"${bx}\" y=\"${life_end}\" width=\"${bw}\" height=\"${box_h}\" rx=\"6\" fill=\"#eff6ff\" stroke=\"#1d4ed8\" stroke-width=\"2\" />\n")
+            svg.push_str("  <text x=\"${cx}\" y=\"${life_end + 24}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"13\" font-weight=\"600\" fill=\"#0f172a\">${escape_svg(p.label)}</text>\n")
+            pi += 1
+        }
+
+        // Messages
+        let mut mi = 0
+        while mi < mcount invariant { mi >= 0 && mi <= mcount } {
+            let msg = self.messages[mi]
+            let x1 = 110 + msg.from * spacing
+            let x2 = 110 + msg.to * spacing
+            let y = life_start + 36 + mi * 52
+            let dash = if msg.dashed { " stroke-dasharray=\"6,4\"" } else { "" }
+
+            if msg.from == msg.to {
+                // Self-call loop
+                svg.push_str("  <path d=\"M ${x1} ${y} L ${x1 + 48} ${y} L ${x1 + 48} ${y + 20} L ${x1} ${y + 20}\" fill=\"none\" stroke=\"#0f172a\" stroke-width=\"1.6\"${dash} marker-end=\"url(#seq-arrow)\" />\n")
+                svg.push_str("  <text x=\"${x1 + 54}\" y=\"${y + 14}\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#1e293b\">${escape_svg(msg.text)}</text>\n")
+            } else {
+                svg.push_str("  <line x1=\"${x1}\" y1=\"${y}\" x2=\"${x2}\" y2=\"${y}\" stroke=\"#0f172a\" stroke-width=\"1.6\"${dash} marker-end=\"url(#seq-arrow)\" />\n")
+                let mx = (x1 + x2) / 2
+                svg.push_str("  <text x=\"${mx}\" y=\"${y - 7}\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#1e293b\">${escape_svg(msg.text)}</text>\n")
+            }
+            mi += 1
+        }
+
+        svg.push_str("</svg>\n")
+        svg
+    }
+}
+
+/// Auto-detects Mermaid diagram type (`flowchart`/`graph` or `sequenceDiagram`) and renders SVG.
+@sanctuary
+pub fn render_mermaid_svg(src: str) -> Result<str, str> {
+    let lines = src.lines()
+    let ln = lines.len().to_i64()
+    let mut i = 0
+    while i < ln invariant { i >= 0 && i <= ln } {
+        let t = lines[i].trim()
+        if t.is_empty() || t.starts_with("%%") {
+            i += 1
+            continue
+        }
+        if t == "sequenceDiagram" {
+            return match SequenceDiagram.parse(src) {
+                Result.Ok(sd) => Result.Ok(sd.render_svg()),
+                Result.Err(e) => Result.Err(e),
+            }
+        } else if t.starts_with("flowchart ") || t.starts_with("graph ") {
+            return match Flowchart.parse(src) {
+                Result.Ok(fc) => Result.Ok(fc.render_svg()),
+                Result.Err(e) => Result.Err(e),
+            }
+        } else {
+            return Result.Err("mermaid: unsupported diagram header")
+        }
+    }
+    Result.Err("mermaid: empty diagram source")
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "mermaid flowchart LR parses shapes edges labels and computes topological layers" {
+    let src = "flowchart LR\n  A[Start Request] --> B{Valid Token?}\n  B -->|yes| C(Process Order)\n  B -.->|no| D((Reject))\n  C ==> E[Done]\n"
+    let ok = match Flowchart.parse(src) {
+        Result.Ok(fc) => {
+            let svg = fc.render_svg()
+            // Topological layers: A=0, B=1, C=2 & D=2, E=3
+            let layers_ok = fc.nodes.len().to_i64() == 5
+                && fc.edges.len().to_i64() == 4
+                && fc.nodes[0].layer == 0
+                && fc.nodes[1].layer == 1
+                && fc.nodes[2].layer == 2
+                && fc.nodes[3].layer == 2
+                && fc.nodes[4].layer == 3
+            let svg_ok = svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+                && svg.contains("<polygon points=")
+                && svg.contains("<circle ")
+                && svg.contains("stroke-dasharray=\"6,4\"")
+                && svg.contains("Valid Token?")
+                && svg.contains(">yes<")
+                && svg.contains("</svg>")
+            layers_ok && svg_ok
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "mermaid flowchart TD handles cycles safely without infinite loop" {
+    let src = "flowchart TD\n  Init[Init] --> Loop{Retry?}\n  Loop -->|again| Loop\n  Loop -->|done| End((Exit))\n"
+    let ok = match render_mermaid_svg(src) {
+        Result.Ok(svg) => svg.contains("<svg ") && svg.contains("Retry?") && svg.contains("Exit"),
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "mermaid sequenceDiagram parses participants messages and renders SVG lifelines" {
+    let src = "sequenceDiagram\n  participant Alice as Client App\n  participant Bob as API Gateway\n  Alice->>Bob: POST /v1/orders\n  Bob->>Bob: Verify JWT\n  Bob-->>Alice: 201 Created\n"
+    let ok = match SequenceDiagram.parse(src) {
+        Result.Ok(sd) => {
+            let svg = sd.render_svg()
+            sd.participants.len().to_i64() == 2
+                && sd.participants[0].label == "Client App"
+                && sd.messages.len().to_i64() == 3
+                && sd.messages[2].dashed
+                && svg.contains("<svg ")
+                && svg.contains("Client App")
+                && svg.contains("API Gateway")
+                && svg.contains("POST /v1/orders")
+                && svg.contains("Verify JWT")
+                && svg.contains("201 Created")
+                && svg.contains("marker-end=\"url(#seq-arrow)\"")
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+}

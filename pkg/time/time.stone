@@ -1,0 +1,625 @@
+/// Stone First-Party Package — RFC 3339 / ISO 8601 Time, Duration & Civil DateTime (`pkg.time`)
+///
+/// Pure `@sanctuary` Gregorian civil calendar & RFC 3339 codec paired with
+/// `Clock`-office monotonic elapsed timing (`Stopwatch`) and UTC `now_utc()`:
+/// - **Hinnant Algorithm**: exact O(1) bidirectional conversion between Unix
+///   epoch seconds/milliseconds and UTC civil `DateTime` (handles leap years,
+///   centuries, and negative pre-1970 timestamps)
+/// - **RFC 3339 / ISO 8601**: parses `"2026-12-24T19:00:00Z"`, fractional
+///   milliseconds (`.123`), and timezone offsets (`+02:00`, `-05:30`), and
+///   formats canonical RFC 3339 strings
+/// - **`Duration`**: exact signed millisecond arithmetic (`add`, `sub`, `mul`,
+///   `abs`, `to_secs`, `to_millis`, `format_human`)
+/// - **`Stopwatch` & `now_utc`**: `Clock`-office timing verified deterministically
+///   under `FixedClock`!
+
+// ============================================================================
+// Pure Civil Calendar & Hinnant Epoch Math (Demonstratio Verified)
+// ============================================================================
+
+pub const SECS_PER_MIN: i64 = 60
+pub const SECS_PER_HOUR: i64 = 3600
+pub const SECS_PER_DAY: i64 = 86400
+pub const MS_PER_SEC: i64 = 1000
+pub const MS_PER_DAY: i64 = 86400000
+
+@sanctuary
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+@sanctuary
+pub fn days_in_month(year: i64, month: i64) -> i64
+    requires { month >= 1, month <= 12 }
+    ensures { r => r >= 28 && r <= 31 }
+{
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Floor division `a / b` toward negative infinity for `b > 0`.
+@sanctuary
+pub fn floor_div(a: i64, b: i64) -> i64
+    requires { b > 0 }
+{
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Euclidean non-negative remainder `a mod b` in `[0, b)` for `b > 0`.
+@sanctuary
+pub fn floor_mod(a: i64, b: i64) -> i64
+    requires { b > 0 }
+    ensures { r => r >= 0 && r < b }
+{
+    let r = a % b
+    let norm = if r < 0 { r + b } else { r }
+    if norm < 0 { 0 } else if norm >= b { b - 1 } else { norm }
+}
+
+/// Howard Hinnant's algorithm: Gregorian `(year, month, day)` -> signed days since `1970-01-01`.
+@sanctuary
+pub fn civil_to_days(year: i64, month: i64, day: i64) -> i64
+    requires { month >= 1, month <= 12, day >= 1, day <= 31 }
+{
+    let yr = if month <= 2 { year - 1 } else { year }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct CivilDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+/// Howard Hinnant's algorithm: signed days since `1970-01-01` -> Gregorian `CivilDate`.
+@sanctuary
+pub fn days_to_civil(z: i64) -> CivilDate {
+    let z1 = z + 719468
+    let era = if z1 >= 0 { z1 / 146097 } else { (z1 - 146096) / 146097 }
+    let doe = z1 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    CivilDate { year: year, month: month, day: day }
+}
+
+/// Day of week from days since 1970-01-01 (Thursday = 4): returns `0 = Sunday .. 6 = Saturday`.
+@sanctuary
+pub fn day_of_week_from_days(days_since_epoch: i64) -> i64
+    ensures { r => r >= 0 && r <= 6 }
+{
+    floor_mod(days_since_epoch + 4, 7)
+}
+
+// ============================================================================
+// Duration (Exact Signed Milliseconds)
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct Duration {
+    pub millis: i64,
+}
+
+impl Duration {
+    @sanctuary
+    pub fn zero() -> Duration {
+        Duration { millis: 0 }
+    }
+
+    @sanctuary
+    pub fn from_millis(ms: i64) -> Duration {
+        Duration { millis: ms }
+    }
+
+    @sanctuary
+    pub fn from_secs(s: i64) -> Duration {
+        Duration { millis: s * 1000 }
+    }
+
+    @sanctuary
+    pub fn from_mins(m: i64) -> Duration {
+        Duration { millis: m * 60000 }
+    }
+
+    @sanctuary
+    pub fn from_hours(h: i64) -> Duration {
+        Duration { millis: h * 3600000 }
+    }
+
+    @sanctuary
+    pub fn from_days(d: i64) -> Duration {
+        Duration { millis: d * 86400000 }
+    }
+
+    @sanctuary
+    pub fn to_millis(self) -> i64 {
+        self.millis
+    }
+
+    @sanctuary
+    pub fn to_secs(self) -> i64 {
+        self.millis / 1000
+    }
+
+    @sanctuary
+    pub fn abs(self) -> Duration
+        ensures { r => r.millis >= 0 }
+    {
+        Duration { millis: if self.millis < 0 { 0 - self.millis } else { self.millis } }
+    }
+
+    @sanctuary
+    pub fn add(self, rhs: Duration) -> Duration {
+        Duration { millis: self.millis + rhs.millis }
+    }
+
+    @sanctuary
+    pub fn sub(self, rhs: Duration) -> Duration {
+        Duration { millis: self.millis - rhs.millis }
+    }
+
+    @sanctuary
+    pub fn mul(self, factor: i64) -> Duration {
+        Duration { millis: self.millis * factor }
+    }
+
+    @sanctuary
+    pub fn format_human(self) -> str {
+        let neg = self.millis < 0
+        let mag = if neg { 0 - self.millis } else { self.millis }
+        let prefix = if neg { "-" } else { "" }
+        if mag < 1000 {
+            return prefix + mag.to_str() + "ms"
+        }
+        let secs = mag / 1000
+        let rem_ms = mag % 1000
+        let hours = secs / 3600
+        let mins = (secs % 3600) / 60
+        let s = secs % 60
+        let mut out = prefix
+        if hours > 0 {
+            out.push_str(hours.to_str() + "h")
+        }
+        if mins > 0 {
+            out.push_str(mins.to_str() + "m")
+        }
+        if s > 0 || (hours == 0 && mins == 0) {
+            out.push_str(s.to_str() + "s")
+        }
+        if rem_ms > 0 {
+            out.push_str(rem_ms.to_str() + "ms")
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Civil DateTime & RFC 3339 / ISO 8601 Codec
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct DateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millis: i64,
+    pub offset_minutes: i64,
+}
+
+@sanctuary
+fn pad_digits(v: i64, width: i64) -> str
+    requires { v >= 0, width >= 1 }
+{
+    let raw = v.to_str()
+    let len = raw.chars().len().to_i64()
+    let mut out = ""
+    let mut i = len
+    while i < width {
+        out.push_str("0")
+        i += 1
+    }
+    out + raw
+}
+
+@sanctuary
+fn parse_fixed_uint(chars: Vec<char>, start: i64, count: i64) -> Result<i64, str>
+    requires { start >= 0, count >= 1 }
+{
+    let n = chars.len().to_i64()
+    if start + count > n {
+        return Result.Err("unexpected end of timestamp")
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < count invariant { i >= 0 && acc >= 0 } {
+        let code = chars[start + i].to_i64()
+        if code < 48 || code > 57 {
+            return Result.Err("expected ASCII digit in timestamp")
+        }
+        acc = acc * 10 + (code - 48)
+        i += 1
+    }
+    Result.Ok(acc)
+}
+
+impl DateTime {
+    @sanctuary
+    pub fn try_new(
+        year: i64,
+        month: i64,
+        day: i64,
+        hour: i64,
+        minute: i64,
+        second: i64,
+        millis: i64,
+        offset_minutes: i64
+    ) -> Result<DateTime, str> {
+        if month < 1 || month > 12 {
+            return Result.Err("month out of range 1..=12")
+        }
+        let max_day = days_in_month(year, month)
+        if day < 1 || day > max_day {
+            return Result.Err("day out of range for month")
+        }
+        if hour < 0 || hour > 23 {
+            return Result.Err("hour out of range 0..=23")
+        }
+        if minute < 0 || minute > 59 {
+            return Result.Err("minute out of range 0..=59")
+        }
+        if second < 0 || second > 59 {
+            return Result.Err("second out of range 0..=59")
+        }
+        if millis < 0 || millis > 999 {
+            return Result.Err("millis out of range 0..=999")
+        }
+        if offset_minutes < -1439 || offset_minutes > 1439 {
+            return Result.Err("offset_minutes out of range -1439..=1439")
+        }
+        Result.Ok(DateTime {
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            millis: millis,
+            offset_minutes: offset_minutes,
+        })
+    }
+
+    /// Converts Unix epoch seconds (UTC) into civil UTC `DateTime`.
+    @sanctuary
+    pub fn from_unix_secs(epoch_secs: i64) -> DateTime {
+        let days = floor_div(epoch_secs, SECS_PER_DAY)
+        let sod = floor_mod(epoch_secs, SECS_PER_DAY)
+        let cd = days_to_civil(days)
+        let hour = sod / SECS_PER_HOUR
+        let minute = (sod % SECS_PER_HOUR) / SECS_PER_MIN
+        let second = sod % SECS_PER_MIN
+        DateTime {
+            year: cd.year,
+            month: cd.month,
+            day: cd.day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            millis: 0,
+            offset_minutes: 0,
+        }
+    }
+
+    /// Converts Unix epoch milliseconds (UTC) into civil UTC `DateTime`.
+    @sanctuary
+    pub fn from_unix_millis(epoch_ms: i64) -> DateTime {
+        let secs = floor_div(epoch_ms, MS_PER_SEC)
+        let ms = floor_mod(epoch_ms, MS_PER_SEC)
+        let mut dt = DateTime.from_unix_secs(secs)
+        dt.millis = ms
+        dt
+    }
+
+    /// Converts this `DateTime` (applying its `offset_minutes`) to UTC Unix epoch seconds.
+    @sanctuary
+    pub fn to_unix_secs(self) -> i64 {
+        let m = if self.month < 1 { 1 } else if self.month > 12 { 12 } else { self.month }
+        let d = if self.day < 1 { 1 } else if self.day > 31 { 31 } else { self.day }
+        let days = civil_to_days(self.year, m, d)
+        let local_secs = days * SECS_PER_DAY + self.hour * SECS_PER_HOUR + self.minute * SECS_PER_MIN + self.second
+        local_secs - self.offset_minutes * SECS_PER_MIN
+    }
+
+    /// Converts this `DateTime` to UTC Unix epoch milliseconds.
+    @sanctuary
+    pub fn to_unix_millis(self) -> i64 {
+        self.to_unix_secs() * MS_PER_SEC + self.millis
+    }
+
+    /// Normalizes a `DateTime` with a timezone offset to UTC (`offset_minutes == 0`).
+    @sanctuary
+    pub fn to_utc(self) -> DateTime {
+        DateTime.from_unix_millis(self.to_unix_millis())
+    }
+
+    @sanctuary
+    pub fn add_duration(self, d: Duration) -> DateTime {
+        DateTime.from_unix_millis(self.to_unix_millis() + d.millis)
+    }
+
+    @sanctuary
+    pub fn diff(self, earlier: DateTime) -> Duration {
+        Duration.from_millis(self.to_unix_millis() - earlier.to_unix_millis())
+    }
+
+    @sanctuary
+    pub fn day_of_week(self) -> i64
+        ensures { r => r >= 0 && r <= 6 }
+    {
+        let m = if self.month < 1 { 1 } else if self.month > 12 { 12 } else { self.month }
+        let d = if self.day < 1 { 1 } else if self.day > 31 { 31 } else { self.day }
+        day_of_week_from_days(civil_to_days(self.year, m, d))
+    }
+
+    /// Formats this `DateTime` as canonical RFC 3339 (`"YYYY-MM-DDTHH:MM:SS[.mmm](Z|+HH:MM|-HH:MM)"`).
+    @sanctuary
+    pub fn format_rfc3339(self) -> str {
+        let yr = if self.year < 0 { 0 } else { self.year }
+        let mo = if self.month < 0 { 0 } else { self.month }
+        let da = if self.day < 0 { 0 } else { self.day }
+        let ho = if self.hour < 0 { 0 } else { self.hour }
+        let mi = if self.minute < 0 { 0 } else { self.minute }
+        let se = if self.second < 0 { 0 } else { self.second }
+        let mut s = pad_digits(yr, 4) + "-" + pad_digits(mo, 2) + "-" + pad_digits(da, 2)
+            + "T" + pad_digits(ho, 2) + ":" + pad_digits(mi, 2) + ":" + pad_digits(se, 2)
+        if self.millis > 0 {
+            s = s + "." + pad_digits(self.millis, 3)
+        }
+        if self.offset_minutes == 0 {
+            s + "Z"
+        } else {
+            let neg = self.offset_minutes < 0
+            let mag = if neg { 0 - self.offset_minutes } else { self.offset_minutes }
+            let oh = mag / 60
+            let om = mag % 60
+            let sign = if neg { "-" } else { "+" }
+            s + sign + pad_digits(oh, 2) + ":" + pad_digits(om, 2)
+        }
+    }
+
+    /// Parses RFC 3339 / ISO 8601 timestamps such as:
+    /// - `"2026-12-24T19:00:00Z"`
+    /// - `"2026-12-24T19:00:00.250Z"`
+    /// - `"2026-12-24T21:00:00+02:00"`
+    /// - `"2026-12-24t13:30:00-05:30"`
+    @sanctuary
+    pub fn parse_rfc3339(input: str) -> Result<DateTime, str> {
+        let chars = input.chars()
+        let n = chars.len().to_i64()
+        if n < 20 {
+            return Result.Err("RFC 3339 timestamp too short")
+        }
+        let year = match parse_fixed_uint(chars, 0, 4) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        if chars[4] != '-' { return Result.Err("expected '-' after year") }
+        let month = match parse_fixed_uint(chars, 5, 2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        if chars[7] != '-' { return Result.Err("expected '-' after month") }
+        let day = match parse_fixed_uint(chars, 8, 2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let sep = chars[10]
+        if sep != 'T' && sep != 't' && sep != ' ' {
+            return Result.Err("expected 'T' separator between date and time")
+        }
+        let hour = match parse_fixed_uint(chars, 11, 2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        if chars[13] != ':' { return Result.Err("expected ':' after hour") }
+        let minute = match parse_fixed_uint(chars, 14, 2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        if chars[16] != ':' { return Result.Err("expected ':' after minute") }
+        let second = match parse_fixed_uint(chars, 17, 2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+
+        let mut pos = 19
+        let mut millis = 0
+        if pos < n && chars[pos] == '.' {
+            pos += 1
+            let mut frac_digits = 0
+            let mut scale = 100
+            while pos < n {
+                let code = chars[pos].to_i64()
+                if code >= 48 && code <= 57 {
+                    let d = code - 48
+                    if scale >= 1 {
+                        millis += d * scale
+                        scale = scale / 10
+                    }
+                    frac_digits += 1
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if frac_digits == 0 {
+                return Result.Err("fractional second '.' with no digits")
+            }
+        }
+
+        if pos >= n {
+            return Result.Err("missing timezone designator (Z or +/-HH:MM)")
+        }
+        let tz = chars[pos]
+        let mut offset_minutes = 0
+        if tz == 'Z' || tz == 'z' {
+            if pos + 1 != n {
+                return Result.Err("trailing characters after Z")
+            }
+            offset_minutes = 0
+        } else if tz == '+' || tz == '-' {
+            if pos + 6 != n || chars[pos + 3] != ':' {
+                return Result.Err("expected timezone offset +/-HH:MM")
+            }
+            let oh = match parse_fixed_uint(chars, pos + 1, 2) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let om = match parse_fixed_uint(chars, pos + 4, 2) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            if oh > 23 || om > 59 {
+                return Result.Err("timezone offset out of range")
+            }
+            let total_off = oh * 60 + om
+            offset_minutes = if tz == '-' { 0 - total_off } else { total_off }
+        } else {
+            return Result.Err("invalid timezone designator")
+        }
+
+        DateTime.try_new(year, month, day, hour, minute, second, millis, offset_minutes)
+    }
+}
+
+// ============================================================================
+// Clock-Office Monotonic Stopwatch & Current UTC Time
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct Stopwatch {
+    pub start_ms: i64,
+}
+
+impl Stopwatch {
+    pub fn start() -> Stopwatch needs { Clock } {
+        Stopwatch { start_ms: Clock.now_ms() }
+    }
+
+    pub fn elapsed(self) -> Duration needs { Clock } {
+        let now = Clock.now_ms()
+        let delta = now - self.start_ms
+        Duration.from_millis(if delta < 0 { 0 } else { delta })
+    }
+
+    pub fn reset(mut self) -> Duration needs { Clock } {
+        let now = Clock.now_ms()
+        let delta = now - self.start_ms
+        self.start_ms = now
+        Duration.from_millis(if delta < 0 { 0 } else { delta })
+    }
+}
+
+pub fn now_utc() -> DateTime needs { Clock } {
+    DateTime.from_unix_millis(Clock.now_ms())
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "RFC 3339 parse format offsets leap years and Hinnant epoch roundtrip" {
+    // Unix epoch
+    let epoch = DateTime.from_unix_secs(0)
+    assert epoch.format_rfc3339() == "1970-01-01T00:00:00Z"
+    assert epoch.day_of_week() == 4 // Thursday
+    assert epoch.to_unix_secs() == 0
+
+    // Christmas Eve 2026
+    let xmas_eve = DateTime.parse_rfc3339("2026-12-24T19:00:00Z").unwrap()
+    assert xmas_eve.year == 2026 && xmas_eve.month == 12 && xmas_eve.day == 24
+    assert xmas_eve.hour == 19 && xmas_eve.minute == 0 && xmas_eve.second == 0
+    assert xmas_eve.format_rfc3339() == "2026-12-24T19:00:00Z"
+    assert xmas_eve.day_of_week() == 4 // Thursday
+
+    // Timezone offset +02:00 normalizes to exact same UTC instant as Z
+    let with_off = DateTime.parse_rfc3339("2026-12-24T21:00:00+02:00").unwrap()
+    assert with_off.format_rfc3339() == "2026-12-24T21:00:00+02:00"
+    assert with_off.to_unix_secs() == xmas_eve.to_unix_secs()
+    assert with_off.to_utc() == xmas_eve
+
+    // Fractional milliseconds & negative offset
+    let frac = DateTime.parse_rfc3339("2024-02-29T23:59:59.250-05:30").unwrap()
+    assert frac.millis == 250
+    assert frac.offset_minutes == -330
+    assert frac.format_rfc3339() == "2024-02-29T23:59:59.250-05:30"
+    let next_sec = frac.add_duration(Duration.from_millis(750))
+    // 23:59:59.250-05:30 + 750ms = 2024-03-01T05:30:00Z
+    assert next_sec.format_rfc3339() == "2024-03-01T05:30:00Z"
+
+    // Pre-1970 negative epoch timestamp
+    let moon = DateTime.parse_rfc3339("1969-07-20T20:17:40Z").unwrap()
+    let moon_secs = moon.to_unix_secs()
+    assert moon_secs < 0
+    assert DateTime.from_unix_secs(moon_secs) == moon
+
+    // Reject invalid dates (non-leap Feb 29, bad month, missing TZ)
+    assert DateTime.parse_rfc3339("2026-02-29T00:00:00Z").is_err()
+    assert DateTime.parse_rfc3339("2026-13-01T00:00:00Z").is_err()
+    assert DateTime.parse_rfc3339("2026-12-24T19:00:00").is_err()
+}
+
+test "duration arithmetic and deterministic Clock stopwatch via FixedClock" {
+    let d1 = Duration.from_hours(1).add(Duration.from_mins(30)).add(Duration.from_secs(5))
+    assert d1.to_secs() == 5405
+    assert d1.format_human() == "1h30m5s"
+    assert Duration.from_millis(450).format_human() == "450ms"
+    assert Duration.from_millis(-2500).abs().to_millis() == 2500
+
+    let start_ms = DateTime.parse_rfc3339("2026-12-24T19:00:00Z").unwrap().to_unix_millis()
+    let mut sw = Stopwatch { start_ms: 0 }
+    entrust { FixedClock(start_ms) } {
+        let now = now_utc()
+        assert now.format_rfc3339() == "2026-12-24T19:00:00Z"
+        sw = Stopwatch.start()
+        assert sw.elapsed().to_millis() == 0
+    }
+    entrust { FixedClock(start_ms + 3750) } {
+        let elapsed = sw.elapsed()
+        assert elapsed.to_millis() == 3750
+        assert elapsed.format_human() == "3s750ms"
+        let now2 = now_utc()
+        assert now2.format_rfc3339() == "2026-12-24T19:00:03.750Z"
+    }
+}
+
+test "prop: Hinnant epoch millis <-> DateTime <-> RFC 3339 lossless roundtrip" (seed: u64, mut rng: Tape) {
+    // Test span from year 1970 to 2100 (~4.1e9 seconds)
+    let secs = rng.range(0, 4102444800)
+    let ms = rng.range(0, 1000)
+    let epoch_ms = secs * 1000 + ms
+    let dt = DateTime.from_unix_millis(epoch_ms)
+    assert dt.to_unix_millis() == epoch_ms
+    let formatted = dt.format_rfc3339()
+    let reparsed = DateTime.parse_rfc3339(formatted).unwrap()
+    assert reparsed == dt
+}

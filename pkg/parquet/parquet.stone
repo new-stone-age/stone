@@ -1,0 +1,1439 @@
+/// Stone First-Party Package — Columnar Parquet-Style Binary File Codec (`pkg.parquet`)
+///
+/// Self-contained binary columnar container format modeled after Apache Parquet
+/// over `Bytes`, verified with Demonstratio contracts, multi-column roundtrip
+/// tests, column-projection offset seeking tests, property tests, and native `-O3`:
+/// - Magic header `"PAR1"` (4 bytes) and trailing `"PAR1"` (4 bytes)
+/// - Column encodings:
+///   - `Encoding.Plain` (LE i64, IEEE-754 LE f64, length-prefixed UTF-8 str, packed bools)
+///   - `Encoding.Rle` (Run-Length Encoding for `Int64` and `Bool` columns)
+///   - `Encoding.Dictionary` (Dictionary page + RLE-encoded index stream for `Utf8` & `Int64`)
+/// - Validity null-bitmask page section per column (supports nullable columns)
+/// - Structured binary footer metadata with schema, encoding tag, row count,
+///   exact column-chunk byte offsets & lengths, followed by LE u32 `footer_len` + `"PAR1"`
+/// - Zero-unneeded-column-decode **column projection reader** (`read_parquet_projected`)
+///   that parses the footer first and seeks directly to requested column chunks!
+
+// ============================================================================
+// Little-Endian Binary Encoding & IEEE-754 Float64 Primitives
+// ============================================================================
+
+fn push_byte(mut out: Bytes, b: i64) {
+    let m = b & 0xFF
+    out.push(m.to_u8())
+}
+
+fn push_u32_le(mut out: Bytes, v: i64)
+    requires { v >= 0 }
+{
+    push_byte(mut out, v & 0xFF)
+    push_byte(mut out, (v >> 8) & 0xFF)
+    push_byte(mut out, (v >> 16) & 0xFF)
+    push_byte(mut out, (v >> 24) & 0xFF)
+}
+
+fn push_i64_le(mut out: Bytes, v: i64) {
+    push_byte(mut out, v & 0xFF)
+    push_byte(mut out, (v >> 8) & 0xFF)
+    push_byte(mut out, (v >> 16) & 0xFF)
+    push_byte(mut out, (v >> 24) & 0xFF)
+    push_byte(mut out, (v >> 32) & 0xFF)
+    push_byte(mut out, (v >> 40) & 0xFF)
+    push_byte(mut out, (v >> 48) & 0xFF)
+    push_byte(mut out, (v >> 56) & 0xFF)
+}
+
+@sanctuary
+fn read_u32_le(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    if pos + 4 > data.len().to_i64() {
+        return Result.Err("unexpected EOF reading u32")
+    }
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    Result.Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+@sanctuary
+fn read_i64_le(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    if pos + 8 > data.len().to_i64() {
+        return Result.Err("unexpected EOF reading i64")
+    }
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    let b4 = data[pos + 4].to_i64() & 0xFF
+    let b5 = data[pos + 5].to_i64() & 0xFF
+    let b6 = data[pos + 6].to_i64() & 0xFF
+    let b7 = data[pos + 7].to_i64() & 0xFF
+    let lo = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    let hi = (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+    Result.Ok(lo | hi)
+}
+
+pub const PARQUET_MAX_VALUES: i64 = 16777216
+
+/// Encodes an IEEE-754 double-precision float into its exact 64-bit bit pattern,
+/// preserving `-0.0`, subnormals (`5e-324`), `+/-Inf`, and `NaN`.
+@sanctuary
+pub fn f64_to_ieee64_bits(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0x7FF8000000000000
+    }
+    if x.is_infinite() {
+        if x > 0.0 {
+            return 0x7FF0000000000000
+        } else {
+            return (1 << 63) | 0x7FF0000000000000
+        }
+    }
+    if x == 0.0 {
+        if x.to_str().starts_with("-") {
+            return 1 << 63
+        }
+        return 0
+    }
+    let sign = if x < 0.0 { 1 } else { 0 }
+    let mut norm = x.abs()
+    let mut exp = 0
+    while norm >= 2.0 && exp < 1023 {
+        norm = norm * 0.5
+        exp += 1
+    }
+    while norm < 1.0 && exp > -1022 {
+        norm = norm * 2.0
+        exp -= 1
+    }
+    // Subnormal range: |x| < 2^-1022 (biased exponent == 0)
+    if norm < 1.0 {
+        let mut sub_mant = (norm * 4503599627370496.0).round().to_i64()
+        if sub_mant < 0 {
+            sub_mant = 0
+        }
+        if sub_mant >= 4503599627370496 {
+            return (sign << 63) | (1 << 52)
+        }
+        return (sign << 63) | (sub_mant & 0xFFFFFFFFFFFFF)
+    }
+    let mut mant = ((norm - 1.0) * 4503599627370496.0).round().to_i64()
+    if mant >= 4503599627370496 {
+        mant = 0
+        exp += 1
+    }
+    if mant < 0 {
+        mant = 0
+    }
+    if exp > 1023 {
+        return (sign << 63) | 0x7FF0000000000000
+    }
+    let biased = (exp + 1023) & 0x7FF
+    (sign << 63) | (biased << 52) | (mant & 0xFFFFFFFFFFFFF)
+}
+
+/// Decodes a 64-bit IEEE-754 bit pattern back into `f64` (including `-0.0`, subnormals, `+/-Inf`, `NaN`).
+@sanctuary
+pub fn ieee64_bits_to_f64(bits: i64) -> f64 {
+    let sign = (bits >> 63) & 1
+    let biased = (bits >> 52) & 0x7FF
+    let mant = bits & 0xFFFFFFFFFFFFF
+    if biased == 0x7FF {
+        let pos_inf = 1.0e308 * 10.0
+        if mant == 0 {
+            return if sign != 0 { 0.0 - pos_inf } else { pos_inf }
+        }
+        return pos_inf - pos_inf
+    }
+    if biased == 0 {
+        if mant == 0 {
+            return if sign != 0 { -0.0 } else { 0.0 }
+        }
+        let mut sval = mant.to_f64() / 4503599627370496.0
+        let mut se = -1022
+        while se < 0 {
+            sval = sval * 0.5
+            se += 1
+        }
+        return if sign != 0 { 0.0 - sval } else { sval }
+    }
+    let mut exp = biased - 1023
+    let mut val = 1.0 + mant.to_f64() / 4503599627370496.0
+    while exp > 0 {
+        val = val * 2.0
+        exp -= 1
+    }
+    while exp < 0 {
+        val = val * 0.5
+        exp += 1
+    }
+    if sign != 0 { 0.0 - val } else { val }
+}
+
+fn push_str_lp(mut out: Bytes, s: str) {
+    let utf8 = Bytes.from_str(s)
+    let n = utf8.len().to_i64()
+    let safe_n = if n < 0 { 0 } else { n }
+    push_u32_le(mut out, safe_n)
+    let mut i = 0
+    while i < safe_n invariant { i >= 0 && i <= safe_n } {
+        out.push(utf8[i])
+        i += 1
+    }
+}
+
+@derive(Clone, Eq, Show)
+struct StrStep {
+    val: str,
+    next_pos: i64,
+}
+
+@sanctuary
+fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
+    requires { start >= 0, len >= 0 }
+{
+    let total = data.len().to_i64()
+    if start + len > total {
+        return Result.Err("truncated UTF-8 string in parquet")
+    }
+    let end = start + len
+    let mut out = ""
+    let mut i = start
+    while i < end invariant { i >= start } {
+        let b0 = data[i].to_i64() & 0xFF
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end { return Result.Err("truncated 2-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            if (b1 & 192) != 128 { return Result.Err("invalid UTF-8 continuation byte") }
+            let cp = (b0 - 192) * 64 + (b1 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end { return Result.Err("truncated 3-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 {
+                return Result.Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            // Reject overlong (< U+0800) and UTF-16 surrogates (U+D800..U+DFFF)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return Result.Err("overlong or surrogate UTF-8 sequence")
+            }
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end { return Result.Err("truncated 4-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let b3 = data[i + 3].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+                return Result.Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            if cp < 65536 || cp > 1114111 {
+                return Result.Err("overlong or out-of-range 4-byte UTF-8 sequence")
+            }
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return Result.Err("invalid UTF-8 leading byte")
+        }
+    }
+    Result.Ok(out)
+}
+
+@sanctuary
+fn read_str_lp_bounded(data: Bytes, pos: i64, limit_pos: i64) -> Result<StrStep, str>
+    requires { pos >= 0, limit_pos >= 0 }
+{
+    if pos + 4 > limit_pos {
+        return Result.Err("truncated length-prefixed string header in page bounds")
+    }
+    let slen = match read_u32_le(data, pos) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    if slen < 0 || slen > limit_pos - (pos + 4) {
+        return Result.Err("string exceeds page bounds")
+    }
+    let s = match decode_utf8_slice(data, pos + 4, slen) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    Result.Ok(StrStep { val: s, next_pos: pos + 4 + slen })
+}
+
+@sanctuary
+fn read_str_lp(data: Bytes, pos: i64) -> Result<StrStep, str>
+    requires { pos >= 0 }
+{
+    read_str_lp_bounded(data, pos, data.len().to_i64())
+}
+
+// ============================================================================
+// Parquet Schema, Column Data, Encodings & Footer Metadata
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum ParquetType {
+    Int64,
+    Float64,
+    Utf8,
+    Bool,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum Encoding {
+    Plain,
+    Rle,
+    Dictionary,
+}
+
+@sanctuary
+fn dtype_to_tag(t: ParquetType) -> i64
+    ensures { r => r >= 1 && r <= 4 }
+{
+    match t {
+        ParquetType.Int64 => 1,
+        ParquetType.Float64 => 2,
+        ParquetType.Utf8 => 3,
+        ParquetType.Bool => 4,
+    }
+}
+
+@sanctuary
+fn tag_to_dtype(tag: i64) -> Result<ParquetType, str> {
+    if tag == 1 { Result.Ok(ParquetType.Int64) }
+    else if tag == 2 { Result.Ok(ParquetType.Float64) }
+    else if tag == 3 { Result.Ok(ParquetType.Utf8) }
+    else if tag == 4 { Result.Ok(ParquetType.Bool) }
+    else { Result.Err("unknown parquet column type tag") }
+}
+
+@sanctuary
+fn encoding_to_tag(e: Encoding) -> i64
+    ensures { r => r >= 1 && r <= 3 }
+{
+    match e {
+        Encoding.Plain => 1,
+        Encoding.Rle => 2,
+        Encoding.Dictionary => 3,
+    }
+}
+
+@sanctuary
+fn tag_to_encoding(tag: i64) -> Result<Encoding, str> {
+    if tag == 1 { Result.Ok(Encoding.Plain) }
+    else if tag == 2 { Result.Ok(Encoding.Rle) }
+    else if tag == 3 { Result.Ok(Encoding.Dictionary) }
+    else { Result.Err("unknown parquet encoding tag") }
+}
+
+@derive(Clone, Eq, Show)
+pub struct ParquetColumn {
+    pub name: str,
+    pub dtype: ParquetType,
+    pub encoding: Encoding,
+    pub valid: Vec<bool>,
+    pub int_vals: Vec<i64>,
+    pub float_vals: Vec<f64>,
+    pub str_vals: Vec<str>,
+    pub bool_vals: Vec<bool>,
+}
+
+impl ParquetColumn {
+    @sanctuary
+    pub fn int64(name: str, encoding: Encoding, values: Vec<i64>, valid: Vec<bool>) -> ParquetColumn {
+        ParquetColumn {
+            name: name.clone(),
+            dtype: ParquetType.Int64,
+            encoding: encoding,
+            valid: valid.clone(),
+            int_vals: values.clone(),
+            float_vals: Vec.new(),
+            str_vals: Vec.new(),
+            bool_vals: Vec.new(),
+        }
+    }
+
+    @sanctuary
+    pub fn float64(name: str, values: Vec<f64>, valid: Vec<bool>) -> ParquetColumn {
+        ParquetColumn {
+            name: name.clone(),
+            dtype: ParquetType.Float64,
+            encoding: Encoding.Plain,
+            valid: valid.clone(),
+            int_vals: Vec.new(),
+            float_vals: values.clone(),
+            str_vals: Vec.new(),
+            bool_vals: Vec.new(),
+        }
+    }
+
+    @sanctuary
+    pub fn utf8(name: str, encoding: Encoding, values: Vec<str>, valid: Vec<bool>) -> ParquetColumn {
+        ParquetColumn {
+            name: name.clone(),
+            dtype: ParquetType.Utf8,
+            encoding: encoding,
+            valid: valid.clone(),
+            int_vals: Vec.new(),
+            float_vals: Vec.new(),
+            str_vals: values.clone(),
+            bool_vals: Vec.new(),
+        }
+    }
+
+    @sanctuary
+    pub fn boolean(name: str, encoding: Encoding, values: Vec<bool>, valid: Vec<bool>) -> ParquetColumn {
+        ParquetColumn {
+            name: name.clone(),
+            dtype: ParquetType.Bool,
+            encoding: encoding,
+            valid: valid.clone(),
+            int_vals: Vec.new(),
+            float_vals: Vec.new(),
+            str_vals: Vec.new(),
+            bool_vals: values.clone(),
+        }
+    }
+
+    @sanctuary
+    pub fn len(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        let n = self.valid.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+}
+
+@derive(Clone, Eq, Show)
+pub struct ParquetTable {
+    pub num_rows: i64,
+    pub columns: Vec<ParquetColumn>,
+}
+
+impl ParquetTable {
+    @sanctuary
+    pub fn new(num_rows: i64, columns: Vec<ParquetColumn>) -> ParquetTable
+        requires { num_rows >= 0 }
+    {
+        ParquetTable { num_rows: num_rows, columns: columns.clone() }
+    }
+
+    @sanctuary
+    pub fn num_columns(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        let n = self.columns.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+
+    @sanctuary
+    pub fn column_by_name(self, name: str) -> Option<ParquetColumn> {
+        let n = self.num_columns()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if self.columns[i].name == name {
+                return Option.Some(self.columns[i].clone())
+            }
+            i += 1
+        }
+        Option.None
+    }
+}
+
+@derive(Clone, Eq, Show)
+pub struct ColumnChunkMeta {
+    pub name: str,
+    pub dtype: ParquetType,
+    pub encoding: Encoding,
+    pub offset: i64,
+    pub byte_len: i64,
+    pub num_values: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct FileMetadata {
+    pub num_rows: i64,
+    pub chunks: Vec<ColumnChunkMeta>,
+}
+
+// ============================================================================
+// Page Encoders (Null Bitmap, Plain, RLE, Dictionary + RLE)
+// ============================================================================
+
+@sanctuary
+fn encode_validity_bytes(valid: Vec<bool>) -> Bytes {
+    let n = valid.len().to_i64()
+    let nbytes = if n <= 0 { 0 } else { (n + 7) / 8 }
+    let mut out = Bytes.new()
+    let mut bi = 0
+    while bi < nbytes invariant { bi >= 0 && bi <= nbytes } {
+        let mut byte_val = 0
+        let mut bit = 0
+        while bit < 8 invariant { bit >= 0 && bit <= 8 } {
+            let idx = bi * 8 + bit
+            if idx < n && valid[idx] {
+                byte_val = byte_val | (1 << bit)
+            }
+            bit += 1
+        }
+        push_byte(mut out, byte_val)
+        bi += 1
+    }
+    out
+}
+
+@sanctuary
+fn decode_validity_bytes(data: Bytes, pos: i64, num_values: i64) -> Result<Vec<bool>, str>
+    requires { pos >= 0, num_values >= 0 }
+{
+    let nbytes = if num_values == 0 { 0 } else { (num_values + 7) / 8 }
+    if pos + nbytes > data.len().to_i64() {
+        return Result.Err("truncated validity bitmap in parquet page")
+    }
+    let mut out: Vec<bool> = Vec.new()
+    let mut i = 0
+    while i < num_values invariant { i >= 0 && i <= num_values } {
+        let b = data[pos + (i / 8)].to_i64() & 0xFF
+        out.push(((b >> (i % 8)) & 1) != 0)
+        i += 1
+    }
+    Result.Ok(out)
+}
+
+/// RLE encodes a `Vec<i64>` as `[num_runs: u32, (run_len: u32, value: i64)...]`.
+@sanctuary
+fn encode_rle_i64(xs: Vec<i64>) -> Bytes {
+    let n = xs.len().to_i64()
+    let mut run_lens: Vec<i64> = Vec.new()
+    let mut run_vals: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let v = xs[i]
+        let mut rlen = 1
+        while i + rlen < n && xs[i + rlen] == v invariant { rlen >= 1 } {
+            rlen += 1
+        }
+        run_lens.push(rlen)
+        run_vals.push(v)
+        i += rlen
+    }
+    let mut out = Bytes.new()
+    let nruns = run_lens.len().to_i64()
+    let safe_nruns = if nruns < 0 { 0 } else { nruns }
+    push_u32_le(mut out, safe_nruns)
+    let mut r = 0
+    while r < safe_nruns invariant { r >= 0 && r <= safe_nruns } {
+        let rl = run_lens[r]
+        push_u32_le(mut out, if rl < 0 { 0 } else { rl })
+        push_i64_le(mut out, run_vals[r])
+        r += 1
+    }
+    out
+}
+
+@sanctuary
+fn decode_rle_i64_bounded(data: Bytes, pos: i64, end_pos: i64, expected_len: i64) -> Result<Vec<i64>, str>
+    requires { pos >= 0, end_pos >= 0, expected_len >= 0 }
+{
+    if expected_len > PARQUET_MAX_VALUES {
+        return Result.Err("RLE expected_len exceeds safety cap")
+    }
+    if pos + 4 > end_pos {
+        return Result.Err("truncated RLE header in page bounds")
+    }
+    let nruns = match read_u32_le(data, pos) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let rem_bytes = end_pos - (pos + 4)
+    if nruns < 0 || nruns > rem_bytes / 12 {
+        return Result.Err("RLE run count exceeds page bounds")
+    }
+    let mut cur = pos + 4
+    let mut out: Vec<i64> = Vec.new()
+    let mut r = 0
+    while r < nruns invariant { r >= 0 } {
+        let rl = match read_u32_le(data, cur) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let val = match read_i64_le(data, cur + 4) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        cur += 12
+        // Cap run length BEFORE pushing to prevent OOM / 4 GiB RLE DoS bomb
+        if rl < 0 || rl > expected_len - out.len().to_i64() {
+            return Result.Err("RLE run length exceeds declared expected_len")
+        }
+        let mut k = 0
+        while k < rl invariant { k >= 0 } {
+            out.push(val)
+            k += 1
+        }
+        r += 1
+    }
+    if out.len().to_i64() != expected_len {
+        return Result.Err("RLE decoded length mismatch")
+    }
+    Result.Ok(out)
+}
+
+@sanctuary
+fn decode_rle_i64(data: Bytes, pos: i64, expected_len: i64) -> Result<Vec<i64>, str>
+    requires { pos >= 0, expected_len >= 0 }
+{
+    decode_rle_i64_bounded(data, pos, data.len().to_i64(), expected_len)
+}
+
+@sanctuary
+fn encode_column_payload(col: ParquetColumn) -> Bytes {
+    let n = col.len()
+    let mut payload = Bytes.new()
+    match col.dtype {
+        ParquetType.Int64 => {
+            match col.encoding {
+                Encoding.Plain => {
+                    let mut i = 0
+                    while i < n invariant { i >= 0 && i <= n } {
+                        push_i64_le(mut payload, col.int_vals[i])
+                        i += 1
+                    }
+                }
+                Encoding.Rle => {
+                    let rle = encode_rle_i64(col.int_vals)
+                    let rlen = rle.len().to_i64()
+                    let mut i = 0
+                    while i < rlen invariant { i >= 0 } {
+                        payload.push(rle[i])
+                        i += 1
+                    }
+                }
+                Encoding.Dictionary => {
+                    let mut dict: Vec<i64> = Vec.new()
+                    let mut dict_map: Map<i64, i64> = Map.new()
+                    let mut indices: Vec<i64> = Vec.new()
+                    let mut i = 0
+                    while i < n invariant { i >= 0 && i <= n } {
+                        let v = col.int_vals[i]
+                        match dict_map.get(v) {
+                            Option.Some(idx) => indices.push(idx),
+                            Option.None => {
+                                let idx = dict.len().to_i64()
+                                dict.push(v)
+                                let _ = dict_map.insert(v, idx)
+                                indices.push(idx)
+                            }
+                        }
+                        i += 1
+                    }
+                    let dlen = dict.len().to_i64()
+                    let safe_dlen = if dlen < 0 { 0 } else { dlen }
+                    push_u32_le(mut payload, safe_dlen)
+                    let mut d = 0
+                    while d < safe_dlen invariant { d >= 0 && d <= safe_dlen } {
+                        push_i64_le(mut payload, dict[d])
+                        d += 1
+                    }
+                    let rle = encode_rle_i64(indices)
+                    let rlen = rle.len().to_i64()
+                    let mut k = 0
+                    while k < rlen invariant { k >= 0 } {
+                        payload.push(rle[k])
+                        k += 1
+                    }
+                }
+            }
+        }
+        ParquetType.Float64 => {
+            let mut i = 0
+            while i < n invariant { i >= 0 && i <= n } {
+                let bits = f64_to_ieee64_bits(col.float_vals[i])
+                push_i64_le(mut payload, bits)
+                i += 1
+            }
+        }
+        ParquetType.Utf8 => {
+            match col.encoding {
+                Encoding.Dictionary => {
+                    let mut dict: Vec<str> = Vec.new()
+                    let mut dict_map: Map<str, i64> = Map.new()
+                    let mut indices: Vec<i64> = Vec.new()
+                    let mut i = 0
+                    while i < n invariant { i >= 0 && i <= n } {
+                        let s = col.str_vals[i].clone()
+                        match dict_map.get(s) {
+                            Option.Some(idx) => indices.push(idx),
+                            Option.None => {
+                                let idx = dict.len().to_i64()
+                                dict.push(s.clone())
+                                let _ = dict_map.insert(s, idx)
+                                indices.push(idx)
+                            }
+                        }
+                        i += 1
+                    }
+                    let dlen = dict.len().to_i64()
+                    let safe_dlen = if dlen < 0 { 0 } else { dlen }
+                    push_u32_le(mut payload, safe_dlen)
+                    let mut d = 0
+                    while d < safe_dlen invariant { d >= 0 && d <= safe_dlen } {
+                        push_str_lp(mut payload, dict[d])
+                        d += 1
+                    }
+                    let rle = encode_rle_i64(indices)
+                    let rlen = rle.len().to_i64()
+                    let mut k = 0
+                    while k < rlen invariant { k >= 0 } {
+                        payload.push(rle[k])
+                        k += 1
+                    }
+                }
+                _ => {
+                    let mut i = 0
+                    while i < n invariant { i >= 0 && i <= n } {
+                        push_str_lp(mut payload, col.str_vals[i])
+                        i += 1
+                    }
+                }
+            }
+        }
+        ParquetType.Bool => {
+            match col.encoding {
+                Encoding.Rle => {
+                    let mut as_ints: Vec<i64> = Vec.new()
+                    let mut i = 0
+                    while i < n invariant { i >= 0 && i <= n } {
+                        as_ints.push(if col.bool_vals[i] { 1 } else { 0 })
+                        i += 1
+                    }
+                    let rle = encode_rle_i64(as_ints)
+                    let rlen = rle.len().to_i64()
+                    let mut k = 0
+                    while k < rlen invariant { k >= 0 } {
+                        payload.push(rle[k])
+                        k += 1
+                    }
+                }
+                _ => {
+                    let packed = encode_validity_bytes(col.bool_vals)
+                    let plen = packed.len().to_i64()
+                    let mut i = 0
+                    while i < plen invariant { i >= 0 } {
+                        payload.push(packed[i])
+                        i += 1
+                    }
+                }
+            }
+        }
+    }
+    payload
+}
+
+// ============================================================================
+// Parquet File Writer ("PAR1" ... column chunks ... footer + footer_len + "PAR1")
+// ============================================================================
+
+fn push_magic_par1(mut out: Bytes) {
+    // ASCII "PAR1" = 80, 65, 82, 49
+    push_byte(mut out, 80)
+    push_byte(mut out, 65)
+    push_byte(mut out, 82)
+    push_byte(mut out, 49)
+}
+
+@sanctuary
+fn check_magic_par1(data: Bytes, pos: i64) -> bool
+    requires { pos >= 0 }
+{
+    if pos + 4 > data.len().to_i64() {
+        return false
+    }
+    (data[pos].to_i64() & 0xFF) == 80
+        && (data[pos + 1].to_i64() & 0xFF) == 65
+        && (data[pos + 2].to_i64() & 0xFF) == 82
+        && (data[pos + 3].to_i64() & 0xFF) == 49
+}
+
+@sanctuary
+pub fn write_parquet(table: ParquetTable) -> Bytes {
+    let mut out = Bytes.new()
+    push_magic_par1(mut out)
+
+    let nc = table.num_columns()
+    let mut metas: Vec<ColumnChunkMeta> = Vec.new()
+
+    let mut c = 0
+    while c < nc invariant { c >= 0 && c <= nc } {
+        let col = table.columns[c]
+        let chunk_offset = out.len().to_i64()
+        let safe_offset = if chunk_offset < 0 { 0 } else { chunk_offset }
+        let nvals = col.len()
+
+        let val_bytes = encode_validity_bytes(col.valid)
+        let vlen = val_bytes.len().to_i64()
+        let safe_vlen = if vlen < 0 { 0 } else { vlen }
+
+        let payload = encode_column_payload(col)
+        let plen = payload.len().to_i64()
+        let safe_plen = if plen < 0 { 0 } else { plen }
+
+        // Column Page Header:
+        // [encoding_tag: u8][num_values: u32][validity_len: u32][payload_len: u32]
+        push_byte(mut out, encoding_to_tag(col.encoding))
+        push_u32_le(mut out, nvals)
+        push_u32_le(mut out, safe_vlen)
+        push_u32_le(mut out, safe_plen)
+
+        let mut i = 0
+        while i < safe_vlen invariant { i >= 0 && i <= safe_vlen } {
+            out.push(val_bytes[i])
+            i += 1
+        }
+        let mut j = 0
+        while j < safe_plen invariant { j >= 0 && j <= safe_plen } {
+            out.push(payload[j])
+            j += 1
+        }
+
+        let end_pos = out.len().to_i64()
+        let chunk_len = end_pos - safe_offset
+        metas.push(ColumnChunkMeta {
+            name: col.name.clone(),
+            dtype: col.dtype,
+            encoding: col.encoding,
+            offset: safe_offset,
+            byte_len: if chunk_len < 0 { 0 } else { chunk_len },
+            num_values: nvals,
+        })
+        c += 1
+    }
+
+    // Encode Footer Metadata
+    let mut footer = Bytes.new()
+    let safe_rows = if table.num_rows < 0 { 0 } else { table.num_rows }
+    push_u32_le(mut footer, safe_rows)
+    push_u32_le(mut footer, nc)
+    let mut m = 0
+    while m < nc invariant { m >= 0 && m <= nc } {
+        let meta = metas[m]
+        push_str_lp(mut footer, meta.name)
+        push_byte(mut footer, dtype_to_tag(meta.dtype))
+        push_byte(mut footer, encoding_to_tag(meta.encoding))
+        push_i64_le(mut footer, meta.offset)
+        push_i64_le(mut footer, meta.byte_len)
+        push_u32_le(mut footer, if meta.num_values < 0 { 0 } else { meta.num_values })
+        m += 1
+    }
+
+    let flen = footer.len().to_i64()
+    let safe_flen = if flen < 0 { 0 } else { flen }
+    let mut k = 0
+    while k < safe_flen invariant { k >= 0 && k <= safe_flen } {
+        out.push(footer[k])
+        k += 1
+    }
+    push_u32_le(mut out, safe_flen)
+    push_magic_par1(mut out)
+    out
+}
+
+// ============================================================================
+// Footer Reader & Column Projection Decoder
+// ============================================================================
+
+@sanctuary
+pub fn read_footer(data: Bytes) -> Result<FileMetadata, str> {
+    let total = data.len().to_i64()
+    if total < 12 {
+        return Result.Err("parquet buffer too short")
+    }
+    if !check_magic_par1(data, 0) {
+        return Result.Err("invalid parquet header magic (expected PAR1)")
+    }
+    if !check_magic_par1(data, total - 4) {
+        return Result.Err("invalid parquet footer magic (expected PAR1)")
+    }
+    let flen = match read_u32_le(data, total - 8) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let fstart = total - 8 - flen
+    if flen < 8 || fstart < 4 {
+        return Result.Err("corrupt parquet footer length")
+    }
+    let num_rows = match read_u32_le(data, fstart) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let num_cols = match read_u32_le(data, fstart + 4) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let mut pos = fstart + 8
+    let mut chunks: Vec<ColumnChunkMeta> = Vec.new()
+    let mut c = 0
+    while c < num_cols invariant { c >= 0 } {
+        let name_step = match read_str_lp(data, pos) {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        pos = name_step.next_pos
+        if pos + 22 > total - 8 {
+            return Result.Err("truncated column chunk metadata in footer")
+        }
+        let dtype = match tag_to_dtype(data[pos].to_i64() & 0xFF) {
+            Result.Ok(t) => t,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let enc = match tag_to_encoding(data[pos + 1].to_i64() & 0xFF) {
+            Result.Ok(e) => e,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let offset = match read_i64_le(data, pos + 2) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let byte_len = match read_i64_le(data, pos + 10) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let nvals = match read_u32_le(data, pos + 18) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        pos += 22
+        chunks.push(ColumnChunkMeta {
+            name: name_step.val,
+            dtype: dtype,
+            encoding: enc,
+            offset: offset,
+            byte_len: byte_len,
+            num_values: nvals,
+        })
+        c += 1
+    }
+    Result.Ok(FileMetadata { num_rows: num_rows, chunks: chunks })
+}
+
+@sanctuary
+fn decode_column_chunk(data: Bytes, meta: ColumnChunkMeta) -> Result<ParquetColumn, str> {
+    let total = data.len().to_i64()
+    if meta.offset < 4 || meta.byte_len < 13 || meta.offset + meta.byte_len > total - 8 {
+        return Result.Err("column chunk offset out of bounds")
+    }
+    let pos = meta.offset
+    let page_enc = match tag_to_encoding(data[pos].to_i64() & 0xFF) {
+        Result.Ok(e) => e,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let nvals = match read_u32_le(data, pos + 1) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let vlen = match read_u32_le(data, pos + 5) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let plen = match read_u32_le(data, pos + 9) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    if nvals < 0 || nvals > PARQUET_MAX_VALUES || vlen < 0 || plen < 0 || pos + 13 + vlen + plen > meta.offset + meta.byte_len {
+        return Result.Err("corrupt column page lengths")
+    }
+    let need_vbytes = if nvals == 0 { 0 } else { (nvals + 7) / 8 }
+    if need_vbytes > vlen {
+        return Result.Err("validity bitmap exceeds page vlen")
+    }
+    let valid = match decode_validity_bytes(data, pos + 13, nvals) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let pay_pos = pos + 13 + vlen
+    let pay_end = pay_pos + plen
+
+    match meta.dtype {
+        ParquetType.Int64 => {
+            match page_enc {
+                Encoding.Plain => {
+                    if nvals > plen / 8 {
+                        return Result.Err("plain int64 page exceeds plen bounds")
+                    }
+                    let mut vals: Vec<i64> = Vec.new()
+                    let mut i = 0
+                    while i < nvals invariant { i >= 0 && i <= nvals } {
+                        let v = match read_i64_le(data, pay_pos + i * 8) {
+                            Result.Ok(x) => x,
+                            Result.Err(e) => { return Result.Err(e) }
+                        }
+                        vals.push(v)
+                        i += 1
+                    }
+                    Result.Ok(ParquetColumn.int64(meta.name, page_enc, vals, valid))
+                }
+                Encoding.Rle => {
+                    let vals = match decode_rle_i64_bounded(data, pay_pos, pay_end, nvals) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    Result.Ok(ParquetColumn.int64(meta.name, page_enc, vals, valid))
+                }
+                Encoding.Dictionary => {
+                    if pay_pos + 4 > pay_end {
+                        return Result.Err("truncated int64 dictionary header in page bounds")
+                    }
+                    let dlen = match read_u32_le(data, pay_pos) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    if dlen < 0 || dlen > (pay_end - (pay_pos + 4)) / 8 {
+                        return Result.Err("int64 dictionary exceeds page bounds")
+                    }
+                    let mut dict: Vec<i64> = Vec.new()
+                    let mut cur = pay_pos + 4
+                    let mut d = 0
+                    while d < dlen invariant { d >= 0 } {
+                        let dv = match read_i64_le(data, cur) {
+                            Result.Ok(x) => x,
+                            Result.Err(e) => { return Result.Err(e) }
+                        }
+                        dict.push(dv)
+                        cur += 8
+                        d += 1
+                    }
+                    let indices = match decode_rle_i64_bounded(data, cur, pay_end, nvals) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    let mut vals: Vec<i64> = Vec.new()
+                    let mut i = 0
+                    while i < nvals invariant { i >= 0 && i <= nvals } {
+                        let idx = indices[i]
+                        if idx < 0 || idx >= dlen {
+                            return Result.Err("dictionary index out of bounds")
+                        }
+                        vals.push(dict[idx])
+                        i += 1
+                    }
+                    Result.Ok(ParquetColumn.int64(meta.name, page_enc, vals, valid))
+                }
+            }
+        }
+        ParquetType.Float64 => {
+            if nvals > plen / 8 {
+                return Result.Err("plain float64 page exceeds plen bounds")
+            }
+            let mut vals: Vec<f64> = Vec.new()
+            let mut i = 0
+            while i < nvals invariant { i >= 0 && i <= nvals } {
+                let bits = match read_i64_le(data, pay_pos + i * 8) {
+                    Result.Ok(x) => x,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                vals.push(ieee64_bits_to_f64(bits))
+                i += 1
+            }
+            Result.Ok(ParquetColumn.float64(meta.name, vals, valid))
+        }
+        ParquetType.Utf8 => {
+            match page_enc {
+                Encoding.Dictionary => {
+                    if pay_pos + 4 > pay_end {
+                        return Result.Err("truncated string dictionary header in page bounds")
+                    }
+                    let dlen = match read_u32_le(data, pay_pos) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    if dlen < 0 || dlen > (pay_end - (pay_pos + 4)) / 4 {
+                        return Result.Err("string dictionary count exceeds page bounds")
+                    }
+                    let mut dict: Vec<str> = Vec.new()
+                    let mut cur = pay_pos + 4
+                    let mut d = 0
+                    while d < dlen invariant { d >= 0 } {
+                        let st = match read_str_lp_bounded(data, cur, pay_end) {
+                            Result.Ok(x) => x,
+                            Result.Err(e) => { return Result.Err(e) }
+                        }
+                        dict.push(st.val)
+                        cur = st.next_pos
+                        d += 1
+                    }
+                    let indices = match decode_rle_i64_bounded(data, cur, pay_end, nvals) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    let mut vals: Vec<str> = Vec.new()
+                    let mut i = 0
+                    while i < nvals invariant { i >= 0 && i <= nvals } {
+                        let idx = indices[i]
+                        if idx < 0 || idx >= dlen {
+                            return Result.Err("string dictionary index out of bounds")
+                        }
+                        vals.push(dict[idx].clone())
+                        i += 1
+                    }
+                    Result.Ok(ParquetColumn.utf8(meta.name, page_enc, vals, valid))
+                }
+                _ => {
+                    let mut vals: Vec<str> = Vec.new()
+                    let mut cur = pay_pos
+                    let mut i = 0
+                    while i < nvals invariant { i >= 0 && i <= nvals } {
+                        let st = match read_str_lp_bounded(data, cur, pay_end) {
+                            Result.Ok(x) => x,
+                            Result.Err(e) => { return Result.Err(e) }
+                        }
+                        vals.push(st.val)
+                        cur = st.next_pos
+                        i += 1
+                    }
+                    Result.Ok(ParquetColumn.utf8(meta.name, page_enc, vals, valid))
+                }
+            }
+        }
+        ParquetType.Bool => {
+            match page_enc {
+                Encoding.Rle => {
+                    let ints = match decode_rle_i64_bounded(data, pay_pos, pay_end, nvals) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    let mut vals: Vec<bool> = Vec.new()
+                    let mut i = 0
+                    while i < nvals invariant { i >= 0 && i <= nvals } {
+                        vals.push(ints[i] != 0)
+                        i += 1
+                    }
+                    Result.Ok(ParquetColumn.boolean(meta.name, page_enc, vals, valid))
+                }
+                _ => {
+                    let need_b = if nvals == 0 { 0 } else { (nvals + 7) / 8 }
+                    if need_b > plen {
+                        return Result.Err("plain bool page exceeds plen bounds")
+                    }
+                    let vals = match decode_validity_bytes(data, pay_pos, nvals) {
+                        Result.Ok(x) => x,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    Result.Ok(ParquetColumn.boolean(meta.name, page_enc, vals, valid))
+                }
+            }
+        }
+    }
+}
+
+/// Reads all columns from a binary Parquet buffer.
+@sanctuary
+pub fn read_parquet(data: Bytes) -> Result<ParquetTable, str> {
+    let meta = match read_footer(data) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let nc = meta.chunks.len().to_i64()
+    let mut cols: Vec<ParquetColumn> = Vec.new()
+    let mut i = 0
+    while i < nc invariant { i >= 0 } {
+        let col = match decode_column_chunk(data, meta.chunks[i]) {
+            Result.Ok(c) => c,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        cols.push(col)
+        i += 1
+    }
+    let safe_rows = if meta.num_rows < 0 { 0 } else { meta.num_rows }
+    Result.Ok(ParquetTable.new(safe_rows, cols))
+}
+
+/// Column projection reader: parses ONLY the binary footer and seeks directly
+/// to the byte offsets of `projected_names` without decoding unrequested columns!
+@sanctuary
+pub fn read_parquet_projected(data: Bytes, projected_names: Vec<str>) -> Result<ParquetTable, str> {
+    let meta = match read_footer(data) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let nreq = projected_names.len().to_i64()
+    let nchunks = meta.chunks.len().to_i64()
+    let mut cols: Vec<ParquetColumn> = Vec.new()
+    let mut r = 0
+    while r < nreq invariant { r >= 0 } {
+        let want = projected_names[r]
+        let mut found_idx = -1
+        let mut c = 0
+        while c < nchunks invariant { c >= 0 } {
+            if meta.chunks[c].name == want {
+                found_idx = c
+                break
+            }
+            c += 1
+        }
+        if found_idx < 0 {
+            return Result.Err("projected column not found in parquet footer")
+        }
+        let col = match decode_column_chunk(data, meta.chunks[found_idx]) {
+            Result.Ok(col_val) => col_val,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        cols.push(col)
+        r += 1
+    }
+    let safe_rows = if meta.num_rows < 0 { 0 } else { meta.num_rows }
+    Result.Ok(ParquetTable.new(safe_rows, cols))
+}
+
+// ============================================================================
+// Native Entrypoint (-O3 Verification Harness)
+// ============================================================================
+
+pub fn main() -> i64 {
+    let ids = ParquetColumn.int64(
+        "id",
+        Encoding.Plain,
+        [101, 102, 103, 104, 105, 106].to_vec(),
+        [true, true, true, true, true, true].to_vec(),
+    )
+    let status = ParquetColumn.int64(
+        "status",
+        Encoding.Rle,
+        [200, 200, 200, 404, 404, 200].to_vec(),
+        [true, true, true, true, false, true].to_vec(),
+    )
+    let region = ParquetColumn.utf8(
+        "region",
+        Encoding.Dictionary,
+        ["us-east", "us-east", "eu-west", "us-east", "ap-south", "eu-west"].to_vec(),
+        [true, true, true, false, true, true].to_vec(),
+    )
+    let latency = ParquetColumn.float64(
+        "latency_ms",
+        [12.5, 0.0, -3.25, 104.75, 42.125, 8.5].to_vec(),
+        [true, true, true, true, true, false].to_vec(),
+    )
+    let cached = ParquetColumn.boolean(
+        "cached",
+        Encoding.Rle,
+        [true, true, true, false, false, true].to_vec(),
+        [true, true, true, true, true, true].to_vec(),
+    )
+
+    let mut cols: Vec<ParquetColumn> = Vec.new()
+    cols.push(ids)
+    cols.push(status)
+    cols.push(region)
+    cols.push(latency)
+    cols.push(cached)
+    let table = ParquetTable.new(6, cols)
+
+    let raw = write_parquet(table)
+    let decoded = match read_parquet(raw) {
+        Result.Ok(t) => t,
+        Result.Err(_) => { return 1 }
+    }
+    if decoded.num_rows != 6 || decoded.num_columns() != 5 {
+        return 2
+    }
+    let proj = match read_parquet_projected(raw, ["region", "latency_ms"].to_vec()) {
+        Result.Ok(t) => t,
+        Result.Err(_) => { return 3 }
+    }
+    if proj.num_columns() != 2 || proj.columns[0].str_vals[2] != "eu-west" {
+        return 4
+    }
+    if (proj.columns[1].float_vals[3] - 104.75).abs() > 1.0e-9 {
+        return 5
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "parquet multi-column plain rle dictionary roundtrip and PAR1 magic" {
+    assert main() == 0
+
+    let c_id = ParquetColumn.int64(
+        "id",
+        Encoding.Dictionary,
+        [10, 10, 10, 20, 20, 30, 10, 10].to_vec(),
+        [true, true, true, true, false, true, true, true].to_vec(),
+    )
+    let c_city = ParquetColumn.utf8(
+        "city",
+        Encoding.Dictionary,
+        ["Rome", "Rome", "Rome", "Milan", "Milan", "Rome", "Naples", "Rome"].to_vec(),
+        [true, true, true, true, true, false, true, true].to_vec(),
+    )
+    let c_temp = ParquetColumn.float64(
+        "temp_c",
+        [21.5, 0.0, -4.25, 18.125, 100.0, -0.5, 36.75, 15.0].to_vec(),
+        [true, true, true, true, true, true, false, true].to_vec(),
+    )
+    let c_ok = ParquetColumn.boolean(
+        "ok",
+        Encoding.Plain,
+        [true, false, true, true, false, false, true, false].to_vec(),
+        [true, true, true, true, true, true, true, true].to_vec(),
+    )
+
+    let table = ParquetTable.new(8, [c_id, c_city, c_temp, c_ok].to_vec())
+    let bytes = write_parquet(table)
+
+    // Verify leading & trailing "PAR1" magic bytes
+    let n = bytes.len().to_i64()
+    assert n > 24
+    assert check_magic_par1(bytes, 0)
+    assert check_magic_par1(bytes, n - 4)
+
+    // Footer inspection
+    let meta = read_footer(bytes).unwrap()
+    assert meta.num_rows == 8
+    assert meta.chunks.len() == 4
+    assert meta.chunks[0].name == "id"
+    assert meta.chunks[1].encoding == Encoding.Dictionary
+
+    // Full roundtrip
+    let decoded = read_parquet(bytes).unwrap()
+    assert decoded.num_rows == 8
+    assert decoded.columns[0].int_vals == table.columns[0].int_vals
+    assert decoded.columns[0].valid == table.columns[0].valid
+    assert decoded.columns[1].str_vals == table.columns[1].str_vals
+    assert decoded.columns[1].valid == table.columns[1].valid
+    assert decoded.columns[3].bool_vals == table.columns[3].bool_vals
+    let mut i = 0
+    while i < 8 {
+        assert (decoded.columns[2].float_vals[i] - table.columns[2].float_vals[i]).abs() < 1.0e-12
+        i += 1
+    }
+
+    // Column projection seeks only requested chunks in arbitrary order
+    let projected = read_parquet_projected(bytes, ["ok", "city"].to_vec()).unwrap()
+    assert projected.num_columns() == 2
+    assert projected.num_rows == 8
+    assert projected.columns[0].name == "ok"
+    assert projected.columns[0].bool_vals == table.columns[3].bool_vals
+    assert projected.columns[1].name == "city"
+    assert projected.columns[1].str_vals == table.columns[1].str_vals
+
+    // Reject missing projection column & corrupted magic
+    assert read_parquet_projected(bytes, ["nonexistent"].to_vec()).is_err()
+    let mut bad = Bytes.new()
+    bad.push(88u8) // "XAR1"
+    let mut bi = 1
+    while bi < n {
+        bad.push(bytes[bi])
+        bi += 1
+    }
+    assert read_parquet(bad).is_err()
+}
+
+test "parquet dictionary+RLE compression beats plain encoding on repetitive columns" {
+    let mut cats: Vec<str> = Vec.new()
+    let mut valids: Vec<bool> = Vec.new()
+    let mut i = 0
+    while i < 64 {
+        if i < 32 {
+            cats.push("production-us-east-primary-cluster")
+        } else {
+            cats.push("staging-eu-central-replica-cluster")
+        }
+        valids.push(true)
+        i += 1
+    }
+    let plain_tbl = ParquetTable.new(64, [ParquetColumn.utf8("cluster", Encoding.Plain, cats, valids)].to_vec())
+    let dict_tbl = ParquetTable.new(64, [ParquetColumn.utf8("cluster", Encoding.Dictionary, cats, valids)].to_vec())
+    let plain_bytes = write_parquet(plain_tbl)
+    let dict_bytes = write_parquet(dict_tbl)
+    assert dict_bytes.len() < plain_bytes.len() / 5
+    let dec = read_parquet(dict_bytes).unwrap()
+    assert dec.columns[0].str_vals == cats
+}
+
+test "prop: parquet multi-column encode/decode lossless roundtrip" (seed: u64, mut rng: Tape) {
+    let rows = rng.range(1, 25)
+    let mut ivs: Vec<i64> = Vec.new()
+    let mut svs: Vec<str> = Vec.new()
+    let mut bvs: Vec<bool> = Vec.new()
+    let mut v1: Vec<bool> = Vec.new()
+    let mut v2: Vec<bool> = Vec.new()
+    let mut v3: Vec<bool> = Vec.new()
+    let pool = ["alpha", "beta", "gamma", "delta"].to_vec()
+    let mut i = 0
+    while i < rows {
+        ivs.push(rng.range(-50000, 50000))
+        svs.push(pool[rng.range(0, 4)])
+        bvs.push(rng.next_bool())
+        v1.push(rng.next_bool())
+        v2.push(rng.next_bool())
+        v3.push(rng.next_bool())
+        i += 1
+    }
+    let enc_i = if rng.next_bool() { Encoding.Rle } else { Encoding.Dictionary }
+    let enc_s = if rng.next_bool() { Encoding.Dictionary } else { Encoding.Plain }
+    let enc_b = if rng.next_bool() { Encoding.Rle } else { Encoding.Plain }
+    let table = ParquetTable.new(rows, [
+        ParquetColumn.int64("n", enc_i, ivs, v1),
+        ParquetColumn.utf8("tag", enc_s, svs, v2),
+        ParquetColumn.boolean("flag", enc_b, bvs, v3),
+    ].to_vec())
+    let raw = write_parquet(table)
+    let dec = read_parquet(raw).unwrap()
+    assert dec.num_rows == rows
+    assert dec.columns[0].int_vals == ivs
+    assert dec.columns[0].valid == v1
+    assert dec.columns[1].str_vals == svs
+    assert dec.columns[1].valid == v2
+    assert dec.columns[2].bool_vals == bvs
+    assert dec.columns[2].valid == v3
+}
+
+test "parquet IEEE-754 -0.0/subnormal/Inf/NaN, RLE bomb cap, and strict UTF-8 validation" {
+    // IEEE-754 special values
+    assert f64_to_ieee64_bits(0.0) == 0
+    assert f64_to_ieee64_bits(-0.0) == (1 << 63)
+    assert ieee64_bits_to_f64(1 << 63).to_str().starts_with("-")
+    assert f64_to_ieee64_bits(5.0e-324) == 1
+    assert f64_to_ieee64_bits(ieee64_bits_to_f64(1)) == 1
+    let pos_inf = 1.0e308 * 10.0
+    let neg_inf = 0.0 - pos_inf
+    let nan = pos_inf - pos_inf
+    assert f64_to_ieee64_bits(pos_inf) == 0x7FF0000000000000
+    assert f64_to_ieee64_bits(neg_inf) == ((1 << 63) | 0x7FF0000000000000)
+    assert f64_to_ieee64_bits(nan) == 0x7FF8000000000000
+    assert ieee64_bits_to_f64(0x7FF0000000000000).is_infinite()
+    assert ieee64_bits_to_f64(0x7FF8000000000000).is_nan()
+
+    // RLE DoS bomb: 1 run with run_len = 0x7FFFFFFF must fail BEFORE pushing elements
+    let mut rle_bomb = Bytes.new()
+    push_u32_le(mut rle_bomb, 1)
+    push_u32_le(mut rle_bomb, 0x7FFFFFFF)
+    push_i64_le(mut rle_bomb, 42)
+    assert decode_rle_i64(rle_bomb, 0, 10).is_err()
+
+    // Overlong UTF-8 '/' (0xE0 0x80 0xAF) and UTF-16 surrogate U+D800 (0xED 0xA0 0x80) rejected
+    let mut overlong = Bytes.new()
+    overlong.push(0xE0u8)
+    overlong.push(0x80u8)
+    overlong.push(0xAFu8)
+    assert decode_utf8_slice(overlong, 0, 3).is_err()
+
+    let mut surrogate = Bytes.new()
+    surrogate.push(0xEDu8)
+    surrogate.push(0xA0u8)
+    surrogate.push(0x80u8)
+    assert decode_utf8_slice(surrogate, 0, 3).is_err()
+}

@@ -1,0 +1,433 @@
+/// Stone First-Party Package — Deterministic K-Means++ Clustering (`pkg.kmeans`)
+///
+/// Pure `@sanctuary` multi-dimensional K-Means++ clustering engine with
+/// deterministic overflow-free PRNG, Demonstratio contracts, and property tests:
+/// - **K-Means++ Initialization**: selects initial centroids with probability
+///   proportional to squared distance `D(x)^2` to the nearest chosen centroid
+/// - **Lloyd's Iteration**: assignment + centroid recomputation with empty-cluster
+///   re-seeding and convergence detection (`max_shift <= tol`)
+/// - **Inertia (WCSS)**: within-cluster sum of squared Euclidean distances
+/// - `predict(point)` for assigning unseen points to the nearest centroid!
+
+// ============================================================================
+// Deterministic Overflow-Free Seeded PRNG (30-Bit LCG) & Distance Math
+// ============================================================================
+
+const PRNG_MASK: i64 = 0x3FFFFFFF
+
+@derive(Copy, Clone, Eq, Show)
+pub struct SeededRng {
+    pub state: i64,
+}
+
+impl SeededRng {
+    @sanctuary
+    pub fn new(seed: i64) -> SeededRng {
+        let s = (seed ^ 0x159A55E5) & PRNG_MASK
+        SeededRng { state: if s == 0 { 1337 } else { s } }
+    }
+
+    pub fn next_u30(mut self) -> i64
+        ensures { r => r >= 0 }
+    {
+        // Overflow-free 30-bit LCG: max product 2^30 * 1103515245 < 2^61 < 2^63
+        let next = (self.state * 1103515245 + 12345) & PRNG_MASK
+        self.state = next
+        if next < 0 { 0 } else { next }
+    }
+
+    pub fn next_index(mut self, bound: i64) -> i64
+        requires { bound > 0 }
+        ensures { r => r >= 0 && r < bound }
+    {
+        let v = self.next_u30()
+        let idx = v % bound
+        if idx < 0 { 0 } else if idx >= bound { bound - 1 } else { idx }
+    }
+
+    pub fn next_f64(mut self) -> f64 {
+        let v = self.next_u30()
+        v.to_f64() / 1073741824.0
+    }
+}
+
+@sanctuary
+pub fn sq_euclidean(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let na: i64 = a.len().to_i64()
+    let nb: i64 = b.len().to_i64()
+    let n = if na < nb { na } else { nb }
+    let mut sum = 0.0
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let d = a[i] - b[i]
+        sum += d * d
+        i += 1
+    }
+    sum
+}
+
+@sanctuary
+pub fn nearest_centroid_idx(point: Vec<f64>, centroids: Vec<Vec<f64>>) -> i64
+    requires { centroids.len() > 0 }
+    ensures { idx => idx >= 0 }
+{
+    let k = centroids.len().to_i64()
+    let mut best_idx = 0
+    let mut best_dist = sq_euclidean(point, centroids[0])
+    let mut c = 1
+    while c < k invariant { c >= 1 && best_idx >= 0 } {
+        let d = sq_euclidean(point, centroids[c])
+        if d < best_dist {
+            best_dist = d
+            best_idx = c
+        }
+        c += 1
+    }
+    best_idx
+}
+
+// ============================================================================
+// K-Means++ Model & Fitting
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct KMeansModel {
+    pub k: i64,
+    pub dim: i64,
+    pub centroids: Vec<Vec<f64>>,
+    pub assignments: Vec<i64>,
+    pub inertia: f64,
+    pub iterations: i64,
+    pub converged: bool,
+}
+
+impl KMeansModel {
+    @sanctuary
+    pub fn predict(self, point: Vec<f64>) -> i64
+        ensures { idx => idx >= 0 }
+    {
+        if self.centroids.is_empty() {
+            0
+        } else {
+            nearest_centroid_idx(point, self.centroids)
+        }
+    }
+}
+
+/// Evaluates within-cluster sum of squares (inertia / WCSS) for a dataset and centroids.
+@sanctuary
+pub fn compute_inertia(points: Vec<Vec<f64>>, centroids: Vec<Vec<f64>>, assignments: Vec<i64>) -> f64 {
+    let n = points.len().to_i64()
+    let k = centroids.len().to_i64()
+    let mut total = 0.0
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let cid = assignments[i]
+        if cid >= 0 && cid < k {
+            total += sq_euclidean(points[i], centroids[cid])
+        }
+        i += 1
+    }
+    total
+}
+
+/// Deterministic K-Means++ centroid initialization (Arthur & Vassilvitskii, 2007).
+@sanctuary
+pub fn kmeans_plus_plus_init(points: Vec<Vec<f64>>, k: i64, seed: i64) -> Result<Vec<Vec<f64>>, str>
+    requires { k > 0 }
+{
+    let n = points.len().to_i64()
+    if n < k {
+        return Result.Err("kmeans++: need at least k points")
+    }
+    let mut rng = SeededRng.new(seed)
+    let mut centroids: Vec<Vec<f64>> = Vec.new()
+
+    // 1. Choose first centroid uniformly at random
+    let first_idx = rng.next_index(n)
+    centroids.push(points[first_idx].clone())
+
+    // 2. Choose each subsequent centroid with probability proportional to D(x)^2
+    let mut chosen = 1
+    while chosen < k invariant { chosen >= 1 } {
+        let mut d2: Vec<f64> = Vec.new()
+        let mut total_d2 = 0.0
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let mut min_d = sq_euclidean(points[i], centroids[0])
+            let mut c = 1
+            while c < chosen invariant { c >= 1 } {
+                let d = sq_euclidean(points[i], centroids[c])
+                if d < min_d {
+                    min_d = d
+                }
+                c += 1
+            }
+            d2.push(min_d)
+            total_d2 += min_d
+            i += 1
+        }
+
+        let next_idx = if total_d2 <= 1.0e-15 {
+            rng.next_index(n)
+        } else {
+            let target = rng.next_f64() * total_d2
+            let mut acc = 0.0
+            let mut picked = n - 1
+            let mut j = 0
+            while j < n invariant { j >= 0 } {
+                acc += d2[j]
+                if acc >= target {
+                    picked = j
+                    break
+                }
+                j += 1
+            }
+            picked
+        }
+        centroids.push(points[next_idx].clone())
+        chosen += 1
+    }
+
+    Result.Ok(centroids)
+}
+
+/// Fits a K-Means++ model using deterministic seeded initialization and Lloyd's iterations.
+@sanctuary
+pub fn fit_kmeans(
+    points: Vec<Vec<f64>>,
+    k: i64,
+    max_iters: i64,
+    tol: f64,
+    seed: i64
+) -> Result<KMeansModel, str>
+    requires { k > 0, max_iters > 0 }
+{
+    let n = points.len().to_i64()
+    if n < k {
+        return Result.Err("fit_kmeans: number of points must be >= k")
+    }
+    let dim = points[0].len().to_i64()
+    if dim <= 0 {
+        return Result.Err("fit_kmeans: points must have dimension >= 1")
+    }
+    let mut check_i = 1
+    while check_i < n invariant { check_i >= 1 } {
+        if points[check_i].len().to_i64() != dim {
+            return Result.Err("fit_kmeans: inconsistent point dimensionality")
+        }
+        check_i += 1
+    }
+
+    let mut centroids = match kmeans_plus_plus_init(points, k, seed) {
+        Result.Ok(cs) => cs,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+
+    let mut assignments: Vec<i64> = Vec.new()
+    let mut init_i = 0
+    while init_i < n invariant { init_i >= 0 } {
+        assignments.push(0)
+        init_i += 1
+    }
+
+    let mut iter = 0
+    let mut converged = false
+
+    while iter < max_iters invariant { iter >= 0 } {
+        // Assignment step
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            assignments.set(i, nearest_centroid_idx(points[i], centroids))
+            i += 1
+        }
+
+        // Accumulate sums & counts per cluster
+        let mut sums: Vec<Vec<f64>> = Vec.new()
+        let mut counts: Vec<i64> = Vec.new()
+        let mut c = 0
+        while c < k invariant { c >= 0 } {
+            let mut z: Vec<f64> = Vec.new()
+            let mut d = 0
+            while d < dim invariant { d >= 0 } {
+                z.push(0.0)
+                d += 1
+            }
+            sums.push(z)
+            counts.push(0)
+            c += 1
+        }
+
+        let mut p = 0
+        while p < n invariant { p >= 0 } {
+            let cid = assignments[p]
+            counts.set(cid, counts[cid] + 1)
+            let mut row_sum = sums[cid].clone()
+            let mut d = 0
+            while d < dim invariant { d >= 0 } {
+                row_sum.set(d, row_sum[d] + points[p][d])
+                d += 1
+            }
+            sums.set(cid, row_sum)
+            p += 1
+        }
+
+        // Update centroids & measure maximum shift
+        let mut max_shift = 0.0
+        let mut ci = 0
+        while ci < k invariant { ci >= 0 } {
+            let cnt = counts[ci]
+            if cnt > 0 {
+                let inv = 1.0 / cnt.to_f64()
+                let mut next_c: Vec<f64> = Vec.new()
+                let mut d = 0
+                while d < dim invariant { d >= 0 } {
+                    next_c.push(sums[ci][d] * inv)
+                    d += 1
+                }
+                let shift = sq_euclidean(centroids[ci], next_c).sqrt()
+                if shift > max_shift {
+                    max_shift = shift
+                }
+                centroids.set(ci, next_c)
+            } else {
+                // Empty cluster recovery: re-seed at point farthest from its assigned centroid
+                let mut farthest_idx = 0
+                let mut farthest_d = -1.0
+                let mut pi = 0
+                while pi < n invariant { pi >= 0 } {
+                    let dist = sq_euclidean(points[pi], centroids[assignments[pi]])
+                    if dist > farthest_d {
+                        farthest_d = dist
+                        farthest_idx = pi
+                    }
+                    pi += 1
+                }
+                let next_c = points[farthest_idx].clone()
+                let shift = sq_euclidean(centroids[ci], next_c).sqrt()
+                if shift > max_shift {
+                    max_shift = shift
+                }
+                centroids.set(ci, next_c)
+            }
+            ci += 1
+        }
+
+        iter += 1
+        if max_shift <= tol {
+            converged = true
+            break
+        }
+    }
+
+    // Final exact assignments for final centroids
+    let mut fi = 0
+    while fi < n invariant { fi >= 0 } {
+        assignments.set(fi, nearest_centroid_idx(points[fi], centroids))
+        fi += 1
+    }
+    let inertia = compute_inertia(points, centroids, assignments)
+
+    Result.Ok(KMeansModel {
+        k: k,
+        dim: dim,
+        centroids: centroids,
+        assignments: assignments,
+        inertia: inertia,
+        iterations: iter,
+        converged: converged,
+    })
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "kmeans++ separates 3 well-spaced 2D clusters cleanly and deterministically" {
+    let mut pts: Vec<Vec<f64>> = Vec.new()
+    // Cluster A near (0, 0)
+    pts.push([0.0, 0.0].to_vec())
+    pts.push([0.4, -0.2].to_vec())
+    pts.push([-0.3, 0.5].to_vec())
+    pts.push([0.2, 0.3].to_vec())
+    // Cluster B near (10, 0)
+    pts.push([10.0, 0.1].to_vec())
+    pts.push([9.7, -0.4].to_vec())
+    pts.push([10.3, 0.3].to_vec())
+    pts.push([10.1, -0.1].to_vec())
+    // Cluster C near (5, 10)
+    pts.push([5.0, 10.0].to_vec())
+    pts.push([4.8, 10.4].to_vec())
+    pts.push([5.3, 9.7].to_vec())
+    pts.push([4.9, 9.9].to_vec())
+
+    let m1 = fit_kmeans(pts, 3, 50, 1.0e-6, 42).unwrap()
+    let m2 = fit_kmeans(pts, 3, 50, 1.0e-6, 42).unwrap()
+    // Strictly deterministic for identical seed
+    assert m1 == m2
+    assert m1.converged
+    assert m1.inertia < 2.0
+
+    // All 4 points within each true cluster share the same label, and the 3 labels are distinct
+    let la = m1.assignments[0]
+    let lb = m1.assignments[4]
+    let lc = m1.assignments[8]
+    assert la != lb && lb != lc && la != lc
+    assert m1.assignments[1] == la && m1.assignments[2] == la && m1.assignments[3] == la
+    assert m1.assignments[5] == lb && m1.assignments[6] == lb && m1.assignments[7] == lb
+    assert m1.assignments[9] == lc && m1.assignments[10] == lc && m1.assignments[11] == lc
+
+    // Predict unseen test points
+    assert m1.predict([0.1, 0.1].to_vec()) == la
+    assert m1.predict([9.9, 0.0].to_vec()) == lb
+    assert m1.predict([5.1, 10.1].to_vec()) == lc
+
+    // Reject invalid inputs
+    assert fit_kmeans(pts, 20, 10, 1.0e-4, 1).is_err()
+}
+
+test "kmeans++ inertia monotonically improves vs initial centroids on 3D data" {
+    let mut pts: Vec<Vec<f64>> = Vec.new()
+    let mut i = 0
+    while i < 18 {
+        let base = if i < 6 { 0.0 } else if i < 12 { 20.0 } else { -20.0 }
+        let jitter = (i % 6).to_f64() * 0.5
+        pts.push([base + jitter, base - jitter, jitter].to_vec())
+        i += 1
+    }
+    let init_c = kmeans_plus_plus_init(pts, 3, 7).unwrap()
+    let mut init_a: Vec<i64> = Vec.new()
+    let mut j = 0
+    while j < 18 {
+        init_a.push(nearest_centroid_idx(pts[j], init_c))
+        j += 1
+    }
+    let init_inertia = compute_inertia(pts, init_c, init_a)
+    let model = fit_kmeans(pts, 3, 30, 1.0e-6, 7).unwrap()
+    assert model.inertia <= init_inertia + 1.0e-9
+    assert model.converged
+}
+
+test "prop: kmeans++ produces valid assignments in [0, k) and non-negative inertia" (seed: u64, mut rng: Tape) {
+    let k = rng.range(1, 5)
+    let n = rng.range(k, 18)
+    let mut pts: Vec<Vec<f64>> = Vec.new()
+    let mut i = 0
+    while i < n {
+        let x = rng.range(-50, 51).to_f64()
+        let y = rng.range(-50, 51).to_f64()
+        pts.push([x, y].to_vec())
+        i += 1
+    }
+    let model = fit_kmeans(pts, k, 25, 1.0e-5, rng.range(1, 1000)).unwrap()
+    assert model.centroids.len().to_i64() == k
+    assert model.assignments.len().to_i64() == n
+    assert model.inertia >= 0.0
+    let mut j = 0
+    while j < n {
+        let cid = model.assignments[j]
+        assert cid >= 0 && cid < k
+        assert model.predict(pts[j]) == cid
+        j += 1
+    }
+}

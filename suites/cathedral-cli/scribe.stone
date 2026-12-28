@@ -1,0 +1,704 @@
+/// Cathedral CLI Suite — Scribe (`scribe.stone`)
+///
+/// High-speed text & code search utility written in Stone.
+/// Supports recursive directory walking, case-insensitive matching (`-i`),
+/// match counts (`-c`), line numbers (`-n`), file-only listing (`-l`),
+/// and extension filtering (`--ext .stone`).
+///
+/// Usage:
+///   scribe [-i] [-c] [-n] [-l] [--ext .stone] <pattern> <path>
+///   scribe                   (prints usage & runs in-memory MemFs demo)
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct SearchMatch {
+    pub path: str,
+    pub line_number: i64,
+    pub column: i64,
+    pub line: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct FileSearchResult {
+    pub path: str,
+    pub match_count: i64,
+    pub matches: Vec<SearchMatch>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct SearchSummary {
+    pub files_scanned: i64,
+    pub files_matched: i64,
+    pub total_matches: i64,
+    pub results: Vec<FileSearchResult>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ScribeConfig {
+    pub pattern: str,
+    pub target_path: str,
+    pub ext_filter: str,
+    pub ignore_case: bool,
+    pub count_only: bool,
+    pub line_numbers: bool,
+    pub files_only: bool,
+    pub show_help: bool,
+    pub run_demo: bool,
+    pub error: str,
+}
+
+// ============================================================================
+// Pure @sanctuary Core Matching & Formatting Engine
+// ============================================================================
+
+@sanctuary
+pub fn to_ascii_lower_char(c: char) -> char {
+    let code = c.to_i64()
+    if code >= 65 && code <= 90 {
+        (code + 32).to_char()
+    } else {
+        c
+    }
+}
+
+@sanctuary
+pub fn to_ascii_lower(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push_str(to_ascii_lower_char(chars[i]).to_str())
+        i += 1
+    }
+    out
+}
+
+/// Finds the 1-based column of the first match of `pattern` in `line`, or 0 if not found.
+@sanctuary
+pub fn find_first_column(line: str, pattern: str, ignore_case: bool) -> i64
+    ensures { r => r >= 0 }
+{
+    let h_str = if ignore_case { to_ascii_lower(line) } else { line.clone() }
+    let n_str = if ignore_case { to_ascii_lower(pattern) } else { pattern.clone() }
+    let h_chars = h_str.chars()
+    let n_chars = n_str.chars()
+    let h_len = h_chars.len().to_i64()
+    let n_len = n_chars.len().to_i64()
+    if n_len == 0 || n_len > h_len {
+        return 0
+    }
+    let mut i = 0
+    while i + n_len <= h_len invariant { i >= 0 } {
+        let mut ok = true
+        let mut j = 0
+        while j < n_len invariant { j >= 0 && j <= n_len } {
+            if h_chars[i + j] != n_chars[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return i + 1
+        }
+        i += 1
+    }
+    0
+}
+
+/// Returns true if `line` contains `pattern` (respecting `ignore_case`).
+@sanctuary
+pub fn line_matches(line: str, pattern: str, ignore_case: bool) -> bool {
+    if pattern.is_empty() {
+        return false
+    }
+    if ignore_case {
+        to_ascii_lower(line).contains(to_ascii_lower(pattern))
+    } else {
+        line.contains(pattern)
+    }
+}
+
+/// Counts non-overlapping occurrences of `pattern` in `line`.
+@sanctuary
+pub fn count_line_occurrences(line: str, pattern: str, ignore_case: bool) -> i64
+    ensures { r => r >= 0 }
+{
+    let h_str = if ignore_case { to_ascii_lower(line) } else { line.clone() }
+    let n_str = if ignore_case { to_ascii_lower(pattern) } else { pattern.clone() }
+    let h_chars = h_str.chars()
+    let n_chars = n_str.chars()
+    let h_len = h_chars.len().to_i64()
+    let n_len = n_chars.len().to_i64()
+    if n_len == 0 || n_len > h_len {
+        return 0
+    }
+    let mut count = 0
+    let mut i = 0
+    while i + n_len <= h_len invariant { i >= 0 && count >= 0 } {
+        let mut matched = true
+        let mut j = 0
+        while j < n_len invariant { j >= 0 && j <= n_len } {
+            if h_chars[i + j] != n_chars[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            count += 1
+            i += n_len
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+/// Strips a single trailing '\r' from a line for clean cross-platform display.
+@sanctuary
+pub fn strip_cr(line: str) -> str {
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    if n > 0 && chars[n - 1] == '\r' {
+        let mut out = ""
+        let mut i = 0
+        while i < n - 1 invariant { i >= 0 && i <= n - 1 } {
+            out.push_str(chars[i].to_str())
+            i += 1
+        }
+        out
+    } else {
+        line.clone()
+    }
+}
+
+/// Searches all lines of `content` for `pattern` and returns every matching line record.
+@sanctuary
+pub fn search_text(path: str, content: str, pattern: str, ignore_case: bool) -> Vec<SearchMatch> {
+    let mut matches: Vec<SearchMatch> = Vec.new()
+    if pattern.is_empty() {
+        return matches
+    }
+    let needle = if ignore_case { to_ascii_lower(pattern) } else { pattern.clone() }
+    let all_lines = content.lines()
+    let total = all_lines.len().to_i64()
+    let mut i = 0
+    while i < total invariant { i >= 0 && i <= total } {
+        let clean = strip_cr(all_lines[i])
+        let hay = if ignore_case { to_ascii_lower(clean) } else { clean.clone() }
+        if hay.contains(needle) {
+            let col = find_first_column(clean, pattern, ignore_case)
+            matches.push(SearchMatch {
+                path: path.clone(),
+                line_number: i + 1,
+                column: col,
+                line: clean,
+            })
+        }
+        i += 1
+    }
+    matches
+}
+
+@sanctuary
+pub fn pad_left(s: str, width: i64, fill: str) -> str
+    requires { width >= 0 }
+{
+    let cur = s.chars().len().to_i64()
+    if cur >= width || fill.is_empty() {
+        return s.clone()
+    }
+    let needed = width - cur
+    let mut pad = ""
+    let mut i = 0
+    while i < needed invariant { i >= 0 && i <= needed } {
+        pad.push_str(fill)
+        i += 1
+    }
+    pad + s
+}
+
+@sanctuary
+pub fn format_match(m: SearchMatch, show_line_numbers: bool, show_path: bool) -> str {
+    let mut out = ""
+    if show_path {
+        out.push_str(m.path)
+        out.push_str(":")
+    }
+    if show_line_numbers {
+        out.push_str(m.line_number.to_str())
+        out.push_str(":")
+    }
+    out.push_str(m.line)
+    out
+}
+
+@sanctuary
+pub fn join_path(dir: str, entry: str) -> str {
+    if dir.is_empty() || dir == "." {
+        entry.clone()
+    } else if dir.ends_with("/") {
+        dir + entry
+    } else {
+        dir + "/" + entry
+    }
+}
+
+@sanctuary
+pub fn should_skip_entry(name: str) -> bool {
+    name.starts_with(".") || name == "target" || name == "node_modules"
+}
+
+@sanctuary
+pub fn matches_extension(path: str, ext_filter: str) -> bool {
+    if ext_filter.is_empty() {
+        true
+    } else {
+        path.ends_with(ext_filter)
+    }
+}
+
+/// Parses CLI arguments (excluding argv[0]) into a typed `ScribeConfig`.
+@sanctuary
+pub fn parse_args(args: Vec<str>) -> ScribeConfig {
+    let mut cfg = ScribeConfig {
+        pattern: "",
+        target_path: "",
+        ext_filter: "",
+        ignore_case: false,
+        count_only: false,
+        line_numbers: false,
+        files_only: false,
+        show_help: false,
+        run_demo: false,
+        error: "",
+    }
+
+    let n = args.len().to_i64()
+    if n == 0 {
+        cfg.run_demo = true
+        return cfg
+    }
+
+    let mut pos_args: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            cfg.show_help = true
+            return cfg
+        } else if arg == "--demo" {
+            cfg.run_demo = true
+            return cfg
+        } else if arg == "--ignore-case" {
+            cfg.ignore_case = true
+        } else if arg == "--count" {
+            cfg.count_only = true
+        } else if arg == "--line-number" {
+            cfg.line_numbers = true
+        } else if arg == "--files-with-matches" {
+            cfg.files_only = true
+        } else if arg == "--ext" {
+            if i + 1 < n {
+                i += 1
+                cfg.ext_filter = args[i].clone()
+            } else {
+                cfg.error = "missing value for --ext"
+                return cfg
+            }
+        } else if arg.starts_with("-") && arg.len().to_i64() > 1 && !arg.starts_with("--") {
+            let fchars = arg.chars()
+            let fn_len = fchars.len().to_i64()
+            let mut k = 1
+            while k < fn_len invariant { k >= 1 && k <= fn_len } {
+                let fl = fchars[k]
+                if fl == 'i' {
+                    cfg.ignore_case = true
+                } else if fl == 'c' {
+                    cfg.count_only = true
+                } else if fl == 'n' {
+                    cfg.line_numbers = true
+                } else if fl == 'l' {
+                    cfg.files_only = true
+                } else if fl == 'h' {
+                    cfg.show_help = true
+                    return cfg
+                } else {
+                    cfg.error = "unknown flag: -" + fl.to_str()
+                    return cfg
+                }
+                k += 1
+            }
+        } else {
+            pos_args.push(arg)
+        }
+        i += 1
+    }
+
+    let pcount = pos_args.len().to_i64()
+    if pcount == 0 {
+        cfg.error = "missing <pattern> and <path>"
+        return cfg
+    } else if pcount == 1 {
+        cfg.pattern = pos_args[0].clone()
+        cfg.target_path = "."
+    } else {
+        cfg.pattern = pos_args[0].clone()
+        cfg.target_path = pos_args[1].clone()
+    }
+    cfg
+}
+
+@sanctuary
+pub fn usage_text() -> str {
+    "Cathedral CLI — Scribe (High-Speed Code & Text Search)\n" +
+    "Usage:\n" +
+    "  scribe [-i] [-c] [-n] [-l] [--ext <suffix>] <pattern> <path>\n" +
+    "\nOptions:\n" +
+    "  -i, --ignore-case         Case-insensitive search\n" +
+    "  -c, --count               Print match counts per file and total\n" +
+    "  -n, --line-number         Prefix each match with 1-based line number\n" +
+    "  -l, --files-with-matches  List only paths of matching files\n" +
+    "  --ext <suffix>            Filter files by extension (e.g. .stone)\n" +
+    "  --demo                    Run built-in MemFs self-demonstration\n" +
+    "  -h, --help                Show this help message"
+}
+
+@sanctuary
+pub fn render_summary(summary: SearchSummary, cfg: ScribeConfig) -> str {
+    let mut out = ""
+    let show_path = summary.files_scanned > 1 || cfg.files_only || cfg.count_only
+    let rlen = summary.results.len().to_i64()
+    let mut i = 0
+    while i < rlen invariant { i >= 0 && i <= rlen } {
+        let res = summary.results[i]
+        if cfg.files_only {
+            out.push_str(res.path)
+            out.push_str("\n")
+        } else if cfg.count_only {
+            out.push_str(res.path)
+            out.push_str(": ")
+            out.push_str(res.match_count.to_str())
+            out.push_str("\n")
+        } else {
+            let mlen = res.matches.len().to_i64()
+            let mut j = 0
+            while j < mlen invariant { j >= 0 && j <= mlen } {
+                out.push_str(format_match(res.matches[j], cfg.line_numbers, show_path))
+                out.push_str("\n")
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if cfg.count_only {
+        out.push_str("Total: ${summary.total_matches} matches across ${summary.files_matched}/${summary.files_scanned} files\n")
+    }
+    out
+}
+
+// ============================================================================
+// Effectful Filesystem Search (`needs { Fs }`)
+// ============================================================================
+
+pub fn collect_files(root: str, ext_filter: str, mut out: Vec<str>) -> ()
+    needs { Fs }
+{
+    if !Fs.exists(root) {
+        return
+    }
+    if Fs.is_file(root) {
+        if matches_extension(root, ext_filter) {
+            out.push(root.clone())
+        }
+        return
+    }
+    if Fs.is_dir(root) {
+        let entries = try {
+            Fs.list_dir(root)
+        } catch {
+            IoError => Vec.new()
+        }
+        let n = entries.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let entry = entries[i]
+            if !should_skip_entry(entry) {
+                let full = join_path(root, entry)
+                if Fs.is_dir(full) {
+                    collect_files(full, ext_filter, mut out)
+                } else if Fs.is_file(full) {
+                    if matches_extension(full, ext_filter) {
+                        out.push(full)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+pub fn search_path(cfg: ScribeConfig) -> SearchSummary
+    needs { Fs }
+{
+    let mut files: Vec<str> = Vec.new()
+    collect_files(cfg.target_path, cfg.ext_filter, mut files)
+    let fcount = files.len().to_i64()
+    let mut results: Vec<FileSearchResult> = Vec.new()
+    let mut files_matched = 0
+    let mut total_matches = 0
+    let mut i = 0
+    while i < fcount invariant { i >= 0 && i <= fcount && files_matched >= 0 && total_matches >= 0 } {
+        let fpath = files[i]
+        let content = try {
+            Fs.read_text(fpath)
+        } catch {
+            IoError => ""
+        }
+        let found = search_text(fpath, content, cfg.pattern, cfg.ignore_case)
+        let mcount = found.len().to_i64()
+        if mcount > 0 {
+            files_matched += 1
+            total_matches += mcount
+            results.push(FileSearchResult {
+                path: fpath,
+                match_count: mcount,
+                matches: found,
+            })
+        }
+        i += 1
+    }
+    SearchSummary {
+        files_scanned: fcount,
+        files_matched: files_matched,
+        total_matches: total_matches,
+        results: results,
+    }
+}
+
+@sanctuary
+pub fn run_self_demo() -> str {
+    let doc1 = "/// Liturgical calendar helpers\n@sanctuary\npub fn is_sunday(day: i64) -> bool { day == 0 }\n// Gloria in excelsis Deo\n"
+    let doc2 = "/// Pure geometry\n@sanctuary\npub fn clamp(x: i64, lo: i64, hi: i64) -> i64 { x }\n"
+
+    let m1 = search_text("scriptorium/liturgy.stone", doc1, "@sanctuary", false)
+    let m2 = search_text("scriptorium/math.stone", doc2, "@sanctuary", false)
+
+    let mut results: Vec<FileSearchResult> = Vec.new()
+    results.push(FileSearchResult {
+        path: "scriptorium/liturgy.stone",
+        match_count: m1.len().to_i64(),
+        matches: m1,
+    })
+    results.push(FileSearchResult {
+        path: "scriptorium/math.stone",
+        match_count: m2.len().to_i64(),
+        matches: m2,
+    })
+
+    let total_m = results[0].match_count + results[1].match_count
+    let summary = SearchSummary {
+        files_scanned: 2,
+        files_matched: 2,
+        total_matches: total_m,
+        results: results,
+    }
+    let cfg = ScribeConfig {
+        pattern: "@sanctuary",
+        target_path: "scriptorium",
+        ext_filter: ".stone",
+        ignore_case: false,
+        count_only: false,
+        line_numbers: true,
+        files_only: false,
+        show_help: false,
+        run_demo: false,
+        error: "",
+    }
+    render_summary(summary, cfg)
+}
+
+// ============================================================================
+// CLI Entry Point
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { Host } {
+        let raw_args = Env.args()
+        let mut cli_args: Vec<str> = Vec.new()
+        let total = raw_args.len().to_i64()
+        let mut i = 1
+        while i < total invariant { i >= 1 && i <= total } {
+            cli_args.push(raw_args[i])
+            i += 1
+        }
+
+        let cfg = parse_args(cli_args)
+        if cfg.show_help {
+            Stdio.println(usage_text())
+            return 0
+        }
+        if cfg.run_demo {
+            Stdio.println(usage_text())
+            Stdio.println("\n--- Scribe Self-Demo (@sanctuary: `scribe -n @sanctuary scriptorium`) ---")
+            Stdio.print(run_self_demo())
+            return 0
+        }
+        if !cfg.error.is_empty() {
+            Stdio.eprintln("scribe error: ${cfg.error}")
+            Stdio.eprintln("Run `scribe --help` for usage.")
+            return 1
+        }
+        if !Fs.exists(cfg.target_path) {
+            Stdio.eprintln("scribe error: path not found: ${cfg.target_path}")
+            return 1
+        }
+
+        let summary = search_path(cfg)
+        let rendered = render_summary(summary, cfg)
+        if !rendered.is_empty() {
+            Stdio.print(rendered)
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests (Zero Real Disk Access via `entrust { MemFs }`)
+// ============================================================================
+
+test "sanctuary line matching case-sensitive and case-insensitive" {
+    assert line_matches("Super hanc petram", "petram", false)
+    assert !line_matches("Super hanc petram", "PETRAM", false)
+    assert line_matches("Super hanc petram", "PETRAM", true)
+    assert !line_matches("Super hanc petram", "", true)
+
+    assert find_first_column("Kyrie eleison", "eleison", false) == 7
+    assert find_first_column("Kyrie eleison", "KYRIE", true) == 1
+    assert find_first_column("Kyrie eleison", "Sanctus", true) == 0
+
+    assert count_line_occurrences("laudate Dominum, laudate eum", "laudate", false) == 2
+    assert count_line_occurrences("Laudate Dominum, LAUDATE eum", "laudate", true) == 2
+    assert count_line_occurrences("Stone", "", false) == 0
+}
+
+test "sanctuary search_text and formatting" {
+    let doc = "fn alpha() {}\n@sanctuary\nfn beta() {}\n// @SANCTUARY note\n"
+    let exact = search_text("sample.stone", doc, "@sanctuary", false)
+    assert exact.len() == 1
+    assert exact[0].line_number == 2
+    assert exact[0].column == 1
+    assert format_match(exact[0], true, true) == "sample.stone:2:@sanctuary"
+    assert format_match(exact[0], false, true) == "sample.stone:@sanctuary"
+    assert format_match(exact[0], true, false) == "2:@sanctuary"
+
+    let folded = search_text("sample.stone", doc, "@sanctuary", true)
+    assert folded.len() == 2
+    assert folded[1].line_number == 4
+}
+
+test "cli argument parsing flags and combined short options" {
+    let mut a1: Vec<str> = Vec.new()
+    a1.push("-in")
+    a1.push("--ext")
+    a1.push(".stone")
+    a1.push("sanctuary")
+    a1.push("canon")
+    let c1 = parse_args(a1)
+    assert c1.ignore_case
+    assert c1.line_numbers
+    assert !c1.count_only
+    assert c1.ext_filter == ".stone"
+    assert c1.pattern == "sanctuary"
+    assert c1.target_path == "canon"
+    assert c1.error.is_empty()
+
+    let empty: Vec<str> = Vec.new()
+    let c2 = parse_args(empty)
+    assert c2.run_demo
+
+    let mut a3: Vec<str> = Vec.new()
+    a3.push("-c")
+    a3.push("pub fn")
+    a3.push("canon")
+    let c3 = parse_args(a3)
+    assert c3.count_only
+    assert c3.pattern == "pub fn"
+}
+
+test "memfs recursive search with -i -c -n and --ext" {
+    entrust { MemFs } {
+        try {
+            Fs.mkdir("vault")
+            Fs.write_text("vault/alpha.stone", "@sanctuary\npub fn one() -> i64 { 1 }\n// SANCTUARY note\n")
+            Fs.write_text("vault/nested/beta.stone", "pub fn two() -> i64 { 2 }\n@sanctuary\n")
+            Fs.write_text("vault/notes.md", "Mentions @sanctuary in docs\n")
+        } catch {
+            IoError => {}
+        }
+
+        // Case-sensitive search across all files
+        let cfg1 = ScribeConfig {
+            pattern: "@sanctuary",
+            target_path: "vault",
+            ext_filter: "",
+            ignore_case: false,
+            count_only: false,
+            line_numbers: true,
+            files_only: false,
+            show_help: false,
+            run_demo: false,
+            error: "",
+        }
+        let s1 = search_path(cfg1)
+        assert s1.files_scanned == 3
+        assert s1.files_matched == 3
+        assert s1.total_matches == 3
+
+        // Extension-filtered + case-insensitive count mode
+        let cfg2 = ScribeConfig {
+            pattern: "sanctuary",
+            target_path: "vault",
+            ext_filter: ".stone",
+            ignore_case: true,
+            count_only: true,
+            line_numbers: false,
+            files_only: false,
+            show_help: false,
+            run_demo: false,
+            error: "",
+        }
+        let s2 = search_path(cfg2)
+        assert s2.files_scanned == 2
+        assert s2.files_matched == 2
+        assert s2.total_matches == 3
+        let out2 = render_summary(s2, cfg2)
+        assert out2.contains("vault/alpha.stone: 2")
+        assert out2.contains("vault/nested/beta.stone: 1")
+        assert out2.contains("Total: 3 matches across 2/2 files")
+    }
+}
+
+test "self demo produces expected memfs output" {
+    let demo = run_self_demo()
+    assert demo.contains("scriptorium/liturgy.stone:2:@sanctuary")
+    assert demo.contains("scriptorium/math.stone:2:@sanctuary")
+}
+
+test "prop: count_line_occurrences is non-negative and bounded" (seed: u64, mut rng: Tape) {
+    let reps = rng.range(0, 12)
+    let mut line = ""
+    let mut i = 0
+    while i < reps invariant { i >= 0 && i <= reps } {
+        line.push_str("pax ")
+        i += 1
+    }
+    let cnt = count_line_occurrences(line, "PAX", true)
+    assert cnt == reps
+    assert cnt >= 0
+}

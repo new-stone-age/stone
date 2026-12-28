@@ -1,0 +1,925 @@
+/// Stone First-Party Package — Base64URL, HMAC-SHA256 & JWT (HS256) (`pkg.jwt`)
+///
+/// Pure-Stone implementation of:
+/// - **Base64URL** (RFC 4648 §5, unpadded URL-safe alphabet)
+/// - **SHA-256 & HMAC-SHA256** (FIPS 180-4 / RFC 4231) + `ct_eq`
+/// - **JWT (HS256)** token issuance, header/algorithm validation (`alg=HS256`
+///   only, rejecting `alg=none` downgrades), signature verification, and
+///   deterministic `exp`/`nbf` expiry checking via the `Clock` office (`FixedClock`).
+///
+/// SECURITY NOTICE: Uses unaudited educational/reference pure-Stone SHA-256 and
+/// HMAC-SHA256 primitives (see `pkg/crypto/crypto.stone` and `SECURITY.md`).
+
+// ============================================================================
+// Base64URL Codec (RFC 4648 §5, Unpadded) — Pure @sanctuary
+// ============================================================================
+
+const MASK32: i64 = 0xFFFFFFFF
+
+@sanctuary
+pub fn b64url_char(v: i64) -> str
+    requires { v >= 0, v <= 63 }
+{
+    if v < 26 {
+        (65 + v).to_char().to_str()
+    } else if v < 52 {
+        (97 + (v - 26)).to_char().to_str()
+    } else if v < 62 {
+        (48 + (v - 52)).to_char().to_str()
+    } else if v == 62 {
+        "-"
+    } else {
+        "_"
+    }
+}
+
+@sanctuary
+pub fn b64url_val(c: char) -> i64 {
+    let code = c.to_i64()
+    if code >= 65 && code <= 90 {
+        code - 65
+    } else if code >= 97 && code <= 122 {
+        code - 97 + 26
+    } else if code >= 48 && code <= 57 {
+        code - 48 + 52
+    } else if code == 45 {
+        62
+    } else if code == 95 {
+        63
+    } else {
+        -1
+    }
+}
+
+/// Encodes `data` to unpadded Base64URL (RFC 4648 §5).
+@sanctuary
+pub fn base64url_encode(data: Bytes) -> str {
+    let n = data.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i + 3 <= n invariant { i >= 0 && i <= n } {
+        let b0 = data[i].to_i64() & 0xFF
+        let b1 = data[i + 1].to_i64() & 0xFF
+        let b2 = data[i + 2].to_i64() & 0xFF
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_str(b64url_char((triple >> 18) & 0x3F))
+        out.push_str(b64url_char((triple >> 12) & 0x3F))
+        out.push_str(b64url_char((triple >> 6) & 0x3F))
+        out.push_str(b64url_char(triple & 0x3F))
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let b0 = data[i].to_i64() & 0xFF
+        out.push_str(b64url_char((b0 >> 2) & 0x3F))
+        out.push_str(b64url_char((b0 & 0x03) << 4))
+    } else if rem == 2 {
+        let b0 = data[i].to_i64() & 0xFF
+        let b1 = data[i + 1].to_i64() & 0xFF
+        out.push_str(b64url_char((b0 >> 2) & 0x3F))
+        out.push_str(b64url_char(((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)))
+        out.push_str(b64url_char((b1 & 0x0F) << 2))
+    }
+    out
+}
+
+/// Decodes unpadded (or `=`-padded) Base64URL string into `Bytes`.
+@sanctuary
+pub fn base64url_decode(s: str) -> Result<Bytes, str> {
+    let chars = s.chars()
+    let mut n = chars.len().to_i64()
+    // Strip optional trailing '=' padding
+    while n > 0 && chars[n - 1] == '=' invariant { n >= 0 } {
+        n -= 1
+    }
+    if n % 4 == 1 {
+        return .Err("invalid base64url length")
+    }
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i + 4 <= n invariant { i >= 0 && i <= n } {
+        let v0 = b64url_val(chars[i])
+        let v1 = b64url_val(chars[i + 1])
+        let v2 = b64url_val(chars[i + 2])
+        let v3 = b64url_val(chars[i + 3])
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+            return .Err("invalid base64url character")
+        }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.push(((triple >> 16) & 0xFF).to_u8())
+        out.push(((triple >> 8) & 0xFF).to_u8())
+        out.push((triple & 0xFF).to_u8())
+        i += 4
+    }
+    let rem = n - i
+    if rem == 2 {
+        let v0 = b64url_val(chars[i])
+        let v1 = b64url_val(chars[i + 1])
+        if v0 < 0 || v1 < 0 {
+            return .Err("invalid base64url character")
+        }
+        out.push((((v0 << 2) | (v1 >> 4)) & 0xFF).to_u8())
+    } else if rem == 3 {
+        let v0 = b64url_val(chars[i])
+        let v1 = b64url_val(chars[i + 1])
+        let v2 = b64url_val(chars[i + 2])
+        if v0 < 0 || v1 < 0 || v2 < 0 {
+            return .Err("invalid base64url character")
+        }
+        out.push((((v0 << 2) | (v1 >> 4)) & 0xFF).to_u8())
+        out.push(((((v1 & 0x0F) << 4) | (v2 >> 2)) & 0xFF).to_u8())
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn bytes_to_ascii_str(bs: Bytes) -> str {
+    let n = bs.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = bs[i].to_i64() & 0xFF
+        out.push_str(b.to_char().to_str())
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Stone SHA-256, HMAC-SHA256 & Constant-Time Equality
+// ============================================================================
+
+@sanctuary
+fn u32_add(a: i64, b: i64) -> i64 {
+    ((a & MASK32) + (b & MASK32)) & MASK32
+}
+
+@sanctuary
+fn u32_rotr(x: i64, n: i64) -> i64
+    requires { n > 0, n < 32 }
+{
+    let v = x & MASK32
+    ((v >> n) | ((v << (32 - n)) & MASK32)) & MASK32
+}
+
+@sanctuary
+fn u32_shr(x: i64, n: i64) -> i64
+    requires { n >= 0, n < 32 }
+{
+    (x & MASK32) >> n
+}
+
+@sanctuary
+fn u32_not(x: i64) -> i64 {
+    (x ^ MASK32) & MASK32
+}
+
+@sanctuary
+fn u32_to_be_bytes(word: i64) -> Bytes {
+    let w = word & MASK32
+    let mut out = Bytes.new()
+    out.push(((w >> 24) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push((w & 0xFF).to_u8())
+    out
+}
+
+@sanctuary
+pub fn ct_eq(a: Bytes, b: Bytes) -> bool {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    if na != nb {
+        return false
+    }
+    let mut diff = 0
+    let mut i = 0
+    while i < na invariant { i >= 0 && i <= na } {
+        diff = diff | ((a[i].to_i64() & 0xFF) ^ (b[i].to_i64() & 0xFF))
+        i += 1
+    }
+    diff == 0
+}
+
+@sanctuary
+fn sha256_k() -> Vec<i64> {
+    let mut k: Vec<i64> = Vec.new()
+    k.push(0x428a2f98)
+    k.push(0x71374491)
+    k.push(0xb5c0fbcf)
+    k.push(0xe9b5dba5)
+    k.push(0x3956c25b)
+    k.push(0x59f111f1)
+    k.push(0x923f82a4)
+    k.push(0xab1c5ed5)
+    k.push(0xd807aa98)
+    k.push(0x12835b01)
+    k.push(0x243185be)
+    k.push(0x550c7dc3)
+    k.push(0x72be5d74)
+    k.push(0x80deb1fe)
+    k.push(0x9bdc06a7)
+    k.push(0xc19bf174)
+    k.push(0xe49b69c1)
+    k.push(0xefbe4786)
+    k.push(0x0fc19dc6)
+    k.push(0x240ca1cc)
+    k.push(0x2de92c6f)
+    k.push(0x4a7484aa)
+    k.push(0x5cb0a9dc)
+    k.push(0x76f988da)
+    k.push(0x983e5152)
+    k.push(0xa831c66d)
+    k.push(0xb00327c8)
+    k.push(0xbf597fc7)
+    k.push(0xc6e00bf3)
+    k.push(0xd5a79147)
+    k.push(0x06ca6351)
+    k.push(0x14292967)
+    k.push(0x27b70a85)
+    k.push(0x2e1b2138)
+    k.push(0x4d2c6dfc)
+    k.push(0x53380d13)
+    k.push(0x650a7354)
+    k.push(0x766a0abb)
+    k.push(0x81c2c92e)
+    k.push(0x92722c85)
+    k.push(0xa2bfe8a1)
+    k.push(0xa81a664b)
+    k.push(0xc24b8b70)
+    k.push(0xc76c51a3)
+    k.push(0xd192e819)
+    k.push(0xd6990624)
+    k.push(0xf40e3585)
+    k.push(0x106aa070)
+    k.push(0x19a4c116)
+    k.push(0x1e376c08)
+    k.push(0x2748774c)
+    k.push(0x34b0bcb5)
+    k.push(0x391c0cb3)
+    k.push(0x4ed8aa4a)
+    k.push(0x5b9cca4f)
+    k.push(0x682e6ff3)
+    k.push(0x748f82ee)
+    k.push(0x78a5636f)
+    k.push(0x84c87814)
+    k.push(0x8cc70208)
+    k.push(0x90befffa)
+    k.push(0xa4506ceb)
+    k.push(0xbef9a3f7)
+    k.push(0xc67178f2)
+    k
+}
+
+@sanctuary
+pub fn sha256(data: Bytes) -> Bytes {
+    let orig_len = data.len().to_i64()
+    let bit_len = orig_len * 8
+    let mut msg = data.clone()
+    msg.push(0x80u8)
+    while (msg.len().to_i64() % 64) != 56 invariant { true } {
+        msg.push(0u8)
+    }
+    msg.extend(u32_to_be_bytes((bit_len >> 32) & MASK32))
+    msg.extend(u32_to_be_bytes(bit_len & MASK32))
+
+    let k = sha256_k()
+    let mut h0: i64 = 0x6a09e667
+    let mut h1: i64 = 0xbb67ae85
+    let mut h2: i64 = 0x3c6ef372
+    let mut h3: i64 = 0xa54ff53a
+    let mut h4: i64 = 0x510e527f
+    let mut h5: i64 = 0x9b05688c
+    let mut h6: i64 = 0x1f83d9ab
+    let mut h7: i64 = 0x5be0cd19
+
+    let mut w: Vec<i64> = Vec.new()
+    let mut wi = 0
+    while wi < 64 invariant { wi >= 0 && wi <= 64 } {
+        w.push(0)
+        wi += 1
+    }
+
+    let total_len = msg.len().to_i64()
+    let mut offset = 0
+    while offset < total_len invariant { offset >= 0 && offset <= total_len } {
+        let mut t = 0
+        while t < 16 invariant { t >= 0 && t <= 16 } {
+            let p = offset + t * 4
+            let b0 = msg[p].to_i64() & 0xFF
+            let b1 = msg[p + 1].to_i64() & 0xFF
+            let b2 = msg[p + 2].to_i64() & 0xFF
+            let b3 = msg[p + 3].to_i64() & 0xFF
+            w.set(t, ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & MASK32)
+            t += 1
+        }
+        let mut t2 = 16
+        while t2 < 64 invariant { t2 >= 16 && t2 <= 64 } {
+            let w15 = w[t2 - 15]
+            let w2 = w[t2 - 2]
+            let s0 = (u32_rotr(w15, 7) ^ u32_rotr(w15, 18) ^ u32_shr(w15, 3)) & MASK32
+            let s1 = (u32_rotr(w2, 17) ^ u32_rotr(w2, 19) ^ u32_shr(w2, 10)) & MASK32
+            w.set(t2, u32_add(u32_add(w[t2 - 16], s0), u32_add(w[t2 - 7], s1)))
+            t2 += 1
+        }
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut h = h7
+
+        let mut r = 0
+        while r < 64 invariant { r >= 0 && r <= 64 } {
+            let s1 = (u32_rotr(e, 6) ^ u32_rotr(e, 11) ^ u32_rotr(e, 25)) & MASK32
+            let ch = ((e & f) ^ (u32_not(e) & g)) & MASK32
+            let temp1 = u32_add(u32_add(u32_add(h, s1), ch), u32_add(k[r], w[r]))
+            let s0 = (u32_rotr(a, 2) ^ u32_rotr(a, 13) ^ u32_rotr(a, 22)) & MASK32
+            let maj = ((a & b) ^ (a & c) ^ (b & c)) & MASK32
+            let temp2 = u32_add(s0, maj)
+
+            h = g
+            g = f
+            f = e
+            e = u32_add(d, temp1)
+            d = c
+            c = b
+            b = a
+            a = u32_add(temp1, temp2)
+            r += 1
+        }
+        h0 = u32_add(h0, a)
+        h1 = u32_add(h1, b)
+        h2 = u32_add(h2, c)
+        h3 = u32_add(h3, d)
+        h4 = u32_add(h4, e)
+        h5 = u32_add(h5, f)
+        h6 = u32_add(h6, g)
+        h7 = u32_add(h7, h)
+        offset += 64
+    }
+
+    let mut digest = Bytes.new()
+    digest.extend(u32_to_be_bytes(h0))
+    digest.extend(u32_to_be_bytes(h1))
+    digest.extend(u32_to_be_bytes(h2))
+    digest.extend(u32_to_be_bytes(h3))
+    digest.extend(u32_to_be_bytes(h4))
+    digest.extend(u32_to_be_bytes(h5))
+    digest.extend(u32_to_be_bytes(h6))
+    digest.extend(u32_to_be_bytes(h7))
+    digest
+}
+
+@sanctuary
+pub fn hmac_sha256(key: Bytes, msg: Bytes) -> Bytes {
+    let block_size = 64
+    let mut k_block = if key.len().to_i64() > block_size {
+        sha256(key)
+    } else {
+        key.clone()
+    }
+    while k_block.len().to_i64() < block_size invariant { true } {
+        k_block.push(0u8)
+    }
+    let mut ipad = Bytes.new()
+    let mut opad = Bytes.new()
+    let mut i = 0
+    while i < block_size invariant { i >= 0 && i <= block_size } {
+        let kb = k_block[i].to_i64() & 0xFF
+        ipad.push((kb ^ 0x36).to_u8())
+        opad.push((kb ^ 0x5c).to_u8())
+        i += 1
+    }
+    ipad.extend(msg)
+    let inner = sha256(ipad)
+    opad.extend(inner)
+    sha256(opad)
+}
+
+@sanctuary
+pub fn hmac_sha256_verify(key: Bytes, msg: Bytes, sig: Bytes) -> bool {
+    ct_eq(hmac_sha256(key, msg), sig)
+}
+
+// ============================================================================
+// JWT Types & Minimal Pure-Stone JSON Claims Codec
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct JwtClaims {
+    pub sub: str,
+    pub iss: str,
+    pub aud: str,
+    pub iat: i64,
+    pub exp: i64,
+    pub nbf: i64,
+    pub jti: str,
+    pub role: str,
+}
+
+impl JwtClaims {
+    @sanctuary
+    pub fn new(sub: str, iss: str, aud: str, iat: i64, exp: i64, jti: str, role: str) -> JwtClaims {
+        JwtClaims {
+            sub: sub.clone(),
+            iss: iss.clone(),
+            aud: aud.clone(),
+            iat: iat,
+            exp: exp,
+            nbf: 0,
+            jti: jti.clone(),
+            role: role.clone(),
+        }
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum JwtError {
+    MalformedToken,
+    InvalidBase64,
+    InvalidHeader,
+    UnsupportedAlgorithm,
+    InvalidSignature,
+    TokenExpired,
+    TokenNotYetValid,
+    InvalidClaims,
+}
+
+@sanctuary
+fn json_escape(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn encode_claims_json(c: JwtClaims) -> str {
+    "{\"sub\":\"" + json_escape(c.sub)
+        + "\",\"iss\":\"" + json_escape(c.iss)
+        + "\",\"aud\":\"" + json_escape(c.aud)
+        + "\",\"iat\":" + c.iat.to_str()
+        + ",\"exp\":" + c.exp.to_str()
+        + ",\"nbf\":" + c.nbf.to_str()
+        + ",\"jti\":\"" + json_escape(c.jti)
+        + "\",\"role\":\"" + json_escape(c.role) + "\"}"
+}
+
+@sanctuary
+fn skip_ws(chars: Vec<char>, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 }
+{
+    let n = chars.len().to_i64()
+    let mut i = pos + 0
+    while i < n invariant { i >= 0 } {
+        let code = chars[i].to_i64()
+        if code == 32 || code == 9 || code == 10 || code == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+@sanctuary
+fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
+    let chars = src.chars()
+    let n = chars.len().to_i64()
+    let mut i = skip_ws(chars.clone(), 0)
+    if i >= n || chars[i] != '{' {
+        return .Err("expected JSON object")
+    }
+    i += 1
+    let mut out: Map<str, str> = Map.new()
+    i = skip_ws(chars.clone(), i)
+    if i < n && chars[i] == '}' {
+        return .Ok(out)
+    }
+
+    while i < n invariant { i >= 0 } {
+        i = skip_ws(chars.clone(), i)
+        if i >= n || chars[i] != '"' {
+            return .Err("expected quoted key")
+        }
+        i += 1
+        let mut key = ""
+        let mut key_closed = false
+        while i < n invariant { i >= 0 } {
+            let ch = chars[i]
+            if ch == '\\' && i + 1 < n {
+                let nxt = chars[i + 1]
+                if nxt == '"' { key.push_str("\"") }
+                else if nxt == '\\' { key.push_str("\\") }
+                else if nxt == 'n' { key.push_str("\n") }
+                else if nxt == 'r' { key.push_str("\r") }
+                else if nxt == 't' { key.push_str("\t") }
+                else { key.push_str(nxt.to_str()) }
+                i += 2
+            } else if ch == '"' {
+                i += 1
+                key_closed = true
+                break
+            } else {
+                key.push_str(ch.to_str())
+                i += 1
+            }
+        }
+        if !key_closed {
+            return .Err("unterminated key string")
+        }
+        i = skip_ws(chars.clone(), i)
+        if i >= n || chars[i] != ':' {
+            return .Err("expected colon")
+        }
+        i += 1
+        i = skip_ws(chars.clone(), i)
+        if i >= n {
+            return .Err("unexpected EOF in value")
+        }
+
+        let mut val = ""
+        if chars[i] == '"' {
+            i += 1
+            let mut val_closed = false
+            while i < n invariant { i >= 0 } {
+                let ch = chars[i]
+                if ch == '\\' && i + 1 < n {
+                    let nxt = chars[i + 1]
+                    if nxt == '"' { val.push_str("\"") }
+                    else if nxt == '\\' { val.push_str("\\") }
+                    else if nxt == 'n' { val.push_str("\n") }
+                    else if nxt == 'r' { val.push_str("\r") }
+                    else if nxt == 't' { val.push_str("\t") }
+                    else { val.push_str(nxt.to_str()) }
+                    i += 2
+                } else if ch == '"' {
+                    i += 1
+                    val_closed = true
+                    break
+                } else {
+                    val.push_str(ch.to_str())
+                    i += 1
+                }
+            }
+            if !val_closed {
+                return .Err("unterminated value string")
+            }
+        } else {
+            // Number / bool / null token
+            while i < n invariant { i >= 0 } {
+                let ch = chars[i]
+                let code = ch.to_i64()
+                if ch == ',' || ch == '}' || code == 32 || code == 9 || code == 10 || code == 13 {
+                    break
+                }
+                val.push_str(ch.to_str())
+                i += 1
+            }
+            if val.is_empty() {
+                return .Err("empty JSON value")
+            }
+        }
+
+        let _ = out.insert(key, val)
+        i = skip_ws(chars.clone(), i)
+        if i < n && chars[i] == ',' {
+            i += 1
+        } else if i < n && chars[i] == '}' {
+            i += 1
+            break
+        } else {
+            return .Err("expected comma or closing brace")
+        }
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn parse_i64_decimal(s: str) -> Result<i64, str> {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return .Err("empty integer")
+    }
+    let mut neg = false
+    let mut i = 0
+    if chars[0] == '-' {
+        neg = true
+        i = 1
+        if n == 1 {
+            return .Err("dangling minus sign")
+        }
+    }
+    let mut acc: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let code = chars[i].to_i64()
+        if code < 48 || code > 57 {
+            return .Err("non-digit in integer")
+        }
+        acc = acc * 10 + (code - 48)
+        i += 1
+    }
+    if neg { .Ok(0 - acc) } else { .Ok(acc) }
+}
+
+@sanctuary
+fn map_get_str(m: Map<str, str>, key: str) -> str {
+    match m.get(key) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+@sanctuary
+fn map_get_i64(m: Map<str, str>, key: str) -> Result<i64, str> {
+    match m.get(key) {
+        .Some(v) => parse_i64_decimal(v),
+        .None => .Ok(0),
+    }
+}
+
+// ============================================================================
+// JWT HS256 Signing & Verification (Pure @sanctuary + `Clock` Office)
+// ============================================================================
+
+/// Signs arbitrary JSON header & payload strings with HS256 (RFC 7519).
+@sanctuary
+pub fn jwt_sign_raw_hs256(header_json: str, payload_json: str, secret: str) -> str {
+    let h_b64 = base64url_encode(Bytes.from_str(header_json))
+    let p_b64 = base64url_encode(Bytes.from_str(payload_json))
+    let signing_input = h_b64 + "." + p_b64
+    let sig = hmac_sha256(Bytes.from_str(secret), Bytes.from_str(signing_input))
+    let s_b64 = base64url_encode(sig)
+    signing_input + "." + s_b64
+}
+
+/// Creates a signed HS256 JWT from structured `JwtClaims`.
+@sanctuary
+pub fn jwt_sign_hs256(claims: JwtClaims, secret: str) -> str {
+    let header_json = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let payload_json = encode_claims_json(claims)
+    jwt_sign_raw_hs256(header_json, payload_json, secret)
+}
+
+/// Verifies an HS256 JWT against `secret` at explicit Unix timestamp `now_unix_sec`.
+/// Rejects malformed tokens, non-HS256 algorithms (e.g. `alg: "none"`),
+/// invalid HMAC signatures (using `ct_eq`), expired tokens (`now >= exp`),
+/// and not-yet-valid tokens (`now < nbf`).
+@sanctuary
+pub fn jwt_verify_hs256_at(token: str, secret: str, now_unix_sec: i64) -> Result<JwtClaims, JwtError> {
+    let parts = token.split(".")
+    if parts.len().to_i64() != 3 {
+        return .Err(JwtError.MalformedToken)
+    }
+    let h_b64 = parts[0]
+    let p_b64 = parts[1]
+    let s_b64 = parts[2]
+    if h_b64.is_empty() || p_b64.is_empty() || s_b64.is_empty() {
+        return .Err(JwtError.MalformedToken)
+    }
+
+    // 1. Decode and validate header algorithm strictly equals "HS256"
+    let h_bytes = match base64url_decode(h_b64) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(JwtError.InvalidBase64) }
+    }
+    let h_obj = match parse_flat_json_object(bytes_to_ascii_str(h_bytes)) {
+        .Ok(m) => m,
+        .Err(_) => { return .Err(JwtError.InvalidHeader) }
+    }
+    let alg = map_get_str(h_obj, "alg")
+    if alg != "HS256" {
+        return .Err(JwtError.UnsupportedAlgorithm)
+    }
+
+    // 2. Verify HMAC-SHA256 signature with constant-time comparison BEFORE decoding claims
+    let provided_sig = match base64url_decode(s_b64) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(JwtError.InvalidBase64) }
+    }
+    let signing_input = h_b64 + "." + p_b64
+    let expected_sig = hmac_sha256(Bytes.from_str(secret), Bytes.from_str(signing_input))
+    if !ct_eq(provided_sig, expected_sig) {
+        return .Err(JwtError.InvalidSignature)
+    }
+
+    // 3. Decode payload claims
+    let p_bytes = match base64url_decode(p_b64) {
+        .Ok(b) => b,
+        .Err(_) => { return .Err(JwtError.InvalidBase64) }
+    }
+    let p_obj = match parse_flat_json_object(bytes_to_ascii_str(p_bytes)) {
+        .Ok(m) => m,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+
+    let iat = match map_get_i64(p_obj.clone(), "iat") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let exp = match map_get_i64(p_obj.clone(), "exp") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let nbf = match map_get_i64(p_obj.clone(), "nbf") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+
+    // 4. Temporal validity checks (`nbf` and `exp`)
+    if nbf > 0 && now_unix_sec < nbf {
+        return .Err(JwtError.TokenNotYetValid)
+    }
+    if exp > 0 && now_unix_sec >= exp {
+        return .Err(JwtError.TokenExpired)
+    }
+
+    .Ok(JwtClaims {
+        sub: map_get_str(p_obj.clone(), "sub"),
+        iss: map_get_str(p_obj.clone(), "iss"),
+        aud: map_get_str(p_obj.clone(), "aud"),
+        iat: iat,
+        exp: exp,
+        nbf: nbf,
+        jti: map_get_str(p_obj.clone(), "jti"),
+        role: map_get_str(p_obj, "role"),
+    })
+}
+
+/// Issues a signed HS256 JWT stamped with `iat = Clock.now_ms() / 1000` and `exp = iat + ttl_sec`.
+pub fn jwt_issue_hs256(
+    sub: str,
+    iss: str,
+    aud: str,
+    jti: str,
+    role: str,
+    ttl_sec: i64,
+    secret: str,
+) -> str
+    requires { ttl_sec > 0 }
+    needs { Clock }
+{
+    let now_sec = Clock.now_ms() / 1000
+    let claims = JwtClaims.new(sub, iss, aud, now_sec, now_sec + ttl_sec, jti, role)
+    jwt_sign_hs256(claims, secret)
+}
+
+/// Verifies an HS256 JWT using the active `Clock` office (`FixedClock` in tests).
+pub fn jwt_verify_hs256(token: str, secret: str) -> Result<JwtClaims, JwtError> needs { Clock } {
+    let now_sec = Clock.now_ms() / 1000
+    jwt_verify_hs256_at(token, secret, now_sec)
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "base64url RFC 4648 test vectors and URL-safe alphabet" {
+    assert base64url_encode(Bytes.from_str("")) == ""
+    assert base64url_encode(Bytes.from_str("f")) == "Zg"
+    assert base64url_encode(Bytes.from_str("fo")) == "Zm8"
+    assert base64url_encode(Bytes.from_str("foo")) == "Zm9v"
+    assert base64url_encode(Bytes.from_str("foob")) == "Zm9vYg"
+    assert base64url_encode(Bytes.from_str("fooba")) == "Zm9vYmE"
+    assert base64url_encode(Bytes.from_str("foobar")) == "Zm9vYmFy"
+
+    // URL-safe bytes producing '-' (62) and '_' (63) instead of '+' and '/'
+    let mut url_bytes = Bytes.new()
+    url_bytes.push(0xFBu8)
+    url_bytes.push(0xEFu8)
+    url_bytes.push(0xFFu8)
+    let enc = base64url_encode(url_bytes.clone())
+    assert enc == "--__"
+    let dec_ok = match base64url_decode(enc) {
+        .Ok(b) => ct_eq(b, url_bytes),
+        .Err(_) => false,
+    }
+    assert dec_ok
+
+    // Reject invalid length and invalid characters
+    assert base64url_decode("a").is_err()
+    assert base64url_decode("abc+").is_err()
+    assert base64url_decode("abc/").is_err()
+}
+
+test "jwt HS256 matches official jwt.io reference test vector" {
+    let header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let payload = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
+    let secret = "your-256-bit-secret"
+    let token = jwt_sign_raw_hs256(header, payload, secret)
+    assert token == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+    let verified = match jwt_verify_hs256_at(token, secret, 1516239100) {
+        .Ok(c) => c.sub == "1234567890" && c.iat == 1516239022,
+        .Err(_) => false,
+    }
+    assert verified
+}
+
+test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
+    let secret = "stone-cathedral-hmac-secret-2026"
+    let mut token = ""
+
+    // Issue token at t = 1_700_000_000 sec (1_700_000_000_000 ms) with 300s TTL
+    entrust { FixedClock(1700000000000) } {
+        token = jwt_issue_hs256("user:42", "stone-auth", "basilica-api", "jti-001", "admin", 300, secret)
+        let ok_now = match jwt_verify_hs256(token.clone(), secret) {
+            .Ok(c) => c.sub == "user:42" && c.iss == "stone-auth" && c.aud == "basilica-api" && c.role == "admin" && c.iat == 1700000000 && c.exp == 1700000300,
+            .Err(_) => false,
+        }
+        assert ok_now
+    }
+
+    // At t + 299s: still valid!
+    entrust { FixedClock(1700000299000) } {
+        assert jwt_verify_hs256(token.clone(), secret).is_ok()
+    }
+
+    // At t + 300s (exact exp boundary): TokenExpired!
+    entrust { FixedClock(1700000300000) } {
+        let expired = match jwt_verify_hs256(token.clone(), secret) {
+            .Err(e) => e == JwtError.TokenExpired,
+            .Ok(_) => false,
+        }
+        assert expired
+    }
+
+    // Wrong secret -> InvalidSignature
+    entrust { FixedClock(1700000100000) } {
+        let bad_sig = match jwt_verify_hs256(token.clone(), "wrong-secret") {
+            .Err(e) => e == JwtError.InvalidSignature,
+            .Ok(_) => false,
+        }
+        assert bad_sig
+    }
+
+    // Tampered payload -> InvalidSignature
+    let parts = token.split(".")
+    let forged_payload = base64url_encode(Bytes.from_str("{\"sub\":\"user:42\",\"role\":\"superadmin\",\"exp\":1700000300}"))
+    let forged_tok = parts[0] + "." + forged_payload + "." + parts[2]
+    entrust { FixedClock(1700000100000) } {
+        let tampered = match jwt_verify_hs256(forged_tok, secret) {
+            .Err(e) => e == JwtError.InvalidSignature,
+            .Ok(_) => false,
+        }
+        assert tampered
+    }
+
+    // Algorithm downgrade attack ("alg":"none") -> UnsupportedAlgorithm
+    let none_tok = jwt_sign_raw_hs256("{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"evil\"}", secret)
+    entrust { FixedClock(1700000100000) } {
+        let rejected_none = match jwt_verify_hs256(none_tok, secret) {
+            .Err(e) => e == JwtError.UnsupportedAlgorithm,
+            .Ok(_) => false,
+        }
+        assert rejected_none
+    }
+
+    // Malformed token -> MalformedToken
+    entrust { FixedClock(1700000100000) } {
+        let malformed = match jwt_verify_hs256("only.two", secret) {
+            .Err(e) => e == JwtError.MalformedToken,
+            .Ok(_) => false,
+        }
+        assert malformed
+    }
+}
+
+test "prop: base64url roundtrip on arbitrary byte sequences" (seed: u64, mut rng: Tape) {
+    let n = rng.range(0, 48)
+    let mut raw = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        raw.push(rng.range(0, 256).to_u8())
+        i += 1
+    }
+    let encoded = base64url_encode(raw.clone())
+    let ok = match base64url_decode(encoded) {
+        .Ok(decoded) => ct_eq(decoded, raw),
+        .Err(_) => false,
+    }
+    assert ok
+}

@@ -1,0 +1,433 @@
+/// Stone First-Party Package — Deterministic 2D Procedural Noise (`pkg.noise`)
+///
+/// Pure `@sanctuary` 2D Gradient Perlin Noise (Ken Perlin quintic fade),
+/// 2D Value Noise, Fractal Brownian Motion (`fbm_2d` & `ridged_fbm_2d`),
+/// Worley/Cellular Noise (`f1`, `f2`, `edge = f2 - f1`), and Petra Game Engine
+/// terrain heightmap & stone-texture generators.
+
+// ============================================================================
+// Constants & Data Structures
+// ============================================================================
+
+pub const HASH_MOD: i64 = 2147483647
+pub const INV_SQRT2: f64 = 0.70710678118654752440
+
+@derive(Copy, Clone, Eq, Show)
+pub struct WorleySample {
+    pub f1: f64,      // distance to nearest cell feature point
+    pub f2: f64,      // distance to second-nearest cell feature point
+    pub edge: f64,    // f2 - f1 (approaches 0 along Voronoi cell edges / stone cracks)
+    pub cell_id: i64, // deterministic hash ID of the nearest cell
+}
+
+// ============================================================================
+// Overflow-Safe Deterministic Lattice Hash & Interpolation (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn floor_i64(x: f64) -> i64 {
+    let i = x.to_i64()
+    if x < i.to_f64() {
+        i - 1
+    } else {
+        i
+    }
+}
+
+@sanctuary
+pub fn clamp_01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@sanctuary
+pub fn clamp_u8(v: i64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+@sanctuary
+pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Ken Perlin's improved C2-continuous quintic fade curve `6t^5 - 15t^4 + 10t^3`.
+@sanctuary
+pub fn fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+@sanctuary
+pub fn wrap_u16(v: i64) -> i64
+    ensures { r => r >= 0 && r < 65536 }
+{
+    let r = v % 65536
+    if r < 0 { r + 65536 } else { r }
+}
+
+/// Deterministic, overflow-safe 2D integer lattice hash returning a value in `[0, 2147483646]`.
+@sanctuary
+pub fn hash_2d(ix: i64, iy: i64, seed: i64) -> i64
+    ensures { r => r >= 0 && r < HASH_MOD }
+{
+    let x = wrap_u16(ix)
+    let y = wrap_u16(iy)
+    let s = wrap_u16(seed)
+
+    let h0 = (x * 374761393 + y * 668265263 + s * 1442695041 + 1013904223) % HASH_MOD
+    let p0 = if h0 < 0 { h0 + HASH_MOD } else { h0 }
+
+    let lo1 = p0 % 65536
+    let hi1 = p0 / 65536
+    let h1 = (lo1 * 1103515245 + hi1 * 265443576 + 123456789) % HASH_MOD
+    let p1 = if h1 < 0 { h1 + HASH_MOD } else { h1 }
+
+    let lo2 = p1 % 65536
+    let hi2 = p1 / 65536
+    let h2 = (lo2 * 1597334677 + hi2 * 381201580 + 747796405) % HASH_MOD
+    if h2 < 0 { h2 + HASH_MOD } else { h2 }
+}
+
+/// Converts a 2D integer lattice coordinate and seed into a deterministic float in `[0.0, 1.0)`.
+@sanctuary
+pub fn hash_unit_f64(ix: i64, iy: i64, seed: i64) -> f64 {
+    hash_2d(ix, iy, seed).to_f64() / HASH_MOD.to_f64()
+}
+
+// ============================================================================
+// 2D Value Noise & 2D Gradient Perlin Noise
+// ============================================================================
+
+/// Smooth C2-interpolated 2D Value Noise in `[0.0, 1.0]`.
+@sanctuary
+pub fn value_noise_2d(x: f64, y: f64, seed: i64) -> f64 {
+    let x0 = floor_i64(x)
+    let y0 = floor_i64(y)
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+
+    let fx = x - x0.to_f64()
+    let fy = y - y0.to_f64()
+    let u = fade(fx)
+    let v = fade(fy)
+
+    let v00 = hash_unit_f64(x0, y0, seed)
+    let v10 = hash_unit_f64(x1, y0, seed)
+    let v01 = hash_unit_f64(x0, y1, seed)
+    let v11 = hash_unit_f64(x1, y1, seed)
+
+    let nx0 = lerp_f64(v00, v10, u)
+    let nx1 = lerp_f64(v01, v11, u)
+    lerp_f64(nx0, nx1, v)
+}
+
+/// Computes dot product of a pseudo-random 2D unit gradient vector (8 directions) with `(dx, dy)`.
+@sanctuary
+pub fn grad_dot_2d(hash: i64, dx: f64, dy: f64) -> f64
+    requires { hash >= 0 }
+{
+    let h = hash % 8
+    if h == 0 {
+        dx
+    } else if h == 1 {
+        -dx
+    } else if h == 2 {
+        dy
+    } else if h == 3 {
+        -dy
+    } else if h == 4 {
+        (dx + dy) * INV_SQRT2
+    } else if h == 5 {
+        (-dx + dy) * INV_SQRT2
+    } else if h == 6 {
+        (dx - dy) * INV_SQRT2
+    } else {
+        (-dx - dy) * INV_SQRT2
+    }
+}
+
+/// Deterministic 2D Gradient Perlin Noise returning continuous values in `[-1.0, 1.0]`.
+@sanctuary
+pub fn perlin_2d(x: f64, y: f64, seed: i64) -> f64 {
+    let x0 = floor_i64(x)
+    let y0 = floor_i64(y)
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+
+    let fx = x - x0.to_f64()
+    let fy = y - y0.to_f64()
+    let u = fade(fx)
+    let v = fade(fy)
+
+    let n00 = grad_dot_2d(hash_2d(x0, y0, seed), fx, fy)
+    let n10 = grad_dot_2d(hash_2d(x1, y0, seed), fx - 1.0, fy)
+    let n01 = grad_dot_2d(hash_2d(x0, y1, seed), fx, fy - 1.0)
+    let n11 = grad_dot_2d(hash_2d(x1, y1, seed), fx - 1.0, fy - 1.0)
+
+    let nx0 = lerp_f64(n00, n10, u)
+    let nx1 = lerp_f64(n01, n11, u)
+    lerp_f64(nx0, nx1, v)
+}
+
+// ============================================================================
+// Fractal Brownian Motion (fBm) & Ridged Multifractal
+// ============================================================================
+
+/// Normalized 2D Fractal Brownian Motion over Perlin noise, returning values in `[-1.0, 1.0]`.
+@sanctuary
+pub fn fbm_2d(
+    x: f64,
+    y: f64,
+    seed: i64,
+    octaves: i64,
+    lacunarity: f64,
+    gain: f64,
+) -> f64
+    requires { octaves >= 1 }
+{
+    let mut amp = 1.0
+    let mut freq = 1.0
+    let mut sum = 0.0
+    let mut norm = 0.0
+    let mut oct = 0
+    while oct < octaves invariant { oct >= 0 && oct <= octaves } {
+        sum = sum + amp * perlin_2d(x * freq, y * freq, seed + oct * 131)
+        norm = norm + amp
+        freq = freq * lacunarity
+        amp = amp * gain
+        oct += 1
+    }
+    if norm <= 0.0 { 0.0 } else { sum / norm }
+}
+
+/// Ridged multifractal fBm in `[0.0, 1.0]` for mountain ridges and stone marbling.
+@sanctuary
+pub fn ridged_fbm_2d(
+    x: f64,
+    y: f64,
+    seed: i64,
+    octaves: i64,
+    lacunarity: f64,
+    gain: f64,
+) -> f64
+    requires { octaves >= 1 }
+{
+    let mut amp = 1.0
+    let mut freq = 1.0
+    let mut sum = 0.0
+    let mut norm = 0.0
+    let mut oct = 0
+    while oct < octaves invariant { oct >= 0 && oct <= octaves } {
+        let ridge = 1.0 - perlin_2d(x * freq, y * freq, seed + oct * 197).abs()
+        sum = sum + amp * (ridge * ridge)
+        norm = norm + amp
+        freq = freq * lacunarity
+        amp = amp * gain
+        oct += 1
+    }
+    if norm <= 0.0 { 0.0 } else { clamp_01(sum / norm) }
+}
+
+// ============================================================================
+// Worley / Cellular (Voronoi) Noise
+// ============================================================================
+
+/// 2D Worley / Cellular noise scanning the 3x3 neighborhood of lattice cells.
+/// Returns Euclidean distances `f1` (nearest), `f2` (second-nearest),
+/// `edge = f2 - f1` (stone crack boundaries), and `cell_id`.
+@sanctuary
+pub fn worley_2d(x: f64, y: f64, seed: i64) -> WorleySample {
+    let cx = floor_i64(x)
+    let cy = floor_i64(y)
+
+    let mut min_d1_sq = 1.0e18
+    let mut min_d2_sq = 1.0e18
+    let mut best_cell = 0
+
+    let mut dy = -1
+    while dy <= 1 invariant { dy >= -1 && dy <= 2 } {
+        let mut dx = -1
+        while dx <= 1 invariant { dx >= -1 && dx <= 2 } {
+            let nx = cx + dx
+            let ny = cy + dy
+            let jx = hash_unit_f64(nx, ny, seed)
+            let jy = hash_unit_f64(nx, ny, seed + 7919)
+            let px = nx.to_f64() + jx
+            let py = ny.to_f64() + jy
+            let ddx = px - x
+            let ddy = py - y
+            let d_sq = ddx * ddx + ddy * ddy
+            if d_sq < min_d1_sq {
+                min_d2_sq = min_d1_sq
+                min_d1_sq = d_sq
+                best_cell = hash_2d(nx, ny, seed)
+            } else if d_sq < min_d2_sq {
+                min_d2_sq = d_sq
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+
+    let f1: f64 = min_d1_sq.sqrt() + 0.0
+    let f2: f64 = min_d2_sq.sqrt() + 0.0
+    WorleySample {
+        f1: f1 + 0.0,
+        f2: f2 + 0.0,
+        edge: f2 - f1,
+        cell_id: best_cell,
+    }
+}
+
+// ============================================================================
+// Petra Game Engine Terrain & Stone Texture Generators
+// ============================================================================
+
+/// Generates a `width * height` normalized terrain heightmap in `[0.0, 1.0]` using fBm.
+@sanctuary
+pub fn generate_heightmap(
+    width: i64,
+    height: i64,
+    scale: f64,
+    seed: i64,
+    octaves: i64,
+) -> Vec<f64>
+    requires { width >= 1, height >= 1, octaves >= 1 }
+{
+    let eff_scale = if scale <= 1.0e-6 { 1.0 } else { scale }
+    let mut out: Vec<f64> = Vec.new()
+    let mut py = 0
+    while py < height invariant { py >= 0 && py <= height } {
+        let mut px = 0
+        while px < width invariant { px >= 0 && px <= width } {
+            let n = fbm_2d(px.to_f64() / eff_scale, py.to_f64() / eff_scale, seed, octaves, 2.0, 0.5)
+            out.push(clamp_01(n * 0.5 + 0.5))
+            px += 1
+        }
+        py += 1
+    }
+    out
+}
+
+/// Generates a `width * height` grayscale `[0, 255]` stone/cobblestone texture
+/// blending Worley cellular crevices with Perlin fBm mineral grain.
+@sanctuary
+pub fn generate_stone_texture(
+    width: i64,
+    height: i64,
+    scale: f64,
+    seed: i64,
+) -> Vec<i64>
+    requires { width >= 1, height >= 1 }
+{
+    let eff_scale = if scale <= 1.0e-6 { 1.0 } else { scale }
+    let mut out: Vec<i64> = Vec.new()
+    let mut py = 0
+    while py < height invariant { py >= 0 && py <= height } {
+        let mut px = 0
+        while px < width invariant { px >= 0 && px <= width } {
+            let sx = px.to_f64() / eff_scale
+            let sy = py.to_f64() / eff_scale
+            let cell = worley_2d(sx, sy, seed)
+            let grain = fbm_2d(sx * 3.0, sy * 3.0, seed + 409, 3, 2.0, 0.5) * 0.5 + 0.5
+            // Darken along cell mortar edges (edge < 0.08), brighten block interiors
+            let mortar = clamp_01(cell.edge * 6.0)
+            let shade = clamp_01(mortar * (0.65 + 0.35 * grain))
+            out.push(clamp_u8((shade * 255.0).round().to_i64()))
+            px += 1
+        }
+        py += 1
+    }
+    out
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "perlin and value noise determinism bounds and continuity" {
+    // Determinism across repeated calls with same seed
+    let p1 = perlin_2d(1.37, -2.84, 42)
+    let p2 = perlin_2d(1.37, -2.84, 42)
+    assert (p1 - p2).abs() < 1.0e-12
+    assert p1 >= -1.0 && p1 <= 1.0
+
+    // Different seeds produce different fields
+    let p_other = perlin_2d(1.37, -2.84, 999)
+    assert (p1 - p_other).abs() > 0.001
+
+    // Perlin vanishes at exact integer lattice vertices
+    assert perlin_2d(3.0, -4.0, 77).abs() < 1.0e-12
+
+    // C2 continuity: nearby samples differ only slightly
+    let near = perlin_2d(1.375, -2.84, 42)
+    assert (p1 - near).abs() < 0.05
+
+    // Value noise bounded in [0, 1]
+    let vn = value_noise_2d(4.25, 9.75, 13)
+    assert vn >= 0.0 && vn <= 1.0
+}
+
+test "fbm and ridged_fbm produce bounded multi-octave noise" {
+    let f = fbm_2d(2.5, 3.1, 101, 5, 2.0, 0.5)
+    assert f >= -1.0 && f <= 1.0
+    assert (f - fbm_2d(2.5, 3.1, 101, 5, 2.0, 0.5)).abs() < 1.0e-12
+
+    let r = ridged_fbm_2d(2.5, 3.1, 101, 4, 2.0, 0.5)
+    assert r >= 0.0 && r <= 1.0
+}
+
+test "worley cellular noise satisfies distance ordering f1 <= f2 and edge >= 0" {
+    let w = worley_2d(3.4, -1.7, 2026)
+    assert w.f1 >= 0.0
+    assert w.f2 >= w.f1
+    assert w.edge >= 0.0
+    assert (w.edge - (w.f2 - w.f1)).abs() < 1.0e-12
+    // Nearest feature point in 3x3 neighborhood is always within sqrt(2)
+    assert w.f1 <= 1.415
+    assert w.cell_id >= 0 && w.cell_id < HASH_MOD
+}
+
+test "petra terrain heightmap and stone texture generators" {
+    let hmap = generate_heightmap(16, 12, 8.0, 42, 4)
+    assert hmap.len().to_i64() == 192
+    let mut lo = 1.0
+    let mut hi = 0.0
+    let mut i = 0
+    while i < 192 invariant { i >= 0 && i <= 192 } {
+        let v: f64 = hmap[i] + 0.0
+        assert v >= 0.0 && v <= 1.0
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i += 1
+    }
+    // Non-degenerate variation across terrain
+    assert hi - lo > 0.05
+
+    let stone = generate_stone_texture(12, 12, 4.0, 777)
+    assert stone.len().to_i64() == 144
+    let mut j = 0
+    while j < 144 invariant { j >= 0 && j <= 144 } {
+        let px: i64 = stone[j] + 0
+        assert px >= 0 && px <= 255
+        j += 1
+    }
+}
+
+test "prop: noise fields stay strictly bounded across negative and positive coordinates" (seed: u64, mut rng: Tape) {
+    let x = rng.range(-500, 500).to_f64() * 0.137
+    let y = rng.range(-500, 500).to_f64() * 0.219
+    let s = rng.range(-1000, 1000)
+
+    let pn = perlin_2d(x, y, s)
+    assert pn >= -1.000001 && pn <= 1.000001
+
+    let vn = value_noise_2d(x, y, s)
+    assert vn >= 0.0 && vn <= 1.0
+
+    let fb = fbm_2d(x, y, s, 4, 2.0, 0.5)
+    assert fb >= -1.000001 && fb <= 1.000001
+
+    let ws = worley_2d(x, y, s)
+    assert ws.f1 >= 0.0 && ws.f2 >= ws.f1 && ws.edge >= 0.0
+}

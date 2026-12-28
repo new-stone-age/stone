@@ -1,0 +1,1448 @@
+/// Stone First-Party Package — WebGPU (`wgpu`-Compatible) Pipeline, Command Encoder
+/// & 3D Depth-Buffered Software Rasterizer (`pkg.gpu`)
+///
+/// Pure Stone `wgpu`-style 3D graphics subsystem:
+/// - **3D Linear Algebra**: `Vec3`, `Vec4`, `Mat4` (perspective projection, `look_at`,
+///   translation, X/Y rotation, scaling, matrix-matrix & matrix-vector multiplication).
+/// - **`wgpu`-Style API**: `GpuDevice`, `GpuBuffer`, `GpuTexture`, `RenderPipeline`,
+///   `CommandEncoder`, `RenderPass` (`clear_color`, `clear_depth`, `set_pipeline`,
+///   `set_vertex_buffer`, `set_index_buffer`, `draw_indexed`), and `CommandBuffer`.
+/// - **3D Software Rasterizer**: perspective clip/NDC/viewport transform, backface culling,
+///   barycentric triangle rasterization with Z-buffer (`depth_test`), flat & Gouraud
+///   directional + specular lighting, procedural ashlar stone texture modulation,
+///   3D Cathedral Spire & Cube mesh builders, and binary PPM (P6) framebuffer exporter.
+/// - **BFS Formal Verification**: `verify "wgpu_command_encoder_pass_safety"` proves
+///   command-encoder & render-pass state-machine safety across all reachable command sequences.
+
+// ============================================================================
+// Demonstratio-Verified Math & Color Primitives
+// ============================================================================
+
+pub const PI: f64 = 3.14159265358979323846
+
+@sanctuary
+pub fn clamp_u8(v: i64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+@sanctuary
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@sanctuary
+pub fn pixel_rgba_index(x: i64, y: i64, width: i64, height: i64) -> i64
+    requires { width >= 1, height >= 1, x >= 0, x < width, y >= 0, y < height }
+    ensures { idx => idx >= 0 }
+{
+    (y * width + x) * 4
+}
+
+@sanctuary
+pub fn depth_index(x: i64, y: i64, width: i64, height: i64) -> i64
+    requires { width >= 1, height >= 1, x >= 0, x < width, y >= 0, y < height }
+    ensures { idx => idx >= 0 }
+{
+    y * width + x
+}
+
+// ============================================================================
+// 3D Vector & Matrix Math (Vec3, Vec4, Mat4)
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl Vec3 {
+    @sanctuary
+    pub fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3 { x: x, y: y, z: z }
+    }
+
+    @sanctuary
+    pub fn add(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+    }
+
+    @sanctuary
+    pub fn sub(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+    }
+
+    @sanctuary
+    pub fn scale(self, s: f64) -> Vec3 {
+        Vec3 { x: self.x * s, y: self.y * s, z: self.z * s }
+    }
+
+    @sanctuary
+    pub fn dot(self, o: Vec3) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    @sanctuary
+    pub fn cross(self, o: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.y * o.z - self.z * o.y,
+            y: self.z * o.x - self.x * o.z,
+            z: self.x * o.y - self.y * o.x,
+        }
+    }
+
+    @sanctuary
+    pub fn length(self) -> f64 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+
+    @sanctuary
+    pub fn normalize(self) -> Vec3 {
+        let len = self.length()
+        if len <= 1.0e-12 {
+            Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+        } else {
+            Vec3 { x: self.x / len, y: self.y / len, z: self.z / len }
+        }
+    }
+}
+
+@derive(Copy, Clone, Show)
+pub struct Vec4 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+impl Vec4 {
+    @sanctuary
+    pub fn new(x: f64, y: f64, z: f64, w: f64) -> Vec4 {
+        Vec4 { x: x, y: y, z: z, w: w }
+    }
+}
+
+/// Row-major 4x4 transformation matrix stored as 16 `f64` elements (`m[row * 4 + col]`).
+@derive(Clone, Show)
+pub struct Mat4 {
+    pub m: Vec<f64>,
+}
+
+impl Mat4 {
+    @sanctuary
+    pub fn identity() -> Mat4 {
+        let mut m: Vec<f64> = Vec.new()
+        let mut i = 0
+        while i < 16 invariant { i >= 0 && i <= 16 } {
+            if i == 0 || i == 5 || i == 10 || i == 15 {
+                m.push(1.0)
+            } else {
+                m.push(0.0)
+            }
+            i += 1
+        }
+        Mat4 { m: m }
+    }
+
+    @sanctuary
+    pub fn get(self, r: i64, c: i64) -> f64
+        requires { r >= 0, r < 4, c >= 0, c < 4 }
+    {
+        self.m[r * 4 + c]
+    }
+
+    @sanctuary
+    pub fn mul(self, rhs: Mat4) -> Mat4 {
+        let mut out: Vec<f64> = Vec.new()
+        let mut r = 0
+        while r < 4 invariant { r >= 0 && r <= 4 } {
+            let mut c = 0
+            while c < 4 invariant { c >= 0 && c <= 4 } {
+                let mut sum = 0.0
+                let mut k = 0
+                while k < 4 invariant { k >= 0 && k <= 4 } {
+                    sum = sum + self.m[r * 4 + k] * rhs.m[k * 4 + c]
+                    k += 1
+                }
+                out.push(sum)
+                c += 1
+            }
+            r += 1
+        }
+        Mat4 { m: out }
+    }
+
+    @sanctuary
+    pub fn mul_vec4(self, v: Vec4) -> Vec4 {
+        let x = self.m[0] * v.x + self.m[1] * v.y + self.m[2] * v.z + self.m[3] * v.w
+        let y = self.m[4] * v.x + self.m[5] * v.y + self.m[6] * v.z + self.m[7] * v.w
+        let z = self.m[8] * v.x + self.m[9] * v.y + self.m[10] * v.z + self.m[11] * v.w
+        let w = self.m[12] * v.x + self.m[13] * v.y + self.m[14] * v.z + self.m[15] * v.w
+        Vec4 { x: x, y: y, z: z, w: w }
+    }
+
+    @sanctuary
+    pub fn mul_dir(self, d: Vec3) -> Vec3 {
+        let x = self.m[0] * d.x + self.m[1] * d.y + self.m[2] * d.z
+        let y = self.m[4] * d.x + self.m[5] * d.y + self.m[6] * d.z
+        let z = self.m[8] * d.x + self.m[9] * d.y + self.m[10] * d.z
+        Vec3 { x: x, y: y, z: z }.normalize()
+    }
+
+    @sanctuary
+    pub fn translate(tx: f64, ty: f64, tz: f64) -> Mat4 {
+        let mut mat = Mat4.identity()
+        mat.m.set(3u64, tx)
+        mat.m.set(7u64, ty)
+        mat.m.set(11u64, tz)
+        mat
+    }
+
+    @sanctuary
+    pub fn scale(sx: f64, sy: f64, sz: f64) -> Mat4 {
+        let mut mat = Mat4.identity()
+        mat.m.set(0u64, sx)
+        mat.m.set(5u64, sy)
+        mat.m.set(10u64, sz)
+        mat
+    }
+
+    @sanctuary
+    pub fn rotate_y(rad: f64) -> Mat4 {
+        let c = rad.cos()
+        let s = rad.sin()
+        let mut mat = Mat4.identity()
+        mat.m.set(0u64, c)
+        mat.m.set(2u64, s)
+        mat.m.set(8u64, -s)
+        mat.m.set(10u64, c)
+        mat
+    }
+
+    @sanctuary
+    pub fn rotate_x(rad: f64) -> Mat4 {
+        let c = rad.cos()
+        let s = rad.sin()
+        let mut mat = Mat4.identity()
+        mat.m.set(5u64, c)
+        mat.m.set(6u64, -s)
+        mat.m.set(9u64, s)
+        mat.m.set(10u64, c)
+        mat
+    }
+
+    /// Right-handed perspective projection mapping `[near, far]` to NDC `[-1, 1]`.
+    @sanctuary
+    pub fn perspective(fov_y_rad: f64, aspect: f64, near: f64, far: f64) -> Mat4 {
+        let t = (fov_y_rad * 0.5).tan()
+        let f = if t.abs() < 1.0e-9 { 1.0 } else { 1.0 / t }
+        let asp = if aspect.abs() < 1.0e-9 { 1.0 } else { aspect }
+        let nf = if (near - far).abs() < 1.0e-9 { -1.0 } else { 1.0 / (near - far) }
+        let mut m: Vec<f64> = Vec.new()
+        let mut i = 0
+        while i < 16 invariant { i >= 0 && i <= 16 } {
+            m.push(0.0)
+            i += 1
+        }
+        m.set(0u64, f / asp)
+        m.set(5u64, f)
+        m.set(10u64, (far + near) * nf)
+        m.set(11u64, (2.0 * far * near) * nf)
+        m.set(14u64, -1.0)
+        Mat4 { m: m }
+    }
+
+    /// Right-handed `look_at` view matrix.
+    @sanctuary
+    pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+        let fwd = target.sub(eye).normalize()
+        let right = fwd.cross(up).normalize()
+        let cam_up = right.cross(fwd)
+        let mut m: Vec<f64> = Vec.new()
+        m.push(right.x)
+        m.push(right.y)
+        m.push(right.z)
+        m.push(-right.dot(eye))
+        m.push(cam_up.x)
+        m.push(cam_up.y)
+        m.push(cam_up.z)
+        m.push(-cam_up.dot(eye))
+        m.push(-fwd.x)
+        m.push(-fwd.y)
+        m.push(-fwd.z)
+        m.push(fwd.dot(eye))
+        m.push(0.0)
+        m.push(0.0)
+        m.push(0.0)
+        m.push(1.0)
+        Mat4 { m: m }
+    }
+}
+
+// ============================================================================
+// WebGPU (`wgpu`-Compatible) Resources, Pipeline & Command Encoder
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct Vertex {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub uv_x: f64,
+    pub uv_y: f64,
+    pub color: Vec3,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum BufferUsage {
+    Vertex,
+    Index,
+    Uniform,
+}
+
+@derive(Clone, Show)
+pub struct GpuBuffer {
+    pub id: i64,
+    pub usage: BufferUsage,
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<i64>,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum TextureFormat {
+    Rgba8Unorm,
+    Depth32Float,
+}
+
+@derive(Clone, Show)
+pub struct GpuTexture {
+    pub id: i64,
+    pub width: i64,
+    pub height: i64,
+    pub format: TextureFormat,
+    pub rgba: Vec<i64>,
+    pub depth: Vec<f64>,
+}
+
+impl GpuTexture {
+    @sanctuary
+    pub fn pixel_count(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        if self.width <= 0 || self.height <= 0 {
+            0
+        } else {
+            self.width * self.height
+        }
+    }
+
+    @sanctuary
+    pub fn get_rgba(self, x: i64, y: i64) -> Vec4 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return Vec4.new(0.0, 0.0, 0.0, 0.0)
+        }
+        let idx = (y * self.width + x) * 4
+        Vec4.new(
+            self.rgba[idx].to_f64(),
+            self.rgba[idx + 1].to_f64(),
+            self.rgba[idx + 2].to_f64(),
+            self.rgba[idx + 3].to_f64(),
+        )
+    }
+
+    @sanctuary
+    pub fn get_depth(self, x: i64, y: i64) -> f64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return 1.0
+        }
+        self.depth[y * self.width + x]
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum CullMode {
+    None,
+    Back,
+    Front,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum ShadingMode {
+    Flat,
+    Gouraud,
+}
+
+@derive(Clone, Show)
+pub struct RenderPipelineDescriptor {
+    pub label: str,
+    pub model: Mat4,
+    pub view_mat: Mat4,
+    pub proj: Mat4,
+    pub light_dir: Vec3,
+    pub camera_pos: Vec3,
+    pub ambient: f64,
+    pub diffuse_strength: f64,
+    pub specular_strength: f64,
+    pub depth_test: bool,
+    pub cull_mode: CullMode,
+    pub shading: ShadingMode,
+    pub procedural_stone_tex: bool,
+}
+
+@derive(Clone, Show)
+pub struct RenderPipeline {
+    pub id: i64,
+    pub desc: RenderPipelineDescriptor,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum PassOpKind {
+    ClearColor,
+    ClearDepth,
+    SetPipeline,
+    SetVertexBuffer,
+    SetIndexBuffer,
+    DrawIndexed,
+}
+
+@derive(Clone, Show)
+pub struct PassOp {
+    pub kind: PassOpKind,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    pub d: i64,
+    pub depth_val: f64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum EncoderState {
+    Recording,
+    InPass,
+    Finished,
+    Submitted,
+}
+
+@derive(Clone, Show)
+pub struct RenderPass {
+    pub target_tex_id: i64,
+    pub active: bool,
+    pub has_pipeline: bool,
+    pub ops: Vec<PassOp>,
+}
+
+impl RenderPass {
+    pub fn clear_color(mut self, r: i64, g: i64, b: i64, a: i64) -> Result<(), str> {
+        if !self.active {
+            return .Err("wgpu: cannot clear_color on closed render pass")
+        }
+        self.ops.push(PassOp {
+            kind: PassOpKind.ClearColor,
+            a: clamp_u8(r),
+            b: clamp_u8(g),
+            c: clamp_u8(b),
+            d: clamp_u8(a),
+            depth_val: 1.0,
+        })
+        .Ok(())
+    }
+
+    pub fn clear_depth(mut self, depth_value: f64) -> Result<(), str> {
+        if !self.active {
+            return .Err("wgpu: cannot clear_depth on closed render pass")
+        }
+        self.ops.push(PassOp {
+            kind: PassOpKind.ClearDepth,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            depth_val: clamp_f64(depth_value, 0.0, 1.0),
+        })
+        .Ok(())
+    }
+
+    pub fn set_pipeline(mut self, pipeline_id: i64) -> Result<(), str> {
+        if !self.active {
+            return .Err("wgpu: cannot set_pipeline on closed render pass")
+        }
+        self.has_pipeline = true
+        self.ops.push(PassOp {
+            kind: PassOpKind.SetPipeline,
+            a: pipeline_id,
+            b: 0,
+            c: 0,
+            d: 0,
+            depth_val: 0.0,
+        })
+        .Ok(())
+    }
+
+    pub fn set_vertex_buffer(mut self, buffer_id: i64) -> Result<(), str> {
+        if !self.active {
+            return .Err("wgpu: cannot set_vertex_buffer on closed render pass")
+        }
+        self.ops.push(PassOp {
+            kind: PassOpKind.SetVertexBuffer,
+            a: buffer_id,
+            b: 0,
+            c: 0,
+            d: 0,
+            depth_val: 0.0,
+        })
+        .Ok(())
+    }
+
+    pub fn set_index_buffer(mut self, buffer_id: i64) -> Result<(), str> {
+        if !self.active {
+            return .Err("wgpu: cannot set_index_buffer on closed render pass")
+        }
+        self.ops.push(PassOp {
+            kind: PassOpKind.SetIndexBuffer,
+            a: buffer_id,
+            b: 0,
+            c: 0,
+            d: 0,
+            depth_val: 0.0,
+        })
+        .Ok(())
+    }
+
+    pub fn draw_indexed(mut self, index_count: i64, first_index: i64) -> Result<(), str> {
+        if !self.active {
+            return .Err("wgpu: cannot draw_indexed outside an active render pass")
+        }
+        if !self.has_pipeline {
+            return .Err("wgpu: cannot draw_indexed before set_pipeline")
+        }
+        if index_count < 0 || first_index < 0 {
+            return .Err("wgpu: negative draw_indexed bounds")
+        }
+        self.ops.push(PassOp {
+            kind: PassOpKind.DrawIndexed,
+            a: index_count,
+            b: first_index,
+            c: 0,
+            d: 0,
+            depth_val: 0.0,
+        })
+        .Ok(())
+    }
+}
+
+@derive(Clone, Show)
+pub struct RecordedPass {
+    pub target_tex_id: i64,
+    pub ops: Vec<PassOp>,
+}
+
+@derive(Clone, Show)
+pub struct CommandBuffer {
+    pub passes: Vec<RecordedPass>,
+}
+
+@derive(Clone, Show)
+pub struct CommandEncoder {
+    pub state: EncoderState,
+    pub passes: Vec<RecordedPass>,
+}
+
+impl CommandEncoder {
+    @sanctuary
+    pub fn new() -> CommandEncoder {
+        CommandEncoder {
+            state: EncoderState.Recording,
+            passes: Vec.new(),
+        }
+    }
+
+    pub fn begin_render_pass(mut self, target_tex_id: i64) -> Result<RenderPass, str> {
+        if self.state != EncoderState.Recording {
+            return .Err("wgpu: encoder is not in Recording state")
+        }
+        self.state = EncoderState.InPass
+        .Ok(RenderPass {
+            target_tex_id: target_tex_id,
+            active: true,
+            has_pipeline: false,
+            ops: Vec.new(),
+        })
+    }
+
+    pub fn end_render_pass(mut self, mut pass: RenderPass) -> Result<(), str> {
+        if self.state != EncoderState.InPass || !pass.active {
+            return .Err("wgpu: no active render pass to end")
+        }
+        self.passes.push(RecordedPass {
+            target_tex_id: pass.target_tex_id,
+            ops: pass.ops.clone(),
+        })
+        pass.active = false
+        self.state = EncoderState.Recording
+        .Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<CommandBuffer, str> {
+        if self.state != EncoderState.Recording {
+            return .Err("wgpu: cannot finish encoder while a pass is open or already finished")
+        }
+        self.state = EncoderState.Finished
+        .Ok(CommandBuffer {
+            passes: self.passes.clone(),
+        })
+    }
+}
+
+// ============================================================================
+// GpuDevice & 3D Depth-Buffered Software Rasterizer
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct RenderStats {
+    pub triangles_submitted: i64,
+    pub triangles_culled: i64,
+    pub fragments_shaded: i64,
+    pub depth_rejects: i64,
+}
+
+@derive(Clone, Show)
+pub struct GpuDevice {
+    pub buffers: Vec<GpuBuffer>,
+    pub textures: Vec<GpuTexture>,
+    pub pipelines: Vec<RenderPipeline>,
+}
+
+@sanctuary
+fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+@sanctuary
+fn shade_vertex(
+    world_pos: Vec3,
+    world_norm: Vec3,
+    base_col: Vec3,
+    desc: RenderPipelineDescriptor,
+) -> Vec3 {
+    let n = world_norm.normalize()
+    let l = desc.light_dir.normalize()
+    let ndotl = clamp_f64(n.dot(l), 0.0, 1.0)
+
+    // Blinn-Phong half-vector specular
+    let v = desc.camera_pos.sub(world_pos).normalize()
+    let h = l.add(v).normalize()
+    let ndoth = clamp_f64(n.dot(h), 0.0, 1.0)
+    let spec2 = ndoth * ndoth
+    let spec4 = spec2 * spec2
+    let spec16 = spec4 * spec4 * spec4 * spec4
+    let spec = desc.specular_strength * spec16
+
+    let intensity = desc.ambient + desc.diffuse_strength * ndotl
+    Vec3 {
+        x: clamp_f64(base_col.x * intensity + spec, 0.0, 1.0),
+        y: clamp_f64(base_col.y * intensity + spec, 0.0, 1.0),
+        z: clamp_f64(base_col.z * intensity + spec, 0.0, 1.0),
+    }
+}
+
+/// Procedural dressed-limestone ashlar texture multiplier in `[0.76, 1.08]`.
+@sanctuary
+fn sample_stone_texture(u: f64, v: f64) -> f64 {
+    let su = u * 6.0
+    let sv = v * 8.0
+    let row = sv.floor().to_i64()
+    let row_frac = sv - row.to_f64()
+    let shift = if (row % 2) == 0 { 0.0 } else { 0.5 }
+    let col_v = su + shift
+    let col = col_v.floor().to_i64()
+    let col_frac = col_v - col.to_f64()
+    if row_frac < 0.08 || col_frac < 0.06 {
+        0.76
+    } else {
+        let grain = ((row * 31 + col * 17) % 7).to_f64() * 0.02
+        0.96 + grain
+    }
+}
+
+impl GpuDevice {
+    @sanctuary
+    pub fn new() -> GpuDevice {
+        GpuDevice {
+            buffers: Vec.new(),
+            textures: Vec.new(),
+            pipelines: Vec.new(),
+        }
+    }
+
+    pub fn create_vertex_buffer(mut self, vertices: Vec<Vertex>) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.buffers.len().to_i64()
+        self.buffers.push(GpuBuffer {
+            id: id + 0,
+            usage: BufferUsage.Vertex,
+            vertices: vertices.clone(),
+            indices: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn create_index_buffer(mut self, indices: Vec<i64>) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.buffers.len().to_i64()
+        self.buffers.push(GpuBuffer {
+            id: id + 0,
+            usage: BufferUsage.Index,
+            vertices: Vec.new(),
+            indices: indices.clone(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn create_texture(mut self, width: i64, height: i64, format: TextureFormat) -> i64
+        requires { width >= 1, height >= 1 }
+        ensures { id => id >= 0 }
+    {
+        let id = self.textures.len().to_i64()
+        let pixels = width * height
+        let mut rgba: Vec<i64> = Vec.new()
+        let mut depth: Vec<f64> = Vec.new()
+        let mut i = 0
+        while i < pixels invariant { i >= 0 && i <= pixels } {
+            rgba.push(0)
+            rgba.push(0)
+            rgba.push(0)
+            rgba.push(255)
+            depth.push(1.0)
+            i += 1
+        }
+        self.textures.push(GpuTexture {
+            id: id + 0,
+            width: width,
+            height: height,
+            format: format,
+            rgba: rgba,
+            depth: depth,
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn create_render_pipeline(mut self, desc: RenderPipelineDescriptor) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.pipelines.len().to_i64()
+        self.pipelines.push(RenderPipeline { id: id + 0, desc: desc.clone() })
+        if id < 0 { 0 } else { id }
+    }
+
+    @sanctuary
+    pub fn create_command_encoder(self) -> CommandEncoder {
+        CommandEncoder.new()
+    }
+
+    @sanctuary
+    pub fn get_texture(self, tex_id: i64) -> Result<GpuTexture, str> {
+        if tex_id < 0 || tex_id >= self.textures.len().to_i64() {
+            return .Err("wgpu: invalid texture id")
+        }
+        let t = self.textures[tex_id]
+        .Ok(t)
+    }
+
+    /// Executes a finished `CommandBuffer` onto its target `GpuTexture`(s) with full
+    /// 3D perspective projection, backface culling, barycentric rasterization, Z-buffer
+    /// depth testing, and Flat/Gouraud directional + specular lighting.
+    pub fn submit(mut self, cmd_buf: CommandBuffer) -> Result<RenderStats, str> {
+        let mut stats = RenderStats {
+            triangles_submitted: 0,
+            triangles_culled: 0,
+            fragments_shaded: 0,
+            depth_rejects: 0,
+        }
+
+        let npasses = cmd_buf.passes.len().to_i64()
+        let mut pi = 0
+        while pi < npasses invariant { pi >= 0 } {
+            let pass = cmd_buf.passes[pi]
+            if pass.target_tex_id < 0 || pass.target_tex_id >= self.textures.len().to_i64() {
+                return .Err("wgpu: submit pass references invalid texture")
+            }
+            let mut tex = self.textures[pass.target_tex_id]
+            let mut bound_pipe: i64 = -1
+            let mut bound_vb: i64 = -1
+            let mut bound_ib: i64 = -1
+
+            let nops = pass.ops.len().to_i64()
+            let mut oi = 0
+            while oi < nops invariant { oi >= 0 } {
+                let op = pass.ops[oi]
+                match op.kind {
+                    PassOpKind.ClearColor => {
+                        let npx = tex.width * tex.height
+                        let mut k = 0
+                        while k < npx invariant { k >= 0 } {
+                            let off = k * 4
+                            tex.rgba.set(off.to_u64(), op.a)
+                            tex.rgba.set((off + 1).to_u64(), op.b)
+                            tex.rgba.set((off + 2).to_u64(), op.c)
+                            tex.rgba.set((off + 3).to_u64(), op.d)
+                            k += 1
+                        }
+                    }
+                    PassOpKind.ClearDepth => {
+                        let npx = tex.width * tex.height
+                        let mut k = 0
+                        while k < npx invariant { k >= 0 } {
+                            tex.depth.set(k.to_u64(), op.depth_val)
+                            k += 1
+                        }
+                    }
+                    PassOpKind.SetPipeline => {
+                        if op.a < 0 || op.a >= self.pipelines.len().to_i64() {
+                            return .Err("wgpu: invalid pipeline id")
+                        }
+                        bound_pipe = op.a
+                    }
+                    PassOpKind.SetVertexBuffer => {
+                        if op.a < 0 || op.a >= self.buffers.len().to_i64() {
+                            return .Err("wgpu: invalid vertex buffer id")
+                        }
+                        bound_vb = op.a
+                    }
+                    PassOpKind.SetIndexBuffer => {
+                        if op.a < 0 || op.a >= self.buffers.len().to_i64() {
+                            return .Err("wgpu: invalid index buffer id")
+                        }
+                        bound_ib = op.a
+                    }
+                    PassOpKind.DrawIndexed => {
+                        if bound_pipe < 0 || bound_vb < 0 || bound_ib < 0 {
+                            return .Err("wgpu: draw_indexed missing pipeline, vertex buffer, or index buffer")
+                        }
+                        let pipe = self.pipelines[bound_pipe]
+                        let vb = self.buffers[bound_vb]
+                        let ib = self.buffers[bound_ib]
+                        let mvp = pipe.desc.proj.mul(pipe.desc.view_mat.mul(pipe.desc.model.clone()))
+                        let wf = tex.width.to_f64()
+                        let hf = tex.height.to_f64()
+
+                        let idx_end = op.b + op.a
+                        if idx_end > ib.indices.len().to_i64() {
+                            return .Err("wgpu: draw_indexed range exceeds index buffer length")
+                        }
+                        let vlen = vb.vertices.len().to_i64()
+
+                        let mut ti = op.b + 0
+                        while ti + 2 < idx_end invariant { ti >= 0 } {
+                            let i0 = ib.indices[ti]
+                            let i1 = ib.indices[ti + 1]
+                            let i2 = ib.indices[ti + 2]
+                            ti += 3
+                            stats.triangles_submitted += 1
+
+                            if i0 < 0 || i0 >= vlen || i1 < 0 || i1 >= vlen || i2 < 0 || i2 >= vlen {
+                                continue
+                            }
+                            let v0 = vb.vertices[i0]
+                            let v1 = vb.vertices[i1]
+                            let v2 = vb.vertices[i2]
+
+                            // Transform to clip space
+                            let c0 = mvp.mul_vec4(Vec4.new(v0.pos.x, v0.pos.y, v0.pos.z, 1.0))
+                            let c1 = mvp.mul_vec4(Vec4.new(v1.pos.x, v1.pos.y, v1.pos.z, 1.0))
+                            let c2 = mvp.mul_vec4(Vec4.new(v2.pos.x, v2.pos.y, v2.pos.z, 1.0))
+
+                            // Near-plane guard
+                            if c0.w <= 1.0e-4 || c1.w <= 1.0e-4 || c2.w <= 1.0e-4 {
+                                stats.triangles_culled += 1
+                                continue
+                            }
+
+                            // Perspective divide -> NDC -> viewport screen coordinates
+                            let sx0 = (c0.x / c0.w * 0.5 + 0.5) * wf
+                            let sy0 = (1.0 - (c0.y / c0.w * 0.5 + 0.5)) * hf
+                            let sz0 = (c0.z / c0.w) * 0.5 + 0.5
+
+                            let sx1 = (c1.x / c1.w * 0.5 + 0.5) * wf
+                            let sy1 = (1.0 - (c1.y / c1.w * 0.5 + 0.5)) * hf
+                            let sz1 = (c1.z / c1.w) * 0.5 + 0.5
+
+                            let sx2 = (c2.x / c2.w * 0.5 + 0.5) * wf
+                            let sy2 = (1.0 - (c2.y / c2.w * 0.5 + 0.5)) * hf
+                            let sz2 = (c2.z / c2.w) * 0.5 + 0.5
+
+                            // Signed screen-space double area (Y-down screen coords: CCW front face has area > 0)
+                            let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+                            if area.abs() < 1.0e-6 {
+                                stats.triangles_culled += 1
+                                continue
+                            }
+                            if pipe.desc.cull_mode == CullMode.Back && area < 0.0 {
+                                stats.triangles_culled += 1
+                                continue
+                            }
+                            if pipe.desc.cull_mode == CullMode.Front && area > 0.0 {
+                                stats.triangles_culled += 1
+                                continue
+                            }
+
+                            // Compute world positions & lit colors (Flat or Gouraud)
+                            let wp0_4 = pipe.desc.model.mul_vec4(Vec4.new(v0.pos.x, v0.pos.y, v0.pos.z, 1.0))
+                            let wp1_4 = pipe.desc.model.mul_vec4(Vec4.new(v1.pos.x, v1.pos.y, v1.pos.z, 1.0))
+                            let wp2_4 = pipe.desc.model.mul_vec4(Vec4.new(v2.pos.x, v2.pos.y, v2.pos.z, 1.0))
+                            let wp0 = Vec3.new(wp0_4.x, wp0_4.y, wp0_4.z)
+                            let wp1 = Vec3.new(wp1_4.x, wp1_4.y, wp1_4.z)
+                            let wp2 = Vec3.new(wp2_4.x, wp2_4.y, wp2_4.z)
+
+                            let mut col0 = v0.color.clone()
+                            let mut col1 = v1.color.clone()
+                            let mut col2 = v2.color.clone()
+
+                            if pipe.desc.shading == ShadingMode.Flat {
+                                let face_n = wp1.sub(wp0).cross(wp2.sub(wp0)).normalize()
+                                let centroid = wp0.add(wp1).add(wp2).scale(1.0 / 3.0)
+                                let avg_col = v0.color.add(v1.color).add(v2.color).scale(1.0 / 3.0)
+                                let lit = shade_vertex(centroid, face_n, avg_col, pipe.desc.clone())
+                                col0 = lit.clone()
+                                col1 = lit.clone()
+                                col2 = lit
+                            } else {
+                                let wn0 = pipe.desc.model.mul_dir(v0.normal)
+                                let wn1 = pipe.desc.model.mul_dir(v1.normal)
+                                let wn2 = pipe.desc.model.mul_dir(v2.normal)
+                                col0 = shade_vertex(wp0, wn0, v0.color.clone(), pipe.desc.clone())
+                                col1 = shade_vertex(wp1, wn1, v1.color.clone(), pipe.desc.clone())
+                                col2 = shade_vertex(wp2, wn2, v2.color.clone(), pipe.desc.clone())
+                            }
+
+                            // Screen-space bounding box clamped to framebuffer
+                            let min_xf = if sx0 < sx1 { if sx0 < sx2 { sx0 } else { sx2 } } else { if sx1 < sx2 { sx1 } else { sx2 } }
+                            let max_xf = if sx0 > sx1 { if sx0 > sx2 { sx0 } else { sx2 } } else { if sx1 > sx2 { sx1 } else { sx2 } }
+                            let min_yf = if sy0 < sy1 { if sy0 < sy2 { sy0 } else { sy2 } } else { if sy1 < sy2 { sy1 } else { sy2 } }
+                            let max_yf = if sy0 > sy1 { if sy0 > sy2 { sy0 } else { sy2 } } else { if sy1 > sy2 { sy1 } else { sy2 } }
+
+                            let mut min_x = min_xf.floor().to_i64()
+                            let mut max_x = max_xf.ceil().to_i64()
+                            let mut min_y = min_yf.floor().to_i64()
+                            let mut max_y = max_yf.ceil().to_i64()
+
+                            if min_x < 0 { min_x = 0 }
+                            if min_y < 0 { min_y = 0 }
+                            if max_x >= tex.width { max_x = tex.width - 1 }
+                            if max_y >= tex.height { max_y = tex.height - 1 }
+
+                            let inv_area = 1.0 / area
+                            let mut py = min_y + 0
+                            while py <= max_y {
+                                let fy = py.to_f64() + 0.5
+                                let mut px = min_x + 0
+                                while px <= max_x {
+                                    let fx = px.to_f64() + 0.5
+                                    let w0 = edge_fn(sx1, sy1, sx2, sy2, fx, fy) * inv_area
+                                    let w1 = edge_fn(sx2, sy2, sx0, sy0, fx, fy) * inv_area
+                                    let w2 = edge_fn(sx0, sy0, sx1, sy1, fx, fy) * inv_area
+
+                                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                        let z = w0 * sz0 + w1 * sz1 + w2 * sz2
+                                        if z >= 0.0 && z <= 1.0 {
+                                            let didx = py * tex.width + px
+                                            let pass_depth = if pipe.desc.depth_test {
+                                                z < tex.depth[didx]
+                                            } else {
+                                                true
+                                            }
+                                            if pass_depth {
+                                                tex.depth.set(didx.to_u64(), z)
+                                                let mut r_f = w0 * col0.x + w1 * col1.x + w2 * col2.x
+                                                let mut g_f = w0 * col0.y + w1 * col1.y + w2 * col2.y
+                                                let mut b_f = w0 * col0.z + w1 * col1.z + w2 * col2.z
+                                                if pipe.desc.procedural_stone_tex {
+                                                    let u = w0 * v0.uv_x + w1 * v1.uv_x + w2 * v2.uv_x
+                                                    let v = w0 * v0.uv_y + w1 * v1.uv_y + w2 * v2.uv_y
+                                                    let tm = sample_stone_texture(u, v)
+                                                    r_f = clamp_f64(r_f * tm, 0.0, 1.0)
+                                                    g_f = clamp_f64(g_f * tm, 0.0, 1.0)
+                                                    b_f = clamp_f64(b_f * tm, 0.0, 1.0)
+                                                }
+                                                let off = didx * 4
+                                                tex.rgba.set(off.to_u64(), clamp_u8((r_f * 255.0).round().to_i64()))
+                                                tex.rgba.set((off + 1).to_u64(), clamp_u8((g_f * 255.0).round().to_i64()))
+                                                tex.rgba.set((off + 2).to_u64(), clamp_u8((b_f * 255.0).round().to_i64()))
+                                                tex.rgba.set((off + 3).to_u64(), 255)
+                                                stats.fragments_shaded += 1
+                                            } else {
+                                                stats.depth_rejects += 1
+                                            }
+                                        }
+                                    }
+                                    px += 1
+                                }
+                                py += 1
+                            }
+                        }
+                    }
+                }
+                oi += 1
+            }
+            self.textures.set(pass.target_tex_id.to_u64(), tex)
+            pi += 1
+        }
+        .Ok(stats)
+    }
+}
+
+// ============================================================================
+// Procedural 3D Mesh Builders (Cathedral Spire Pyramid & Lit Cube)
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct MeshData {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<i64>,
+}
+
+fn push_tri(
+    mut verts: Vec<Vertex>,
+    mut idxs: Vec<i64>,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    uv0x: f64,
+    uv0y: f64,
+    uv1x: f64,
+    uv1y: f64,
+    uv2x: f64,
+    uv2y: f64,
+    color: Vec3,
+) {
+    let n = p1.sub(p0).cross(p2.sub(p0)).normalize()
+    let base = verts.len().to_i64()
+    verts.push(Vertex { pos: p0, normal: n, uv_x: uv0x, uv_y: uv0y, color: color })
+    verts.push(Vertex { pos: p1, normal: n, uv_x: uv1x, uv_y: uv1y, color: color })
+    verts.push(Vertex { pos: p2, normal: n, uv_x: uv2x, uv_y: uv2y, color: color })
+    idxs.push(base)
+    idxs.push(base + 1)
+    idxs.push(base + 2)
+}
+
+/// Builds a 3D Gothic Cathedral Bell-Tower & Tapered Pyramid Spire mesh
+/// (warm limestone ashlar tower base + gilded spire pyramid).
+@sanctuary
+pub fn build_cathedral_spire_mesh() -> MeshData {
+    let mut verts: Vec<Vertex> = Vec.new()
+    let mut idxs: Vec<i64> = Vec.new()
+
+    let stone = Vec3.new(0.84, 0.79, 0.70)
+    let spire_gold = Vec3.new(0.92, 0.78, 0.42)
+
+    // Tower base corners (y in [-1.1, 0.25], half-width 0.7)
+    let b0 = Vec3.new(-0.7, -1.1,  0.7)
+    let b1 = Vec3.new( 0.7, -1.1,  0.7)
+    let b2 = Vec3.new( 0.7, -1.1, -0.7)
+    let b3 = Vec3.new(-0.7, -1.1, -0.7)
+
+    let t0 = Vec3.new(-0.65, 0.25,  0.65)
+    let t1 = Vec3.new( 0.65, 0.25,  0.65)
+    let t2 = Vec3.new( 0.65, 0.25, -0.65)
+    let t3 = Vec3.new(-0.65, 0.25, -0.65)
+
+    // Front (+Z), Right (+X), Back (-Z), Left (-X) walls of the bell tower (CCW outward)
+    push_tri(mut verts, mut idxs, b0, b1, t1, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, stone)
+    push_tri(mut verts, mut idxs, b0, t1, t0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, stone)
+
+    push_tri(mut verts, mut idxs, b1, b2, t2, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, stone)
+    push_tri(mut verts, mut idxs, b1, t2, t1, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, stone)
+
+    push_tri(mut verts, mut idxs, b2, b3, t3, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, stone)
+    push_tri(mut verts, mut idxs, b2, t3, t2, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, stone)
+
+    push_tri(mut verts, mut idxs, b3, b0, t0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, stone)
+    push_tri(mut verts, mut idxs, b3, t0, t3, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, stone)
+
+    // Tapered Gothic Spire Pyramid rising to apex (0, 1.55, 0)
+    let apex = Vec3.new(0.0, 1.55, 0.0)
+    push_tri(mut verts, mut idxs, t0, t1, apex, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0, spire_gold)
+    push_tri(mut verts, mut idxs, t1, t2, apex, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0, spire_gold)
+    push_tri(mut verts, mut idxs, t2, t3, apex, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0, spire_gold)
+    push_tri(mut verts, mut idxs, t3, t0, apex, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0, spire_gold)
+
+    MeshData { vertices: verts, indices: idxs }
+}
+
+/// Builds a front-facing quad at depth `z` with solid RGB color (ideal for Z-buffer occlusion tests).
+@sanctuary
+pub fn build_quad_mesh(z: f64, half_size: f64, color: Vec3) -> MeshData {
+    let mut verts: Vec<Vertex> = Vec.new()
+    let mut idxs: Vec<i64> = Vec.new()
+    let p0 = Vec3.new(-half_size, -half_size, z)
+    let p1 = Vec3.new( half_size, -half_size, z)
+    let p2 = Vec3.new( half_size,  half_size, z)
+    let p3 = Vec3.new(-half_size,  half_size, z)
+    push_tri(mut verts, mut idxs, p0, p1, p2, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, color)
+    push_tri(mut verts, mut idxs, p0, p2, p3, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, color)
+    MeshData { vertices: verts, indices: idxs }
+}
+
+// ============================================================================
+// Binary PPM (P6) Exporter
+// ============================================================================
+
+/// Exports a `GpuTexture` RGBA framebuffer to binary Netpbm PPM (P6) `Bytes`.
+@sanctuary
+pub fn export_ppm(tex: GpuTexture) -> Bytes {
+    let header = "P6\n${tex.width} ${tex.height}\n255\n"
+    let mut out = Bytes.from_str(header)
+    let npx = tex.width * tex.height
+    let mut i = 0
+    while i < npx invariant { i >= 0 } {
+        let off = i * 4
+        out.push(clamp_u8(tex.rgba[off]).to_u8())
+        out.push(clamp_u8(tex.rgba[off + 1]).to_u8())
+        out.push(clamp_u8(tex.rgba[off + 2]).to_u8())
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// BFS Finite-State Model Check (`verify`) — CommandEncoder / RenderPass Safety
+// ============================================================================
+
+/// Exhaustively verifies WebGPU `CommandEncoder` & `RenderPass` state-machine safety
+/// across every reachable interleaving of `begin_pass`, `set_pipeline`, `draw_indexed`,
+/// `end_pass`, `finish`, and `submit`:
+/// - `enc_state`: 0 = Recording, 1 = InPass, 2 = Finished, 3 = Submitted
+/// - NEVER executes `draw_indexed` outside an active pass (`draws_outside_pass == 0`)
+/// - NEVER executes `draw_indexed` without a bound pipeline (`draws_without_pipeline == 0`)
+/// - NEVER submits an unclosed or unfinished encoder (`invalid_submits == 0`)
+/// - NEVER opens nested render passes (`nested_passes == 0`)
+verify "wgpu_command_encoder_pass_safety" {
+    state enc_state: i64 = 0
+    state pass_active: i64 = 0
+    state pass_pipeline: i64 = 0
+    state enc_pipeline: i64 = 0
+    state passes_opened: i64 = 0
+    state passes_closed: i64 = 0
+    state draw_calls: i64 = 0
+    state draws_outside_pass: i64 = 0
+    state draws_without_pipeline: i64 = 0
+    state invalid_submits: i64 = 0
+    state nested_passes: i64 = 0
+    state rejected_ops: i64 = 0
+
+    // Attempt begin_render_pass from any encoder state
+    action try_begin_pass when passes_opened < 3 && rejected_ops < 3 {
+        if enc_state == 0 {
+            if pass_active == 1 {
+                nested_passes += 1
+            } else {
+                enc_state = 1
+                pass_active = 1
+                pass_pipeline = 0
+                enc_pipeline = 0
+                passes_opened += 1
+            }
+        } else {
+            rejected_ops += 1
+        }
+    }
+
+    // Attempt set_pipeline on the RenderPass handle from any state
+    action try_set_pipeline when rejected_ops < 3 {
+        if pass_active == 1 {
+            pass_pipeline = 1
+            if enc_state == 1 {
+                enc_pipeline = 1
+            }
+        } else {
+            rejected_ops += 1
+        }
+    }
+
+    // Attempt draw_indexed on the RenderPass handle from any state
+    action try_draw_indexed when draw_calls < 3 && rejected_ops < 3 {
+        if pass_active == 1 && pass_pipeline == 1 {
+            if enc_state != 1 || passes_opened != passes_closed + 1 {
+                draws_outside_pass += 1
+            } else if enc_pipeline == 0 {
+                draws_without_pipeline += 1
+            } else {
+                draw_calls += 1
+            }
+        } else {
+            rejected_ops += 1
+        }
+    }
+
+    // Attempt end_render_pass from any state (deactivates pass and returns encoder to Recording)
+    action try_end_pass when rejected_ops < 3 {
+        if enc_state == 1 && pass_active == 1 {
+            pass_active = 0
+            pass_pipeline = 0
+            enc_pipeline = 0
+            enc_state = 0
+            passes_closed += 1
+        } else {
+            rejected_ops += 1
+        }
+    }
+
+    // Attempt finish_encoder from any state
+    action try_finish_encoder when rejected_ops < 3 {
+        if enc_state == 0 && passes_closed >= 1 {
+            if pass_active == 1 || passes_opened != passes_closed {
+                invalid_submits += 1
+            } else {
+                enc_state = 2
+            }
+        } else {
+            rejected_ops += 1
+        }
+    }
+
+    // Attempt submit_encoder from any state
+    action try_submit_encoder when rejected_ops < 3 {
+        if enc_state == 2 {
+            if pass_active == 1 || passes_opened != passes_closed {
+                invalid_submits += 1
+            } else {
+                enc_state = 3
+            }
+        } else {
+            rejected_ops += 1
+        }
+    }
+
+    invariant { enc_state >= 0 && enc_state <= 3 }
+    invariant { pass_active == 0 || pass_active == 1 }
+    invariant { pass_active == 0 || enc_state == 1 }
+    invariant { enc_state != 1 || pass_active == 1 }
+    invariant { draws_outside_pass == 0 }
+    invariant { draws_without_pipeline == 0 }
+    invariant { invalid_submits == 0 }
+    invariant { nested_passes == 0 }
+    invariant { passes_closed <= passes_opened }
+    invariant { enc_state != 1 || passes_opened == passes_closed + 1 }
+    invariant { enc_state != 2 || passes_opened == passes_closed }
+    invariant { enc_state != 3 || passes_opened == passes_closed }
+    max_states = 4096
+}
+
+// ============================================================================
+// Standalone Entry Point for Native `-O3` Verification
+// ============================================================================
+
+pub fn main() -> i64 {
+    let mut dev = GpuDevice.new()
+    let tex_id = dev.create_texture(48, 48, TextureFormat.Rgba8Unorm)
+    let spire = build_cathedral_spire_mesh()
+    let vb = dev.create_vertex_buffer(spire.vertices)
+    let ib = dev.create_index_buffer(spire.indices.clone())
+
+    let cam_pos = Vec3.new(0.0, 0.35, 3.8)
+    let model = Mat4.rotate_y(0.55)
+    let view_mat = Mat4.look_at(cam_pos, Vec3.new(0.0, 0.1, 0.0), Vec3.new(0.0, 1.0, 0.0))
+    let proj = Mat4.perspective(PI / 3.0, 1.0, 0.1, 20.0)
+
+    let pipe_id = dev.create_render_pipeline(RenderPipelineDescriptor {
+        label: "cathedral_spire_gouraud",
+        model: model,
+        view_mat: view_mat,
+        proj: proj,
+        light_dir: Vec3.new(0.6, 0.8, 0.9),
+        camera_pos: cam_pos,
+        ambient: 0.22,
+        diffuse_strength: 0.72,
+        specular_strength: 0.25,
+        depth_test: true,
+        cull_mode: CullMode.Back,
+        shading: ShadingMode.Gouraud,
+        procedural_stone_tex: true,
+    })
+
+    let mut enc = dev.create_command_encoder()
+    let mut pass = match enc.begin_render_pass(tex_id) {
+        .Ok(p) => p,
+        .Err(_) => { return 1 }
+    }
+    let _c = pass.clear_color(14, 18, 42, 255)
+    let _d = pass.clear_depth(1.0)
+    let _p = pass.set_pipeline(pipe_id)
+    let _v = pass.set_vertex_buffer(vb)
+    let _i = pass.set_index_buffer(ib)
+    let _dr = pass.draw_indexed(spire.indices.len().to_i64(), 0)
+    match enc.end_render_pass(mut pass) {
+        .Ok(_) => {}
+        .Err(_) => { return 2 }
+    }
+    let cmd = match enc.finish() {
+        .Ok(c) => c,
+        .Err(_) => { return 3 }
+    }
+    let stats = match dev.submit(cmd) {
+        .Ok(s) => s,
+        .Err(_) => { return 4 }
+    }
+    if stats.fragments_shaded < 200 || stats.triangles_culled <= 0 {
+        return 5
+    }
+    let tex = match dev.get_texture(tex_id) {
+        .Ok(t) => t,
+        .Err(_) => { return 6 }
+    }
+    let ppm = export_ppm(tex)
+    if ppm.len().to_i64() < 48 * 48 * 3 {
+        return 7
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "3d cathedral spire rendering with gouraud lighting backface culling and ppm export" {
+    let mut dev = GpuDevice.new()
+    let tex_id = dev.create_texture(32, 32, TextureFormat.Rgba8Unorm)
+    let spire = build_cathedral_spire_mesh()
+    let vb = dev.create_vertex_buffer(spire.vertices)
+    let ib = dev.create_index_buffer(spire.indices.clone())
+
+    let cam_pos = Vec3.new(0.0, 0.3, 3.8)
+    let pipe_id = dev.create_render_pipeline(RenderPipelineDescriptor {
+        label: "spire_pipeline",
+        model: Mat4.rotate_y(0.45),
+        view_mat: Mat4.look_at(cam_pos, Vec3.new(0.0, 0.1, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        proj: Mat4.perspective(PI / 3.0, 1.0, 0.1, 20.0),
+        light_dir: Vec3.new(0.65, 0.85, 0.9),
+        camera_pos: cam_pos,
+        ambient: 0.2,
+        diffuse_strength: 0.75,
+        specular_strength: 0.2,
+        depth_test: true,
+        cull_mode: CullMode.Back,
+        shading: ShadingMode.Gouraud,
+        procedural_stone_tex: true,
+    })
+
+    let mut enc = dev.create_command_encoder()
+    let mut pass = enc.begin_render_pass(tex_id).unwrap()
+    pass.clear_color(10, 15, 36, 255).unwrap()
+    pass.clear_depth(1.0).unwrap()
+    pass.set_pipeline(pipe_id).unwrap()
+    pass.set_vertex_buffer(vb).unwrap()
+    pass.set_index_buffer(ib).unwrap()
+    pass.draw_indexed(spire.indices.len().to_i64(), 0).unwrap()
+    enc.end_render_pass(mut pass).unwrap()
+    let cmd = enc.finish().unwrap()
+
+    let stats = dev.submit(cmd).unwrap()
+    assert stats.triangles_submitted == 12
+    assert stats.triangles_culled > 0
+    assert stats.fragments_shaded > 80
+
+    // Center pixel should be lit cathedral geometry (brighter than twilight sky clear color)
+    let tex = dev.get_texture(tex_id).unwrap()
+    let center = tex.get_rgba(16, 16)
+    assert center.x > 100.0 && center.y > 90.0
+    assert tex.get_depth(16, 16) < 1.0
+
+    // Corner pixel stays twilight background
+    let corner = tex.get_rgba(0, 0)
+    assert corner.x == 10.0 && corner.y == 15.0 && corner.z == 36.0 && corner.w == 255.0
+
+    // Valid binary PPM (P6) export
+    let ppm = export_ppm(tex)
+    assert ppm[0] == 80u8 && ppm[1] == 54u8 && ppm[2] == 10u8 // "P6\n"
+    assert ppm.len().to_i64() > 32 * 32 * 3
+}
+
+test "z-buffer depth test occludes farther quad drawn after closer quad" {
+    let mut dev = GpuDevice.new()
+    let tex_id = dev.create_texture(32, 32, TextureFormat.Rgba8Unorm)
+
+    // Near red quad at z = 0.5, Far blue quad at z = -0.8
+    let near_quad = build_quad_mesh(0.5, 0.8, Vec3.new(1.0, 0.0, 0.0))
+    let far_quad = build_quad_mesh(-0.8, 0.9, Vec3.new(0.0, 0.0, 1.0))
+
+    let vb_near = dev.create_vertex_buffer(near_quad.vertices)
+    let ib_near = dev.create_index_buffer(near_quad.indices)
+    let vb_far = dev.create_vertex_buffer(far_quad.vertices)
+    let ib_far = dev.create_index_buffer(far_quad.indices)
+
+    let cam_pos = Vec3.new(0.0, 0.0, 3.0)
+    let pipe = dev.create_render_pipeline(RenderPipelineDescriptor {
+        label: "depth_test_flat",
+        model: Mat4.identity(),
+        view_mat: Mat4.look_at(cam_pos, Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)),
+        proj: Mat4.perspective(PI / 3.0, 1.0, 0.1, 15.0),
+        light_dir: Vec3.new(0.0, 0.0, 1.0),
+        camera_pos: cam_pos,
+        ambient: 0.2,
+        diffuse_strength: 0.8,
+        specular_strength: 0.0,
+        depth_test: true,
+        cull_mode: CullMode.None,
+        shading: ShadingMode.Flat,
+        procedural_stone_tex: false,
+    })
+
+    // Draw NEAR red quad FIRST, then FAR blue quad SECOND!
+    let mut enc = dev.create_command_encoder()
+    let mut pass = enc.begin_render_pass(tex_id).unwrap()
+    pass.clear_color(0, 0, 0, 255).unwrap()
+    pass.clear_depth(1.0).unwrap()
+    pass.set_pipeline(pipe).unwrap()
+    pass.set_vertex_buffer(vb_near).unwrap()
+    pass.set_index_buffer(ib_near).unwrap()
+    pass.draw_indexed(6, 0).unwrap()
+    pass.set_vertex_buffer(vb_far).unwrap()
+    pass.set_index_buffer(ib_far).unwrap()
+    pass.draw_indexed(6, 0).unwrap()
+    enc.end_render_pass(mut pass).unwrap()
+
+    let stats = dev.submit(enc.finish().unwrap()).unwrap()
+    assert stats.depth_rejects > 50
+
+    // Center pixel MUST remain red (near quad won the Z-buffer test!)
+    let tex = dev.get_texture(tex_id).unwrap()
+    let px = tex.get_rgba(16, 16)
+    assert px.x > 200.0 && px.z < 10.0
+}
+
+test "command encoder rejects protocol violations (draw without pipeline, finish open pass)" {
+    let mut enc = CommandEncoder.new()
+    let mut pass = enc.begin_render_pass(0).unwrap()
+    // Drawing before set_pipeline is rejected
+    assert pass.draw_indexed(3, 0).is_err()
+    // Finishing encoder while pass is still open is rejected
+    assert enc.finish().is_err()
+    // Opening a nested pass is rejected
+    assert enc.begin_render_pass(0).is_err()
+    // Closing marks pass inactive and prevents subsequent use of the closed pass handle
+    enc.end_render_pass(mut pass).unwrap()
+    assert !pass.active
+    assert pass.set_pipeline(0).is_err()
+    assert pass.draw_indexed(3, 0).is_err()
+    assert enc.end_render_pass(mut pass).is_err()
+    assert enc.finish().is_ok()
+    assert main() == 0
+}
+
+test "prop: mat4 identity and perspective projection preserve w>0 and ndc ordering" (seed: u64, mut rng: Tape) {
+    let z_near_obj = -1.5 - rng.range(0, 20).to_f64() * 0.1
+    let z_far_obj = z_near_obj - 1.0 - rng.range(0, 20).to_f64() * 0.1
+    let proj = Mat4.perspective(PI / 3.0, 1.0, 0.1, 50.0)
+    let id = Mat4.identity()
+    let pm = proj.mul(id)
+
+    let c_near = pm.mul_vec4(Vec4.new(0.0, 0.0, z_near_obj, 1.0))
+    let c_far = pm.mul_vec4(Vec4.new(0.0, 0.0, z_far_obj, 1.0))
+    assert c_near.w > 0.0 && c_far.w > 0.0
+    let ndc_near = c_near.z / c_near.w
+    let ndc_far = c_far.z / c_far.w
+    assert ndc_near < ndc_far
+}

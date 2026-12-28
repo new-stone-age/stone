@@ -1,0 +1,1272 @@
+/// Stone-KiCad Custom `.kicad_dru` Design Rules DSL Parser & Evaluator (`dru.stone`)
+///
+/// 100% `@sanctuary` pure (`use sexpr`, `use geom`, `use pcb`):
+/// - Parses KiCad 10 `.kicad_dru` custom design rule files (`(version 1)`, `(rule "name" ...)`).
+/// - Exact physical unit parser (`mm`, `mil`, `in`, `um`, bare `mm`) -> integer nanometers (`i64`).
+/// - Full recursive-descent boolean condition evaluator supporting:
+///   `A.NetName`, `B.NetName`, `A.NetClass`, `B.NetClass`, `A.Layer`, `B.Layer`,
+///   `A.Type` (`'Track'|'Via'|'Pad'`), `A.inDiffPair('USB*')`, `A.existsOnLayer('F.Cu')`,
+///   `==`, `!=`, wildcard `*`/`?` matching, `&&`, `||`, `!`, and parenthesized grouping.
+/// - Evaluates `clearance`, `track_width`, `via_diameter`, `hole_size`, `annular_width`,
+///   and `silk_clearance` constraints (`min`, `opt`, `max`) against PCB items, emitting
+///   standard KiCad DRC violation records with `rule_name` and severity.
+
+use sexpr
+use geom
+use pcb
+
+// ============================================================================
+// Constraint Kinds & Public Data Structures
+// ============================================================================
+
+pub const DRU_CLEARANCE: i64 = 0
+pub const DRU_TRACK_WIDTH: i64 = 1
+pub const DRU_VIA_DIAMETER: i64 = 2
+pub const DRU_HOLE_SIZE: i64 = 3
+pub const DRU_ANNULAR_WIDTH: i64 = 4
+pub const DRU_SILK_CLEARANCE: i64 = 5
+
+pub struct DruRule {
+    pub name: str,
+    pub layer_mask: u64,
+    pub layer_name: str,
+    pub severity: str,
+    pub constraint_kind: i64,
+    pub has_min: bool,
+    pub min_nm: i64,
+    pub has_opt: bool,
+    pub opt_nm: i64,
+    pub has_max: bool,
+    pub max_nm: i64,
+    pub condition: str,
+}
+
+pub struct DruDoc {
+    pub version: i64,
+    pub rules: Vec<DruRule>,
+}
+
+pub struct DruViolation {
+    pub rule: str,
+    pub rule_name: str,
+    pub severity: str,
+    pub message: str,
+    pub x: f64,
+    pub y: f64,
+    pub item_a: i64,
+    pub item_b: i64,
+}
+
+pub struct DruItemCtx {
+    pub net_name: str,
+    pub net_class: str,
+    pub layer_mask: u64,
+    pub item_type: str,
+}
+
+// ============================================================================
+// Unit Parser (`mm`, `mil`, `in`, `um`, bare mm -> integer nanometers `i64`)
+// ============================================================================
+
+/// Parses a KiCad DRU length token (`"0.25mm"`, `"10mil"`, `"0.05in"`, `"150um"`, or bare `"0.2"`)
+/// into exact integer nanometers (`i64`, where `1 mm = 1_000_000 nm`).
+@sanctuary
+pub fn parse_dru_length_nm(tok: str) -> Result<i64, str> {
+    let s = tok.trim()
+    let n: i64 = s.len().to_i64()
+    if n == 0 {
+        return Result.Err("empty length token in .kicad_dru")
+    }
+    let mut num_str = s.clone()
+    let mut scale_nm: f64 = 1000000.0
+    if s.ends_with("mm") {
+        num_str = s.slice_bytes(0, n - 2).trim()
+        scale_nm = 1000000.0
+    } else if s.ends_with("mil") {
+        num_str = s.slice_bytes(0, n - 3).trim()
+        scale_nm = 25400.0
+    } else if s.ends_with("um") {
+        num_str = s.slice_bytes(0, n - 2).trim()
+        scale_nm = 1000.0
+    } else if s.ends_with("in") {
+        num_str = s.slice_bytes(0, n - 2).trim()
+        scale_nm = 25400000.0
+    }
+    let sentinel: f64 = -9.987654321e29
+    let val: f64 = parse_f64_fast(num_str, sentinel)
+    if val == sentinel || !val.is_finite() {
+        return Result.Err("invalid length value '" + tok + "' in .kicad_dru")
+    }
+    Result.Ok((val * scale_nm).round().to_i64())
+}
+
+@sanctuary
+fn dru_constraint_kind_from_str(s: str) -> i64 {
+    if s == "clearance" { return DRU_CLEARANCE }
+    if s == "track_width" { return DRU_TRACK_WIDTH }
+    if s == "via_diameter" { return DRU_VIA_DIAMETER }
+    if s == "hole_size" || s == "hole_clearance" { return DRU_HOLE_SIZE }
+    if s == "annular_width" { return DRU_ANNULAR_WIDTH }
+    if s == "silk_clearance" { return DRU_SILK_CLEARANCE }
+    -1
+}
+
+@sanctuary
+fn dru_constraint_rule_tag(kind: i64) -> str {
+    if kind == DRU_CLEARANCE { return "clearance" }
+    if kind == DRU_TRACK_WIDTH { return "track_width" }
+    if kind == DRU_VIA_DIAMETER { return "via_diameter" }
+    if kind == DRU_HOLE_SIZE { return "drill_out_of_range" }
+    if kind == DRU_ANNULAR_WIDTH { return "annular_width" }
+    if kind == DRU_SILK_CLEARANCE { return "silk_overlap" }
+    "dru_violation"
+}
+
+// ============================================================================
+// `.kicad_dru` S-Expression Parser
+// ============================================================================
+
+/// Parses a KiCad 10 `.kicad_dru` custom design rules document into `DruDoc`.
+@sanctuary
+pub fn parse_kicad_dru(src: str) -> Result<DruDoc, str> {
+    // Wrap multi-root `.kicad_dru` top-level forms `(version 1) (rule ...)` in a synthetic root.
+    let wrapped = "(__dru_root\n" + src + "\n)"
+    let doc = match parse_sexpr(wrapped) {
+        Result.Ok(d) => d,
+        Result.Err(e) => { return Result.Err("dru parse error: " + e) }
+    }
+
+    let mut version: i64 = 1
+    let mut rules: Vec<DruRule> = Vec.new()
+    let root_cnt: i64 = snode_child_count(doc, doc.root)
+    let mut i: i64 = 1
+    while i < root_cnt {
+        let cid: i64 = snode_child_at(doc, doc.root, i)
+        let tag = snode_tag(doc, cid)
+        if tag == "version" {
+            version = snode_i64_at(doc, cid, 1, 1)
+        } else if tag == "rule" {
+            let rname = snode_atom_at(doc, cid, 1)
+            let mut layer_name = "*"
+            let mut layer_mask: u64 = LAYER_ALL_CU
+            let mut severity = "error"
+            let mut condition = ""
+            let mut c_nodes: Vec<i64> = Vec.new()
+
+            let rcnt: i64 = snode_child_count(doc, cid)
+            let mut j: i64 = 2
+            while j < rcnt {
+                let sub = snode_child_at(doc, cid, j)
+                let stag = snode_tag(doc, sub)
+                if stag == "layer" {
+                    let ln = snode_atom_at(doc, sub, 1)
+                    if !ln.is_empty() {
+                        layer_name = ln.clone()
+                        if ln == "*" || ln == "*.Cu" || ln == "outer" {
+                            layer_mask = if ln == "outer" { LAYER_F_CU | LAYER_B_CU } else { LAYER_ALL_CU }
+                        } else if ln == "inner" {
+                            layer_mask = LAYER_IN1_CU | LAYER_IN2_CU | LAYER_IN3_CU | LAYER_IN4_CU
+                        } else {
+                            let m = layer_name_to_mask(ln)
+                            layer_mask = if m != 0u64 { m } else { LAYER_ALL_CU }
+                        }
+                    }
+                } else if stag == "severity" {
+                    let sv = snode_atom_at(doc, sub, 1)
+                    if sv == "warning" || sv == "error" || sv == "ignore" {
+                        severity = sv
+                    }
+                } else if stag == "condition" {
+                    condition = snode_atom_at(doc, sub, 1)
+                } else if stag == "constraint" {
+                    c_nodes.push(sub)
+                }
+                j += 1
+            }
+
+            let nc: i64 = c_nodes.len().to_i64()
+            let mut ci: i64 = 0
+            while ci < nc {
+                let cnode: i64 = c_nodes[ci]
+                let ckind_str = snode_atom_at(doc, cnode, 1)
+                let ckind: i64 = dru_constraint_kind_from_str(ckind_str)
+                if ckind >= 0 && severity != "ignore" {
+                    let mut has_min = false
+                    let mut min_nm: i64 = 0
+                    let mut has_opt = false
+                    let mut opt_nm: i64 = 0
+                    let mut has_max = false
+                    let mut max_nm: i64 = 0
+                    let sub_cnt: i64 = snode_child_count(doc, cnode)
+                    let mut k: i64 = 2
+                    while k < sub_cnt {
+                        let bnode = snode_child_at(doc, cnode, k)
+                        let btag = snode_tag(doc, bnode)
+                        let bval = snode_atom_at(doc, bnode, 1)
+                        if btag == "min" {
+                            match parse_dru_length_nm(bval) {
+                                Result.Ok(nm) => { has_min = true; min_nm = nm }
+                                Result.Err(e) => { return Result.Err(e) }
+                            }
+                        } else if btag == "opt" {
+                            match parse_dru_length_nm(bval) {
+                                Result.Ok(nm) => { has_opt = true; opt_nm = nm }
+                                Result.Err(e) => { return Result.Err(e) }
+                            }
+                        } else if btag == "max" {
+                            match parse_dru_length_nm(bval) {
+                                Result.Ok(nm) => { has_max = true; max_nm = nm }
+                                Result.Err(e) => { return Result.Err(e) }
+                            }
+                        }
+                        k += 1
+                    }
+                    rules.push(DruRule {
+                        name: rname.clone(),
+                        layer_mask: layer_mask,
+                        layer_name: layer_name.clone(),
+                        severity: severity.clone(),
+                        constraint_kind: ckind,
+                        has_min: has_min,
+                        min_nm: min_nm,
+                        has_opt: has_opt,
+                        opt_nm: opt_nm,
+                        has_max: has_max,
+                        max_nm: max_nm,
+                        condition: condition.clone(),
+                    })
+                }
+                ci += 1
+            }
+        }
+        i += 1
+    }
+
+    Result.Ok(DruDoc {
+        version: version,
+        rules: move rules,
+    })
+}
+
+// ============================================================================
+// Wildcard Pattern Matcher & Condition Expression Evaluator
+// ============================================================================
+
+/// Glob-style wildcard matching (`*` matches 0+ bytes, `?` matches 1 byte).
+@sanctuary
+pub fn dru_wildcard_match(pattern: str, text: str) -> bool {
+    let pn: i64 = pattern.len().to_i64()
+    let tn: i64 = text.len().to_i64()
+    let mut pi: i64 = 0
+    let mut ti: i64 = 0
+    let mut star_p: i64 = -1
+    let mut star_t: i64 = 0
+    while ti < tn {
+        if pi < pn && (pattern.byte(pi) == 63u8 || pattern.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pattern.byte(pi) == 42u8 {
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if star_p >= 0 {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pattern.byte(pi) == 42u8 {
+        pi += 1
+    }
+    pi == pn
+}
+
+@sanctuary
+fn dru_net_in_diff_pair(net_name: str, pattern: str) -> bool {
+    if net_name.is_empty() {
+        return false
+    }
+    let has_diff_suffix: bool = net_name.ends_with("_P")
+        || net_name.ends_with("_N")
+        || net_name.ends_with("_DP")
+        || net_name.ends_with("_DN")
+        || net_name.ends_with("+")
+        || net_name.ends_with("-")
+        || net_name.ends_with("_p")
+        || net_name.ends_with("_n")
+    if !has_diff_suffix {
+        return false
+    }
+    if pattern.is_empty() || pattern == "*" {
+        return true
+    }
+    if dru_wildcard_match(pattern.clone(), net_name.clone()) {
+        return true
+    }
+    // Strip standard differential-pair polarity suffix and match base name against pattern.
+    let n: i64 = net_name.len().to_i64()
+    let base: str = if net_name.ends_with("_P") || net_name.ends_with("_N") || net_name.ends_with("_p") || net_name.ends_with("_n") {
+        net_name.slice_bytes(0, n - 2)
+    } else if net_name.ends_with("_DP") || net_name.ends_with("_DN") {
+        net_name.slice_bytes(0, n - 3)
+    } else {
+        net_name.slice_bytes(0, n - 1)
+    }
+    dru_wildcard_match(pattern, base)
+}
+
+@sanctuary
+fn dru_str_eq_ci(a: str, b: str) -> bool {
+    let n: i64 = a.len().to_i64()
+    if n != b.len().to_i64() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < n {
+        let mut ca: u8 = a.byte(i)
+        let mut cb: u8 = b.byte(i)
+        if ca >= 65u8 && ca <= 90u8 { ca = ca + 32u8 }
+        if cb >= 65u8 && cb <= 90u8 { cb = cb + 32u8 }
+        if ca != cb {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// Token kinds for DRU condition expressions
+const DTOK_EOF: i64 = 0
+const DTOK_IDENT: i64 = 1
+const DTOK_STR: i64 = 2
+const DTOK_LPAREN: i64 = 3
+const DTOK_RPAREN: i64 = 4
+const DTOK_AND: i64 = 5
+const DTOK_OR: i64 = 6
+const DTOK_NOT: i64 = 7
+const DTOK_EQ: i64 = 8
+const DTOK_NEQ: i64 = 9
+
+struct DruTokens {
+    kinds: Vec<i64>,
+    texts: Vec<str>,
+}
+
+@sanctuary
+fn dru_is_ident_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 97u8 && c <= 122u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 95u8
+        || c == 46u8
+}
+
+@sanctuary
+fn dru_tokenize_cond(expr: str) -> DruTokens {
+    let n: i64 = expr.len().to_i64()
+    let mut kinds: Vec<i64> = Vec.new()
+    let mut texts: Vec<str> = Vec.new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = expr.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1
+            continue
+        }
+        if c == 40u8 {
+            kinds.push(DTOK_LPAREN); texts.push("("); i += 1
+        } else if c == 41u8 {
+            kinds.push(DTOK_RPAREN); texts.push(")"); i += 1
+        } else if c == 38u8 && i + 1 < n && expr.byte(i + 1) == 38u8 {
+            kinds.push(DTOK_AND); texts.push("&&"); i += 2
+        } else if c == 124u8 && i + 1 < n && expr.byte(i + 1) == 124u8 {
+            kinds.push(DTOK_OR); texts.push("||"); i += 2
+        } else if c == 61u8 && i + 1 < n && expr.byte(i + 1) == 61u8 {
+            kinds.push(DTOK_EQ); texts.push("=="); i += 2
+        } else if c == 33u8 && i + 1 < n && expr.byte(i + 1) == 61u8 {
+            kinds.push(DTOK_NEQ); texts.push("!="); i += 2
+        } else if c == 33u8 {
+            kinds.push(DTOK_NOT); texts.push("!"); i += 1
+        } else if c == 39u8 || c == 34u8 {
+            let quote = c
+            i += 1
+            let s: i64 = i
+            while i < n && expr.byte(i) != quote {
+                if expr.byte(i) == 92u8 && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            kinds.push(DTOK_STR)
+            texts.push(expr.slice_bytes(s, i))
+            if i < n { i += 1 }
+        } else if dru_is_ident_byte(c) {
+            let s: i64 = i
+            while i < n && dru_is_ident_byte(expr.byte(i)) {
+                i += 1
+            }
+            let word = expr.slice_bytes(s, i)
+            if word == "and" || word == "AND" {
+                kinds.push(DTOK_AND); texts.push("&&")
+            } else if word == "or" || word == "OR" {
+                kinds.push(DTOK_OR); texts.push("||")
+            } else if word == "not" || word == "NOT" {
+                kinds.push(DTOK_NOT); texts.push("!")
+            } else {
+                kinds.push(DTOK_IDENT); texts.push(word)
+            }
+        } else {
+            i += 1
+        }
+    }
+    kinds.push(DTOK_EOF)
+    texts.push("")
+    DruTokens { kinds: move kinds, texts: move texts }
+}
+
+@sanctuary
+fn dru_eval_atom(
+    toks: DruTokens,
+    mut cursor: Vec<i64>,
+    a: DruItemCtx,
+    b: DruItemCtx,
+) -> bool {
+    let p: i64 = cursor[0]
+    let k: i64 = toks.kinds[p]
+    if k == DTOK_NOT {
+        cursor.set(0, p + 1)
+        return !dru_eval_atom(toks, mut cursor, a, b)
+    }
+    if k == DTOK_LPAREN {
+        cursor.set(0, p + 1)
+        let v: bool = dru_eval_or(toks, mut cursor, a, b)
+        let p2: i64 = cursor[0]
+        if toks.kinds[p2] == DTOK_RPAREN {
+            cursor.set(0, p2 + 1)
+        }
+        return v
+    }
+    if k != DTOK_IDENT {
+        if k != DTOK_EOF {
+            cursor.set(0, p + 1)
+        }
+        return false
+    }
+    let ident = toks.texts[p].clone()
+    cursor.set(0, p + 1)
+
+    if ident == "true" || ident == "True" || ident == "TRUE" {
+        return true
+    }
+    if ident == "false" || ident == "False" || ident == "FALSE" {
+        return false
+    }
+
+    let is_b: bool = ident.starts_with("B.")
+    let attr: str = if ident.starts_with("A.") || ident.starts_with("B.") {
+        ident.slice_bytes(2, ident.len().to_i64())
+    } else {
+        ident.clone()
+    }
+    let ctx_net = if is_b { b.net_name.clone() } else { a.net_name.clone() }
+    let ctx_cls = if is_b { b.net_class.clone() } else { a.net_class.clone() }
+    let ctx_mask: u64 = if is_b { b.layer_mask } else { a.layer_mask }
+    let ctx_type = if is_b { b.item_type.clone() } else { a.item_type.clone() }
+
+    // Function-call predicate: e.g. `A.inDiffPair('USB*')` or `A.existsOnLayer('F.Cu')`
+    let p1: i64 = cursor[0]
+    if toks.kinds[p1] == DTOK_LPAREN {
+        cursor.set(0, p1 + 1)
+        let mut arg = ""
+        let pa: i64 = cursor[0]
+        if toks.kinds[pa] == DTOK_STR || toks.kinds[pa] == DTOK_IDENT {
+            arg = toks.texts[pa].clone()
+            cursor.set(0, pa + 1)
+        }
+        let pc: i64 = cursor[0]
+        if toks.kinds[pc] == DTOK_RPAREN {
+            cursor.set(0, pc + 1)
+        }
+        if attr == "inDiffPair" {
+            return dru_net_in_diff_pair(ctx_net, arg)
+        }
+        if attr == "existsOnLayer" || attr == "onLayer" {
+            let m: u64 = layer_name_to_mask(arg)
+            return m != 0u64 && (ctx_mask & m) != 0u64
+        }
+        if attr == "memberOf" || attr == "hasNetclass" {
+            return dru_wildcard_match(arg.clone(), ctx_cls) || dru_wildcard_match(arg, ctx_net)
+        }
+        return false
+    }
+
+    // Comparison predicate: `A.NetName == 'HV'` or `A.Type != 'Via'`
+    if toks.kinds[p1] == DTOK_EQ || toks.kinds[p1] == DTOK_NEQ {
+        let is_eq: bool = toks.kinds[p1] == DTOK_EQ
+        cursor.set(0, p1 + 1)
+        let pr: i64 = cursor[0]
+        let rhs: str = if toks.kinds[pr] == DTOK_STR || toks.kinds[pr] == DTOK_IDENT {
+            cursor.set(0, pr + 1)
+            toks.texts[pr].clone()
+        } else {
+            ""
+        }
+        let matched: bool = if attr == "NetName" || attr == "Net" {
+            dru_wildcard_match(rhs, ctx_net)
+        } else if attr == "NetClass" || attr == "Netclass" {
+            dru_wildcard_match(rhs, ctx_cls)
+        } else if attr == "Layer" {
+            if rhs == "*" || rhs == "*.Cu" {
+                (ctx_mask & LAYER_ALL_CU) != 0u64
+            } else {
+                let lm: u64 = layer_name_to_mask(rhs.clone())
+                if lm != 0u64 {
+                    (ctx_mask & lm) != 0u64
+                } else {
+                    layer_mask_to_name(ctx_mask) == rhs
+                }
+            }
+        } else if attr == "Type" {
+            dru_str_eq_ci(ctx_type, rhs)
+        } else {
+            false
+        }
+        return if is_eq { matched } else { !matched }
+    }
+
+    false
+}
+
+@sanctuary
+fn dru_eval_and(toks: DruTokens, mut cursor: Vec<i64>, a: DruItemCtx, b: DruItemCtx) -> bool {
+    let mut lhs: bool = dru_eval_atom(toks, mut cursor, a, b)
+    while toks.kinds[cursor[0]] == DTOK_AND {
+        cursor.set(0, cursor[0] + 1)
+        let rhs: bool = dru_eval_atom(toks, mut cursor, a, b)
+        lhs = lhs && rhs
+    }
+    lhs
+}
+
+@sanctuary
+fn dru_eval_or(toks: DruTokens, mut cursor: Vec<i64>, a: DruItemCtx, b: DruItemCtx) -> bool {
+    let mut lhs: bool = dru_eval_and(toks, mut cursor, a, b)
+    while toks.kinds[cursor[0]] == DTOK_OR {
+        cursor.set(0, cursor[0] + 1)
+        let rhs: bool = dru_eval_and(toks, mut cursor, a, b)
+        lhs = lhs || rhs
+    }
+    lhs
+}
+
+/// Evaluates a KiCad DRU condition string against item contexts `(a, b)`.
+/// Empty condition always evaluates to `true`.
+@sanctuary
+pub fn eval_dru_condition(cond: str, a: DruItemCtx, b: DruItemCtx) -> bool {
+    let trimmed = cond.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let toks = dru_tokenize_cond(trimmed)
+    let mut cursor: Vec<i64> = Vec.new()
+    cursor.push(0)
+    dru_eval_or(toks, mut cursor, a, b)
+}
+
+// ============================================================================
+// Board Rule Evaluator
+// ============================================================================
+
+@sanctuary
+fn dru_net_name(board: PcbBoard, net_id: i64) -> str {
+    let n: i64 = board.net_names.len().to_i64()
+    if net_id >= 0 && net_id < n {
+        board.net_names[net_id].clone()
+    } else {
+        ""
+    }
+}
+
+@sanctuary
+fn dru_net_class(net_name: str) -> str {
+    if net_name.is_empty() {
+        return "Default"
+    }
+    if net_name == "GND"
+        || net_name == "VCC"
+        || net_name.starts_with("+")
+        || net_name.starts_with("PWR")
+        || net_name.starts_with("POWER")
+    {
+        return "Power"
+    }
+    if net_name == "HV" || net_name.starts_with("HV_") || net_name.starts_with("HIGH_V") {
+        return "HV"
+    }
+    "Default"
+}
+
+@sanctuary
+fn dru_empty_ctx() -> DruItemCtx {
+    DruItemCtx { net_name: "", net_class: "Default", layer_mask: 0u64, item_type: "" }
+}
+
+@sanctuary
+fn dru_nm_to_mm(nm: i64) -> f64 {
+    nm.to_f64() / 1000000.0
+}
+
+@sanctuary
+fn dru_eval_clearance_rule(board: PcbBoard, r: DruRule, mut out: Vec<DruViolation>) -> () {
+    if !r.has_min || r.min_nm <= 0 {
+        return ()
+    }
+    let req_clr: f64 = dru_nm_to_mm(r.min_nm)
+    let toks = dru_tokenize_cond(r.condition.trim())
+    let has_cond: bool = !r.condition.trim().is_empty()
+    let has_b_ref: bool = r.condition.contains("B.")
+    let empty = dru_empty_ctx()
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let n_tracks: i64 = board.tracks.len().to_i64()
+    let n_vias: i64 = board.vias.len().to_i64()
+    let n_pads: i64 = board.pads.len().to_i64()
+
+    // Collect items matching A (kind: 0=track, 1=via, 2=pad)
+    let mut a_kind: Vec<i64> = Vec.new()
+    let mut a_idx: Vec<i64> = Vec.new()
+
+    let mut i: i64 = 0
+    while i < n_tracks {
+        if lset_shares_copper(tracks_v[i].layer_mask, r.layer_mask) {
+            let nn = dru_net_name(board, tracks_v[i].net)
+            let ctx = DruItemCtx {
+                net_name: nn.clone(),
+                net_class: dru_net_class(nn),
+                layer_mask: tracks_v[i].layer_mask,
+                item_type: "Track",
+            }
+            let ok: bool = if !has_cond || has_b_ref {
+                true
+            } else {
+                let mut cur: Vec<i64> = Vec.new()
+                cur.push(0)
+                dru_eval_or(toks, mut cur, ctx, empty)
+            }
+            if ok {
+                a_kind.push(0)
+                a_idx.push(i)
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < n_vias {
+        if lset_shares_copper(vias_v[i].layer_mask, r.layer_mask) {
+            let nn = dru_net_name(board, vias_v[i].net)
+            let ctx = DruItemCtx {
+                net_name: nn.clone(),
+                net_class: dru_net_class(nn),
+                layer_mask: vias_v[i].layer_mask,
+                item_type: "Via",
+            }
+            let ok: bool = if !has_cond || has_b_ref {
+                true
+            } else {
+                let mut cur: Vec<i64> = Vec.new()
+                cur.push(0)
+                dru_eval_or(toks, mut cur, ctx, empty)
+            }
+            if ok {
+                a_kind.push(1)
+                a_idx.push(i)
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < n_pads {
+        if pads_v[i].pad_kind != 2 && lset_shares_copper(pads_v[i].layer_mask, r.layer_mask) {
+            let nn = dru_net_name(board, pads_v[i].net)
+            let ctx = DruItemCtx {
+                net_name: nn.clone(),
+                net_class: dru_net_class(nn),
+                layer_mask: pads_v[i].layer_mask,
+                item_type: "Pad",
+            }
+            let ok: bool = if !has_cond || has_b_ref {
+                true
+            } else {
+                let mut cur: Vec<i64> = Vec.new()
+                cur.push(0)
+                dru_eval_or(toks, mut cur, ctx, empty)
+            }
+            if ok {
+                a_kind.push(2)
+                a_idx.push(i)
+            }
+        }
+        i += 1
+    }
+
+    let na: i64 = a_kind.len().to_i64()
+    if na == 0 {
+        return ()
+    }
+
+    let mut seen_pairs: Set<i64> = Set.new()
+    let mut ai: i64 = 0
+    while ai < na {
+        let ka: i64 = a_kind[ai]
+        let ia: i64 = a_idx[ai]
+        let ax1: f64 = if ka == 0 { tracks_v[ia].x1 } else if ka == 1 { vias_v[ia].x } else { pads_v[ia].x }
+        let ay1: f64 = if ka == 0 { tracks_v[ia].y1 } else if ka == 1 { vias_v[ia].y } else { pads_v[ia].y }
+        let ax2: f64 = if ka == 0 { tracks_v[ia].x2 } else { ax1 }
+        let ay2: f64 = if ka == 0 { tracks_v[ia].y2 } else { ay1 }
+        let ar: f64 = if ka == 0 {
+            0.5 * tracks_v[ia].width
+        } else if ka == 1 {
+            0.5 * vias_v[ia].size
+        } else {
+            let sx = pads_v[ia].sx
+            let sy = pads_v[ia].sy
+            0.5 * (if sx > sy { sx } else { sy })
+        }
+        let amask: u64 = if ka == 0 { tracks_v[ia].layer_mask } else if ka == 1 { vias_v[ia].layer_mask } else { pads_v[ia].layer_mask }
+        let anet: i64 = if ka == 0 { tracks_v[ia].net } else if ka == 1 { vias_v[ia].net } else { pads_v[ia].net }
+        let aid: i64 = if ka == 0 { tracks_v[ia].id } else if ka == 1 { vias_v[ia].id } else { pads_v[ia].id }
+        let amin_x: f64 = (if ax1 < ax2 { ax1 } else { ax2 }) - ar
+        let amax_x: f64 = (if ax1 > ax2 { ax1 } else { ax2 }) + ar
+        let amin_y: f64 = (if ay1 < ay2 { ay1 } else { ay2 }) - ar
+        let amax_y: f64 = (if ay1 > ay2 { ay1 } else { ay2 }) + ar
+
+        let mut a_ctx = empty
+        if has_b_ref {
+            let ann = dru_net_name(board, anet)
+            a_ctx = DruItemCtx {
+                net_name: ann.clone(),
+                net_class: dru_net_class(ann),
+                layer_mask: amask,
+                item_type: if ka == 0 { "Track" } else if ka == 1 { "Via" } else { "Pad" },
+            }
+        }
+        let a_key_id: i64 = (ia << 2) | ka
+
+        // Compare against tracks
+        let mut j: i64 = 0
+        while j < n_tracks {
+            let b_key_id: i64 = (j << 2) | 0
+            if b_key_id != a_key_id {
+                let bnet: i64 = tracks_v[j].net
+                if (anet != bnet || anet == 0) && lset_shares_copper(amask & r.layer_mask, tracks_v[j].layer_mask) {
+                    let bx1 = tracks_v[j].x1
+                    let bx2 = tracks_v[j].x2
+                    let br = 0.5 * tracks_v[j].width
+                    let req = ar + br + req_clr
+                    let bmin_x = (if bx1 < bx2 { bx1 } else { bx2 }) - br
+                    let bmax_x = (if bx1 > bx2 { bx1 } else { bx2 }) + br
+                    if amax_x + req_clr > bmin_x && bmax_x + req_clr > amin_x {
+                        let by1 = tracks_v[j].y1
+                        let by2 = tracks_v[j].y2
+                        let bmin_y = (if by1 < by2 { by1 } else { by2 }) - br
+                        let bmax_y = (if by1 > by2 { by1 } else { by2 }) + br
+                        if amax_y + req_clr > bmin_y && bmax_y + req_clr > amin_y {
+                            let d2: f64 = if ka == 0 {
+                                seg_seg_dist_sq(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+                            } else {
+                                pt_seg_dist_sq(ax1, ay1, bx1, by1, bx2, by2)
+                            }
+                            let req_eff = req - 1.0e-9
+                            if req_eff > 0.0 && d2 < req_eff * req_eff {
+                                let mut pair_ok: bool = true
+                                if has_b_ref {
+                                    let bnn = dru_net_name(board, bnet)
+                                    let b_ctx = DruItemCtx {
+                                        net_name: bnn.clone(),
+                                        net_class: dru_net_class(bnn),
+                                        layer_mask: tracks_v[j].layer_mask,
+                                        item_type: "Track",
+                                    }
+                                    let mut c1: Vec<i64> = Vec.new(); c1.push(0)
+                                    let mut c2: Vec<i64> = Vec.new(); c2.push(0)
+                                    pair_ok = dru_eval_or(toks, mut c1, a_ctx, b_ctx) || dru_eval_or(toks, mut c2, b_ctx, a_ctx)
+                                }
+                                if pair_ok {
+                                    let lo = if a_key_id < b_key_id { a_key_id } else { b_key_id }
+                                    let hi = if a_key_id > b_key_id { a_key_id } else { b_key_id }
+                                    let pkey: i64 = (lo << 28) ^ hi
+                                    if !seen_pairs.contains(pkey) {
+                                        let _ = seen_pairs.insert(pkey)
+                                        let gap = d2.sqrt() - (ar + br)
+                                        out.push(DruViolation {
+                                            rule: "clearance",
+                                            rule_name: r.name.clone(),
+                                            severity: r.severity.clone(),
+                                            message: "Custom rule '" + r.name + "' clearance " + gap.to_str() + "mm < min " + req_clr.to_str() + "mm",
+                                            x: 0.5 * (0.5 * (ax1 + ax2) + 0.5 * (bx1 + bx2)),
+                                            y: 0.5 * (0.5 * (ay1 + ay2) + 0.5 * (by1 + by2)),
+                                            item_a: aid,
+                                            item_b: tracks_v[j].id,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+
+        // Compare against vias
+        j = 0
+        while j < n_vias {
+            let b_key_id: i64 = (j << 2) | 1
+            if b_key_id != a_key_id {
+                let bnet: i64 = vias_v[j].net
+                if (anet != bnet || anet == 0) && lset_shares_copper(amask & r.layer_mask, vias_v[j].layer_mask) {
+                    let bx = vias_v[j].x
+                    let by = vias_v[j].y
+                    let br = 0.5 * vias_v[j].size
+                    let req = ar + br + req_clr
+                    if amax_x + br + req_clr > bx && bx + br + req_clr > amin_x
+                        && amax_y + br + req_clr > by && by + br + req_clr > amin_y
+                    {
+                        let d2: f64 = if ka == 0 {
+                            pt_seg_dist_sq(bx, by, ax1, ay1, ax2, ay2)
+                        } else {
+                            let dx = ax1 - bx
+                            let dy = ay1 - by
+                            dx * dx + dy * dy
+                        }
+                        let req_eff = req - 1.0e-9
+                        if req_eff > 0.0 && d2 < req_eff * req_eff {
+                            let mut pair_ok: bool = true
+                            if has_b_ref {
+                                let bnn = dru_net_name(board, bnet)
+                                let b_ctx = DruItemCtx {
+                                    net_name: bnn.clone(),
+                                    net_class: dru_net_class(bnn),
+                                    layer_mask: vias_v[j].layer_mask,
+                                    item_type: "Via",
+                                }
+                                let mut c1: Vec<i64> = Vec.new(); c1.push(0)
+                                let mut c2: Vec<i64> = Vec.new(); c2.push(0)
+                                pair_ok = dru_eval_or(toks, mut c1, a_ctx, b_ctx) || dru_eval_or(toks, mut c2, b_ctx, a_ctx)
+                            }
+                            if pair_ok {
+                                let lo = if a_key_id < b_key_id { a_key_id } else { b_key_id }
+                                let hi = if a_key_id > b_key_id { a_key_id } else { b_key_id }
+                                let pkey: i64 = (lo << 28) ^ hi
+                                if !seen_pairs.contains(pkey) {
+                                    let _ = seen_pairs.insert(pkey)
+                                    let gap = d2.sqrt() - (ar + br)
+                                    out.push(DruViolation {
+                                        rule: "clearance",
+                                        rule_name: r.name.clone(),
+                                        severity: r.severity.clone(),
+                                        message: "Custom rule '" + r.name + "' clearance " + gap.to_str() + "mm < min " + req_clr.to_str() + "mm",
+                                        x: bx,
+                                        y: by,
+                                        item_a: aid,
+                                        item_b: vias_v[j].id,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+
+        // Compare against pads
+        j = 0
+        while j < n_pads {
+            let b_key_id: i64 = (j << 2) | 2
+            if b_key_id != a_key_id && pads_v[j].pad_kind != 2 {
+                let bnet: i64 = pads_v[j].net
+                if (anet != bnet || anet == 0) && lset_shares_copper(amask & r.layer_mask, pads_v[j].layer_mask) {
+                    let bx = pads_v[j].x
+                    let by = pads_v[j].y
+                    let bsx = pads_v[j].sx
+                    let bsy = pads_v[j].sy
+                    let br = 0.5 * (if bsx > bsy { bsx } else { bsy })
+                    let req = ar + br + req_clr
+                    if amax_x + br + req_clr > bx && bx + br + req_clr > amin_x
+                        && amax_y + br + req_clr > by && by + br + req_clr > amin_y
+                    {
+                        let d2: f64 = if ka == 0 {
+                            pt_seg_dist_sq(bx, by, ax1, ay1, ax2, ay2)
+                        } else {
+                            let dx = ax1 - bx
+                            let dy = ay1 - by
+                            dx * dx + dy * dy
+                        }
+                        let req_eff = req - 1.0e-9
+                        if req_eff > 0.0 && d2 < req_eff * req_eff {
+                            let mut pair_ok: bool = true
+                            if has_b_ref {
+                                let bnn = dru_net_name(board, bnet)
+                                let b_ctx = DruItemCtx {
+                                    net_name: bnn.clone(),
+                                    net_class: dru_net_class(bnn),
+                                    layer_mask: pads_v[j].layer_mask,
+                                    item_type: "Pad",
+                                }
+                                let mut c1: Vec<i64> = Vec.new(); c1.push(0)
+                                let mut c2: Vec<i64> = Vec.new(); c2.push(0)
+                                pair_ok = dru_eval_or(toks, mut c1, a_ctx, b_ctx) || dru_eval_or(toks, mut c2, b_ctx, a_ctx)
+                            }
+                            if pair_ok {
+                                let lo = if a_key_id < b_key_id { a_key_id } else { b_key_id }
+                                let hi = if a_key_id > b_key_id { a_key_id } else { b_key_id }
+                                let pkey: i64 = (lo << 28) ^ hi
+                                if !seen_pairs.contains(pkey) {
+                                    let _ = seen_pairs.insert(pkey)
+                                    let gap = d2.sqrt() - (ar + br)
+                                    out.push(DruViolation {
+                                        rule: "clearance",
+                                        rule_name: r.name.clone(),
+                                        severity: r.severity.clone(),
+                                        message: "Custom rule '" + r.name + "' clearance " + gap.to_str() + "mm < min " + req_clr.to_str() + "mm",
+                                        x: bx,
+                                        y: by,
+                                        item_a: aid,
+                                        item_b: pads_v[j].id,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+        ai += 1
+    }
+}
+
+/// Evaluates all custom rules in `dru` against `board`, returning every custom violation.
+@sanctuary
+pub fn evaluate_dru(board: PcbBoard, dru: DruDoc) -> Vec<DruViolation> {
+    let mut out: Vec<DruViolation> = Vec.new()
+    let nr: i64 = dru.rules.len().to_i64()
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let n_tracks: i64 = board.tracks.len().to_i64()
+    let n_vias: i64 = board.vias.len().to_i64()
+    let n_pads: i64 = board.pads.len().to_i64()
+    let empty = dru_empty_ctx()
+
+    let mut ri: i64 = 0
+    while ri < nr {
+        let r = dru.rules[ri]
+        let rtag = dru_constraint_rule_tag(r.constraint_kind)
+
+        if r.constraint_kind == DRU_CLEARANCE {
+            dru_eval_clearance_rule(board, r, mut out)
+        } else if r.constraint_kind == DRU_TRACK_WIDTH {
+            let min_mm = dru_nm_to_mm(r.min_nm)
+            let max_mm = dru_nm_to_mm(r.max_nm)
+            let toks = dru_tokenize_cond(r.condition.trim())
+            let has_cond = !r.condition.trim().is_empty()
+            let mut i: i64 = 0
+            while i < n_tracks {
+                if lset_shares_copper(tracks_v[i].layer_mask, r.layer_mask) {
+                    let w = tracks_v[i].width
+                    let violates_min = r.has_min && w < min_mm - 1.0e-9
+                    let violates_max = r.has_max && w > max_mm + 1.0e-9
+                    if violates_min || violates_max {
+                        let nn = dru_net_name(board, tracks_v[i].net)
+                        let ctx = DruItemCtx {
+                            net_name: nn.clone(),
+                            net_class: dru_net_class(nn),
+                            layer_mask: tracks_v[i].layer_mask,
+                            item_type: "Track",
+                        }
+                        let mut cur: Vec<i64> = Vec.new(); cur.push(0)
+                        if !has_cond || dru_eval_or(toks, mut cur, ctx, empty) {
+                            let msg = if violates_min {
+                                "Custom rule '" + r.name + "' track_width " + w.to_str() + "mm < min " + min_mm.to_str() + "mm"
+                            } else {
+                                "Custom rule '" + r.name + "' track_width " + w.to_str() + "mm > max " + max_mm.to_str() + "mm"
+                            }
+                            out.push(DruViolation {
+                                rule: rtag.clone(),
+                                rule_name: r.name.clone(),
+                                severity: r.severity.clone(),
+                                message: msg,
+                                x: 0.5 * (tracks_v[i].x1 + tracks_v[i].x2),
+                                y: 0.5 * (tracks_v[i].y1 + tracks_v[i].y2),
+                                item_a: tracks_v[i].id,
+                                item_b: -1,
+                            })
+                        }
+                    }
+                }
+                i += 1
+            }
+        } else if r.constraint_kind == DRU_VIA_DIAMETER {
+            let min_mm = dru_nm_to_mm(r.min_nm)
+            let max_mm = dru_nm_to_mm(r.max_nm)
+            let toks = dru_tokenize_cond(r.condition.trim())
+            let has_cond = !r.condition.trim().is_empty()
+            let mut i: i64 = 0
+            while i < n_vias {
+                if lset_shares_copper(vias_v[i].layer_mask, r.layer_mask) {
+                    let vs = vias_v[i].size
+                    let violates_min = r.has_min && vs < min_mm - 1.0e-9
+                    let violates_max = r.has_max && vs > max_mm + 1.0e-9
+                    if violates_min || violates_max {
+                        let nn = dru_net_name(board, vias_v[i].net)
+                        let ctx = DruItemCtx {
+                            net_name: nn.clone(),
+                            net_class: dru_net_class(nn),
+                            layer_mask: vias_v[i].layer_mask,
+                            item_type: "Via",
+                        }
+                        let mut cur: Vec<i64> = Vec.new(); cur.push(0)
+                        if !has_cond || dru_eval_or(toks, mut cur, ctx, empty) {
+                            let msg = if violates_min {
+                                "Custom rule '" + r.name + "' via_diameter " + vs.to_str() + "mm < min " + min_mm.to_str() + "mm"
+                            } else {
+                                "Custom rule '" + r.name + "' via_diameter " + vs.to_str() + "mm > max " + max_mm.to_str() + "mm"
+                            }
+                            out.push(DruViolation {
+                                rule: rtag.clone(),
+                                rule_name: r.name.clone(),
+                                severity: r.severity.clone(),
+                                message: msg,
+                                x: vias_v[i].x,
+                                y: vias_v[i].y,
+                                item_a: vias_v[i].id,
+                                item_b: -1,
+                            })
+                        }
+                    }
+                }
+                i += 1
+            }
+        } else if r.constraint_kind == DRU_HOLE_SIZE {
+            let min_mm = dru_nm_to_mm(r.min_nm)
+            let max_mm = dru_nm_to_mm(r.max_nm)
+            let toks = dru_tokenize_cond(r.condition.trim())
+            let has_cond = !r.condition.trim().is_empty()
+            let mut i: i64 = 0
+            while i < n_vias {
+                let d = vias_v[i].drill
+                if d > 0.0 && lset_shares_copper(vias_v[i].layer_mask, r.layer_mask) {
+                    let violates_min = r.has_min && d < min_mm - 1.0e-9
+                    let violates_max = r.has_max && d > max_mm + 1.0e-9
+                    if violates_min || violates_max {
+                        let nn = dru_net_name(board, vias_v[i].net)
+                        let ctx = DruItemCtx {
+                            net_name: nn.clone(),
+                            net_class: dru_net_class(nn),
+                            layer_mask: vias_v[i].layer_mask,
+                            item_type: "Via",
+                        }
+                        let mut cur: Vec<i64> = Vec.new(); cur.push(0)
+                        if !has_cond || dru_eval_or(toks, mut cur, ctx, empty) {
+                            out.push(DruViolation {
+                                rule: rtag.clone(),
+                                rule_name: r.name.clone(),
+                                severity: r.severity.clone(),
+                                message: "Custom rule '" + r.name + "' hole_size " + d.to_str() + "mm out of bounds",
+                                x: vias_v[i].x,
+                                y: vias_v[i].y,
+                                item_a: vias_v[i].id,
+                                item_b: -1,
+                            })
+                        }
+                    }
+                }
+                i += 1
+            }
+            i = 0
+            while i < n_pads {
+                let d = pads_v[i].drill
+                if d > 0.0 && pads_v[i].pad_kind != 0 {
+                    let violates_min = r.has_min && d < min_mm - 1.0e-9
+                    let violates_max = r.has_max && d > max_mm + 1.0e-9
+                    if violates_min || violates_max {
+                        let nn = dru_net_name(board, pads_v[i].net)
+                        let ctx = DruItemCtx {
+                            net_name: nn.clone(),
+                            net_class: dru_net_class(nn),
+                            layer_mask: pads_v[i].layer_mask,
+                            item_type: "Pad",
+                        }
+                        let mut cur: Vec<i64> = Vec.new(); cur.push(0)
+                        if !has_cond || dru_eval_or(toks, mut cur, ctx, empty) {
+                            out.push(DruViolation {
+                                rule: rtag.clone(),
+                                rule_name: r.name.clone(),
+                                severity: r.severity.clone(),
+                                message: "Custom rule '" + r.name + "' pad hole_size " + d.to_str() + "mm out of bounds",
+                                x: pads_v[i].x,
+                                y: pads_v[i].y,
+                                item_a: pads_v[i].id,
+                                item_b: -1,
+                            })
+                        }
+                    }
+                }
+                i += 1
+            }
+        } else if r.constraint_kind == DRU_ANNULAR_WIDTH {
+            let min_mm = dru_nm_to_mm(r.min_nm)
+            let toks = dru_tokenize_cond(r.condition.trim())
+            let has_cond = !r.condition.trim().is_empty()
+            if r.has_min {
+                let mut i: i64 = 0
+                while i < n_vias {
+                    let ann = 0.5 * (vias_v[i].size - vias_v[i].drill)
+                    if ann < min_mm - 1.0e-9 && lset_shares_copper(vias_v[i].layer_mask, r.layer_mask) {
+                        let nn = dru_net_name(board, vias_v[i].net)
+                        let ctx = DruItemCtx {
+                            net_name: nn.clone(),
+                            net_class: dru_net_class(nn),
+                            layer_mask: vias_v[i].layer_mask,
+                            item_type: "Via",
+                        }
+                        let mut cur: Vec<i64> = Vec.new(); cur.push(0)
+                        if !has_cond || dru_eval_or(toks, mut cur, ctx, empty) {
+                            out.push(DruViolation {
+                                rule: rtag.clone(),
+                                rule_name: r.name.clone(),
+                                severity: r.severity.clone(),
+                                message: "Custom rule '" + r.name + "' annular_width " + ann.to_str() + "mm < min " + min_mm.to_str() + "mm",
+                                x: vias_v[i].x,
+                                y: vias_v[i].y,
+                                item_a: vias_v[i].id,
+                                item_b: -1,
+                            })
+                        }
+                    }
+                    i += 1
+                }
+            }
+        } else if r.constraint_kind == DRU_SILK_CLEARANCE {
+            let min_mm = dru_nm_to_mm(r.min_nm)
+            let n_fps: i64 = board.footprints.len().to_i64()
+            if r.has_min && n_fps >= 2 {
+                let mut i: i64 = 0
+                while i < n_fps {
+                    if board.footprints[i].has_crtyd {
+                        let mut j: i64 = i + 1
+                        while j < n_fps {
+                            if board.footprints[j].has_crtyd
+                                && (board.footprints[i].layer_mask & board.footprints[j].layer_mask) != 0u64
+                            {
+                                let dx1 = board.footprints[j].crtyd_min_x - board.footprints[i].crtyd_max_x
+                                let dx2 = board.footprints[i].crtyd_min_x - board.footprints[j].crtyd_max_x
+                                let gx = if dx1 > dx2 { dx1 } else { dx2 }
+                                let dy1 = board.footprints[j].crtyd_min_y - board.footprints[i].crtyd_max_y
+                                let dy2 = board.footprints[i].crtyd_min_y - board.footprints[j].crtyd_max_y
+                                let gy = if dy1 > dy2 { dy1 } else { dy2 }
+                                let sep = if gx > gy { gx } else { gy }
+                                if sep < min_mm - 1.0e-9 {
+                                    out.push(DruViolation {
+                                        rule: rtag.clone(),
+                                        rule_name: r.name.clone(),
+                                        severity: r.severity.clone(),
+                                        message: "Custom rule '" + r.name + "' silk_clearance " + sep.to_str() + "mm < min " + min_mm.to_str() + "mm",
+                                        x: 0.5 * (board.footprints[i].x + board.footprints[j].x),
+                                        y: 0.5 * (board.footprints[i].y + board.footprints[j].y),
+                                        item_a: board.footprints[i].id,
+                                        item_b: board.footprints[j].id,
+                                    })
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        ri += 1
+    }
+    out
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "dru parses length units to exact integer nanometers" {
+    assert parse_dru_length_nm("0.25mm").unwrap() == 250000
+    assert parse_dru_length_nm("10mil").unwrap() == 254000
+    assert parse_dru_length_nm("0.1in").unwrap() == 2540000
+    assert parse_dru_length_nm("150um").unwrap() == 150000
+    assert parse_dru_length_nm("0.5").unwrap() == 500000
+    assert parse_dru_length_nm("bad_unit").is_err()
+}
+
+test "dru condition evaluator handles NetName, NetClass, Layer, Type, inDiffPair, and boolean ops" {
+    let hv_trk = DruItemCtx { net_name: "HV", net_class: "HV", layer_mask: LAYER_F_CU, item_type: "Track" }
+    let usb_p = DruItemCtx { net_name: "USB_DP", net_class: "Default", layer_mask: LAYER_B_CU, item_type: "Track" }
+    let gnd_via = DruItemCtx { net_name: "GND", net_class: "Power", layer_mask: LAYER_ALL_CU, item_type: "Via" }
+    let empty = dru_empty_ctx()
+
+    assert eval_dru_condition("A.NetName == 'HV' || A.inDiffPair('USB*')", hv_trk, empty)
+    assert eval_dru_condition("A.NetName == 'HV' || A.inDiffPair('USB*')", usb_p, empty)
+    assert !eval_dru_condition("A.NetName == 'HV' || A.inDiffPair('USB*')", gnd_via, empty)
+    assert eval_dru_condition("A.NetClass == 'Power' && A.Type == 'Via'", gnd_via, empty)
+    assert eval_dru_condition("A.Layer == 'F.Cu' && !(A.Type == 'Pad')", hv_trk, empty)
+    assert !eval_dru_condition("A.Layer == 'F.Cu'", usb_p, empty)
+    assert eval_dru_condition("A.NetName == 'HV' && B.NetName == 'GND'", hv_trk, gnd_via)
+}
+
+test "dru parses custom .kicad_dru file and flags exact violations on board" {
+    let mut dru_src = "(version 1)\n"
+    dru_src.push_str("(rule \"hv_clearance\"\n")
+    dru_src.push_str("  (layer \"F.Cu\")\n")
+    dru_src.push_str("  (severity error)\n")
+    dru_src.push_str("  (constraint clearance (min 0.8mm))\n")
+    dru_src.push_str("  (condition \"A.NetName == 'HV' || A.inDiffPair('USB*')\")\n")
+    dru_src.push_str(")\n")
+    dru_src.push_str("(rule \"usb_width\"\n")
+    dru_src.push_str("  (severity warning)\n")
+    dru_src.push_str("  (constraint track_width (min 12mil) (opt 15mil) (max 20mil))\n")
+    dru_src.push_str("  (condition \"A.inDiffPair('USB*') && A.Type == 'Track'\")\n")
+    dru_src.push_str(")\n")
+
+    let dres = parse_kicad_dru(dru_src)
+    assert dres.is_ok()
+    let dru = dres.unwrap()
+    assert dru.version == 1
+    assert dru.rules.len().to_i64() == 2
+    assert dru.rules[0].name == "hv_clearance"
+    assert dru.rules[0].min_nm == 800000
+    assert dru.rules[1].min_nm == 304800
+
+    // Board where HV track (y=10) is 0.45mm clear from GND track (y=10.70):
+    // passes default 0.2mm clearance, FAILS custom 0.8mm HV clearance!
+    // Also USB_DP track has width 0.20mm (< 12mil = 0.3048mm) -> FAILS usb_width!
+    let mut pcb_src = "(kicad_pcb (version 20241229)\n"
+    pcb_src.push_str("  (net 0 \"\")\n")
+    pcb_src.push_str("  (net 1 \"HV\")\n")
+    pcb_src.push_str("  (net 2 \"GND\")\n")
+    pcb_src.push_str("  (net 3 \"USB_DP\")\n")
+    pcb_src.push_str("  (segment (start 0 10.0) (end 20 10.0) (width 0.25) (layer \"F.Cu\") (net 1))\n")
+    pcb_src.push_str("  (segment (start 0 10.7) (end 20 10.7) (width 0.25) (layer \"F.Cu\") (net 2))\n")
+    pcb_src.push_str("  (segment (start 0 30.0) (end 20 30.0) (width 0.20) (layer \"F.Cu\") (net 3))\n")
+    pcb_src.push_str(")\n")
+
+    let bres = parse_kicad_pcb(pcb_src)
+    assert bres.is_ok()
+    let board = bres.unwrap()
+    let viols = evaluate_dru(board, dru)
+    assert viols.len().to_i64() == 2
+    assert viols[0].rule_name == "hv_clearance"
+    assert viols[0].severity == "error"
+    assert viols[1].rule_name == "usb_width"
+    assert viols[1].severity == "warning"
+}

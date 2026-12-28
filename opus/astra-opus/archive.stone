@@ -1,0 +1,211 @@
+/// FIRST LIGHT / A public catalogue and an encrypted transport copy
+///
+/// The catalogue includes full SHA3-256 digests of the distributed files
+/// and a copy of the detector log. Fresh KEM and one-time signing key
+/// pairs are used for every edition. No private material is serialized.
+use wasm_kernel
+
+pub const EDITION: str = "FIRST-LIGHT/1"
+pub const FOLDER: str = "opus/astra-opus/"
+pub const PACKET: str = "opus/astra-opus/out/morning.stpack"
+
+@sanctuary
+pub fn seconds_in_day(tick: i64) -> i64
+    requires { tick >= 0 && tick <= 1440 }
+    ensures { n => n >= 16200 && n <= 24840 }
+{
+    16200 + tick * 6
+}
+
+@sanctuary
+pub fn two_digits(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+@sanctuary
+pub fn timestamp(tick: i64) -> str
+    requires { tick >= 0 && tick <= 1440 }
+{
+    let s = seconds_in_day(tick)
+    let h = two_digits(s / 3600)
+    let m = two_digits((s / 60) % 60)
+    let r = two_digits(s % 60)
+    "${h}:${m}:${r}"
+}
+
+@sanctuary
+pub fn field_log() -> str {
+    let mut rows = "tick,local_time,visible_bp,hidden_bp\n"
+    let mut t: i64 = 0
+    while t <= 1440 {
+        let light = meter(t)
+        let shade = blocked(light)
+        rows.push_str("${t},${timestamp(t)},${light},${shade}\n")
+        t += 1
+    }
+    rows
+}
+
+pub fn load_file(path: str) -> str needs { Fs } {
+    try { Fs.read_text(path) } catch { IoError { message } => "", }
+}
+
+pub fn write_checked(path: str, text: str) -> bool needs { Fs, Crypto } {
+    if text.len() == 0 { return false }
+    let wrote = try {
+        Fs.write_text(path, text)
+        true
+    } catch { IoError { message } => false, }
+    wrote && Crypto.ct_eq(text, load_file(path))
+}
+
+@sanctuary
+pub fn subject(i: i64) -> str
+    requires { i >= 0 && i <= 11 }
+{
+    if i == 0 { "wasm_kernel.stone" }
+    else if i == 1 { "soundscape.stone" }
+    else if i == 2 { "archive.stone" }
+    else if i == 3 { "main.stone" }
+    else if i == 4 { "web/index.html" }
+    else if i == 5 { "web/first_light.wasm" }
+    else if i == 6 { "out/aurora.png" }
+    else if i == 7 { "out/the-pass.png" }
+    else if i == 8 { "out/daybreak.png" }
+    else if i == 9 { "out/summit.png" }
+    else if i == 10 { "out/first-light.mp4" }
+    else { "out/exposure.csv" }
+}
+
+/// Native Stone strings are counted byte buffers. The native Fs reader
+/// opens in binary mode, and sha3_256 receives the length explicitly.
+/// No formatting, slice, or text conversion intervenes before hashing.
+pub fn fingerprint(name: str) -> str needs { Fs, Crypto } {
+    let raw = load_file("${FOLDER}${name}")
+    if raw.len() == 0 { return "" }
+    let digest = Crypto.sha3_256(raw)
+    "${digest}  ${name}\n"
+}
+
+pub fn catalogue() -> str needs { Fs, Crypto, Stdio } {
+    let mut text = "First Light / SHA3-256 / 12 files\n"
+    let mut i: i64 = 0
+    while i < 12 {
+        let name = subject(i)
+        let line = fingerprint(name)
+        if line.len() == 0 {
+            Stdio.eprintln("Missing or empty file   ${name}")
+            return ""
+        }
+        text.push_str(line)
+        i += 1
+    }
+    let log = load_file("${FOLDER}out/exposure.csv")
+    if !Crypto.ct_eq(field_log(), log) {
+        Stdio.eprintln("Detector log does not match the field model")
+        return ""
+    }
+    text.push_str("\n")
+    text.push_str(log)
+    text
+}
+
+pub fn unpack(frame: str) -> str needs { Zstd } {
+    try { Zstd.decompress_hex(frame) } catch { CompressionError { message } => "", }
+}
+
+/// Issue a self-contained contact sheet. The recipient of the encrypted
+/// transfer is the running studio itself. Verify the AES tag and decoded
+/// bytes before producing the one-time signature over BOTH copies.
+pub fn make_packet(text: str) -> str needs { Crypto, Zstd } {
+    if text.len() == 0 { return "" }
+    let digest = Crypto.sha3_256(text)
+    let frame = Zstd.compress_hex(text, 5)
+    if !Crypto.ct_eq(unpack(frame), text) { return "" }
+
+    let recipient = Crypto.mlkem768_keygen().split(":")
+    let transfer = try {
+        Crypto.mlkem768_encaps(recipient[0])
+    } catch { CryptoError { message } => "", }
+    if transfer.len() == 0 { return "" }
+    let pair = transfer.split(":")
+    let kem_ct = pair[0]
+    let key = pair[1]
+    let local_key = try {
+        Crypto.mlkem768_decaps(recipient[1], kem_ct)
+    } catch { CryptoError { message } => "", }
+    if key.len() != 64 || !Crypto.ct_eq(key, local_key) { return "" }
+
+    let nonce = Crypto.random_hex(12)
+    let signing = Crypto.pq_sig_keygen().split(":")
+    let public_key = signing[0]
+    let header = "${EDITION}\n${public_key}\n${digest}\n${recipient[0]}\n${kem_ct}\n${nonce}"
+    let cipher = Crypto.aes256_gcm_encrypt(key, nonce, header, frame)
+    let opened = try {
+        Crypto.aes256_gcm_decrypt(local_key, nonce, header, cipher)
+    } catch { CryptoError { message } => "", }
+    if !Crypto.ct_eq(opened, frame) || !Crypto.ct_eq(unpack(opened), text) { return "" }
+    let rejected = try {
+        let _ = Crypto.aes256_gcm_decrypt(local_key, nonce, "different edition", cipher)
+        false
+    } catch { CryptoError { message } => true, }
+    if !rejected { return "" }
+
+    let body = "${header}\n${cipher}\n${frame}"
+    let signature = try {
+        Crypto.pq_sig_sign(signing[1], body)
+    } catch { CryptoError { message } => "", }
+    if !Crypto.pq_sig_verify(public_key, body, signature) { return "" }
+    if Crypto.pq_sig_verify(public_key, "${body}0", signature) { return "" }
+    "${body}\n${signature}"
+}
+
+/// The independent verifier needs only the public packet, the current
+/// catalogue and optionally a trusted fingerprint of the signing key.
+/// Authenticate the frame before asking the decompressor to open it.
+pub fn inspect_packet(packet: str, expected: str, pin: str) -> bool needs { Crypto, Zstd } {
+    if expected.len() == 0 || packet.len() == 0 { return false }
+    let f = packet.split("\n")
+    if f.len() != 9 { return false }
+    if f[0] != EDITION || f[1].len() != 128 || f[2].len() != 64 { return false }
+    if f[3].len() != 2368 || f[4].len() != 2176 || f[5].len() != 24 { return false }
+    let key_id = Crypto.sha3_256(f[1])
+    if pin.len() != 0 && !Crypto.ct_eq(pin, key_id) { return false }
+    let body = "${f[0]}\n${f[1]}\n${f[2]}\n${f[3]}\n${f[4]}\n${f[5]}\n${f[6]}\n${f[7]}"
+    if !Crypto.pq_sig_verify(f[1], body, f[8]) { return false }
+    if !Crypto.ct_eq(f[2], Crypto.sha3_256(expected)) { return false }
+    Crypto.ct_eq(unpack(f[7]), expected)
+}
+
+pub fn describe_packet(packet: str, raw_len: i64) -> () needs { Crypto, Stdio } {
+    let f = packet.split("\n")
+    let bytes = f[7].len().to_i64() / 2
+    Stdio.println("Catalogue SHA3-256   ${f[2]}")
+    Stdio.println("Signing key ID       ${Crypto.sha3_256(f[1])}")
+    Stdio.println("Zstd                 ${raw_len} to ${bytes} bytes")
+}
+
+pub fn make_log() -> bool needs { Fs, Crypto } {
+    write_checked("${FOLDER}out/exposure.csv", field_log())
+}
+
+pub fn publish() -> bool needs { Fs, Crypto, Zstd, Stdio } {
+    if !make_log() { return false }
+    let text = catalogue()
+    if text.len() == 0 { return false }
+    let packet = make_packet(text)
+    if !inspect_packet(packet, text, "") { return false }
+    if !write_checked(PACKET, packet) { return false }
+    describe_packet(packet, text.len().to_i64())
+    true
+}
+
+pub fn audit(pin: str) -> bool needs { Fs, Crypto, Zstd, Stdio } {
+    let packet = load_file(PACKET)
+    let text = catalogue()
+    if !inspect_packet(packet, text, pin) { return false }
+    describe_packet(packet, text.len().to_i64())
+    Stdio.println("Verified all 12 subjects, the detached WOTS+ signature and all 1441 readings.")
+    true
+}
+

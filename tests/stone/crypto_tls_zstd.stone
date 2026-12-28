@@ -1,0 +1,252 @@
+/// Pure-Stone Regression Suite 3: Zero-Dependency Cryptography, PQ-TLS 1.3 & Zstd Compression
+///
+/// Exercises Stone's built-in zero-dependency `Crypto.*`, `Tls.*`, and `Zstd.*` APIs:
+/// - SHA-256 (NIST FIPS 180-4), SHA-512, SHA3-256 / SHAKE-256 (FIPS 202), HMAC-SHA256 (RFC 4231)
+/// - Constant-time equality (`Crypto.ct_eq`) and OS CSPRNG (`Crypto.random_hex`)
+/// - AES-256-GCM (NIST SP 800-38D) encrypt, decrypt, and 3-way tamper rejection (CT, tag, AAD)
+/// - NIST FIPS 203 ML-KEM-768 keygen/encaps/decaps + Fujisaki-Okamoto implicit rejection
+/// - Post-Quantum WOTS+ signatures (SHAKE-256) keygen/sign/verify + tamper rejection
+/// - PQ-TLS 1.3 in-memory loopback handshake (`Tls.loopback_handshake`)
+/// - Self-contained Zstd compression roundtrip, ratio check, and corrupt-frame rejection
+
+test "SHA-256, SHA-512, SHA3-256, SHAKE-256 NIST vectors, HMAC-SHA256, ct_eq, and CSPRNG" {
+    entrust { PqCrypto } {
+        let prov = Crypto.provider_name()
+        assert prov.contains("Stone-PQC")
+
+        // Official NIST FIPS 180-4 SHA-256 test vectors
+        assert Crypto.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert Crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // Official NIST FIPS 180-4 SHA-512 test vector
+        assert Crypto.sha512("abc") == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+        // Official NIST FIPS 202 SHA3-256 & SHAKE-256 test vectors
+        assert Crypto.sha3_256("") == "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        assert Crypto.sha3_256("abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        assert Crypto.shake256_hex("abc", 32) == "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
+
+        // Official RFC 4231 HMAC-SHA256 Test Case 2 ("Jefe")
+        let mac = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
+        assert mac == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+        // Constant-time equality and OS CSPRNG
+        assert Crypto.ct_eq(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        assert !Crypto.ct_eq(mac, "0000000000000000000000000000000000000000000000000000000000000000")
+        assert !Crypto.ct_eq("abc", "abcd")
+
+        let r1 = Crypto.random_hex(32)
+        let r2 = Crypto.random_hex(32)
+        assert r1.len() == 64 && r2.len() == 64 && r1 != r2
+    }
+}
+
+test "AES-256-GCM NIST SP 800-38D vector, roundtrip, and 3-way tamper rejection" {
+    entrust { PqCrypto } {
+        // NIST SP 800-38D Test Case 13 (zero key, zero 96-bit IV, empty PT & AAD)
+        let zero_key = "0000000000000000000000000000000000000000000000000000000000000000"
+        let zero_iv = "000000000000000000000000"
+        let tc13 = Crypto.aes256_gcm_encrypt(zero_key, zero_iv, "", "")
+        assert tc13 == ":530f8afbc74536b9a963b4f1c4cb738b"
+
+        // Authenticated encryption & decryption with AAD
+        let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let iv = "cafebabefacedbaddecaf888"
+        let aad = "stone-aead-header-v1"
+        let pt = "Super hanc petram aedificabo"
+
+        let sealed = Crypto.aes256_gcm_encrypt(key, iv, aad, pt)
+        let opened = try {
+            Crypto.aes256_gcm_decrypt(key, iv, aad, sealed)
+        } catch {
+            CryptoError { .. } => "DECRYPT_FAILED",
+        }
+        assert Crypto.ct_eq(opened, pt)
+
+        // 1. Tampered ciphertext rejected
+        let ct_prefix = if sealed.starts_with("ff") { "00" } else { "ff" }
+        let tampered_ct = "${ct_prefix}${sealed.slice(2, sealed.len().to_i64())}"
+        let ct_rejected = try {
+            let _ = Crypto.aes256_gcm_decrypt(key, iv, aad, tampered_ct)
+            false
+        } catch {
+            CryptoError { .. } => true,
+        }
+        assert ct_rejected
+
+        // 2. Tampered authentication tag rejected
+        let bad_tag_suffix = if sealed.ends_with("00") { "ff" } else { "00" }
+        let tampered_tag = "${sealed.slice(0, sealed.len().to_i64() - 2)}${bad_tag_suffix}"
+        let tag_rejected = try {
+            let _ = Crypto.aes256_gcm_decrypt(key, iv, aad, tampered_tag)
+            false
+        } catch {
+            CryptoError { .. } => true,
+        }
+        assert tag_rejected
+
+        // 3. Tampered AAD rejected
+        let aad_rejected = try {
+            let _ = Crypto.aes256_gcm_decrypt(key, iv, "wrong-aad", sealed)
+            false
+        } catch {
+            CryptoError { .. } => true,
+        }
+        assert aad_rejected
+    }
+}
+
+test "NIST FIPS 203 ML-KEM-768 keygen, encaps, decaps, and FO implicit rejection" {
+    entrust { PqCrypto } {
+        let kp = Crypto.mlkem768_keygen()
+        let parts = kp.split(":")
+        assert parts.len() == 2
+        let pk = parts[0]
+        let sk = parts[1]
+        assert pk.len() == 2368
+        assert sk.len() == 4800
+
+        let enc = try {
+            Crypto.mlkem768_encaps(pk)
+        } catch {
+            CryptoError { .. } => ":",
+        }
+        let eparts = enc.split(":")
+        assert eparts.len() == 2
+        let ct = eparts[0]
+        let ss_enc = eparts[1]
+        assert ct.len() == 2176
+        assert ss_enc.len() == 64
+
+        let ss_dec = try {
+            Crypto.mlkem768_decaps(sk, ct)
+        } catch {
+            CryptoError { .. } => "",
+        }
+        assert Crypto.ct_eq(ss_enc, ss_dec)
+
+        // Tampered ciphertext triggers deterministic Fujisaki-Okamoto implicit rejection
+        let first_byte = ct.slice(0, 2)
+        let alt_byte = if first_byte == "ff" { "00" } else { "ff" }
+        let tampered_ct = "${alt_byte}${ct.slice(2, ct.len().to_i64())}"
+        let ss_bad_1 = try {
+            Crypto.mlkem768_decaps(sk, tampered_ct)
+        } catch {
+            CryptoError { .. } => "",
+        }
+        let ss_bad_2 = try {
+            Crypto.mlkem768_decaps(sk, tampered_ct)
+        } catch {
+            CryptoError { .. } => "",
+        }
+        assert ss_bad_1.len() == 64
+        assert !Crypto.ct_eq(ss_bad_1, ss_enc)
+        assert Crypto.ct_eq(ss_bad_1, ss_bad_2)
+
+        // Malformed public key rejected with CryptoError
+        let bad_pk_rejected = try {
+            let _ = Crypto.mlkem768_encaps("deadbeef")
+            false
+        } catch {
+            CryptoError { .. } => true,
+        }
+        assert bad_pk_rejected
+    }
+}
+
+test "Post-Quantum WOTS+ signatures keygen, sign, verify, and tamper rejection" {
+    entrust { PqCrypto } {
+        let kp = Crypto.pq_sig_keygen()
+        let parts = kp.split(":")
+        assert parts.len() == 2
+        let pk = parts[0]
+        let sk = parts[1]
+        assert pk.len() == 128
+        assert sk.len() == 128
+
+        let msg = "Super hanc petram — Post-Quantum WOTS+ over SHAKE-256"
+        let sig = try {
+            Crypto.pq_sig_sign(sk, msg)
+        } catch {
+            CryptoError { .. } => "",
+        }
+        assert sig.len() == 4288
+        assert Crypto.pq_sig_verify(pk, msg, sig)
+
+        // Tampered message rejected
+        assert !Crypto.pq_sig_verify(pk, "Super hanc petram — Tampered!", sig)
+
+        // Tampered signature rejected
+        let first_byte = sig.slice(0, 2)
+        let alt_byte = if first_byte == "aa" { "55" } else { "aa" }
+        let bad_sig = "${alt_byte}${sig.slice(2, sig.len().to_i64())}"
+        assert !Crypto.pq_sig_verify(pk, msg, bad_sig)
+
+        // Malformed secret key rejected
+        let bad_sk_rejected = try {
+            let _ = Crypto.pq_sig_sign("abcd", msg)
+            false
+        } catch {
+            CryptoError { .. } => true,
+        }
+        assert bad_sk_rejected
+    }
+}
+
+test "PQ-TLS 1.3 in-memory loopback handshake" {
+    entrust { PqTls } {
+        let ver = Tls.version()
+        assert ver.contains("Stone-PQ-TLS 1.3")
+
+        let hs = try {
+            Tls.loopback_handshake("Super hanc petram")
+        } catch {
+            TlsError { .. } => "TLS_ERR",
+        }
+        assert hs == "PQ-TLSv1.3|ML-KEM-768+AES-256-GCM-SHA3-256|Super hanc petram"
+    }
+}
+
+test "Zstd compression roundtrip, compression ratio, and corrupt-frame rejection" {
+    entrust { StoneZstd } {
+        let ver = Zstd.version()
+        assert ver.contains("Stone-Zstd")
+
+        let mut payload = ""
+        for _i in 0..64 {
+            payload = "${payload}Super hanc petram aedificabo — deterministic memory & post-quantum crypto! "
+        }
+        let orig_len = payload.len().to_i64()
+        let comp_hex = Zstd.compress_hex(payload, 3)
+        let comp_bytes = comp_hex.len().to_i64() / 2
+        assert comp_bytes > 0
+        assert orig_len > comp_bytes * 5
+
+        let roundtrip = try {
+            Zstd.decompress_hex(comp_hex)
+        } catch {
+            CompressionError { .. } => "",
+        }
+        assert roundtrip == payload
+
+        // Corrupt frame magic rejected
+        let bad_magic_rejected = try {
+            let _ = Zstd.decompress_hex("deadbeef00112233")
+            false
+        } catch {
+            CompressionError { .. } => true,
+        }
+        assert bad_magic_rejected
+
+        // Corrupt payload/checksum rejected
+        let bad_byte = if comp_hex.slice(16, 18) == "ff" { "00" } else { "ff" }
+        let bad_frame = "${comp_hex.slice(0, 16)}${bad_byte}${comp_hex.slice(18, comp_hex.len().to_i64())}"
+        let bad_chk_rejected = try {
+            let _ = Zstd.decompress_hex(bad_frame)
+            false
+        } catch {
+            CompressionError { .. } => true,
+        }
+        assert bad_chk_rejected
+    }
+}

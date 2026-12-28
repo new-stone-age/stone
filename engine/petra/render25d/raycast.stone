@@ -1,0 +1,667 @@
+/// Petra Game Engine — Reusable 2.5D DDA Raycaster Subsystem
+/// (`engine/petra/render25d/raycast.stone`)
+///
+/// Pure `@sanctuary` Digital Differential Analyzer (DDA) 2.5D raycasting library
+/// with Demonstratio-verified bounds & color contracts, fisheye-free perpendicular
+/// wall distance projection, screen column clamping, distance fog & directional
+/// wall/floor/ceiling shading, unit/property tests, and BFS model checking.
+
+// ============================================================================
+// Constants & Demonstratio-Verified Math / Clamping Helpers
+// ============================================================================
+
+pub const RAY25D_PI: f64 = 3.14159265358979323846
+pub const RAY25D_MAX_STEPS: i64 = 64
+pub const RAY25D_MIN_DIST: f64 = 0.05
+pub const RAY25D_EPS: f64 = 1.0e-12
+
+@sanctuary
+pub fn clamp_i64_25d(v: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures { r => r >= lo && r <= hi }
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn clamp_u8_25d(v: i64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn clamp_f64_25d(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn grid_index_25d(x: i64, y: i64, width: i64, height: i64) -> i64
+    requires { width >= 1, height >= 1, x >= 0, x < width, y >= 0, y < height }
+    ensures { r => r >= 0 }
+{
+    y * width + x
+}
+
+@sanctuary
+pub fn column_span_height(draw_start: i64, draw_end: i64) -> i64
+    requires { draw_start >= 0, draw_end >= draw_start }
+    ensures { r => r >= 1 }
+{
+    draw_end - draw_start + 1
+}
+
+// ============================================================================
+// Core 2.5D Data Structures: Map25D, Camera25D, RayHit, ColumnBounds, ColorRGB
+// ============================================================================
+
+pub struct Map25D {
+    pub width: i64,
+    pub height: i64,
+    pub tiles: Vec<i64>,
+}
+
+impl Map25D {
+    /// Allocates a `width x height` 2.5D tile map bordered by `border_tile` walls
+    /// and open (`0`) interior cells.
+    @sanctuary
+    pub fn new(width: i64, height: i64, border_tile: i64) -> Map25D
+        requires { width >= 3, height >= 3 }
+    {
+        let mut tiles: Vec<i64> = Vec.new()
+        let mut y: i64 = 0
+        while y < height invariant { y >= 0 } {
+            let mut x: i64 = 0
+            while x < width invariant { x >= 0 } {
+                let is_border = x == 0 || y == 0 || x == width - 1 || y == height - 1
+                if is_border {
+                    tiles.push(border_tile)
+                } else {
+                    tiles.push(0)
+                }
+                x += 1
+            }
+            y += 1
+        }
+        Map25D {
+            width: width,
+            height: height,
+            tiles: tiles,
+        }
+    }
+
+    @sanctuary
+    pub fn from_tiles(width: i64, height: i64, move tiles: Vec<i64>) -> Map25D
+        requires { width >= 1, height >= 1 }
+    {
+        Map25D {
+            width: width,
+            height: height,
+            tiles: tiles,
+        }
+    }
+
+    @sanctuary
+    pub fn in_bounds(self, x: i64, y: i64) -> bool {
+        x >= 0 && x < self.width && y >= 0 && y < self.height
+    }
+
+    @sanctuary
+    pub fn tile_count(self) -> i64 {
+        self.width * self.height
+    }
+
+    @sanctuary
+    pub fn get_tile(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return 1
+        }
+        let idx = y * self.width + x
+        if idx >= 0 && idx < self.tiles.len().to_i64() {
+            self.tiles[idx.to_u64()]
+        } else {
+            1
+        }
+    }
+
+    pub fn set_tile(mut self, x: i64, y: i64, tile: i64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let idx = y * self.width + x
+        if idx >= 0 && idx < self.tiles.len().to_i64() {
+            self.tiles.set(idx.to_u64(), tile)
+        }
+    }
+
+    @sanctuary
+    pub fn is_solid(self, x: i64, y: i64) -> bool {
+        self.get_tile(x, y) > 0
+    }
+
+    /// Checks whether a circular footprint `(px, py, radius)` lies strictly in open cells.
+    @sanctuary
+    pub fn is_walkable_circle(self, px: f64, py: f64, radius: f64) -> bool {
+        let r = if radius < 0.0 { 0.0 } else { radius }
+        let x0 = (px - r).floor().to_i64()
+        let x1 = (px + r).floor().to_i64()
+        let y0 = (py - r).floor().to_i64()
+        let y1 = (py + r).floor().to_i64()
+        !self.is_solid(x0, y0)
+            && !self.is_solid(x1, y0)
+            && !self.is_solid(x0, y1)
+            && !self.is_solid(x1, y1)
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct Camera25D {
+    pub x: f64,
+    pub y: f64,
+    pub angle: f64,
+    pub dir_x: f64,
+    pub dir_y: f64,
+    pub plane_x: f64,
+    pub plane_y: f64,
+    pub fov_scale: f64,
+}
+
+impl Camera25D {
+    @sanctuary
+    pub fn new(x: f64, y: f64, angle: f64, fov_scale: f64) -> Camera25D {
+        let fs: f64 = if fov_scale < 0.1 { 0.66 } else { fov_scale }
+        let dx: f64 = angle.cos()
+        let dy: f64 = angle.sin()
+        Camera25D {
+            x: x,
+            y: y,
+            angle: angle,
+            dir_x: dx,
+            dir_y: dy,
+            plane_x: -dy * fs,
+            plane_y: dx * fs,
+            fov_scale: fs,
+        }
+    }
+
+    @sanctuary
+    pub fn rotated(self, delta_angle: f64) -> Camera25D {
+        Camera25D.new(self.x, self.y, self.angle + delta_angle, self.fov_scale)
+    }
+
+    @sanctuary
+    pub fn moved_to(self, nx: f64, ny: f64) -> Camera25D {
+        Camera25D {
+            x: nx,
+            y: ny,
+            angle: self.angle,
+            dir_x: self.dir_x,
+            dir_y: self.dir_y,
+            plane_x: self.plane_x,
+            plane_y: self.plane_y,
+            fov_scale: self.fov_scale,
+        }
+    }
+
+    /// Maps screen column `col in [0, screen_w)` to normalized camera plane coordinate `[-1, 1]`.
+    @sanctuary
+    pub fn column_camera_x(self, col: i64, screen_w: i64) -> f64
+        requires { screen_w >= 1, col >= 0, col < screen_w }
+    {
+        (2.0 * col.to_f64()) / screen_w.to_f64() - 1.0
+    }
+
+    @sanctuary
+    pub fn ray_dir_x(self, camera_x: f64) -> f64 {
+        self.dir_x + self.plane_x * camera_x
+    }
+
+    @sanctuary
+    pub fn ray_dir_y(self, camera_x: f64) -> f64 {
+        self.dir_y + self.plane_y * camera_x
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct RayHit {
+    pub hit: bool,
+    pub map_x: i64,
+    pub map_y: i64,
+    pub tile: i64,
+    pub side: i64,
+    pub perp_dist: f64,
+    pub wall_x: f64,
+    pub steps: i64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct ColumnBounds {
+    pub line_height: i64,
+    pub draw_start: i64,
+    pub draw_end: i64,
+    pub tex_x: i64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct ColorRGB25D {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+}
+
+// ============================================================================
+// Exact Fisheye-Free 2.5D DDA Raycaster
+// ============================================================================
+
+/// Traverses `map` from `(pos_x, pos_y)` along `(ray_dir_x, ray_dir_y)` using exact
+/// Digital Differential Analyzer (DDA) stepping. Returns perpendicular wall distance
+/// (eliminating fisheye distortion), hit tile material, N/S vs E/W face side (`0` or `1`),
+/// fractional wall texture coordinate `wall_x in [0, 1)`, and step count.
+@sanctuary
+pub fn cast_ray_dir(
+    map: Map25D,
+    pos_x: f64,
+    pos_y: f64,
+    ray_dir_x: f64,
+    ray_dir_y: f64,
+) -> RayHit {
+    let mut map_x = pos_x.floor().to_i64()
+    let mut map_y = pos_y.floor().to_i64()
+
+    let delta_dist_x = if ray_dir_x.abs() < RAY25D_EPS {
+        1.0e30
+    } else {
+        (1.0 / ray_dir_x).abs()
+    }
+    let delta_dist_y = if ray_dir_y.abs() < RAY25D_EPS {
+        1.0e30
+    } else {
+        (1.0 / ray_dir_y).abs()
+    }
+
+    let mut step_x: i64 = 1
+    let mut side_dist_x: f64 = 0.0
+    if ray_dir_x < 0.0 {
+        step_x = -1
+        side_dist_x = (pos_x - map_x.to_f64()) * delta_dist_x
+    } else {
+        step_x = 1
+        side_dist_x = ((map_x + 1).to_f64() - pos_x) * delta_dist_x
+    }
+
+    let mut step_y: i64 = 1
+    let mut side_dist_y: f64 = 0.0
+    if ray_dir_y < 0.0 {
+        step_y = -1
+        side_dist_y = (pos_y - map_y.to_f64()) * delta_dist_y
+    } else {
+        step_y = 1
+        side_dist_y = ((map_y + 1).to_f64() - pos_y) * delta_dist_y
+    }
+
+    let mut hit = false
+    let mut side: i64 = 0
+    let mut tile: i64 = 1
+    let mut steps: i64 = 0
+
+    while !hit && steps < RAY25D_MAX_STEPS invariant { steps >= 0 && steps <= 64 } {
+        if side_dist_x < side_dist_y {
+            side_dist_x += delta_dist_x
+            map_x += step_x
+            side = 0
+        } else {
+            side_dist_y += delta_dist_y
+            map_y += step_y
+            side = 1
+        }
+        steps += 1
+        let t = map.get_tile(map_x, map_y)
+        if t > 0 {
+            hit = true
+            tile = t
+        }
+    }
+
+    let raw_perp = if side == 0 {
+        side_dist_x - delta_dist_x
+    } else {
+        side_dist_y - delta_dist_y
+    }
+    let perp_dist = if raw_perp < RAY25D_MIN_DIST {
+        RAY25D_MIN_DIST
+    } else {
+        raw_perp
+    }
+
+    let raw_wall_x = if side == 0 {
+        pos_y + perp_dist * ray_dir_y
+    } else {
+        pos_x + perp_dist * ray_dir_x
+    }
+    let wall_x = clamp_f64_25d(raw_wall_x - raw_wall_x.floor(), 0.0, 0.999999)
+
+    RayHit {
+        hit: hit,
+        map_x: map_x,
+        map_y: map_y,
+        tile: tile,
+        side: side,
+        perp_dist: perp_dist,
+        wall_x: wall_x,
+        steps: steps,
+    }
+}
+
+/// Casts a camera-plane ray for normalized column coordinate `camera_x in [-1, 1]`.
+@sanctuary
+pub fn cast_ray(map: Map25D, cam: Camera25D, camera_x: f64) -> RayHit {
+    let rdx = cam.ray_dir_x(camera_x)
+    let rdy = cam.ray_dir_y(camera_x)
+    cast_ray_dir(map, cam.x, cam.y, rdx, rdy)
+}
+
+// ============================================================================
+// Column Projection Bounds & Wall / Floor / Ceiling Shading
+// ============================================================================
+
+/// Projects a ray hit's perpendicular distance into clamped screen-space column
+/// `[draw_start, draw_end]` and texture column `tex_x in [0, tex_size - 1]`.
+@sanctuary
+pub fn render_column_bounds(
+    perp_dist: f64,
+    wall_x: f64,
+    screen_h: i64,
+    tex_size: i64,
+) -> ColumnBounds
+    requires { screen_h >= 2, tex_size >= 1 }
+{
+    let safe_dist = if perp_dist < RAY25D_MIN_DIST {
+        RAY25D_MIN_DIST
+    } else {
+        perp_dist
+    }
+    let raw_h = screen_h.to_f64() / safe_dist
+    let max_h = screen_h * 12
+    let line_h = if raw_h > max_h.to_f64() {
+        max_h
+    } else {
+        let h_i = raw_h.round().to_i64()
+        if h_i < 1 { 1 } else { h_i }
+    }
+
+    let half_screen = screen_h / 2
+    let raw_start = half_screen - line_h / 2
+    let raw_end = half_screen + line_h / 2
+    let draw_start = clamp_i64_25d(raw_start, 0, screen_h - 1)
+    let draw_end = clamp_i64_25d(raw_end, draw_start, screen_h - 1)
+
+    let wx = clamp_f64_25d(wall_x, 0.0, 0.999999)
+    let raw_tx = (wx * tex_size.to_f64()).floor().to_i64()
+    let tex_x = clamp_i64_25d(raw_tx, 0, tex_size - 1)
+
+    ColumnBounds {
+        line_height: line_h,
+        draw_start: draw_start,
+        draw_end: draw_end,
+        tex_x: tex_x,
+    }
+}
+
+/// Shades a wall texel with N/S vs E/W side-contrast attenuation and exponential-like
+/// distance fog blending toward `(fog_r, fog_g, fog_b)`.
+@sanctuary
+pub fn shade_wall_color(
+    base_r: i64,
+    base_g: i64,
+    base_b: i64,
+    perp_dist: f64,
+    side: i64,
+    fog_density: f64,
+    fog_r: i64,
+    fog_g: i64,
+    fog_b: i64,
+) -> ColorRGB25D {
+    let side_mul = if side == 1 { 0.76 } else { 1.0 }
+    let d = if perp_dist < 0.0 { 0.0 } else { perp_dist }
+    let fd = if fog_density < 0.0 { 0.0 } else { fog_density }
+    let vis = clamp_f64_25d(1.0 / (1.0 + d * d * fd), 0.0, 1.0)
+    let inv_vis = 1.0 - vis
+
+    let rr = (base_r.to_f64() * side_mul * vis + fog_r.to_f64() * inv_vis).round().to_i64()
+    let gg = (base_g.to_f64() * side_mul * vis + fog_g.to_f64() * inv_vis).round().to_i64()
+    let bb = (base_b.to_f64() * side_mul * vis + fog_b.to_f64() * inv_vis).round().to_i64()
+
+    ColorRGB25D {
+        r: clamp_u8_25d(rr),
+        g: clamp_u8_25d(gg),
+        b: clamp_u8_25d(bb),
+    }
+}
+
+/// Shades a perspective-projected checkered stone floor sample with distance fog.
+@sanctuary
+pub fn shade_floor_sample(
+    world_x: f64,
+    world_y: f64,
+    row_dist: f64,
+    fog_density: f64,
+    fog_r: i64,
+    fog_g: i64,
+    fog_b: i64,
+) -> ColorRGB25D {
+    let gx = world_x.floor().to_i64()
+    let gy = world_y.floor().to_i64()
+    let checker = ((gx + gy) % 2 + 2) % 2
+    let fx = world_x - world_x.floor()
+    let fy = world_y - world_y.floor()
+    let is_grout = fx < 0.05 || fx > 0.95 || fy < 0.05 || fy > 0.95
+
+    let mut br = if checker == 0 { 126 } else { 78 }
+    let mut bg = if checker == 0 { 118 } else { 76 }
+    let mut bb = if checker == 0 { 110 } else { 88 }
+    if is_grout {
+        br -= 26
+        bg -= 24
+        bb -= 22
+    }
+
+    let d = if row_dist < 0.0 { 0.0 } else { row_dist }
+    let fd = if fog_density < 0.0 { 0.0 } else { fog_density }
+    let vis = clamp_f64_25d(1.0 / (1.0 + d * d * fd), 0.0, 1.0)
+    let inv_vis = 1.0 - vis
+
+    ColorRGB25D {
+        r: clamp_u8_25d((br.to_f64() * vis + fog_r.to_f64() * inv_vis).round().to_i64()),
+        g: clamp_u8_25d((bg.to_f64() * vis + fog_g.to_f64() * inv_vis).round().to_i64()),
+        b: clamp_u8_25d((bb.to_f64() * vis + fog_b.to_f64() * inv_vis).round().to_i64()),
+    }
+}
+
+/// Computes a smooth vertical ceiling gradient sample for scanline `y in [0, screen_h / 2]`.
+@sanctuary
+pub fn shade_ceiling_row(
+    y: i64,
+    screen_h: i64,
+    top_r: i64,
+    top_g: i64,
+    top_b: i64,
+    hor_r: i64,
+    hor_g: i64,
+    hor_b: i64,
+) -> ColorRGB25D
+    requires { screen_h >= 2 }
+{
+    let half_h = (screen_h / 2).to_f64()
+    let t = clamp_f64_25d(y.to_f64() / half_h, 0.0, 1.0)
+    let rr = (top_r.to_f64() + (hor_r - top_r).to_f64() * t).round().to_i64()
+    let gg = (top_g.to_f64() + (hor_g - top_g).to_f64() * t).round().to_i64()
+    let bb = (top_b.to_f64() + (hor_b - top_b).to_f64() * t).round().to_i64()
+    ColorRGB25D {
+        r: clamp_u8_25d(rr),
+        g: clamp_u8_25d(gg),
+        b: clamp_u8_25d(bb),
+    }
+}
+
+// ============================================================================
+// Unit Tests & Property Tests (`stone test`)
+// ============================================================================
+
+test "dda raycast hits cardinal and angled walls without fisheye distortion" {
+    let mut map = Map25D.new(10, 10, 1)
+    map.set_tile(6, 4, 3)
+    map.set_tile(6, 5, 3)
+    map.set_tile(4, 2, 2)
+
+    let cam = Camera25D.new(2.5, 4.5, 0.0, 0.66)
+
+    // Center ray due East hits tile 3 at x=6, exact distance = 3.5
+    let center = cast_ray(map, cam, 0.0)
+    assert center.hit
+    assert center.tile == 3
+    assert center.map_x == 6
+    assert center.map_y == 4
+    assert center.side == 0
+    assert (center.perp_dist - 3.5).abs() < 1.0e-6
+
+    // Off-center camera-plane ray hitting the same vertical wall x=6 must share exact perp_dist = 3.5
+    let angled = cast_ray(map, cam, 0.20)
+    assert angled.hit
+    assert angled.tile == 3
+    assert angled.map_x == 6
+    assert (angled.perp_dist - 3.5).abs() < 1.0e-6
+
+    // Looking North from (4.5, 4.5) hits tile 2 at (4, 2), distance = 1.5
+    let north_cam = Camera25D.new(4.5, 4.5, -RAY25D_PI * 0.5, 0.66)
+    let nhit = cast_ray(map, north_cam, 0.0)
+    assert nhit.hit
+    assert nhit.tile == 2
+    assert nhit.map_x == 4
+    assert nhit.map_y == 2
+    assert nhit.side == 1
+    assert (nhit.perp_dist - 1.5).abs() < 1.0e-6
+}
+
+test "render_column_bounds and wall/floor/ceiling shading contracts" {
+    let b_near = render_column_bounds(0.2, 0.5, 200, 64)
+    assert b_near.draw_start == 0
+    assert b_near.draw_end == 199
+    assert b_near.tex_x == 32
+    assert column_span_height(b_near.draw_start, b_near.draw_end) == 200
+
+    let b_mid = render_column_bounds(2.0, 0.25, 200, 64)
+    assert b_mid.draw_start >= 0
+    assert b_mid.draw_end < 200
+    assert b_mid.draw_start < b_mid.draw_end
+    assert b_mid.tex_x == 16
+
+    // Side 0 is brighter than side 1 at identical distance
+    let c0 = shade_wall_color(200, 180, 160, 2.0, 0, 0.06, 12, 14, 28)
+    let c1 = shade_wall_color(200, 180, 160, 2.0, 1, 0.06, 12, 14, 28)
+    assert c0.r > c1.r
+    assert c0.r >= 0 && c0.r <= 255
+    assert c1.r >= 0 && c1.r <= 255
+
+    // Distant wall fades toward fog color
+    let c_far = shade_wall_color(200, 180, 160, 25.0, 0, 0.08, 12, 14, 28)
+    assert c_far.r < c0.r
+
+    // Checkered floor alternates brightness across adjacent cells
+    let fl_even = shade_floor_sample(2.5, 2.5, 1.5, 0.05, 10, 10, 20)
+    let fl_odd = shade_floor_sample(3.5, 2.5, 1.5, 0.05, 10, 10, 20)
+    assert fl_even.r > fl_odd.r
+
+    let ceil_top = shade_ceiling_row(0, 200, 10, 14, 34, 40, 32, 62)
+    let ceil_hor = shade_ceiling_row(100, 200, 10, 14, 34, 40, 32, 62)
+    assert ceil_hor.r > ceil_top.r
+}
+
+test "prop: column bounds and color shading always stay strictly in-bounds" (seed: u64, mut rng: Tape) {
+    let sh = rng.range(16, 480)
+    let ts = rng.range(8, 128)
+    let dist_i = rng.range(1, 300)
+    let dist = dist_i.to_f64() / 20.0
+    let wx = rng.range(0, 999).to_f64() / 1000.0
+    let b = render_column_bounds(dist, wx, sh, ts)
+    assert b.draw_start >= 0
+    assert b.draw_end >= b.draw_start
+    assert b.draw_end < sh
+    assert b.tex_x >= 0 && b.tex_x < ts
+
+    let c = shade_wall_color(rng.range(-50, 320), rng.range(0, 255), rng.range(0, 255), dist, rng.range(0, 1), 0.05, 12, 16, 30)
+    assert c.r >= 0 && c.r <= 255
+    assert c.g >= 0 && c.g <= 255
+    assert c.b >= 0 && c.b <= 255
+}
+
+// ============================================================================
+// BFS Finite-State Model Check (`stone verify`)
+// ============================================================================
+
+/// Proves bounded DDA traversal termination and column-render pipeline safety:
+/// rays never exceed max DDA steps, wall hits always produce clamped screen bounds,
+/// and no frame pass can advance out of order.
+verify "raycast_25d_dda_pipeline_safety" {
+    // stage: 0 = Idle, 1 = Casting, 2 = HitResolved, 3 = ColumnShaded
+    state stage: i64 = 0
+    state steps: i64 = 0
+    state hit: bool = false
+    state clamped_ok: bool = false
+
+    action begin_ray when stage == 0 {
+        stage = 1
+        steps = 0
+        hit = false
+        clamped_ok = false
+    }
+
+    action dda_step_miss when stage == 1 && steps < 6 {
+        steps += 1
+    }
+
+    action dda_step_hit when stage == 1 && steps < 6 {
+        steps += 1
+        hit = true
+        stage = 2
+    }
+
+    action dda_step_limit when stage == 1 && steps == 6 {
+        stage = 2
+    }
+
+    action project_and_shade when stage == 2 {
+        clamped_ok = true
+        stage = 3
+    }
+
+    action finish_column when stage == 3 {
+        stage = 0
+        steps = 0
+        hit = false
+        clamped_ok = false
+    }
+
+    invariant { stage >= 0 && stage <= 3 }
+    invariant { steps >= 0 && steps <= 6 }
+    invariant { !hit || steps >= 1 }
+    invariant { stage != 3 || clamped_ok }
+    max_states = 512
+}

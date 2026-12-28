@@ -1,0 +1,1385 @@
+/// Stone First-Party Package — HTTP/1.1 Client, Server & Router (`pkg.http`)
+///
+/// Reusable HTTP/1.1 networking library built on pure `@sanctuary` wire codecs
+/// and Stone's `Net` office (with deterministic `LoopbackNet` test harness):
+/// - **Request & Response Codecs**: `parse_request`, `encode_request`,
+///   `parse_response`, `encode_response`
+/// - **Headers & Query Parsing**: case-insensitive header lookup, `parse_query`,
+///   `encode_query`, RFC 3986 `percent_decode`
+/// - **Path-Parameter Router**: static routes, `:param` segments, `*wildcard`
+///   catch-alls, automatic `405 Method Not Allowed` (`Allow` header) & `404`
+/// - **Client, Server & `LoopbackNet` Harness**: `http_serve_conn`,
+///   `http_client_send`, `loopback_exchange`
+
+// ============================================================================
+// Status Codes & Pure String Helpers (Pure @sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn status_reason(code: i64) -> str {
+    if code == 200 { "OK" }
+    else if code == 201 { "Created" }
+    else if code == 204 { "No Content" }
+    else if code == 301 { "Moved Permanently" }
+    else if code == 302 { "Found" }
+    else if code == 304 { "Not Modified" }
+    else if code == 400 { "Bad Request" }
+    else if code == 401 { "Unauthorized" }
+    else if code == 403 { "Forbidden" }
+    else if code == 404 { "Not Found" }
+    else if code == 405 { "Method Not Allowed" }
+    else if code == 409 { "Conflict" }
+    else if code == 422 { "Unprocessable Entity" }
+    else if code == 429 { "Too Many Requests" }
+    else if code == 500 { "Internal Server Error" }
+    else if code == 502 { "Bad Gateway" }
+    else if code == 503 { "Service Unavailable" }
+    else { "Unknown" }
+}
+
+@sanctuary
+pub fn status_class(code: i64) -> i64
+    requires { code >= 100, code <= 599 }
+    ensures { r => r >= 1 && r <= 5 }
+{
+    code / 100
+}
+
+@sanctuary
+fn str_char_len(s: str) -> i64 {
+    s.chars().len().to_i64()
+}
+
+@sanctuary
+fn str_find_or(s: str, pat: str, fallback: i64) -> i64 {
+    if pat.is_empty() {
+        return 0
+    }
+    if !s.contains(pat) {
+        return fallback
+    }
+    let parts = s.split(pat)
+    if parts.is_empty() {
+        fallback
+    } else {
+        parts[0].chars().len().to_i64()
+    }
+}
+
+@sanctuary
+fn bytes_find_sub(hay: Bytes, needle: Bytes, start: i64) -> i64
+    requires { start >= 0 }
+{
+    let hn = hay.len().to_i64()
+    let nn = needle.len().to_i64()
+    if nn == 0 {
+        return start
+    }
+    if start + nn > hn {
+        return -1
+    }
+    let limit = hn - nn
+    let mut i = start + 0
+    while i <= limit invariant { i >= start && i <= limit + 1 } {
+        let mut j = 0
+        let mut matched = true
+        while j < nn invariant { j >= 0 && j <= nn } {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+fn decode_utf8_bytes_slice(buf: Bytes, start: i64, end: i64) -> Result<str, str>
+    requires { start >= 0, end >= start }
+{
+    let n = buf.len().to_i64()
+    if end > n {
+        return .Err("utf8 slice out of bounds")
+    }
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        let b0 = buf[i].to_i64()
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end {
+                return .Err("truncated 2-byte UTF-8 sequence")
+            }
+            let b1 = buf[i + 1].to_i64()
+            if (b1 & 192) != 128 {
+                return .Err("invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 31) << 6) | (b1 & 63)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end {
+                return .Err("truncated 3-byte UTF-8 sequence")
+            }
+            let b1 = buf[i + 1].to_i64()
+            let b2 = buf[i + 2].to_i64()
+            if (b1 & 192) != 128 || (b2 & 192) != 128 {
+                return .Err("invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return .Err("overlong or surrogate UTF-8 sequence")
+            }
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end {
+                return .Err("truncated 4-byte UTF-8 sequence")
+            }
+            let b1 = buf[i + 1].to_i64()
+            let b2 = buf[i + 2].to_i64()
+            let b3 = buf[i + 3].to_i64()
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+                return .Err("invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp < 65536 || cp > 1114111 {
+                return .Err("overlong or out-of-range UTF-8 sequence")
+            }
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return .Err("invalid UTF-8 lead byte")
+        }
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn decode_utf8_bytes_lossy(buf: Bytes) -> str {
+    let n = buf.len().to_i64()
+    match decode_utf8_bytes_slice(buf, 0, n) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let mut out = ""
+            let mut i = 0
+            while i < n invariant { i >= 0 && i <= n } {
+                let b0 = buf[i].to_i64()
+                if b0 < 128 {
+                    out.push_str(b0.to_char().to_str())
+                    i += 1
+                } else if b0 >= 194 && b0 <= 223 && i + 1 < n && (buf[i + 1].to_i64() & 192) == 128 {
+                    let cp = ((b0 & 31) << 6) | (buf[i + 1].to_i64() & 63)
+                    out.push_str(cp.to_char().to_str())
+                    i += 2
+                } else if b0 >= 224 && b0 <= 239 && i + 2 < n
+                    && (buf[i + 1].to_i64() & 192) == 128
+                    && (buf[i + 2].to_i64() & 192) == 128
+                {
+                    let cp = ((b0 & 15) << 12) | ((buf[i + 1].to_i64() & 63) << 6) | (buf[i + 2].to_i64() & 63)
+                    if cp >= 2048 && !(cp >= 55296 && cp <= 57343) {
+                        out.push_str(cp.to_char().to_str())
+                        i += 3
+                    } else {
+                        out.push_str(65533.to_char().to_str())
+                        i += 1
+                    }
+                } else if b0 >= 240 && b0 <= 244 && i + 3 < n
+                    && (buf[i + 1].to_i64() & 192) == 128
+                    && (buf[i + 2].to_i64() & 192) == 128
+                    && (buf[i + 3].to_i64() & 192) == 128
+                {
+                    let cp = ((b0 & 7) << 18) | ((buf[i + 1].to_i64() & 63) << 12) | ((buf[i + 2].to_i64() & 63) << 6) | (buf[i + 3].to_i64() & 63)
+                    if cp >= 65536 && cp <= 1114111 {
+                        out.push_str(cp.to_char().to_str())
+                        i += 4
+                    } else {
+                        out.push_str(65533.to_char().to_str())
+                        i += 1
+                    }
+                } else {
+                    out.push_str(65533.to_char().to_str())
+                    i += 1
+                }
+            }
+            out
+        }
+    }
+}
+
+@sanctuary
+fn has_http_ctl(s: str) -> bool {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if b == 0 || b == 10 || b == 13 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+fn is_valid_http_header_name(name: str) -> bool {
+    let raw = name.as_bytes()
+    let n = raw.len().to_i64()
+    if n == 0 {
+        return false
+    }
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if b <= 32 || b >= 127 || b == 58 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn is_valid_http_target(target: str) -> bool {
+    let raw = target.as_bytes()
+    let n = raw.len().to_i64()
+    if n == 0 {
+        return false
+    }
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if b == 0 || b == 9 || b == 10 || b == 13 || b == 32 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn is_valid_http_token(tok: str) -> bool {
+    let raw = tok.as_bytes()
+    let n = raw.len().to_i64()
+    if n == 0 {
+        return false
+    }
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if b <= 32 || b >= 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn parse_positive_int(s: str) -> Result<i64, str> {
+    let trimmed = s.trim()
+    let chars = trimmed.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return .Err("empty integer")
+    }
+    let mut acc: i64 = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && acc >= 0 } {
+        let code = chars[i].to_i64()
+        if code < 48 || code > 57 {
+            return .Err("invalid digit")
+        }
+        acc = acc * 10 + (code - 48)
+        i += 1
+    }
+    .Ok(acc)
+}
+
+@sanctuary
+fn hex_byte_val(code: i64) -> i64 {
+    if code >= 48 && code <= 57 { code - 48 }
+    else if code >= 97 && code <= 102 { code - 87 }
+    else if code >= 65 && code <= 70 { code - 55 }
+    else { -1 }
+}
+
+@sanctuary
+fn hex_upper_nibble(v: i64) -> str {
+    let n = v & 15
+    if n < 10 { (48 + n).to_char().to_str() }
+    else { (55 + n).to_char().to_str() }
+}
+
+@sanctuary
+fn is_unreserved_uri_byte(b: i64) -> bool {
+    (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57)
+        || b == 45
+        || b == 95
+        || b == 46
+        || b == 126
+}
+
+/// Percent-encodes UTF-8 octets per RFC 3986 (leaving unreserved ASCII intact).
+@sanctuary
+pub fn percent_encode(s: str) -> str {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if is_unreserved_uri_byte(b) {
+            out.push_str(b.to_char().to_str())
+        } else {
+            out.push_str("%")
+            out.push_str(hex_upper_nibble((b >> 4) & 15))
+            out.push_str(hex_upper_nibble(b & 15))
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn percent_decode_bytes(s: str, plus_as_space: bool) -> str {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut buf = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if plus_as_space && b == 43 {
+            buf.push(32u8)
+            i += 1
+        } else if b == 37 && i + 2 < n {
+            let hi = hex_byte_val(raw[i + 1].to_i64())
+            let lo = hex_byte_val(raw[i + 2].to_i64())
+            if hi >= 0 && lo >= 0 {
+                buf.push(((hi << 4) | lo).to_u8())
+                i += 3
+            } else {
+                buf.push(37u8)
+                i += 1
+            }
+        } else {
+            buf.push(raw[i])
+            i += 1
+        }
+    }
+    decode_utf8_bytes_lossy(buf)
+}
+
+/// Decodes `application/x-www-form-urlencoded` query components (`+` -> space, UTF-8 `%XX`).
+@sanctuary
+pub fn percent_decode(s: str) -> str {
+    percent_decode_bytes(s, true)
+}
+
+/// Decodes RFC 3986 URL path segments (UTF-8 `%XX`, preserving literal `+`).
+@sanctuary
+pub fn percent_decode_path(s: str) -> str {
+    percent_decode_bytes(s, false)
+}
+
+/// Parses a URL query string (`a=1&b=hello+world`) into a decoded `Map<str, str>`.
+@sanctuary
+pub fn parse_query(raw_q: str) -> Map<str, str> {
+    let mut out: Map<str, str> = Map.new()
+    if raw_q.is_empty() {
+        return out
+    }
+    let pairs = raw_q.split("&")
+    let n = pairs.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let pair = pairs[i]
+        if !pair.is_empty() {
+            let eq = str_find_or(pair, "=", -1)
+            if eq >= 0 {
+                let plen = str_char_len(pair)
+                let k = percent_decode(pair.slice(0, eq).trim())
+                let v = percent_decode(pair.slice(eq + 1, plen).trim())
+                if !k.is_empty() {
+                    let _ = out.insert(k, v)
+                }
+            } else {
+                let k = percent_decode(pair.trim())
+                if !k.is_empty() {
+                    let _ = out.insert(k, "")
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Encodes a `Map<str, str>` into a percent-encoded `k1=v1&k2=v2` query string.
+@sanctuary
+pub fn encode_query(params: Map<str, str>) -> str {
+    let keys = params.keys()
+    let n = keys.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let k = keys[i]
+        let v = match params.get(k.clone()) {
+            .Some(val) => val,
+            .None => "",
+        }
+        if i > 0 {
+            out.push_str("&")
+        }
+        out.push_str(percent_encode(k))
+        out.push_str("=")
+        out.push_str(percent_encode(v))
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn is_valid_method(m: str) -> bool {
+    m == "GET"
+        || m == "POST"
+        || m == "PUT"
+        || m == "PATCH"
+        || m == "DELETE"
+        || m == "HEAD"
+        || m == "OPTIONS"
+}
+
+// ============================================================================
+// HttpRequest & HttpResponse Types
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub target: str,
+    pub path: str,
+    pub query: Map<str, str>,
+    pub params: Map<str, str>,
+    pub version: str,
+    pub headers: Map<str, str>,
+    pub body: str,
+}
+
+impl HttpRequest {
+    @sanctuary
+    pub fn new(method: str, target: str) -> HttpRequest {
+        let qpos = str_find_or(target, "?", -1)
+        let tlen = str_char_len(target)
+        let path = if qpos >= 0 { target.slice(0, qpos).clone() } else { target.clone() }
+        let raw_q = if qpos >= 0 { target.slice(qpos + 1, tlen).clone() } else { "" }
+        HttpRequest {
+            method: method.to_upper(),
+            target: target.clone(),
+            path: path,
+            query: parse_query(raw_q),
+            params: Map.new(),
+            version: "HTTP/1.1",
+            headers: Map.new(),
+            body: "",
+        }
+    }
+
+    @sanctuary
+    pub fn with_header(self, name: str, value: str) -> HttpRequest {
+        let mut next = self.clone()
+        let _ = next.headers.insert(name.to_lower(), value.clone())
+        next
+    }
+
+    @sanctuary
+    pub fn with_body(self, body: str) -> HttpRequest {
+        let mut next = self.clone()
+        next.body = body.clone()
+        next
+    }
+
+    @sanctuary
+    pub fn header(self, name: str) -> Option<str> {
+        self.headers.get(name.to_lower())
+    }
+
+    @sanctuary
+    pub fn param(self, name: str) -> Option<str> {
+        self.params.get(name.clone())
+    }
+
+    @sanctuary
+    pub fn query_param(self, name: str) -> Option<str> {
+        self.query.get(name.clone())
+    }
+}
+
+@derive(Clone, Show)
+pub struct HttpResponse {
+    pub status: i64,
+    pub reason: str,
+    pub headers: Map<str, str>,
+    pub body: str,
+}
+
+impl HttpResponse {
+    @sanctuary
+    pub fn new(status: i64, body: str) -> HttpResponse
+        requires { status >= 100, status <= 599 }
+    {
+        let mut hdrs: Map<str, str> = Map.new()
+        let _ = hdrs.insert("content-type", "text/plain; charset=utf-8")
+        HttpResponse {
+            status: status,
+            reason: status_reason(status),
+            headers: hdrs,
+            body: body.clone(),
+        }
+    }
+
+    @sanctuary
+    pub fn ok(body: str) -> HttpResponse {
+        HttpResponse.new(200, body)
+    }
+
+    @sanctuary
+    pub fn text(status: i64, body: str) -> HttpResponse
+        requires { status >= 100, status <= 599 }
+    {
+        HttpResponse.new(status, body)
+    }
+
+    @sanctuary
+    pub fn json(status: i64, body: str) -> HttpResponse
+        requires { status >= 100, status <= 599 }
+    {
+        let mut hdrs: Map<str, str> = Map.new()
+        let _ = hdrs.insert("content-type", "application/json; charset=utf-8")
+        HttpResponse {
+            status: status,
+            reason: status_reason(status),
+            headers: hdrs,
+            body: body.clone(),
+        }
+    }
+
+    @sanctuary
+    pub fn bad_request(msg: str) -> HttpResponse {
+        HttpResponse.new(400, msg)
+    }
+
+    @sanctuary
+    pub fn not_found(msg: str) -> HttpResponse {
+        HttpResponse.new(404, msg)
+    }
+
+    @sanctuary
+    pub fn method_not_allowed(allowed: str) -> HttpResponse {
+        HttpResponse.new(405, "Method Not Allowed").with_header("allow", allowed)
+    }
+
+    @sanctuary
+    pub fn with_header(self, name: str, value: str) -> HttpResponse {
+        let mut next = self.clone()
+        let _ = next.headers.insert(name.to_lower(), value.clone())
+        next
+    }
+
+    @sanctuary
+    pub fn header(self, name: str) -> Option<str> {
+        self.headers.get(name.to_lower())
+    }
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Codecs (Pure @sanctuary)
+// ============================================================================
+
+/// Parses a raw HTTP/1.1 request message into an `HttpRequest`.
+@sanctuary
+pub fn parse_request(raw: str) -> Result<HttpRequest, str> {
+    if raw.is_empty() {
+        return .Err("empty HTTP request")
+    }
+    let raw_bytes = raw.as_bytes()
+    let total_bytes: i64 = raw_bytes.len().to_i64()
+    let mut head = raw.clone()
+    let mut body_start: i64 = total_bytes
+    let sep_crlf = bytes_find_sub(raw_bytes, "\r\n\r\n".as_bytes(), 0)
+    if sep_crlf >= 0 {
+        head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_crlf) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        body_start = sep_crlf + 4
+    } else {
+        let sep_lf = bytes_find_sub(raw_bytes, "\n\n".as_bytes(), 0)
+        if sep_lf >= 0 {
+            head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_lf) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+            body_start = sep_lf + 2
+        }
+    }
+
+    let lines = head.lines()
+    if lines.is_empty() {
+        return .Err("missing request line")
+    }
+    let req_line = lines[0].trim()
+    if has_http_ctl(req_line) {
+        return .Err("HTTP request line contains forbidden control character")
+    }
+    let parts = req_line.split(" ")
+    if parts.len().to_i64() != 3 {
+        return .Err("malformed HTTP request line")
+    }
+    let method = parts[0].trim().to_upper()
+    let target = parts[1].trim()
+    let version = parts[2].trim()
+
+    if !is_valid_method(method) {
+        return .Err("unsupported HTTP method: " + method)
+    }
+    if !target.starts_with("/") || !is_valid_http_target(target) {
+        return .Err("invalid HTTP request target")
+    }
+    if !version.starts_with("HTTP/1.") || !is_valid_http_token(version) {
+        return .Err("unsupported HTTP version: " + version)
+    }
+
+    let mut headers: Map<str, str> = Map.new()
+    let nlines = lines.len().to_i64()
+    let mut i = 1
+    while i < nlines invariant { i >= 1 && i <= nlines } {
+        let raw_line = lines[i]
+        let line = raw_line.trim()
+        if !line.is_empty() {
+            if has_http_ctl(line) {
+                return .Err("HTTP header contains forbidden CR/LF/NUL character")
+            }
+            let colon = str_find_or(line, ":", -1)
+            if colon <= 0 {
+                return .Err("malformed header line: " + line)
+            }
+            let llen = str_char_len(line)
+            let hname = line.slice(0, colon).trim().to_lower()
+            let hval = line.slice(colon + 1, llen).trim()
+            if !is_valid_http_header_name(hname) {
+                return .Err("invalid HTTP header name")
+            }
+            if has_http_ctl(hval) {
+                return .Err("invalid HTTP header value")
+            }
+            let _ = headers.insert(hname, hval)
+        }
+        i += 1
+    }
+
+    let mut body_end = total_bytes
+    match headers.get("content-length") {
+        .Some(cl_str) => {
+            let cl = match parse_positive_int(cl_str) {
+                .Ok(v) => v,
+                .Err(_) => { return .Err("invalid Content-Length header") }
+            }
+            if body_start + cl > total_bytes {
+                return .Err("truncated HTTP request body")
+            }
+            body_end = body_start + cl
+        }
+        .None => {}
+    }
+
+    let body = if body_start < body_end {
+        match decode_utf8_bytes_slice(raw_bytes, body_start, body_end) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+    } else {
+        ""
+    }
+
+    let qpos = str_find_or(target, "?", -1)
+    let tlen = str_char_len(target)
+    let path = if qpos >= 0 { target.slice(0, qpos).clone() } else { target.clone() }
+    let raw_q = if qpos >= 0 { target.slice(qpos + 1, tlen).clone() } else { "" }
+
+    .Ok(HttpRequest {
+        method: method,
+        target: target,
+        path: path,
+        query: parse_query(raw_q),
+        params: Map.new(),
+        version: version,
+        headers: headers,
+        body: body,
+    })
+}
+
+/// Validated serialization of an `HttpRequest` to HTTP/1.1 wire format.
+/// Rejects `\r`, `\n`, `\0` (and invalid whitespace) in method, target, version,
+/// header names, and header values to prevent CRLF header/request injection.
+@sanctuary
+pub fn try_encode_request(req: HttpRequest) -> Result<str, str> {
+    if !is_valid_http_token(req.method) || has_http_ctl(req.method) {
+        return .Err("invalid HTTP method: forbidden control or whitespace character")
+    }
+    if !is_valid_http_target(req.target) {
+        return .Err("invalid HTTP request target: forbidden control or whitespace character")
+    }
+    if !is_valid_http_token(req.version) || has_http_ctl(req.version) {
+        return .Err("invalid HTTP version")
+    }
+    let mut out = req.method + " " + req.target + " " + req.version + "\r\n"
+    let has_host = req.headers.contains_key("host")
+    if !has_host {
+        out.push_str("host: localhost\r\n")
+    }
+    let keys = req.headers.keys()
+    let n = keys.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let k = keys[i]
+        if !is_valid_http_header_name(k) {
+            return .Err("invalid HTTP header name")
+        }
+        let v = match req.headers.get(k.clone()) {
+            .Some(val) => val,
+            .None => "",
+        }
+        if has_http_ctl(v) {
+            return .Err("invalid HTTP header value: contains CR/LF/NUL")
+        }
+        if k != "content-length" {
+            out.push_str(k + ": " + v + "\r\n")
+        }
+        i += 1
+    }
+    let blen = req.body.as_bytes().len().to_i64()
+    if blen > 0 {
+        out.push_str("content-length: " + blen.to_str() + "\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_str(req.body)
+    .Ok(out)
+}
+
+/// Serializes an `HttpRequest` to HTTP/1.1 wire format (returns `""` if CRLF/NUL validation fails).
+@sanctuary
+pub fn encode_request(req: HttpRequest) -> str {
+    match try_encode_request(req) {
+        .Ok(wire) => wire,
+        .Err(_) => "",
+    }
+}
+
+/// Validated serialization of an `HttpResponse` to HTTP/1.1 wire format.
+/// Rejects `\r`, `\n`, `\0` in reason phrase, header names, and header values.
+@sanctuary
+pub fn try_encode_response(resp: HttpResponse) -> Result<str, str> {
+    let reason = if resp.reason.is_empty() { status_reason(resp.status) } else { resp.reason.clone() }
+    if has_http_ctl(reason) {
+        return .Err("invalid HTTP response reason phrase")
+    }
+    let mut out = "HTTP/1.1 " + resp.status.to_str() + " " + reason + "\r\n"
+    let keys = resp.headers.keys()
+    let n = keys.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let k = keys[i]
+        if !is_valid_http_header_name(k) {
+            return .Err("invalid HTTP response header name")
+        }
+        let v = match resp.headers.get(k.clone()) {
+            .Some(val) => val,
+            .None => "",
+        }
+        if has_http_ctl(v) {
+            return .Err("invalid HTTP response header value: contains CR/LF/NUL")
+        }
+        if k != "content-length" && k != "connection" {
+            out.push_str(k + ": " + v + "\r\n")
+        }
+        i += 1
+    }
+    let blen = resp.body.as_bytes().len().to_i64()
+    out.push_str("content-length: " + blen.to_str() + "\r\n")
+    out.push_str("connection: close\r\n")
+    out.push_str("\r\n")
+    out.push_str(resp.body)
+    .Ok(out)
+}
+
+/// Serializes an `HttpResponse` to HTTP/1.1 wire format (returns `""` if CRLF/NUL validation fails).
+@sanctuary
+pub fn encode_response(resp: HttpResponse) -> str {
+    match try_encode_response(resp) {
+        .Ok(wire) => wire,
+        .Err(_) => "",
+    }
+}
+
+/// Parses a raw HTTP/1.1 response message into an `HttpResponse`.
+@sanctuary
+pub fn parse_response(raw: str) -> Result<HttpResponse, str> {
+    if raw.is_empty() {
+        return .Err("empty HTTP response")
+    }
+    let raw_bytes = raw.as_bytes()
+    let total_bytes: i64 = raw_bytes.len().to_i64()
+    let mut head = raw.clone()
+    let mut body_start: i64 = total_bytes
+    let sep_crlf = bytes_find_sub(raw_bytes, "\r\n\r\n".as_bytes(), 0)
+    if sep_crlf >= 0 {
+        head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_crlf) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        body_start = sep_crlf + 4
+    } else {
+        let sep_lf = bytes_find_sub(raw_bytes, "\n\n".as_bytes(), 0)
+        if sep_lf >= 0 {
+            head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_lf) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+            body_start = sep_lf + 2
+        }
+    }
+
+    let lines = head.lines()
+    if lines.is_empty() {
+        return .Err("missing status line")
+    }
+    let status_line = lines[0].trim()
+    if has_http_ctl(status_line) {
+        return .Err("HTTP status line contains forbidden control character")
+    }
+    let sp1 = str_find_or(status_line, " ", -1)
+    if sp1 <= 0 {
+        return .Err("malformed HTTP status line")
+    }
+    let slen = str_char_len(status_line)
+    let version = status_line.slice(0, sp1).trim()
+    if !version.starts_with("HTTP/1.") || !is_valid_http_token(version) {
+        return .Err("unsupported HTTP response version")
+    }
+    let rest = status_line.slice(sp1 + 1, slen).trim()
+    let rlen = str_char_len(rest)
+    let sp2 = str_find_or(rest, " ", -1)
+    let code_str = if sp2 >= 0 { rest.slice(0, sp2).trim() } else { rest.clone() }
+    let reason = if sp2 >= 0 { rest.slice(sp2 + 1, rlen).trim() } else { "" }
+
+    let status = match parse_positive_int(code_str) {
+        .Ok(c) => c,
+        .Err(_) => { return .Err("invalid HTTP status code") }
+    }
+    if status < 100 || status > 599 {
+        return .Err("HTTP status code out of range 100..599")
+    }
+
+    let mut headers: Map<str, str> = Map.new()
+    let nlines = lines.len().to_i64()
+    let mut i = 1
+    while i < nlines invariant { i >= 1 && i <= nlines } {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            if has_http_ctl(line) {
+                return .Err("HTTP response header contains forbidden CR/LF/NUL character")
+            }
+            let colon = str_find_or(line, ":", -1)
+            if colon <= 0 {
+                return .Err("malformed response header line")
+            }
+            let llen = str_char_len(line)
+            let hname = line.slice(0, colon).trim().to_lower()
+            let hval = line.slice(colon + 1, llen).trim()
+            if !is_valid_http_header_name(hname) {
+                return .Err("invalid HTTP response header name")
+            }
+            if has_http_ctl(hval) {
+                return .Err("invalid HTTP response header value")
+            }
+            let _ = headers.insert(hname, hval)
+        }
+        i += 1
+    }
+
+    let mut body_end = total_bytes
+    match headers.get("content-length") {
+        .Some(cl_str) => {
+            let cl = match parse_positive_int(cl_str) {
+                .Ok(v) => v,
+                .Err(_) => { return .Err("invalid response Content-Length header") }
+            }
+            if body_start + cl > total_bytes {
+                return .Err("truncated HTTP response body")
+            }
+            body_end = body_start + cl
+        }
+        .None => {}
+    }
+
+    let body = if body_start < body_end {
+        match decode_utf8_bytes_slice(raw_bytes, body_start, body_end) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+    } else {
+        ""
+    }
+
+    let final_reason = if reason.is_empty() { status_reason(status) } else { reason }
+    .Ok(HttpResponse {
+        status: status,
+        reason: final_reason,
+        headers: headers,
+        body: body,
+    })
+}
+
+// ============================================================================
+// Path-Parameter Router (`:param` & `*wildcard` Matching)
+// ============================================================================
+
+@sanctuary
+fn split_path_segments(path: str) -> Vec<str> {
+    let raw_parts = path.split("/")
+    let n = raw_parts.len().to_i64()
+    let mut out: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let seg = raw_parts[i]
+        if !seg.is_empty() {
+            out.push(seg)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Matches a URL path against a route pattern containing static segments,
+/// `:name` parameters, or a trailing `*name` wildcard segment.
+@sanctuary
+pub fn match_route_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
+    let p_segs = split_path_segments(pattern)
+    let u_segs = split_path_segments(path)
+    let pn = p_segs.len().to_i64()
+    let un = u_segs.len().to_i64()
+    let mut params: Map<str, str> = Map.new()
+
+    let mut i = 0
+    while i < pn invariant { i >= 0 && i <= pn } {
+        let ps = p_segs[i]
+        if ps.starts_with("*") {
+            let name = ps.slice(1, str_char_len(ps)).clone()
+            let mut tail = ""
+            let mut j = i + 0
+            while j < un invariant { j >= 0 && j <= un } {
+                if j > i {
+                    tail.push_str("/")
+                }
+                tail.push_str(percent_decode_path(u_segs[j]))
+                j += 1
+            }
+            let _ = params.insert(name, tail)
+            return .Some(params)
+        }
+        if i >= un {
+            return .None
+        }
+        let us = u_segs[i]
+        if ps.starts_with(":") {
+            let name = ps.slice(1, str_char_len(ps)).clone()
+            let _ = params.insert(name, percent_decode_path(us))
+        } else if ps != us {
+            return .None
+        }
+        i += 1
+    }
+
+    if pn != un {
+        return .None
+    }
+    .Some(params)
+}
+
+pub struct RouteEntry {
+    pub method: str,
+    pub pattern: str,
+    pub handler: fn(HttpRequest) -> HttpResponse,
+}
+
+pub struct Router {
+    pub routes: Vec<RouteEntry>,
+}
+
+impl Router {
+    @sanctuary
+    pub fn new() -> Router {
+        Router { routes: Vec.new() }
+    }
+
+    pub fn route(mut self, method: str, pattern: str, move handler: fn(HttpRequest) -> HttpResponse) {
+        self.routes.push(RouteEntry {
+            method: method.to_upper(),
+            pattern: pattern.clone(),
+            handler: handler,
+        })
+    }
+
+    pub fn on_get(mut self, pattern: str, move handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("GET", pattern, move handler)
+    }
+
+    pub fn on_post(mut self, pattern: str, move handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("POST", pattern, move handler)
+    }
+
+    pub fn on_put(mut self, pattern: str, move handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("PUT", pattern, move handler)
+    }
+
+    pub fn on_delete(mut self, pattern: str, move handler: fn(HttpRequest) -> HttpResponse) {
+        self.route("DELETE", pattern, move handler)
+    }
+
+    /// Dispatches an `HttpRequest`, extracting route `:params`, returning `405`
+    /// with an `Allow` header if the path matches another method, or `404` otherwise.
+    pub fn dispatch(self, req: HttpRequest) -> HttpResponse {
+        let n = self.routes.len().to_i64()
+        let mut allowed_methods = ""
+        let mut path_matched = false
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let entry = self.routes[i]
+            match match_route_pattern(entry.pattern, req.path) {
+                .Some(extracted) => {
+                    path_matched = true
+                    if entry.method == req.method {
+                        let mut matched_req = req.clone()
+                        matched_req.params = extracted
+                        let h = entry.handler
+                        return h(matched_req)
+                    } else {
+                        if !allowed_methods.is_empty() {
+                            allowed_methods.push_str(", ")
+                        }
+                        allowed_methods.push_str(entry.method)
+                    }
+                }
+                .None => {}
+            }
+            i += 1
+        }
+        if path_matched {
+            HttpResponse.method_not_allowed(allowed_methods)
+        } else {
+            HttpResponse.not_found("Not Found: " + req.path)
+        }
+    }
+}
+
+// ============================================================================
+// HTTP/1.1 Server, Client & Deterministic `LoopbackNet` Test Harness
+// ============================================================================
+
+/// Serves a single HTTP/1.1 connection over the `Net` office and closes `conn_fd`.
+pub fn http_serve_conn(router: Router, conn_fd: i64) -> bool needs { Net } {
+    if conn_fd < 0 {
+        return false
+    }
+    let raw = Net.read(conn_fd, 65536)
+    let resp = match parse_request(raw) {
+        .Ok(req) => router.dispatch(req),
+        .Err(msg) => HttpResponse.bad_request(msg),
+    }
+    let wire = match try_encode_response(resp) {
+        .Ok(w) => w,
+        .Err(_) => encode_response(HttpResponse.new(500, "Internal Server Error")),
+    }
+    let _ = Net.write(conn_fd, wire)
+    Net.tcp_close(conn_fd)
+    true
+}
+
+/// Sends an HTTP/1.1 request to `host:port` over `Net` and parses the response.
+pub fn http_client_send(host: str, port: i64, req: HttpRequest) -> Result<HttpResponse, str> needs { Net } {
+    let wire_req = match try_encode_request(req) {
+        .Ok(w) => w,
+        .Err(e) => { return .Err(e) }
+    }
+    let fd = Net.tcp_connect(host, port)
+    if fd < 0 {
+        return .Err("tcp_connect failed")
+    }
+    let _ = Net.write(fd, wire_req)
+    let wire_resp = Net.read(fd, 65536)
+    Net.tcp_close(fd)
+    parse_response(wire_resp)
+}
+
+/// Deterministic `LoopbackNet` full client->server->router->client exchange helper.
+/// Executes an entire HTTP/1.1 request/response cycle over in-memory loopback sockets.
+pub fn loopback_exchange(router: Router, host: str, port: i64, req: HttpRequest) -> Result<HttpResponse, str> needs { Net } {
+    let wire_req = match try_encode_request(req) {
+        .Ok(w) => w,
+        .Err(e) => { return .Err(e) }
+    }
+    let lfd = Net.tcp_listen(host, port)
+    if lfd < 0 {
+        return .Err("loopback tcp_listen failed")
+    }
+    let cfd = Net.tcp_connect(host, port)
+    if cfd < 0 {
+        Net.tcp_close(lfd)
+        return .Err("loopback tcp_connect failed")
+    }
+    let _ = Net.write(cfd, wire_req)
+    let sfd = Net.tcp_accept(lfd)
+    let _ = http_serve_conn(router, sfd)
+    let wire_resp = Net.read(cfd, 65536)
+    Net.tcp_close(cfd)
+    Net.tcp_close(lfd)
+    parse_response(wire_resp)
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "query parsing and percent decoding" {
+    assert percent_decode("hello+world%21") == "hello world!"
+    assert percent_decode("a%2Fb%3Dc") == "a/b=c"
+
+    let q = parse_query("page=2&sort=asc&q=stone+lang%21&flag")
+    assert q.get("page") == .Some("2")
+    assert q.get("sort") == .Some("asc")
+    assert q.get("q") == .Some("stone lang!")
+    assert q.get("flag") == .Some("")
+}
+
+test "request and response HTTP/1.1 wire codecs roundtrip" {
+    let req = HttpRequest.new("POST", "/api/v1/items?tag=rock")
+        .with_header("Host", "api.stone.local")
+        .with_header("X-Request-Id", "req-99")
+        .with_body("{\"name\":\"cornerstone\"}")
+
+    let wire = encode_request(req)
+    let parsed_ok = match parse_request(wire) {
+        .Ok(r) => r.method == "POST"
+            && r.path == "/api/v1/items"
+            && r.query_param("tag") == .Some("rock")
+            && r.header("host") == .Some("api.stone.local")
+            && r.header("x-request-id") == .Some("req-99")
+            && r.body == "{\"name\":\"cornerstone\"}",
+        .Err(_) => false,
+    }
+    assert parsed_ok
+
+    let resp = HttpResponse.json(201, "{\"created\":true}")
+        .with_header("X-Trace", "tr-42")
+    let resp_wire = encode_response(resp)
+    let resp_ok = match parse_response(resp_wire) {
+        .Ok(r) => r.status == 201
+            && r.reason == "Created"
+            && status_class(r.status) == 2
+            && r.header("x-trace") == .Some("tr-42")
+            && r.body == "{\"created\":true}",
+        .Err(_) => false,
+    }
+    assert resp_ok
+
+    assert parse_request("").is_err()
+    assert parse_request("BOGUS / HTTP/1.1\r\n\r\n").is_err()
+    assert parse_response("NOT_HTTP").is_err()
+}
+
+test "path-parameter router matching, 405 Method Not Allowed, and 404" {
+    let mut router = Router.new()
+    router.on_get("/health", |req: HttpRequest| HttpResponse.json(200, "{\"ok\":true}"))
+    router.on_get("/users/:id/posts/:post_id", |req: HttpRequest| {
+        let uid = match req.param("id") { .Some(v) => v, .None => "" }
+        let pid = match req.param("post_id") { .Some(v) => v, .None => "" }
+        HttpResponse.json(200, "{\"user\":\"" + uid + "\",\"post\":\"" + pid + "\"}")
+    })
+    router.on_post("/users/:id/posts/:post_id", |req: HttpRequest| {
+        HttpResponse.json(201, "{\"echo\":" + req.body + "}")
+    })
+    router.on_get("/files/*filepath", |req: HttpRequest| {
+        let fp = match req.param("filepath") { .Some(v) => v, .None => "" }
+        HttpResponse.ok("file:" + fp)
+    })
+
+    // Static route
+    let r_health = router.dispatch(HttpRequest.new("GET", "/health"))
+    assert r_health.status == 200
+    assert r_health.body == "{\"ok\":true}"
+
+    // Multi-parameter route
+    let r_user = router.dispatch(HttpRequest.new("GET", "/users/42/posts/99"))
+    assert r_user.status == 200
+    assert r_user.body == "{\"user\":\"42\",\"post\":\"99\"}"
+
+    // Wildcard tail route
+    let r_file = router.dispatch(HttpRequest.new("GET", "/files/docs/2026/spec.md"))
+    assert r_file.status == 200
+    assert r_file.body == "file:docs/2026/spec.md"
+
+    // 405 Method Not Allowed with Allow header
+    let r_405 = router.dispatch(HttpRequest.new("DELETE", "/users/42/posts/99"))
+    assert r_405.status == 405
+    let allow_hdr = match r_405.header("allow") { .Some(v) => v, .None => "" }
+    assert allow_hdr.contains("GET")
+    assert allow_hdr.contains("POST")
+
+    // 404 Not Found
+    let r_404 = router.dispatch(HttpRequest.new("GET", "/missing/route"))
+    assert r_404.status == 404
+}
+
+test "deterministic LoopbackNet HTTP/1.1 client-server-router end-to-end harness" {
+    entrust { LoopbackNet } {
+        let mut router = Router.new()
+        router.on_get("/api/greet/:name", |req: HttpRequest| {
+            let name = match req.param("name") { .Some(v) => v, .None => "stranger" }
+            let lang = match req.query_param("lang") { .Some(v) => v, .None => "en" }
+            let greeting = if lang == "la" { "Salve, " + name } else { "Hello, " + name }
+            HttpResponse.json(200, "{\"greeting\":\"" + greeting + "\"}")
+                .with_header("X-Router", "stone-http")
+        })
+        router.on_post("/api/echo", |req: HttpRequest| {
+            let auth = match req.header("authorization") { .Some(v) => v, .None => "none" }
+            HttpResponse.json(201, "{\"auth\":\"" + auth + "\",\"body\":\"" + req.body + "\"}")
+        })
+
+        // 1. GET with path param + query param over LoopbackNet
+        let req1 = HttpRequest.new("GET", "/api/greet/Aquinas?lang=la")
+        let ok1 = match loopback_exchange(router, "127.0.0.1", 18080, req1) {
+            .Ok(resp) => resp.status == 200
+                && resp.header("x-router") == .Some("stone-http")
+                && resp.body == "{\"greeting\":\"Salve, Aquinas\"}",
+            .Err(_) => false,
+        }
+        assert ok1
+
+        // 2. POST with custom header & body over LoopbackNet
+        let req2 = HttpRequest.new("POST", "/api/echo")
+            .with_header("Authorization", "Bearer tok123")
+            .with_body("petra")
+        let ok2 = match loopback_exchange(router, "127.0.0.1", 18081, req2) {
+            .Ok(resp) => resp.status == 201
+                && resp.body == "{\"auth\":\"Bearer tok123\",\"body\":\"petra\"}",
+            .Err(_) => false,
+        }
+        assert ok2
+
+        // 3. 405 Method Not Allowed over LoopbackNet
+        let req3 = HttpRequest.new("PUT", "/api/echo")
+        let ok3 = match loopback_exchange(router, "127.0.0.1", 18082, req3) {
+            .Ok(resp) => resp.status == 405 && resp.header("allow") == .Some("POST"),
+            .Err(_) => false,
+        }
+        assert ok3
+
+        // 4. 404 Not Found over LoopbackNet
+        let req4 = HttpRequest.new("GET", "/api/unknown")
+        let ok4 = match loopback_exchange(router, "127.0.0.1", 18083, req4) {
+            .Ok(resp) => resp.status == 404,
+            .Err(_) => false,
+        }
+        assert ok4
+    }
+}
+
+test "prop: HTTP/1.1 response codec roundtrips status and body" (seed: u64, mut rng: Tape) {
+    let statuses = [200, 201, 400, 404, 405, 500, 503]
+    let idx = rng.range(0, 7)
+    let code = statuses[idx]
+    let body = "payload-" + rng.range(0, 10000).to_str()
+    let resp = HttpResponse.text(code, body.clone()).with_header("X-Id", idx.to_str())
+    let wire = encode_response(resp)
+    let ok = match parse_response(wire) {
+        .Ok(r) => r.status == code && r.body == body && r.header("x-id") == .Some(idx.to_str()),
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+test "UTF-8 roundtrip, percent UTF-8/path separation, query encoding, and CRLF rejection" {
+    // UTF-8 body, query, and headers roundtrip without bounds_check crash
+    let utf8_req = HttpRequest.new("POST", "/api?k=café")
+        .with_header("X-City", "Montréal")
+        .with_body("café")
+    let wire = encode_request(utf8_req)
+    assert wire.contains("content-length: 5\r\n")
+    let req_ok = match parse_request(wire) {
+        .Ok(r) => r.path == "/api"
+            && r.query_param("k") == .Some("café")
+            && r.header("x-city") == .Some("Montréal")
+            && r.body == "café",
+        .Err(_) => false,
+    }
+    assert req_ok
+
+    let utf8_resp = HttpResponse.ok("café ☕").with_header("X-Msg", "naïve")
+    let rwire = encode_response(utf8_resp)
+    let resp_ok = match parse_response(rwire) {
+        .Ok(r) => r.body == "café ☕" && r.header("x-msg") == .Some("naïve"),
+        .Err(_) => false,
+    }
+    assert resp_ok
+
+    // UTF-8 percent-decoding & path vs query '+' handling
+    assert percent_decode("caf%C3%A9") == "café"
+    assert percent_decode_path("caf%C3%A9") == "café"
+    assert percent_decode_path("c++/readme.txt") == "c++/readme.txt"
+    let path_ok = match match_route_pattern("/files/*p", "/files/c++/caf%C3%A9.txt") {
+        .Some(m) => m.get("p") == .Some("c++/café.txt"),
+        .None => false,
+    }
+    assert path_ok
+
+    // Query injection prevention via percent-encoding
+    let mut qp: Map<str, str> = Map.new()
+    let _ = qp.insert("a", "1&admin=true")
+    let encoded_q = encode_query(qp)
+    let parsed_q = parse_query(encoded_q)
+    assert parsed_q.get("a") == .Some("1&admin=true")
+    assert parsed_q.get("admin").is_none()
+
+    // CRLF / NUL header, method, and target injection rejection
+    let bad_hdr_val = HttpRequest.new("GET", "/").with_header("X-Foo", "bar\r\nX-Injected: pwned")
+    assert try_encode_request(bad_hdr_val.clone()).is_err()
+    assert encode_request(bad_hdr_val.clone()) == ""
+    assert parse_request(encode_request(bad_hdr_val)).is_err()
+
+    let bad_hdr_name = HttpRequest.new("GET", "/").with_header("X-Bad\r\nName", "val")
+    assert try_encode_request(bad_hdr_name).is_err()
+
+    let bad_target = HttpRequest.new("GET", "/ok HTTP/1.1\r\nX-Smuggled: 1")
+    assert try_encode_request(bad_target).is_err()
+
+    let bad_method = HttpRequest.new("GET\r\n", "/")
+    assert try_encode_request(bad_method).is_err()
+
+    let bad_nul = HttpRequest.new("GET", "/").with_header("X-Foo", "bar\0baz")
+    assert try_encode_request(bad_nul).is_err()
+
+    let bad_resp = HttpResponse.ok("ok").with_header("X-Foo", "bar\r\nSet-Cookie: evil=1")
+    assert try_encode_response(bad_resp.clone()).is_err()
+    assert encode_response(bad_resp) == ""
+}

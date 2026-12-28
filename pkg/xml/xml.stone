@@ -1,0 +1,736 @@
+/// Stone First-Party Package — XML Tokenizer, DOM & Canonical Serializer (`pkg.xml`)
+///
+/// Full XML tokenizer, arena-backed DOM tree (`Element`/`Text`), attribute
+/// lookup, strict tag-balance validation, entity decoding/encoding, and
+/// canonical XML serializer (alphabetically sorted attributes) with roundtrip tests.
+
+// ============================================================================
+// Core Types
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct XmlAttr {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub enum XmlTokenKind {
+    OpenTag,
+    CloseTag,
+    SelfClosingTag,
+    Text,
+    Comment,
+    Decl,
+}
+
+@derive(Clone, Eq, Show)
+pub struct XmlToken {
+    pub kind: XmlTokenKind,
+    pub name: str,
+    pub text: str,
+    pub attrs: Vec<XmlAttr>,
+}
+
+@derive(Clone, Eq, Show)
+pub enum XmlNodeKind {
+    Element,
+    Text,
+}
+
+@derive(Clone, Eq, Show)
+pub struct XmlNode {
+    pub kind: XmlNodeKind,
+    pub tag: str,
+    pub text: str,
+    pub attrs: Vec<XmlAttr>,
+    pub children: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct XmlDoc {
+    pub nodes: Vec<XmlNode>,
+    pub root: i64,
+}
+
+// ============================================================================
+// Entity Encoding / Decoding & Character Helpers
+// ============================================================================
+
+@sanctuary
+fn is_xml_ws(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+@sanctuary
+fn is_name_char(c: char) -> bool {
+    let code = c.to_i64()
+    (code >= 48 && code <= 57)
+        || (code >= 65 && code <= 90)
+        || (code >= 97 && code <= 122)
+        || code == 95
+        || code == 45
+        || code == 58
+        || code == 46
+}
+
+@sanctuary
+fn unescape_xml_entities(s: str) -> Result<str, str> {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        if chars[i] == '&' {
+            let mut j = i + 1
+            let mut ent = ""
+            let mut found = false
+            while j < n invariant { j >= i } {
+                if chars[j] == ';' {
+                    found = true
+                    break
+                }
+                ent.push_str(chars[j].to_str())
+                j += 1
+            }
+            if !found {
+                return Result.Err("unterminated XML entity reference")
+            }
+            if ent == "lt" {
+                out.push_str("<")
+            } else if ent == "gt" {
+                out.push_str(">")
+            } else if ent == "amp" {
+                out.push_str("&")
+            } else if ent == "quot" {
+                out.push_str("\"")
+            } else if ent == "apos" {
+                out.push_str("'")
+            } else {
+                return Result.Err("unknown XML entity: &${ent};")
+            }
+            i = j + 1
+        } else {
+            out.push_str(chars[i].to_str())
+            i += 1
+        }
+    }
+    Result.Ok(out)
+}
+
+@sanctuary
+fn escape_xml_text(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let c = chars[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn escape_xml_attr(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let c = chars[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn compare_str(a: str, b: str) -> i64
+    ensures { r => r >= -1 && r <= 1 }
+{
+    let ac = a.chars()
+    let bc = b.chars()
+    let al = ac.len().to_i64()
+    let bl = bc.len().to_i64()
+    let min_len = if al < bl { al + 0 } else { bl + 0 }
+    let mut i = 0
+    while i < min_len invariant { i >= 0 } {
+        let ca = ac[i].to_i64()
+        let cb = bc[i].to_i64()
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i += 1
+    }
+    if al < bl {
+        -1
+    } else if al > bl {
+        1
+    } else {
+        0
+    }
+}
+
+@sanctuary
+fn sort_attrs(attrs: Vec<XmlAttr>) -> Vec<XmlAttr> {
+    let mut out = attrs.clone()
+    let n = out.len().to_i64()
+    let mut i = 1
+    while i < n invariant { i >= 1 } {
+        let key_attr = out[i]
+        let mut j = i
+        while j > 0 invariant { j >= 0 } {
+            let prev = out[j - 1]
+            if compare_str(prev.name, key_attr.name) > 0 {
+                out.set(j, prev)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out.set(j, key_attr)
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// XML Tokenizer
+// ============================================================================
+
+/// Tokenizes XML input into `OpenTag`, `CloseTag`, `SelfClosingTag`, `Text`, `Comment`, `Decl`.
+@sanctuary
+pub fn tokenize_xml(input: str) -> Result<Vec<XmlToken>, str> {
+    let chars = input.chars()
+    let n = chars.len().to_i64()
+    let mut tokens: Vec<XmlToken> = Vec.new()
+    let mut i = 0
+
+    while i < n invariant { i >= 0 } {
+        if chars[i] == '<' {
+            if i + 1 >= n {
+                return Result.Err("unexpected '<' at end of XML")
+            }
+
+            // Comment: <!-- ... -->
+            if i + 3 < n && chars[i + 1] == '!' && chars[i + 2] == '-' && chars[i + 3] == '-' {
+                let mut j = i + 4
+                let mut body = ""
+                let mut closed = false
+                while j + 2 < n invariant { j >= i } {
+                    if chars[j] == '-' && chars[j + 1] == '-' && chars[j + 2] == '>' {
+                        closed = true
+                        i = j + 3
+                        break
+                    }
+                    body.push_str(chars[j].to_str())
+                    j += 1
+                }
+                if !closed {
+                    return Result.Err("unterminated XML comment")
+                }
+                tokens.push(XmlToken {
+                    kind: XmlTokenKind.Comment,
+                    name: "",
+                    text: body,
+                    attrs: Vec.new(),
+                })
+            } else if chars[i + 1] == '?' {
+                // XML declaration / processing instruction: <? ... ?>
+                let mut j = i + 2
+                let mut body = ""
+                let mut closed = false
+                while j + 1 < n invariant { j >= i } {
+                    if chars[j] == '?' && chars[j + 1] == '>' {
+                        closed = true
+                        i = j + 2
+                        break
+                    }
+                    body.push_str(chars[j].to_str())
+                    j += 1
+                }
+                if !closed {
+                    return Result.Err("unterminated XML declaration")
+                }
+                tokens.push(XmlToken {
+                    kind: XmlTokenKind.Decl,
+                    name: "",
+                    text: body,
+                    attrs: Vec.new(),
+                })
+            } else if chars[i + 1] == '/' {
+                // Closing tag: </name>
+                let mut j = i + 2
+                while j < n && is_xml_ws(chars[j]) invariant { j >= i } {
+                    j += 1
+                }
+                let mut name = ""
+                while j < n && is_name_char(chars[j]) invariant { j >= i } {
+                    name.push_str(chars[j].to_str())
+                    j += 1
+                }
+                while j < n && is_xml_ws(chars[j]) invariant { j >= i } {
+                    j += 1
+                }
+                if name.is_empty() || j >= n || chars[j] != '>' {
+                    return Result.Err("malformed closing XML tag")
+                }
+                i = j + 1
+                tokens.push(XmlToken {
+                    kind: XmlTokenKind.CloseTag,
+                    name: name,
+                    text: "",
+                    attrs: Vec.new(),
+                })
+            } else {
+                // Open or self-closing tag: <name attr="val" ... /?>
+                let mut j = i + 1
+                let mut name = ""
+                while j < n && is_name_char(chars[j]) invariant { j >= i } {
+                    name.push_str(chars[j].to_str())
+                    j += 1
+                }
+                if name.is_empty() {
+                    return Result.Err("missing XML element tag name")
+                }
+
+                let mut attrs: Vec<XmlAttr> = Vec.new()
+                let mut self_closing = false
+                let mut closed = false
+
+                while j < n invariant { j >= i } {
+                    while j < n && is_xml_ws(chars[j]) invariant { j >= i } {
+                        j += 1
+                    }
+                    if j >= n {
+                        return Result.Err("unterminated XML start tag: <${name}>")
+                    }
+                    if chars[j] == '>' {
+                        closed = true
+                        i = j + 1
+                        break
+                    }
+                    if chars[j] == '/' && j + 1 < n && chars[j + 1] == '>' {
+                        self_closing = true
+                        closed = true
+                        i = j + 2
+                        break
+                    }
+
+                    // Attribute name
+                    let mut aname = ""
+                    while j < n && is_name_char(chars[j]) invariant { j >= i } {
+                        aname.push_str(chars[j].to_str())
+                        j += 1
+                    }
+                    if aname.is_empty() {
+                        return Result.Err("expected attribute name in <${name}>")
+                    }
+                    while j < n && is_xml_ws(chars[j]) invariant { j >= i } {
+                        j += 1
+                    }
+                    if j >= n || chars[j] != '=' {
+                        return Result.Err("expected '=' after attribute ${aname}")
+                    }
+                    j += 1
+                    while j < n && is_xml_ws(chars[j]) invariant { j >= i } {
+                        j += 1
+                    }
+                    if j >= n || (chars[j] != '"' && chars[j] != '\'') {
+                        return Result.Err("expected quoted value for attribute ${aname}")
+                    }
+                    let quote = chars[j]
+                    j += 1
+                    let mut raw_val = ""
+                    let mut val_closed = false
+                    while j < n invariant { j >= i } {
+                        if chars[j] == quote {
+                            val_closed = true
+                            j += 1
+                            break
+                        }
+                        raw_val.push_str(chars[j].to_str())
+                        j += 1
+                    }
+                    if !val_closed {
+                        return Result.Err("unterminated attribute value for ${aname}")
+                    }
+                    let aval = match unescape_xml_entities(raw_val) {
+                        Result.Ok(v) => v,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    attrs.push(XmlAttr { name: aname, value: aval })
+                }
+
+                if !closed {
+                    return Result.Err("unterminated XML tag: <${name}>")
+                }
+
+                let kind = if self_closing {
+                    XmlTokenKind.SelfClosingTag
+                } else {
+                    XmlTokenKind.OpenTag
+                }
+                tokens.push(XmlToken {
+                    kind: kind,
+                    name: name,
+                    text: "",
+                    attrs: attrs,
+                })
+            }
+        } else {
+            let mut j = i
+            let mut raw_text = ""
+            while j < n && chars[j] != '<' invariant { j >= i } {
+                raw_text.push_str(chars[j].to_str())
+                j += 1
+            }
+            i = j
+            let text = match unescape_xml_entities(raw_text) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            tokens.push(XmlToken {
+                kind: XmlTokenKind.Text,
+                name: "",
+                text: text,
+                attrs: Vec.new(),
+            })
+        }
+    }
+
+    Result.Ok(tokens)
+}
+
+// ============================================================================
+// DOM Builder (Strict Tag-Balance Validation) & Query API
+// ============================================================================
+
+impl XmlDoc {
+    @sanctuary
+    pub fn new() -> XmlDoc {
+        XmlDoc {
+            nodes: Vec.new(),
+            root: -1,
+        }
+    }
+
+    pub fn add_element(mut self, tag: str, attrs: Vec<XmlAttr>) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(XmlNode {
+            kind: XmlNodeKind.Element,
+            tag: tag.clone(),
+            text: "",
+            attrs: attrs.clone(),
+            children: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_text(mut self, text: str) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(XmlNode {
+            kind: XmlNodeKind.Text,
+            tag: "",
+            text: text.clone(),
+            attrs: Vec.new(),
+            children: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn append_child(mut self, parent_id: i64, child_id: i64)
+        requires { parent_id >= 0, child_id >= 0 }
+    {
+        if parent_id >= self.nodes.len().to_i64() {
+            return
+        }
+        let mut p = self.nodes[parent_id].clone()
+        p.children.push(child_id)
+        self.nodes.set(parent_id, p)
+    }
+
+    /// Looks up attribute `name` on element `node_id`.
+    @sanctuary
+    pub fn get_attr(self, node_id: i64, name: str) -> Option<str>
+        requires { node_id >= 0 }
+    {
+        if node_id >= self.nodes.len().to_i64() {
+            return Option.None
+        }
+        let node = self.nodes[node_id]
+        let n = node.attrs.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let a = node.attrs[i]
+            if a.name == name {
+                return Option.Some(a.value)
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    /// Returns the first direct child element of `node_id` matching `tag`.
+    @sanctuary
+    pub fn find_child(self, node_id: i64, tag: str) -> Option<i64>
+        requires { node_id >= 0 }
+    {
+        if node_id >= self.nodes.len().to_i64() {
+            return Option.None
+        }
+        let node = self.nodes[node_id]
+        let n = node.children.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let cid = node.children[i]
+            let child = self.nodes[cid]
+            match child.kind {
+                XmlNodeKind.Element => {
+                    if child.tag == tag {
+                        return Option.Some(cid)
+                    }
+                }
+                XmlNodeKind.Text => {}
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    /// Concatenates all text content within `node_id` and its descendants.
+    @sanctuary
+    pub fn text_content(self, node_id: i64) -> str
+        requires { node_id >= 0 }
+    {
+        if node_id >= self.nodes.len().to_i64() {
+            return ""
+        }
+        let node = self.nodes[node_id]
+        match node.kind {
+            XmlNodeKind.Text => node.text,
+            XmlNodeKind.Element => {
+                let mut out = ""
+                let n = node.children.len().to_i64()
+                let mut i = 0
+                while i < n invariant { i >= 0 } {
+                    let cid = node.children[i]
+                    if cid >= 0 {
+                        out.push_str(self.text_content(cid))
+                    }
+                    i += 1
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Parses XML text into a validated DOM tree (`XmlDoc`), enforcing strict tag balance.
+pub fn parse_xml(input: str) -> Result<XmlDoc, str> {
+    let tokens = match tokenize_xml(input) {
+        Result.Ok(ts) => ts,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let mut doc = XmlDoc.new()
+    let mut stack: Vec<i64> = Vec.new()
+    let tn = tokens.len().to_i64()
+    let mut i = 0
+
+    while i < tn invariant { i >= 0 } {
+        let tok = tokens[i]
+        match tok.kind {
+            XmlTokenKind.Comment => {}
+            XmlTokenKind.Decl => {}
+            XmlTokenKind.Text => {
+                if stack.is_empty() {
+                    if !tok.text.trim().is_empty() {
+                        return Result.Err("unexpected text outside root XML element")
+                    }
+                } else {
+                    let tid = doc.add_text(tok.text)
+                    let parent = stack[stack.len().to_i64() - 1]
+                    if parent >= 0 {
+                        doc.append_child(parent, tid)
+                    }
+                }
+            }
+            XmlTokenKind.OpenTag => {
+                let eid = doc.add_element(tok.name, tok.attrs)
+                if stack.is_empty() {
+                    if doc.root != -1 {
+                        return Result.Err("XML document cannot have multiple root elements")
+                    }
+                    doc.root = eid
+                } else {
+                    let parent = stack[stack.len().to_i64() - 1]
+                    if parent >= 0 {
+                        doc.append_child(parent, eid)
+                    }
+                }
+                stack.push(eid)
+            }
+            XmlTokenKind.SelfClosingTag => {
+                let eid = doc.add_element(tok.name, tok.attrs)
+                if stack.is_empty() {
+                    if doc.root != -1 {
+                        return Result.Err("XML document cannot have multiple root elements")
+                    }
+                    doc.root = eid
+                } else {
+                    let parent = stack[stack.len().to_i64() - 1]
+                    if parent >= 0 {
+                        doc.append_child(parent, eid)
+                    }
+                }
+            }
+            XmlTokenKind.CloseTag => {
+                if stack.is_empty() {
+                    return Result.Err("unexpected closing tag </${tok.name}> with no open element")
+                }
+                let open_id = stack.pop().unwrap_or(0)
+                let open_node = doc.nodes[open_id]
+                if open_node.tag != tok.name {
+                    return Result.Err("mismatched XML closing tag: expected </${open_node.tag}>, found </${tok.name}>")
+                }
+            }
+        }
+        i += 1
+    }
+
+    if !stack.is_empty() {
+        let unclosed = doc.nodes[stack[stack.len().to_i64() - 1]]
+        return Result.Err("unclosed XML element <${unclosed.tag}>")
+    }
+    if doc.root == -1 {
+        return Result.Err("XML document contains no root element")
+    }
+
+    Result.Ok(doc)
+}
+
+// ============================================================================
+// Canonical XML Serializer
+// ============================================================================
+
+@sanctuary
+fn serialize_node(doc: XmlDoc, node_id: i64) -> str
+    requires { node_id >= 0 }
+{
+    let node = doc.nodes[node_id]
+    match node.kind {
+        XmlNodeKind.Text => escape_xml_text(node.text),
+        XmlNodeKind.Element => {
+            let mut out = "<${node.tag}"
+            let sorted = sort_attrs(node.attrs)
+            let an = sorted.len().to_i64()
+            let mut ai = 0
+            while ai < an invariant { ai >= 0 } {
+                let a = sorted[ai]
+                out.push_str(" ${a.name}=\"${escape_xml_attr(a.value)}\"")
+                ai += 1
+            }
+            let cn = node.children.len().to_i64()
+            if cn == 0 {
+                out.push_str("/>")
+                return out
+            }
+            out.push_str(">")
+            let mut ci = 0
+            while ci < cn invariant { ci >= 0 } {
+                let cid = node.children[ci]
+                if cid >= 0 {
+                    out.push_str(serialize_node(doc, cid))
+                }
+                ci += 1
+            }
+            out.push_str("</${node.tag}>")
+            out
+        }
+    }
+}
+
+/// Serializes `doc` into canonical XML with alphabetically sorted attributes.
+@sanctuary
+pub fn serialize_xml(doc: XmlDoc) -> str {
+    if doc.root < 0 {
+        return ""
+    }
+    serialize_node(doc, doc.root)
+}
+
+// ============================================================================
+// Unit & Roundtrip Tests
+// ============================================================================
+
+test "xml tokenize parse dom attribute lookup and entities" {
+    let raw = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Package catalog -->
+<catalog version="2" lang="en">
+  <item id="1" name="Rock &amp; Stone">Built on &lt;petra&gt;</item>
+  <flag active='true' />
+</catalog>
+"""
+    let tokens = tokenize_xml(raw).unwrap()
+    assert tokens.len().to_i64() >= 8
+
+    let doc = parse_xml(raw).unwrap()
+    assert doc.get_attr(doc.root, "version") == Option.Some("2")
+    assert doc.get_attr(doc.root, "lang") == Option.Some("en")
+    assert doc.get_attr(doc.root, "missing").is_none()
+
+    let item = doc.find_child(doc.root, "item").unwrap()
+    assert doc.get_attr(item, "id") == Option.Some("1")
+    assert doc.get_attr(item, "name") == Option.Some("Rock & Stone")
+    assert doc.text_content(item) == "Built on <petra>"
+
+    let flag = doc.find_child(doc.root, "flag").unwrap()
+    assert doc.get_attr(flag, "active") == Option.Some("true")
+}
+
+test "xml canonical serializer sorts attributes and roundtrips" {
+    let raw = "<book z=\"last\" a=\"first\"><title>A &amp; B</title><empty b=\"2\" a=\"1\"></empty></book>"
+    let doc1 = parse_xml(raw).unwrap()
+    let canon = serialize_xml(doc1)
+    assert canon == "<book a=\"first\" z=\"last\"><title>A &amp; B</title><empty a=\"1\" b=\"2\"/></book>"
+
+    let doc2 = parse_xml(canon).unwrap()
+    assert serialize_xml(doc2) == canon
+}
+
+test "xml tag balance validation rejects malformed documents" {
+    assert parse_xml("<a><b></a></b>").is_err()
+    assert parse_xml("<a><b>unclosed").is_err()
+    assert parse_xml("</a>").is_err()
+    assert parse_xml("<a/><b/>").is_err()
+    assert parse_xml("   ").is_err()
+    assert parse_xml("<a attr=\"unclosed></a>").is_err()
+}

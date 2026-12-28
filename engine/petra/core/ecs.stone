@@ -1,0 +1,594 @@
+/// Petra Game Engine — Core Generational ECS, Fixed Timestep & Replay Log
+/// ("Super hanc petram" — Built upon the Rock)
+///
+/// Cache-friendly Structure-of-Arrays (SoA) Entity-Component-System with
+/// zero-GC generational handles (`Entity { id, gen }`), deterministic 60 Hz
+/// fixed-timestep accumulator (`FixedClock`), and deterministic input/event
+/// replay log (`ReplayLog`), backed by Demonstratio contracts and a BFS
+/// finite-state model check proving stale handles can never access reused slots.
+
+// ============================================================================
+// Entity Kinds
+// ============================================================================
+
+pub const KIND_GROUND: i64 = 0
+pub const KIND_ASHLAR: i64 = 1
+pub const KIND_PILLAR: i64 = 2
+pub const KIND_BUTTRESS: i64 = 3
+pub const KIND_ARCH: i64 = 4
+pub const KIND_SPIRE: i64 = 5
+pub const KIND_FINIAL: i64 = 6
+
+pub const DEFAULT_FIXED_DT: f64 = 0.016666666666666666
+
+// ============================================================================
+// Verified Generational Helpers (Demonstratio Static Proofs)
+// ============================================================================
+
+@sanctuary
+pub fn next_generation(gen: i64) -> i64
+    requires { gen >= 1, gen <= 1000000000 }
+    ensures { r => r > gen && r >= 2 }
+{
+    gen + 1
+}
+
+@sanctuary
+pub fn is_valid_slot(id: i64, capacity: i64) -> bool
+    requires { capacity >= 0 }
+{
+    id >= 0 && id < capacity
+}
+
+@sanctuary
+pub fn clamped_step_budget(steps: i64, max_steps: i64) -> i64
+    requires { steps >= 0, max_steps >= 1 }
+    ensures { r => r >= 0 && r <= max_steps }
+{
+    if steps > max_steps {
+        max_steps
+    } else {
+        steps
+    }
+}
+
+// ============================================================================
+// Generational Entity Handle
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct Entity {
+    pub id: i64,
+    pub gen: i64,
+}
+
+impl Entity {
+    @sanctuary
+    pub fn invalid() -> Entity {
+        Entity { id: -1, gen: 0 }
+    }
+
+    @sanctuary
+    pub fn new(id: i64, gen: i64) -> Entity {
+        Entity { id: id, gen: gen }
+    }
+}
+
+// ============================================================================
+// SoA World (Zero-GC Parallel Component Arrays)
+// ============================================================================
+
+pub struct World {
+    pub alive: Vec<bool>,
+    pub gens: Vec<i64>,
+    pub free_ids: Vec<i64>,
+    pub live_count: i64,
+    pub pos_x: Vec<f64>,
+    pub pos_y: Vec<f64>,
+    pub vel_x: Vec<f64>,
+    pub vel_y: Vec<f64>,
+    pub w: Vec<f64>,
+    pub h: Vec<f64>,
+    pub mass: Vec<f64>,
+    pub kind: Vec<i64>,
+    pub color_r: Vec<i64>,
+    pub color_g: Vec<i64>,
+    pub color_b: Vec<i64>,
+    pub settled: Vec<bool>,
+}
+
+impl World {
+    @sanctuary
+    pub fn new() -> World {
+        let alive: Vec<bool> = Vec.new()
+        let gens: Vec<i64> = Vec.new()
+        let free_ids: Vec<i64> = Vec.new()
+        let pos_x: Vec<f64> = Vec.new()
+        let pos_y: Vec<f64> = Vec.new()
+        let vel_x: Vec<f64> = Vec.new()
+        let vel_y: Vec<f64> = Vec.new()
+        let w: Vec<f64> = Vec.new()
+        let h: Vec<f64> = Vec.new()
+        let mass: Vec<f64> = Vec.new()
+        let kind: Vec<i64> = Vec.new()
+        let color_r: Vec<i64> = Vec.new()
+        let color_g: Vec<i64> = Vec.new()
+        let color_b: Vec<i64> = Vec.new()
+        let settled: Vec<bool> = Vec.new()
+        World {
+            alive: alive,
+            gens: gens,
+            free_ids: free_ids,
+            live_count: 0,
+            pos_x: pos_x,
+            pos_y: pos_y,
+            vel_x: vel_x,
+            vel_y: vel_y,
+            w: w,
+            h: h,
+            mass: mass,
+            kind: kind,
+            color_r: color_r,
+            color_g: color_g,
+            color_b: color_b,
+            settled: settled,
+        }
+    }
+
+    @sanctuary
+    pub fn slot_count(self) -> i64 {
+        self.alive.len().to_i64()
+    }
+
+    @sanctuary
+    pub fn count_alive(self) -> i64 {
+        self.live_count
+    }
+
+    @sanctuary
+    pub fn is_alive(self, e: Entity) -> bool {
+        let cap = self.alive.len().to_i64()
+        if e.id < 0 || e.id >= cap {
+            false
+        } else {
+            let idx = e.id.to_u64()
+            let slot_alive = self.alive[idx]
+            let slot_gen = self.gens[idx]
+            slot_alive && slot_gen == e.gen
+        }
+    }
+
+    pub fn spawn(
+        mut self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        mass: f64,
+        kind: i64,
+        r: i64,
+        g: i64,
+        b: i64,
+    ) -> Entity {
+        if self.free_ids.len().to_i64() > 0 {
+            let reused_opt = self.free_ids.pop()
+            let id = match reused_opt {
+                .Some(v) => v,
+                .None => -1,
+            }
+            if id >= 0 && id < self.alive.len().to_i64() {
+                let idx = id.to_u64()
+                self.alive.set(idx, true)
+                self.pos_x.set(idx, x)
+                self.pos_y.set(idx, y)
+                self.vel_x.set(idx, 0.0)
+                self.vel_y.set(idx, 0.0)
+                self.w.set(idx, w)
+                self.h.set(idx, h)
+                self.mass.set(idx, mass)
+                self.kind.set(idx, kind)
+                self.color_r.set(idx, r)
+                self.color_g.set(idx, g)
+                self.color_b.set(idx, b)
+                self.settled.set(idx, mass <= 0.0)
+                self.live_count += 1
+                let gen = self.gens[idx]
+                return Entity { id: id, gen: gen }
+            }
+        }
+
+        let id = self.alive.len().to_i64()
+        let gen = 1
+        self.alive.push(true)
+        self.gens.push(gen)
+        self.pos_x.push(x)
+        self.pos_y.push(y)
+        self.vel_x.push(0.0)
+        self.vel_y.push(0.0)
+        self.w.push(w)
+        self.h.push(h)
+        self.mass.push(mass)
+        self.kind.push(kind)
+        self.color_r.push(r)
+        self.color_g.push(g)
+        self.color_b.push(b)
+        self.settled.push(mass <= 0.0)
+        self.live_count += 1
+        Entity { id: id, gen: gen }
+    }
+
+    pub fn despawn(mut self, e: Entity) -> bool {
+        if !self.is_alive(e) {
+            return false
+        }
+        let idx = e.id.to_u64()
+        let cur_gen = self.gens[idx]
+        self.alive.set(idx, false)
+        self.gens.set(idx, cur_gen + 1)
+        self.settled.set(idx, false)
+        self.free_ids.push(e.id)
+        self.live_count -= 1
+        true
+    }
+
+    pub fn set_velocity(mut self, e: Entity, vx: f64, vy: f64) -> bool {
+        if !self.is_alive(e) {
+            return false
+        }
+        let idx = e.id.to_u64()
+        self.vel_x.set(idx, vx)
+        self.vel_y.set(idx, vy)
+        self.settled.set(idx, false)
+        true
+    }
+
+    @sanctuary
+    pub fn get_pos_x(self, e: Entity) -> Option<f64> {
+        if !self.is_alive(e) {
+            .None
+        } else {
+            .Some(self.pos_x[e.id.to_u64()])
+        }
+    }
+
+    @sanctuary
+    pub fn get_pos_y(self, e: Entity) -> Option<f64> {
+        if !self.is_alive(e) {
+            .None
+        } else {
+            .Some(self.pos_y[e.id.to_u64()])
+        }
+    }
+}
+
+// ============================================================================
+// Fixed-Timestep Accumulator (`FixedClock`)
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct FixedClock {
+    pub dt: f64,
+    pub accumulator: f64,
+    pub tick: i64,
+    pub total_time: f64,
+    pub max_frame_dt: f64,
+}
+
+impl FixedClock {
+    @sanctuary
+    pub fn new(dt: f64) -> FixedClock {
+        FixedClock {
+            dt: dt,
+            accumulator: 0.0,
+            tick: 0,
+            total_time: 0.0,
+            max_frame_dt: 0.25,
+        }
+    }
+
+    @sanctuary
+    pub fn new_60hz() -> FixedClock {
+        FixedClock.new(1.0 / 60.0)
+    }
+
+    /// Feeds elapsed wall-clock `frame_dt` into the accumulator and returns how
+    /// many fixed simulation steps should be executed this frame.
+    pub fn advance(mut self, frame_dt: f64) -> i64 {
+        let clamped = if frame_dt < 0.0 {
+            0.0
+        } else if frame_dt > self.max_frame_dt {
+            self.max_frame_dt
+        } else {
+            frame_dt
+        }
+        self.accumulator = self.accumulator + clamped
+        let mut steps = 0
+        while self.accumulator + 1.0e-12 >= self.dt && steps < 16 {
+            self.accumulator = self.accumulator - self.dt
+            if self.accumulator < 0.0 {
+                self.accumulator = 0.0
+            }
+            self.tick += 1
+            self.total_time = self.total_time + self.dt
+            steps += 1
+        }
+        steps
+    }
+
+    /// Returns the fractional interpolation alpha in `[0.0, 1.0]` for rendering.
+    @sanctuary
+    pub fn alpha(self) -> f64 {
+        if self.dt <= 0.0 {
+            0.0
+        } else {
+            let a = self.accumulator / self.dt
+            if a < 0.0 {
+                0.0
+            } else if a > 1.0 {
+                1.0
+            } else {
+                a
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic Input / Event Replay Log
+// ============================================================================
+
+pub const EV_SPAWN_STONE: i64 = 1
+pub const EV_NUDGE_STONE: i64 = 2
+pub const EV_RING_BELL: i64 = 3
+pub const EV_COMPLETE: i64 = 4
+
+@derive(Copy, Clone, Eq, Show)
+pub struct ReplayEvent {
+    pub tick: i64,
+    pub code: i64,
+    pub arg_a: i64,
+    pub arg_b: i64,
+}
+
+pub struct ReplayLog {
+    pub events: Vec<ReplayEvent>,
+    pub cursor: i64,
+}
+
+impl ReplayLog {
+    @sanctuary
+    pub fn new() -> ReplayLog {
+        let events: Vec<ReplayEvent> = Vec.new()
+        ReplayLog {
+            events: events,
+            cursor: 0,
+        }
+    }
+
+    pub fn record(mut self, tick: i64, code: i64, arg_a: i64, arg_b: i64) -> () {
+        self.events.push(ReplayEvent {
+            tick: tick,
+            code: code,
+            arg_a: arg_a,
+            arg_b: arg_b,
+        })
+    }
+
+    @sanctuary
+    pub fn count(self) -> i64 {
+        self.events.len().to_i64()
+    }
+
+    pub fn rewind(mut self) -> () {
+        self.cursor = 0
+    }
+
+    pub fn next_for_tick(mut self, tick: i64) -> Option<ReplayEvent> {
+        let n = self.events.len().to_i64()
+        if self.cursor >= 0 && self.cursor < n {
+            let ev = self.events[self.cursor.to_u64()]
+            if ev.tick == tick {
+                self.cursor += 1
+                return .Some(ev)
+            }
+        }
+        .None
+    }
+
+    /// Deterministic rolling checksum over all recorded events.
+    @sanctuary
+    pub fn checksum(self) -> i64 {
+        let mut h: i64 = 1469598103
+        let n = self.events.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let ev = self.events[i.to_u64()]
+            h = (h * 31 + ev.tick * 7 + ev.code * 13 + ev.arg_a * 17 + ev.arg_b * 23) % 1000000007
+            if h < 0 {
+                h = h + 1000000007
+            }
+            i += 1
+        }
+        h
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "ecs spawn despawn and generational stale handle rejection" {
+    let mut w = World.new()
+    let e1 = w.spawn(10.0, 20.0, 16.0, 8.0, 2.0, KIND_ASHLAR, 180, 175, 165)
+    let e2 = w.spawn(30.0, 20.0, 16.0, 8.0, 2.0, KIND_PILLAR, 190, 185, 175)
+
+    assert w.count_alive() == 2
+    assert w.slot_count() == 2
+    assert w.is_alive(e1)
+    assert w.is_alive(e2)
+    assert e1.id == 0 && e1.gen == 1
+    assert e2.id == 1 && e2.gen == 1
+
+    // Despawn e1 — bumps generation of slot 0
+    assert w.despawn(e1)
+    assert !w.despawn(e1)
+    assert !w.is_alive(e1)
+    assert w.count_alive() == 1
+    assert !w.set_velocity(e1, 5.0, 0.0)
+
+    // Spawn e3 — reuses slot 0 with bumped generation 2
+    let e3 = w.spawn(50.0, 40.0, 12.0, 12.0, 1.5, KIND_ARCH, 200, 195, 185)
+    assert e3.id == 0
+    assert e3.gen == 2
+    assert w.slot_count() == 2
+    assert w.count_alive() == 2
+
+    // Stale handle e1 MUST still be rejected while e3 succeeds!
+    assert !w.is_alive(e1)
+    assert w.is_alive(e3)
+    assert match w.get_pos_x(e1) {
+        .None => true,
+        .Some(_) => false,
+    }
+    assert match w.get_pos_x(e3) {
+        .Some(x) => (x - 50.0).abs() < 1.0e-9,
+        .None => false,
+    }
+}
+
+test "fixed clock 60hz accumulator and spiral-of-death clamp" {
+    let mut clk = FixedClock.new_60hz()
+    assert clk.tick == 0
+
+    // Half frame produces 0 steps, retains accumulator
+    let s0 = clk.advance(0.008)
+    assert s0 == 0
+    assert clk.tick == 0
+    assert clk.alpha() > 0.4 && clk.alpha() < 0.6
+
+    // Another 0.010s pushes past 1/60s -> 1 step
+    let s1 = clk.advance(0.010)
+    assert s1 == 1
+    assert clk.tick == 1
+
+    // Exact 3 frames -> 3 steps
+    let s3 = clk.advance(3.0 / 60.0)
+    assert s3 == 3
+    assert clk.tick == 4
+
+    // Huge lag spike clamped to max_frame_dt (0.25s = 15 ticks)
+    let spike = clk.advance(5.0)
+    assert spike == 15
+    assert clk.tick == 19
+}
+
+test "replay log deterministic recording rewind and playback" {
+    let mut log = ReplayLog.new()
+    log.record(0, EV_SPAWN_STONE, 100, 200)
+    log.record(0, EV_SPAWN_STONE, 120, 200)
+    log.record(10, EV_NUDGE_STONE, 1, 5)
+    log.record(60, EV_RING_BELL, 147, 220)
+
+    assert log.count() == 4
+    let sum1 = log.checksum()
+    assert sum1 > 0
+
+    let mut played = 0
+    let mut t = 0
+    while t <= 60 {
+        let mut reading = true
+        while reading {
+            match log.next_for_tick(t) {
+                .Some(_) => {
+                    played += 1
+                }
+                .None => {
+                    reading = false
+                }
+            }
+        }
+        t += 1
+    }
+    assert played == 4
+
+    // Rewind and replay produces identical count and checksum
+    log.rewind()
+    let mut replayed = 0
+    let mut t2 = 0
+    while t2 <= 60 {
+        let mut r2 = true
+        while r2 {
+            match log.next_for_tick(t2) {
+                .Some(_) => {
+                    replayed += 1
+                }
+                .None => {
+                    r2 = false
+                }
+            }
+        }
+        t2 += 1
+    }
+    assert replayed == 4
+    assert log.checksum() == sum1
+}
+
+// ============================================================================
+// Finite-State Model Check (`verify`) — Generational Handle Soundness
+// ============================================================================
+
+/// Proves via exhaustive BFS over all reachable spawn/capture/despawn/reuse
+/// interleavings that a generational ECS handle can NEVER access a stale or
+/// recycled entity slot.
+verify "ecs_generational_handle_safety" {
+    state slot_alive: bool = false
+    state slot_gen: i64 = 1
+    state has_handle: bool = false
+    state handle_gen: i64 = 0
+    state handle_stale: bool = false
+    state stale_access_permitted: bool = false
+
+    // Spawn a fresh entity into slot 0 (bounded generations to keep state space finite)
+    action spawn_slot when !slot_alive && slot_gen <= 6 {
+        slot_alive = true
+    }
+
+    // Capture a live generational handle to the current occupant of slot 0
+    action capture_handle when slot_alive && !has_handle {
+        has_handle = true
+        handle_gen = slot_gen
+        handle_stale = false
+    }
+
+    // Despawn slot 0: marks dead, bumps slot generation, invalidates any captured handle
+    action despawn_slot when slot_alive && slot_gen < 6 {
+        slot_alive = false
+        slot_gen += 1
+        if has_handle {
+            handle_stale = true
+        }
+    }
+
+    // Attempt to dereference the held handle via generational check (`slot_alive && slot_gen == handle_gen`)
+    action deref_handle when has_handle {
+        if slot_alive && slot_gen == handle_gen {
+            if handle_stale {
+                stale_access_permitted = true
+            }
+        }
+    }
+
+    // Drop the held handle so a fresh one may later be captured
+    action drop_handle when has_handle {
+        has_handle = false
+        handle_gen = 0
+        handle_stale = false
+    }
+
+    invariant { !stale_access_permitted }
+    invariant { slot_gen >= 1 }
+    invariant { !handle_stale || handle_gen < slot_gen }
+    invariant { !has_handle || handle_gen >= 1 }
+    invariant { !has_handle || handle_gen <= slot_gen }
+    max_states = 512
+}

@@ -1,0 +1,1984 @@
+/// Cathedral CLI Suite — Cantor (`cantor.stone`)
+///
+/// Structured JSON & CSV query, aggregation, and transformation utility
+/// written in Stone. Also supports structured metadata projection of `.stone`
+/// source files so the same query language works across JSON, CSV, and Stone.
+///
+/// Usage:
+///   cantor [options] <query-path> <file>
+///   cantor [options] <file>
+///   cantor                          (prints usage & runs in-memory showcase)
+
+// ============================================================================
+// Constants & Data Structures
+// ============================================================================
+
+pub const JSON_NULL: i64 = 0
+pub const JSON_BOOL: i64 = 1
+pub const JSON_NUMBER: i64 = 2
+pub const JSON_STRING: i64 = 3
+pub const JSON_ARRAY: i64 = 4
+pub const JSON_OBJECT: i64 = 5
+
+pub const SEG_KEY: i64 = 0
+pub const SEG_INDEX: i64 = 1
+pub const SEG_WILDCARD: i64 = 2
+
+@derive(Clone, Eq, Show)
+pub struct JsonNode {
+    pub kind: i64,
+    pub str_val: str,
+    pub num_val: f64,
+    pub bool_val: bool,
+    pub keys: Vec<str>,
+    pub children: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct JsonDoc {
+    pub nodes: Vec<JsonNode>,
+    pub root: i64,
+    pub error: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct JsonParser {
+    pub chars: Vec<char>,
+    pub pos: i64,
+    pub len: i64,
+    pub nodes: Vec<JsonNode>,
+    pub error: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct PathSegment {
+    pub kind: i64,
+    pub key: str,
+    pub index: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CsvTable {
+    pub headers: Vec<str>,
+    pub rows: Vec<Vec<str>>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CsvColSummary {
+    pub name: str,
+    pub row_count: i64,
+    pub non_empty: i64,
+    pub numeric_count: i64,
+    pub is_numeric: bool,
+    pub sum: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub avg: f64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CantorConfig {
+    pub query: str,
+    pub file_path: str,
+    pub mode: str,
+    pub raw_output: bool,
+    pub pretty: bool,
+    pub keys_only: bool,
+    pub count_only: bool,
+    pub csv_summary: bool,
+    pub to_json: bool,
+    pub select_cols: str,
+    pub where_expr: str,
+    pub agg_expr: str,
+    pub show_help: bool,
+    pub run_demo: bool,
+    pub error: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CantorResult {
+    pub ok: bool,
+    pub output: str,
+    pub error: str,
+}
+
+// ============================================================================
+// Pure @sanctuary Helpers (Parsing, Escaping, Formatting)
+// ============================================================================
+
+@sanctuary
+pub fn is_ws(c: char) -> bool {
+    let code = c.to_i64()
+    code == 32 || code == 9 || code == 10 || code == 13
+}
+
+@sanctuary
+pub fn is_digit(c: char) -> bool {
+    let code = c.to_i64()
+    code >= 48 && code <= 57
+}
+
+@sanctuary
+pub fn strip_cr(line: str) -> str {
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    if n > 0 && chars[n - 1] == '\r' {
+        let mut out = ""
+        let mut i = 0
+        while i < n - 1 invariant { i >= 0 && i <= n - 1 } {
+            out.push_str(chars[i].to_str())
+            i += 1
+        }
+        out
+    } else {
+        line.clone()
+    }
+}
+
+@sanctuary
+pub fn repeat_str(s: str, count: i64) -> str
+    requires { count >= 0 }
+{
+    let mut out = ""
+    let mut i = 0
+    while i < count invariant { i >= 0 && i <= count } {
+        out.push_str(s)
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn pad_right(s: str, width: i64) -> str
+    requires { width >= 0 }
+{
+    let cur = s.chars().len().to_i64()
+    if cur >= width {
+        s.clone()
+    } else {
+        s + repeat_str(" ", width - cur)
+    }
+}
+
+@sanctuary
+pub fn pad_left(s: str, width: i64) -> str
+    requires { width >= 0 }
+{
+    let cur = s.chars().len().to_i64()
+    if cur >= width {
+        s.clone()
+    } else {
+        repeat_str(" ", width - cur) + s
+    }
+}
+
+@sanctuary
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    let trimmed = s.trim()
+    let chars = trimmed.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return Option.None
+    }
+    let mut i = 0
+    let mut neg = false
+    if chars[0] == '-' {
+        neg = true
+        i = 1
+    } else if chars[0] == '+' {
+        i = 1
+    }
+    if i >= n {
+        return Option.None
+    }
+    let mut acc: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if !is_digit(ch) {
+            return Option.None
+        }
+        acc = acc * 10 + (ch.to_i64() - 48)
+        i += 1
+    }
+    if neg {
+        Option.Some(0 - acc)
+    } else {
+        Option.Some(acc)
+    }
+}
+
+@sanctuary
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    let trimmed = s.trim()
+    let chars = trimmed.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return Option.None
+    }
+    let mut i = 0
+    let mut neg = false
+    if chars[0] == '-' {
+        neg = true
+        i = 1
+    } else if chars[0] == '+' {
+        i = 1
+    }
+    if i >= n {
+        return Option.None
+    }
+    let mut int_part: f64 = 0.0
+    let mut saw_digit = false
+    while i < n && is_digit(chars[i]) invariant { i >= 0 && i <= n } {
+        saw_digit = true
+        int_part = int_part * 10.0 + (chars[i].to_i64() - 48).to_f64()
+        i += 1
+    }
+    let mut frac_part: f64 = 0.0
+    let mut frac_scale: f64 = 0.1
+    if i < n && chars[i] == '.' {
+        i += 1
+        while i < n && is_digit(chars[i]) invariant { i >= 0 && i <= n } {
+            saw_digit = true
+            frac_part = frac_part + (chars[i].to_i64() - 48).to_f64() * frac_scale
+            frac_scale = frac_scale * 0.1
+            i += 1
+        }
+    }
+    if !saw_digit {
+        return Option.None
+    }
+    let mut val = int_part + frac_part
+    if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+        i += 1
+        let mut exp_neg = false
+        if i < n && chars[i] == '-' {
+            exp_neg = true
+            i += 1
+        } else if i < n && chars[i] == '+' {
+            i += 1
+        }
+        let mut exp_val: i64 = 0
+        let mut saw_exp = false
+        while i < n && is_digit(chars[i]) invariant { i >= 0 && i <= n } {
+            saw_exp = true
+            exp_val = exp_val * 10 + (chars[i].to_i64() - 48)
+            i += 1
+        }
+        if !saw_exp {
+            return Option.None
+        }
+        let mut k = 0
+        while k < exp_val && k < 300 invariant { k >= 0 } {
+            if exp_neg {
+                val = val / 10.0
+            } else {
+                val = val * 10.0
+            }
+            k += 1
+        }
+    }
+    if i != n {
+        return Option.None
+    }
+    if neg {
+        Option.Some(0.0 - val)
+    } else {
+        Option.Some(val)
+    }
+}
+
+/// Formats an f64 cleanly to up to 2 decimal places (integer when exact).
+@sanctuary
+pub fn format_number_clean(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    if frac == 0 {
+        sign + whole.to_str()
+    } else if frac % 10 == 0 {
+        sign + whole.to_str() + "." + (frac / 10).to_str()
+    } else if frac < 10 {
+        sign + whole.to_str() + ".0" + frac.to_str()
+    } else {
+        sign + whole.to_str() + "." + frac.to_str()
+    }
+}
+
+@sanctuary
+pub fn escape_json_str(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = "\""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out.push_str("\"")
+    out
+}
+
+// ============================================================================
+// Arena JSON Constructors & Recursive-Descent Parser (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn make_null_node() -> JsonNode {
+    JsonNode {
+        kind: JSON_NULL,
+        str_val: "",
+        num_val: 0.0,
+        bool_val: false,
+        keys: Vec.new(),
+        children: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn make_bool_node(b: bool) -> JsonNode {
+    JsonNode {
+        kind: JSON_BOOL,
+        str_val: "",
+        num_val: 0.0,
+        bool_val: b,
+        keys: Vec.new(),
+        children: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn make_number_node(raw: str, val: f64) -> JsonNode {
+    JsonNode {
+        kind: JSON_NUMBER,
+        str_val: raw.clone(),
+        num_val: val,
+        bool_val: false,
+        keys: Vec.new(),
+        children: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn make_string_node(s: str) -> JsonNode {
+    JsonNode {
+        kind: JSON_STRING,
+        str_val: s.clone(),
+        num_val: 0.0,
+        bool_val: false,
+        keys: Vec.new(),
+        children: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn make_array_node(move items: Vec<i64>) -> JsonNode {
+    JsonNode {
+        kind: JSON_ARRAY,
+        str_val: "",
+        num_val: 0.0,
+        bool_val: false,
+        keys: Vec.new(),
+        children: items,
+    }
+}
+
+@sanctuary
+pub fn make_object_node(move keys: Vec<str>, move vals: Vec<i64>) -> JsonNode {
+    JsonNode {
+        kind: JSON_OBJECT,
+        str_val: "",
+        num_val: 0.0,
+        bool_val: false,
+        keys: keys,
+        children: vals,
+    }
+}
+
+pub fn push_node(mut p: JsonParser, move node: JsonNode) -> i64
+    ensures { r => r >= 0 }
+{
+    let id = p.nodes.len().to_i64()
+    p.nodes.push(node)
+    id
+}
+
+pub fn skip_ws(mut p: JsonParser) {
+    while p.pos < p.len && is_ws(p.chars[p.pos]) invariant { p.pos >= 0 } {
+        p.pos += 1
+    }
+}
+
+pub fn parse_json_string_lit(mut p: JsonParser) -> str {
+    if p.pos >= p.len || p.chars[p.pos] != '"' {
+        p.error = "expected '\"' at position " + p.pos.to_str()
+        return ""
+    }
+    p.pos += 1
+    let mut out = ""
+    while p.pos < p.len invariant { p.pos >= 0 } {
+        let c = p.chars[p.pos]
+        p.pos += 1
+        if c == '"' {
+            return out
+        } else if c == '\\' {
+            if p.pos >= p.len {
+                p.error = "unterminated escape in string"
+                return ""
+            }
+            let esc = p.chars[p.pos]
+            p.pos += 1
+            if esc == '"' {
+                out.push_str("\"")
+            } else if esc == '\\' {
+                out.push_str("\\")
+            } else if esc == '/' {
+                out.push_str("/")
+            } else if esc == 'n' {
+                out.push_str("\n")
+            } else if esc == 'r' {
+                out.push_str("\r")
+            } else if esc == 't' {
+                out.push_str("\t")
+            } else {
+                out.push_str(esc.to_str())
+            }
+        } else {
+            out.push_str(c.to_str())
+        }
+    }
+    p.error = "unterminated string literal"
+    ""
+}
+
+pub fn parse_json_number(mut p: JsonParser) -> i64 {
+    let mut raw = ""
+    if p.pos < p.len && p.chars[p.pos] == '-' {
+        raw.push_str("-")
+        p.pos += 1
+    }
+    while p.pos < p.len && is_digit(p.chars[p.pos]) invariant { p.pos >= 0 } {
+        raw.push_str(p.chars[p.pos].to_str())
+        p.pos += 1
+    }
+    if p.pos < p.len && p.chars[p.pos] == '.' {
+        raw.push_str(".")
+        p.pos += 1
+        while p.pos < p.len && is_digit(p.chars[p.pos]) invariant { p.pos >= 0 } {
+            raw.push_str(p.chars[p.pos].to_str())
+            p.pos += 1
+        }
+    }
+    if p.pos < p.len && (p.chars[p.pos] == 'e' || p.chars[p.pos] == 'E') {
+        raw.push_str(p.chars[p.pos].to_str())
+        p.pos += 1
+        if p.pos < p.len && (p.chars[p.pos] == '+' || p.chars[p.pos] == '-') {
+            raw.push_str(p.chars[p.pos].to_str())
+            p.pos += 1
+        }
+        while p.pos < p.len && is_digit(p.chars[p.pos]) invariant { p.pos >= 0 } {
+            raw.push_str(p.chars[p.pos].to_str())
+            p.pos += 1
+        }
+    }
+    match parse_f64_opt(raw) {
+        .Some(v) => push_node(mut p, make_number_node(raw, v)),
+        .None => {
+            p.error = "invalid JSON number: " + raw
+            0
+        }
+    }
+}
+
+pub fn match_keyword(mut p: JsonParser, kw: str) -> bool {
+    let kw_chars = kw.chars()
+    let kn = kw_chars.len().to_i64()
+    if p.pos + kn > p.len {
+        return false
+    }
+    let mut i = 0
+    while i < kn invariant { i >= 0 && i <= kn } {
+        if p.chars[p.pos + i] != kw_chars[i] {
+            return false
+        }
+        i += 1
+    }
+    p.pos += kn
+    true
+}
+
+pub fn parse_json_array(mut p: JsonParser) -> i64 {
+    p.pos += 1 // consume '['
+    skip_ws(mut p)
+    let mut items: Vec<i64> = Vec.new()
+    if p.pos < p.len && p.chars[p.pos] == ']' {
+        p.pos += 1
+        return push_node(mut p, make_array_node(items))
+    }
+    while p.pos < p.len && p.error.is_empty() invariant { p.pos >= 0 } {
+        let elem = parse_json_value(mut p)
+        if !p.error.is_empty() {
+            return 0
+        }
+        items.push(elem)
+        skip_ws(mut p)
+        if p.pos < p.len && p.chars[p.pos] == ',' {
+            p.pos += 1
+            skip_ws(mut p)
+        } else if p.pos < p.len && p.chars[p.pos] == ']' {
+            p.pos += 1
+            return push_node(mut p, make_array_node(items))
+        } else {
+            p.error = "expected ',' or ']' in array at position " + p.pos.to_str()
+            return 0
+        }
+    }
+    p.error = "unterminated JSON array"
+    0
+}
+
+pub fn parse_json_object(mut p: JsonParser) -> i64 {
+    p.pos += 1 // consume '{'
+    skip_ws(mut p)
+    let mut keys: Vec<str> = Vec.new()
+    let mut vals: Vec<i64> = Vec.new()
+    if p.pos < p.len && p.chars[p.pos] == '}' {
+        p.pos += 1
+        return push_node(mut p, make_object_node(keys, vals))
+    }
+    while p.pos < p.len && p.error.is_empty() invariant { p.pos >= 0 } {
+        skip_ws(mut p)
+        let key = parse_json_string_lit(mut p)
+        if !p.error.is_empty() {
+            return 0
+        }
+        skip_ws(mut p)
+        if p.pos >= p.len || p.chars[p.pos] != ':' {
+            p.error = "expected ':' after key '" + key + "'"
+            return 0
+        }
+        p.pos += 1
+        let val = parse_json_value(mut p)
+        if !p.error.is_empty() {
+            return 0
+        }
+        keys.push(key)
+        vals.push(val)
+        skip_ws(mut p)
+        if p.pos < p.len && p.chars[p.pos] == ',' {
+            p.pos += 1
+            skip_ws(mut p)
+        } else if p.pos < p.len && p.chars[p.pos] == '}' {
+            p.pos += 1
+            return push_node(mut p, make_object_node(keys, vals))
+        } else {
+            p.error = "expected ',' or '}' in object at position " + p.pos.to_str()
+            return 0
+        }
+    }
+    p.error = "unterminated JSON object"
+    0
+}
+
+pub fn parse_json_value(mut p: JsonParser) -> i64 {
+    skip_ws(mut p)
+    if p.pos >= p.len {
+        p.error = "unexpected end of JSON input"
+        return 0
+    }
+    let c = p.chars[p.pos]
+    if c == '{' {
+        parse_json_object(mut p)
+    } else if c == '[' {
+        parse_json_array(mut p)
+    } else if c == '"' {
+        let s = parse_json_string_lit(mut p)
+        if !p.error.is_empty() {
+            return 0
+        }
+        push_node(mut p, make_string_node(s))
+    } else if c == 't' {
+        if match_keyword(mut p, "true") {
+            push_node(mut p, make_bool_node(true))
+        } else {
+            p.error = "invalid literal at position " + p.pos.to_str()
+            0
+        }
+    } else if c == 'f' {
+        if match_keyword(mut p, "false") {
+            push_node(mut p, make_bool_node(false))
+        } else {
+            p.error = "invalid literal at position " + p.pos.to_str()
+            0
+        }
+    } else if c == 'n' {
+        if match_keyword(mut p, "null") {
+            push_node(mut p, make_null_node())
+        } else {
+            p.error = "invalid literal at position " + p.pos.to_str()
+            0
+        }
+    } else if c == '-' || is_digit(c) {
+        parse_json_number(mut p)
+    } else {
+        p.error = "unexpected character '" + c.to_str() + "' at position " + p.pos.to_str()
+        0
+    }
+}
+
+@sanctuary
+pub fn parse_json(input: str) -> JsonDoc {
+    let chars = input.chars()
+    let len = chars.len().to_i64()
+    let mut p = JsonParser {
+        chars: chars,
+        pos: 0,
+        len: len,
+        nodes: Vec.new(),
+        error: "",
+    }
+    let root = parse_json_value(mut p)
+    if p.error.is_empty() {
+        skip_ws(mut p)
+        if p.pos < p.len {
+            p.error = "trailing characters after JSON root at position " + p.pos.to_str()
+        }
+    }
+    JsonDoc {
+        nodes: p.nodes,
+        root: root,
+        error: p.error,
+    }
+}
+
+// ============================================================================
+// JSON Serialization & Path Query Engine (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn format_json_node(doc: JsonDoc, node_id: i64, pretty: bool, indent: i64) -> str
+    requires { indent >= 0 }
+{
+    if node_id < 0 || node_id >= doc.nodes.len().to_i64() {
+        return "null"
+    }
+    let node = doc.nodes[node_id]
+    if node.kind == JSON_NULL {
+        "null"
+    } else if node.kind == JSON_BOOL {
+        if node.bool_val { "true" } else { "false" }
+    } else if node.kind == JSON_NUMBER {
+        node.str_val.clone()
+    } else if node.kind == JSON_STRING {
+        escape_json_str(node.str_val)
+    } else if node.kind == JSON_ARRAY {
+        let n = node.children.len().to_i64()
+        if n == 0 {
+            return "[]"
+        }
+        let mut out = "["
+        if pretty {
+            out.push_str("\n")
+        }
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if pretty {
+                out.push_str(repeat_str("  ", indent + 1))
+            }
+            out.push_str(format_json_node(doc, node.children[i], pretty, indent + 1))
+            if i + 1 < n {
+                out.push_str(",")
+            }
+            if pretty {
+                out.push_str("\n")
+            }
+            i += 1
+        }
+        if pretty {
+            out.push_str(repeat_str("  ", indent))
+        }
+        out.push_str("]")
+        out
+    } else {
+        let n = node.keys.len().to_i64()
+        if n == 0 {
+            return "{}"
+        }
+        let mut out = "{"
+        if pretty {
+            out.push_str("\n")
+        }
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if pretty {
+                out.push_str(repeat_str("  ", indent + 1))
+            }
+            out.push_str(escape_json_str(node.keys[i]))
+            if pretty {
+                out.push_str(": ")
+            } else {
+                out.push_str(":")
+            }
+            out.push_str(format_json_node(doc, node.children[i], pretty, indent + 1))
+            if i + 1 < n {
+                out.push_str(",")
+            }
+            if pretty {
+                out.push_str("\n")
+            }
+            i += 1
+        }
+        if pretty {
+            out.push_str(repeat_str("  ", indent))
+        }
+        out.push_str("}")
+        out
+    }
+}
+
+@sanctuary
+pub fn format_json_raw(doc: JsonDoc, node_id: i64, pretty: bool) -> str {
+    if node_id < 0 || node_id >= doc.nodes.len().to_i64() {
+        return "null"
+    }
+    let node = doc.nodes[node_id]
+    if node.kind == JSON_STRING {
+        node.str_val.clone()
+    } else {
+        format_json_node(doc, node_id, pretty, 0)
+    }
+}
+
+/// Parses paths such as `.`, `.user.name`, `items[0].title`, `.items[*].price`, `items.1.name`.
+@sanctuary
+pub fn parse_query_path(query: str) -> Vec<PathSegment> {
+    let mut segs: Vec<PathSegment> = Vec.new()
+    let trimmed = query.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return segs
+    }
+    let chars = trimmed.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    if i < n && chars[i] == '.' {
+        i += 1
+    }
+    let mut buf = ""
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '.' {
+            if !buf.is_empty() {
+                if buf == "*" {
+                    segs.push(PathSegment { kind: SEG_WILDCARD, key: "*", index: 0 })
+                } else {
+                    segs.push(PathSegment { kind: SEG_KEY, key: buf, index: 0 })
+                }
+                buf = ""
+            }
+            i += 1
+        } else if c == '[' {
+            if !buf.is_empty() {
+                segs.push(PathSegment { kind: SEG_KEY, key: buf, index: 0 })
+                buf = ""
+            }
+            i += 1
+            let mut inner = ""
+            while i < n && chars[i] != ']' invariant { i >= 0 && i <= n } {
+                inner.push_str(chars[i].to_str())
+                i += 1
+            }
+            if i < n && chars[i] == ']' {
+                i += 1
+            }
+            let inner_t = inner.trim()
+            if inner_t == "*" || inner_t.is_empty() {
+                segs.push(PathSegment { kind: SEG_WILDCARD, key: "*", index: 0 })
+            } else {
+                match parse_i64_opt(inner_t) {
+                    .Some(idx) => segs.push(PathSegment { kind: SEG_INDEX, key: inner_t, index: idx }),
+                    .None => segs.push(PathSegment { kind: SEG_KEY, key: inner_t, index: 0 }),
+                }
+            }
+        } else {
+            buf.push_str(c.to_str())
+            i += 1
+        }
+    }
+    if !buf.is_empty() {
+        if buf == "*" {
+            segs.push(PathSegment { kind: SEG_WILDCARD, key: "*", index: 0 })
+        } else {
+            segs.push(PathSegment { kind: SEG_KEY, key: buf, index: 0 })
+        }
+    }
+    segs
+}
+
+@sanctuary
+pub fn query_json(doc: JsonDoc, query: str) -> Vec<i64> {
+    let mut cur: Vec<i64> = Vec.new()
+    if !doc.error.is_empty() || doc.nodes.is_empty() {
+        return cur
+    }
+    cur.push(doc.root)
+    let segs = parse_query_path(query)
+    let sn = segs.len().to_i64()
+    let mut si = 0
+    while si < sn invariant { si >= 0 && si <= sn } {
+        let seg = segs[si]
+        let mut next: Vec<i64> = Vec.new()
+        let cn = cur.len().to_i64()
+        let mut ci = 0
+        while ci < cn invariant { ci >= 0 && ci <= cn } {
+            let nid = cur[ci]
+            if nid >= 0 && nid < doc.nodes.len().to_i64() {
+                let node = doc.nodes[nid]
+                if seg.kind == SEG_WILDCARD {
+                    let ch_n = node.children.len().to_i64()
+                    let mut k = 0
+                    while k < ch_n invariant { k >= 0 && k <= ch_n } {
+                        next.push(node.children[k])
+                        k += 1
+                    }
+                } else if seg.kind == SEG_INDEX {
+                    if node.kind == JSON_ARRAY {
+                        let arr_n = node.children.len().to_i64()
+                        let sidx = seg.index + 0
+                        let actual = if sidx < 0 { arr_n + sidx } else { sidx }
+                        if actual >= 0 && actual < arr_n {
+                            next.push(node.children[actual])
+                        }
+                    }
+                } else {
+                    if node.kind == JSON_OBJECT {
+                        let kn = node.keys.len().to_i64()
+                        let mut k = 0
+                        while k < kn invariant { k >= 0 && k <= kn } {
+                            if node.keys[k] == seg.key {
+                                next.push(node.children[k])
+                            }
+                            k += 1
+                        }
+                    } else if node.kind == JSON_ARRAY {
+                        match parse_i64_opt(seg.key) {
+                            .Some(idx) => {
+                                let arr_n = node.children.len().to_i64()
+                                let actual = if idx < 0 { arr_n + idx } else { idx }
+                                if actual >= 0 && actual < arr_n {
+                                    next.push(node.children[actual])
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+            ci += 1
+        }
+        cur = next
+        si += 1
+    }
+    cur
+}
+
+@sanctuary
+pub fn render_json_query(doc: JsonDoc, query: str, raw: bool, pretty: bool, keys_only: bool, count_only: bool) -> str {
+    let matches = query_json(doc, query)
+    let mlen = matches.len().to_i64()
+    if count_only {
+        if mlen == 1 {
+            let node = doc.nodes[matches[0]]
+            if node.kind == JSON_ARRAY || node.kind == JSON_OBJECT {
+                return node.children.len().to_i64().to_str() + "\n"
+            }
+        }
+        return mlen.to_str() + "\n"
+    }
+    if keys_only {
+        let mut out = ""
+        let mut i = 0
+        while i < mlen invariant { i >= 0 && i <= mlen } {
+            let node = doc.nodes[matches[i]]
+            if node.kind == JSON_OBJECT {
+                let kn = node.keys.len().to_i64()
+                let mut k = 0
+                while k < kn invariant { k >= 0 && k <= kn } {
+                    out.push_str(node.keys[k])
+                    out.push_str("\n")
+                    k += 1
+                }
+            } else if node.kind == JSON_ARRAY {
+                let an = node.children.len().to_i64()
+                let mut k = 0
+                while k < an invariant { k >= 0 && k <= an } {
+                    out.push_str(k.to_str())
+                    out.push_str("\n")
+                    k += 1
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+    let mut out = ""
+    let mut i = 0
+    while i < mlen invariant { i >= 0 && i <= mlen } {
+        if raw {
+            out.push_str(format_json_raw(doc, matches[i], pretty))
+        } else {
+            out.push_str(format_json_node(doc, matches[i], pretty, 0))
+        }
+        out.push_str("\n")
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// RFC 4180 CSV Parser, Filter, Projection, Summary & Aggregation (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn parse_csv_line(line: str) -> Vec<str> {
+    let clean = strip_cr(line)
+    let chars = clean.chars()
+    let n = chars.len().to_i64()
+    let mut fields: Vec<str> = Vec.new()
+    let mut cur = ""
+    let mut in_quotes = false
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if in_quotes {
+            if c == '"' {
+                if i + 1 < n && chars[i + 1] == '"' {
+                    cur.push_str("\"")
+                    i += 2
+                } else {
+                    in_quotes = false
+                    i += 1
+                }
+            } else {
+                cur.push_str(c.to_str())
+                i += 1
+            }
+        } else {
+            if c == '"' && cur.is_empty() {
+                in_quotes = true
+                i += 1
+            } else if c == ',' {
+                fields.push(cur)
+                cur = ""
+                i += 1
+            } else {
+                cur.push_str(c.to_str())
+                i += 1
+            }
+        }
+    }
+    fields.push(cur)
+    fields
+}
+
+@sanctuary
+pub fn parse_csv(content: str) -> CsvTable {
+    let all_lines = content.lines()
+    let n = all_lines.len().to_i64()
+    let mut headers: Vec<str> = Vec.new()
+    let mut rows: Vec<Vec<str>> = Vec.new()
+    let mut got_header = false
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let line = strip_cr(all_lines[i])
+        if !line.trim().is_empty() {
+            let parsed = parse_csv_line(line)
+            if !got_header {
+                let pn = parsed.len().to_i64()
+                let mut h = 0
+                while h < pn invariant { h >= 0 && h <= pn } {
+                    headers.push(parsed[h].trim())
+                    h += 1
+                }
+                got_header = true
+            } else {
+                rows.push(parsed)
+            }
+        }
+        i += 1
+    }
+    CsvTable { headers: headers, rows: rows }
+}
+
+@sanctuary
+pub fn csv_col_index(table: CsvTable, name: str) -> i64 {
+    let target = name.trim()
+    let hn = table.headers.len().to_i64()
+    let mut i = 0
+    while i < hn invariant { i >= 0 && i <= hn } {
+        if table.headers[i] == target {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn csv_cell(row: Vec<str>, idx: i64) -> str {
+    if idx >= 0 && idx < row.len().to_i64() {
+        row[idx].trim()
+    } else {
+        ""
+    }
+}
+
+@sanctuary
+pub fn csv_summarize(table: CsvTable) -> Vec<CsvColSummary> {
+    let mut out: Vec<CsvColSummary> = Vec.new()
+    let hn = table.headers.len().to_i64()
+    let rn = table.rows.len().to_i64()
+    let mut c = 0
+    while c < hn invariant { c >= 0 && c <= hn } {
+        let mut non_empty: i64 = 0
+        let mut num_count: i64 = 0
+        let mut sum: f64 = 0.0
+        let mut min_v: f64 = 0.0
+        let mut max_v: f64 = 0.0
+        let mut r = 0
+        while r < rn invariant { r >= 0 && r <= rn && non_empty >= 0 && num_count >= 0 } {
+            let cell = csv_cell(table.rows[r], c)
+            if !cell.is_empty() {
+                non_empty += 1
+                match parse_f64_opt(cell) {
+                    .Some(v) => {
+                        let fv = v + 0.0
+                        if num_count == 0 {
+                            min_v = fv + 0.0
+                            max_v = fv + 0.0
+                        } else {
+                            if fv < min_v { min_v = fv + 0.0 }
+                            if fv > max_v { max_v = fv + 0.0 }
+                        }
+                        sum = sum + fv
+                        num_count += 1
+                    },
+                    .None => {},
+                }
+            }
+            r += 1
+        }
+        let is_num = non_empty > 0 && num_count == non_empty
+        let avg = if num_count > 0 { sum / num_count.to_f64() } else { 0.0 }
+        out.push(CsvColSummary {
+            name: table.headers[c].clone(),
+            row_count: rn + 0,
+            non_empty: non_empty,
+            numeric_count: num_count,
+            is_numeric: is_num,
+            sum: sum,
+            min_val: min_v,
+            max_val: max_v,
+            avg: avg,
+        })
+        c += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn render_csv_summary(table: CsvTable) -> str {
+    let summaries = csv_summarize(table)
+    let sn = summaries.len().to_i64()
+    let rn = table.rows.len().to_i64()
+    let mut out = "CSV Summary: ${rn} rows x ${sn} columns\n"
+    out.push_str(pad_right("Column", 18) + pad_right("Type", 10) + pad_left("NonEmpty", 10) + pad_left("Min", 12) + pad_left("Max", 12) + pad_left("Sum", 12) + pad_left("Avg", 12) + "\n")
+    out.push_str(repeat_str("-", 86) + "\n")
+    let mut i = 0
+    while i < sn invariant { i >= 0 && i <= sn } {
+        let s = summaries[i]
+        if s.is_numeric {
+            out.push_str(
+                pad_right(s.name, 18) +
+                pad_right("number", 10) +
+                pad_left(s.non_empty.to_str(), 10) +
+                pad_left(format_number_clean(s.min_val), 12) +
+                pad_left(format_number_clean(s.max_val), 12) +
+                pad_left(format_number_clean(s.sum), 12) +
+                pad_left(format_number_clean(s.avg), 12) + "\n"
+            )
+        } else {
+            out.push_str(
+                pad_right(s.name, 18) +
+                pad_right("text", 10) +
+                pad_left(s.non_empty.to_str(), 10) +
+                pad_left("-", 12) +
+                pad_left("-", 12) +
+                pad_left("-", 12) +
+                pad_left("-", 12) + "\n"
+            )
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn csv_filter_rows(table: CsvTable, expr: str) -> CsvTable {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        return table.clone()
+    }
+    let mut op = ""
+    let mut lhs = ""
+    let mut rhs = ""
+    if trimmed.contains("!=") {
+        let parts = trimmed.split("!=")
+        op = "!="
+        lhs = parts[0].trim()
+        rhs = if parts.len().to_i64() > 1 { parts[1].trim() } else { "" }
+    } else if trimmed.contains(">=") {
+        let parts = trimmed.split(">=")
+        op = ">="
+        lhs = parts[0].trim()
+        rhs = if parts.len().to_i64() > 1 { parts[1].trim() } else { "" }
+    } else if trimmed.contains("<=") {
+        let parts = trimmed.split("<=")
+        op = "<="
+        lhs = parts[0].trim()
+        rhs = if parts.len().to_i64() > 1 { parts[1].trim() } else { "" }
+    } else if trimmed.contains("=") {
+        let parts = trimmed.split("=")
+        op = "="
+        lhs = parts[0].trim()
+        rhs = if parts.len().to_i64() > 1 { parts[1].trim() } else { "" }
+    } else if trimmed.contains(">") {
+        let parts = trimmed.split(">")
+        op = ">"
+        lhs = parts[0].trim()
+        rhs = if parts.len().to_i64() > 1 { parts[1].trim() } else { "" }
+    } else if trimmed.contains("<") {
+        let parts = trimmed.split("<")
+        op = "<"
+        lhs = parts[0].trim()
+        rhs = if parts.len().to_i64() > 1 { parts[1].trim() } else { "" }
+    } else {
+        return table.clone()
+    }
+
+    let col_idx = csv_col_index(table, lhs)
+    if col_idx < 0 {
+        return CsvTable { headers: table.headers.clone(), rows: Vec.new() }
+    }
+
+    let mut kept: Vec<Vec<str>> = Vec.new()
+    let rn = table.rows.len().to_i64()
+    let mut r = 0
+    while r < rn invariant { r >= 0 && r <= rn } {
+        let val = csv_cell(table.rows[r], col_idx)
+        let mut ok = false
+        if op == "=" {
+            ok = val == rhs
+        } else if op == "!=" {
+            ok = val != rhs
+        } else {
+            match parse_f64_opt(val) {
+                .Some(lv) => {
+                    match parse_f64_opt(rhs) {
+                        .Some(rv) => {
+                            if op == ">" { ok = lv > rv }
+                            else if op == "<" { ok = lv < rv }
+                            else if op == ">=" { ok = lv >= rv }
+                            else if op == "<=" { ok = lv <= rv }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        if ok {
+            kept.push(table.rows[r].clone())
+        }
+        r += 1
+    }
+    CsvTable { headers: table.headers.clone(), rows: kept }
+}
+
+@sanctuary
+pub fn csv_select_columns(table: CsvTable, cols_csv: str) -> CsvTable {
+    let raw_cols = cols_csv.split(",")
+    let cn = raw_cols.len().to_i64()
+    let mut indices: Vec<i64> = Vec.new()
+    let mut new_headers: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < cn invariant { i >= 0 && i <= cn } {
+        let cname = raw_cols[i].trim()
+        let idx = csv_col_index(table, cname)
+        if idx >= 0 {
+            indices.push(idx)
+            new_headers.push(table.headers[idx].clone())
+        }
+        i += 1
+    }
+    let mut new_rows: Vec<Vec<str>> = Vec.new()
+    let rn = table.rows.len().to_i64()
+    let in_len = indices.len().to_i64()
+    let mut r = 0
+    while r < rn invariant { r >= 0 && r <= rn } {
+        let mut nrow: Vec<str> = Vec.new()
+        let mut j = 0
+        while j < in_len invariant { j >= 0 && j <= in_len } {
+            nrow.push(csv_cell(table.rows[r], indices[j]))
+            j += 1
+        }
+        new_rows.push(nrow)
+        r += 1
+    }
+    CsvTable { headers: new_headers, rows: new_rows }
+}
+
+@sanctuary
+pub fn csv_escape_field(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") {
+        let mut copy = s.clone()
+        "\"" + copy.replace("\"", "\"\"") + "\""
+    } else {
+        s.clone()
+    }
+}
+
+@sanctuary
+pub fn render_csv(table: CsvTable) -> str {
+    let mut out = ""
+    let hn = table.headers.len().to_i64()
+    let mut h = 0
+    while h < hn invariant { h >= 0 && h <= hn } {
+        if h > 0 { out.push_str(",") }
+        out.push_str(csv_escape_field(table.headers[h]))
+        h += 1
+    }
+    out.push_str("\n")
+    let rn = table.rows.len().to_i64()
+    let mut r = 0
+    while r < rn invariant { r >= 0 && r <= rn } {
+        let row = table.rows[r]
+        let cn = row.len().to_i64()
+        let mut c = 0
+        while c < cn invariant { c >= 0 && c <= cn } {
+            if c > 0 { out.push_str(",") }
+            out.push_str(csv_escape_field(row[c]))
+            c += 1
+        }
+        out.push_str("\n")
+        r += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn csv_aggregate(table: CsvTable, spec: str) -> str {
+    let parts = spec.split(":")
+    let pn = parts.len().to_i64()
+    if pn < 2 {
+        return "invalid aggregation spec (expected sum:col, avg:col, min:col, max:col, count:col, or group:key:val)\n"
+    }
+    let fn_name = parts[0].trim()
+    let col_a = parts[1].trim()
+    if fn_name == "group" && pn >= 3 {
+        let col_b = parts[2].trim()
+        let k_idx = csv_col_index(table, col_a)
+        let v_idx = csv_col_index(table, col_b)
+        if k_idx < 0 || v_idx < 0 {
+            return "column not found in group spec\n"
+        }
+        let mut order: Vec<str> = Vec.new()
+        let mut sums: Map<str, f64> = Map.new()
+        let mut counts: Map<str, i64> = Map.new()
+        let rn = table.rows.len().to_i64()
+        let mut r = 0
+        while r < rn invariant { r >= 0 && r <= rn } {
+            let k = csv_cell(table.rows[r], k_idx)
+            let v_str = csv_cell(table.rows[r], v_idx)
+            let val = match parse_f64_opt(v_str) {
+                .Some(v) => v,
+                .None => 0.0,
+            }
+            let prev_c = counts.get(k).unwrap_or(0)
+            if prev_c == 0 {
+                order.push(k.clone())
+            }
+            counts.insert(k.clone(), prev_c + 1)
+            let prev_s = sums.get(k).unwrap_or(0.0)
+            sums.insert(k, prev_s + val)
+            r += 1
+        }
+        let mut out = pad_right(col_a, 20) + pad_left("Count", 8) + pad_left("Sum(" + col_b + ")", 16) + pad_left("Avg", 12) + "\n"
+        out.push_str(repeat_str("-", 56) + "\n")
+        let on = order.len().to_i64()
+        let mut i = 0
+        while i < on invariant { i >= 0 && i <= on } {
+            let gk = order[i]
+            let gc = counts.get(gk).unwrap_or(0)
+            let gs = sums.get(gk).unwrap_or(0.0)
+            let ga = if gc > 0 { gs / gc.to_f64() } else { 0.0 }
+            out.push_str(
+                pad_right(gk, 20) +
+                pad_left(gc.to_str(), 8) +
+                pad_left(format_number_clean(gs), 16) +
+                pad_left(format_number_clean(ga), 12) + "\n"
+            )
+            i += 1
+        }
+        return out
+    }
+
+    let idx = csv_col_index(table, col_a)
+    if idx < 0 {
+        return "column not found: " + col_a + "\n"
+    }
+    let rn = table.rows.len().to_i64()
+    if fn_name == "count" {
+        let mut non_empty: i64 = 0
+        let mut r = 0
+        while r < rn invariant { r >= 0 && r <= rn && non_empty >= 0 } {
+            if !csv_cell(table.rows[r], idx).is_empty() {
+                non_empty += 1
+            }
+            r += 1
+        }
+        return "count(" + col_a + ") = " + non_empty.to_str() + "\n"
+    }
+
+    let mut num_count: i64 = 0
+    let mut sum: f64 = 0.0
+    let mut min_v: f64 = 0.0
+    let mut max_v: f64 = 0.0
+    let mut r = 0
+    while r < rn invariant { r >= 0 && r <= rn && num_count >= 0 } {
+        match parse_f64_opt(csv_cell(table.rows[r], idx)) {
+            .Some(v) => {
+                let fv = v + 0.0
+                if num_count == 0 {
+                    min_v = fv + 0.0
+                    max_v = fv + 0.0
+                } else {
+                    if fv < min_v { min_v = fv + 0.0 }
+                    if fv > max_v { max_v = fv + 0.0 }
+                }
+                sum = sum + fv
+                num_count += 1
+            },
+            .None => {},
+        }
+        r += 1
+    }
+    if num_count == 0 {
+        return fn_name + "(" + col_a + ") = 0\n"
+    }
+    if fn_name == "sum" {
+        "sum(" + col_a + ") = " + format_number_clean(sum) + "\n"
+    } else if fn_name == "avg" {
+        "avg(" + col_a + ") = " + format_number_clean(sum / num_count.to_f64()) + "\n"
+    } else if fn_name == "min" {
+        "min(" + col_a + ") = " + format_number_clean(min_v) + "\n"
+    } else if fn_name == "max" {
+        "max(" + col_a + ") = " + format_number_clean(max_v) + "\n"
+    } else {
+        "unknown aggregation function: " + fn_name + "\n"
+    }
+}
+
+@sanctuary
+pub fn csv_to_json(table: CsvTable) -> JsonDoc {
+    let mut nodes: Vec<JsonNode> = Vec.new()
+    let mut row_ids: Vec<i64> = Vec.new()
+    let hn = table.headers.len().to_i64()
+    let rn = table.rows.len().to_i64()
+    let mut r = 0
+    while r < rn invariant { r >= 0 && r <= rn } {
+        let mut keys: Vec<str> = Vec.new()
+        let mut vals: Vec<i64> = Vec.new()
+        let mut c = 0
+        while c < hn invariant { c >= 0 && c <= hn } {
+            let cell = csv_cell(table.rows[r], c)
+            let vid = nodes.len().to_i64()
+            match parse_f64_opt(cell) {
+                .Some(nv) => nodes.push(make_number_node(cell, nv)),
+                .None => {
+                    if cell == "true" {
+                        nodes.push(make_bool_node(true))
+                    } else if cell == "false" {
+                        nodes.push(make_bool_node(false))
+                    } else {
+                        nodes.push(make_string_node(cell))
+                    }
+                }
+            }
+            keys.push(table.headers[c].clone())
+            vals.push(vid)
+            c += 1
+        }
+        let oid = nodes.len().to_i64()
+        nodes.push(make_object_node(keys, vals))
+        row_ids.push(oid)
+        r += 1
+    }
+    let root = nodes.len().to_i64()
+    nodes.push(make_array_node(row_ids))
+    JsonDoc { nodes: nodes, root: root, error: "" }
+}
+
+// ============================================================================
+// Stone Source Metadata Projector -> JsonDoc (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn extract_ident_after(line: str, prefix: str) -> str {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(prefix) {
+        return ""
+    }
+    let chars = trimmed.chars()
+    let p_len = prefix.chars().len().to_i64()
+    let n = chars.len().to_i64()
+    let mut i = p_len
+    while i < n && is_ws(chars[i]) invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    let mut out = ""
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        let code = c.to_i64()
+        let is_id = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || c == '_'
+        if !is_id {
+            break
+        }
+        out.push_str(c.to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn extract_quoted_label(line: str) -> str {
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    while i < n && chars[i] != '"' invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i >= n {
+        return ""
+    }
+    i += 1
+    let mut out = ""
+    while i < n && chars[i] != '"' invariant { i >= 0 && i <= n } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+/// Projects a `.stone` source file into a queryable `JsonDoc` manifest.
+@sanctuary
+pub fn stone_source_to_json(path: str, content: str) -> JsonDoc {
+    let all_lines = content.lines()
+    let total = all_lines.len().to_i64()
+    let mut nodes: Vec<JsonNode> = Vec.new()
+    let mut fn_ids: Vec<i64> = Vec.new()
+    let mut struct_ids: Vec<i64> = Vec.new()
+    let mut test_ids: Vec<i64> = Vec.new()
+    let mut verify_ids: Vec<i64> = Vec.new()
+    let mut sanctuary_count: i64 = 0
+    let mut i = 0
+    while i < total invariant { i >= 0 && i <= total && sanctuary_count >= 0 } {
+        let t = strip_cr(all_lines[i]).trim()
+        if t.starts_with("@sanctuary") {
+            sanctuary_count += 1
+        } else if t.starts_with("pub fn ") {
+            let name = extract_ident_after(t, "pub fn ")
+            if !name.is_empty() {
+                let id = nodes.len().to_i64()
+                nodes.push(make_string_node(name))
+                fn_ids.push(id)
+            }
+        } else if t.starts_with("fn ") {
+            let name = extract_ident_after(t, "fn ")
+            if !name.is_empty() {
+                let id = nodes.len().to_i64()
+                nodes.push(make_string_node(name))
+                fn_ids.push(id)
+            }
+        } else if t.starts_with("pub struct ") {
+            let name = extract_ident_after(t, "pub struct ")
+            if !name.is_empty() {
+                let id = nodes.len().to_i64()
+                nodes.push(make_string_node(name))
+                struct_ids.push(id)
+            }
+        } else if t.starts_with("test \"") {
+            let lbl = extract_quoted_label(t)
+            if !lbl.is_empty() {
+                let id = nodes.len().to_i64()
+                nodes.push(make_string_node(lbl))
+                test_ids.push(id)
+            }
+        } else if t.starts_with("verify \"") {
+            let lbl = extract_quoted_label(t)
+            if !lbl.is_empty() {
+                let id = nodes.len().to_i64()
+                nodes.push(make_string_node(lbl))
+                verify_ids.push(id)
+            }
+        }
+        i += 1
+    }
+
+    let path_id = nodes.len().to_i64()
+    nodes.push(make_string_node(path))
+    let lines_id = nodes.len().to_i64()
+    nodes.push(make_number_node(total.to_str(), total.to_f64()))
+    let sanc_id = nodes.len().to_i64()
+    nodes.push(make_number_node(sanctuary_count.to_str(), sanctuary_count.to_f64()))
+    let fns_id = nodes.len().to_i64()
+    nodes.push(make_array_node(fn_ids))
+    let structs_id = nodes.len().to_i64()
+    nodes.push(make_array_node(struct_ids))
+    let tests_id = nodes.len().to_i64()
+    nodes.push(make_array_node(test_ids))
+    let verifies_id = nodes.len().to_i64()
+    nodes.push(make_array_node(verify_ids))
+
+    let mut keys: Vec<str> = Vec.new()
+    let mut vals: Vec<i64> = Vec.new()
+    keys.push("path")
+    vals.push(path_id)
+    keys.push("total_lines")
+    vals.push(lines_id)
+    keys.push("sanctuary_count")
+    vals.push(sanc_id)
+    keys.push("functions")
+    vals.push(fns_id)
+    keys.push("structs")
+    vals.push(structs_id)
+    keys.push("tests")
+    vals.push(tests_id)
+    keys.push("verifies")
+    vals.push(verifies_id)
+
+    let root = nodes.len().to_i64()
+    nodes.push(make_object_node(keys, vals))
+    JsonDoc { nodes: nodes, root: root, error: "" }
+}
+
+// ============================================================================
+// CLI Argument Parsing & Dispatch
+// ============================================================================
+
+@sanctuary
+pub fn parse_args(args: Vec<str>) -> CantorConfig {
+    let mut cfg = CantorConfig {
+        query: ".",
+        file_path: "",
+        mode: "auto",
+        raw_output: false,
+        pretty: false,
+        keys_only: false,
+        count_only: false,
+        csv_summary: false,
+        to_json: false,
+        select_cols: "",
+        where_expr: "",
+        agg_expr: "",
+        show_help: false,
+        run_demo: false,
+        error: "",
+    }
+    let n = args.len().to_i64()
+    if n == 0 {
+        cfg.run_demo = true
+        return cfg
+    }
+
+    let mut pos: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            cfg.show_help = true
+            return cfg
+        } else if arg == "--demo" {
+            cfg.run_demo = true
+            return cfg
+        } else if arg == "-r" || arg == "--raw" {
+            cfg.raw_output = true
+        } else if arg == "--pretty" {
+            cfg.pretty = true
+        } else if arg == "--compact" {
+            cfg.pretty = false
+        } else if arg == "--keys" {
+            cfg.keys_only = true
+        } else if arg == "-c" || arg == "--count" {
+            cfg.count_only = true
+        } else if arg == "--csv" {
+            cfg.mode = "csv"
+        } else if arg == "--json" {
+            cfg.mode = "json"
+        } else if arg == "--stone" {
+            cfg.mode = "stone"
+        } else if arg == "--summary" {
+            cfg.csv_summary = true
+        } else if arg == "--to-json" {
+            cfg.to_json = true
+        } else if arg == "--select" {
+            if i + 1 < n {
+                i += 1
+                cfg.select_cols = args[i].clone()
+            } else {
+                cfg.error = "missing value for --select"
+                return cfg
+            }
+        } else if arg == "--where" {
+            if i + 1 < n {
+                i += 1
+                cfg.where_expr = args[i].clone()
+            } else {
+                cfg.error = "missing value for --where"
+                return cfg
+            }
+        } else if arg == "--agg" {
+            if i + 1 < n {
+                i += 1
+                cfg.agg_expr = args[i].clone()
+            } else {
+                cfg.error = "missing value for --agg"
+                return cfg
+            }
+        } else if arg.starts_with("-") && arg != "-" {
+            cfg.error = "unknown flag: " + arg
+            return cfg
+        } else {
+            pos.push(arg)
+        }
+        i += 1
+    }
+
+    let pn = pos.len().to_i64()
+    if pn == 0 {
+        cfg.error = "missing <file> argument"
+        return cfg
+    } else if pn == 1 {
+        cfg.query = "."
+        cfg.file_path = pos[0].clone()
+    } else {
+        cfg.query = pos[0].clone()
+        cfg.file_path = pos[1].clone()
+    }
+    cfg
+}
+
+@sanctuary
+pub fn detect_format(path: str, content: str, mode: str) -> str {
+    if mode != "auto" {
+        return mode.clone()
+    }
+    if path.ends_with(".json") {
+        "json"
+    } else if path.ends_with(".csv") {
+        "csv"
+    } else if path.ends_with(".stone") {
+        "stone"
+    } else {
+        let t = content.trim()
+        if t.starts_with("{") || t.starts_with("[") {
+            "json"
+        } else {
+            "csv"
+        }
+    }
+}
+
+@sanctuary
+pub fn execute_on_content(cfg: CantorConfig, content: str) -> CantorResult {
+    let fmt = detect_format(cfg.file_path, content, cfg.mode)
+    if fmt == "json" {
+        let doc = parse_json(content)
+        if !doc.error.is_empty() {
+            return CantorResult { ok: false, output: "", error: "JSON parse error: " + doc.error }
+        }
+        let out = render_json_query(doc, cfg.query, cfg.raw_output, cfg.pretty, cfg.keys_only, cfg.count_only)
+        CantorResult { ok: true, output: out, error: "" }
+    } else if fmt == "stone" {
+        let doc = stone_source_to_json(cfg.file_path, content)
+        let out = render_json_query(doc, cfg.query, cfg.raw_output, cfg.pretty, cfg.keys_only, cfg.count_only)
+        CantorResult { ok: true, output: out, error: "" }
+    } else {
+        let mut table = parse_csv(content)
+        if !cfg.where_expr.is_empty() {
+            table = csv_filter_rows(table, cfg.where_expr)
+        }
+        if !cfg.select_cols.is_empty() {
+            table = csv_select_columns(table, cfg.select_cols)
+        }
+        if cfg.to_json {
+            let doc = csv_to_json(table)
+            let out = render_json_query(doc, cfg.query, cfg.raw_output, cfg.pretty, cfg.keys_only, cfg.count_only)
+            return CantorResult { ok: true, output: out, error: "" }
+        }
+        if !cfg.agg_expr.is_empty() {
+            return CantorResult { ok: true, output: csv_aggregate(table, cfg.agg_expr), error: "" }
+        }
+        if cfg.csv_summary || cfg.query == "summary" || (cfg.query == "." && cfg.select_cols.is_empty() && cfg.where_expr.is_empty()) {
+            return CantorResult { ok: true, output: render_csv_summary(table), error: "" }
+        }
+        if cfg.query != "." && !cfg.query.is_empty() {
+            if cfg.query.contains(":") {
+                return CantorResult { ok: true, output: csv_aggregate(table, cfg.query), error: "" }
+            }
+            let projected = csv_select_columns(table, cfg.query)
+            return CantorResult { ok: true, output: render_csv(projected), error: "" }
+        }
+        CantorResult { ok: true, output: render_csv(table), error: "" }
+    }
+}
+
+pub fn execute_on_file(cfg: CantorConfig) -> CantorResult
+    needs { Fs }
+{
+    if !Fs.exists(cfg.file_path) {
+        return CantorResult { ok: false, output: "", error: "file not found: " + cfg.file_path }
+    }
+    let content = try {
+        Fs.read_text(cfg.file_path)
+    } catch {
+        IoError => {
+            return CantorResult { ok: false, output: "", error: "failed to read file: " + cfg.file_path }
+        }
+    }
+    execute_on_content(cfg, content)
+}
+
+@sanctuary
+pub fn usage_text() -> str {
+    "Cathedral CLI — Cantor (Structured JSON, CSV & Stone Query Engine)\n" +
+    "Usage:\n" +
+    "  cantor [options] <query-path> <file>\n" +
+    "  cantor [options] <file>\n" +
+    "\nJSON / Stone Query Options:\n" +
+    "  -r, --raw                 Output raw strings without JSON quotes\n" +
+    "  --pretty                  Pretty-print JSON with 2-space indentation\n" +
+    "  --keys                    List object keys or array indices\n" +
+    "  -c, --count               Count matches or container length\n" +
+    "\nCSV Options:\n" +
+    "  --csv                     Force CSV mode\n" +
+    "  --summary                 Print column type, min/max/sum/avg summary\n" +
+    "  --where <col op val>      Filter rows (=, !=, >, <, >=, <=)\n" +
+    "  --select <c1,c2,...>      Project selected CSV columns\n" +
+    "  --agg <fn:col>            Aggregate: sum:c, avg:c, min:c, max:c, count:c, group:k:v\n" +
+    "  --to-json                 Convert CSV rows to JSON (supports <query-path>)\n" +
+    "\nGeneral:\n" +
+    "  --demo                    Run built-in in-memory JSON & CSV showcase\n" +
+    "  -h, --help                Show this help message"
+}
+
+@sanctuary
+pub fn run_self_demo() -> str {
+    let sample_json = "{\"cathedral\":\"St. Peter\",\"built\":1626,\"chapels\":[{\"name\":\"Blessed Sacrament\",\"seats\":120},{\"name\":\"Choir\",\"seats\":85}]}"
+    let doc = parse_json(sample_json)
+    let names = render_json_query(doc, ".chapels[*].name", true, false, false, false)
+
+    let sample_csv = "guild,mason,stones,hours\nNave,Benedict,240,12\nChoir,Thomas,180,9\nNave,Albert,310,15\n"
+    let table = parse_csv(sample_csv)
+    let summary = render_csv_summary(table)
+    let grouped = csv_aggregate(table, "group:guild:stones")
+
+    "--- JSON Path Query (`cantor -r .chapels[*].name basilica.json`) ---\n" +
+    names +
+    "\n--- CSV Summary (`cantor --summary ledger.csv`) ---\n" +
+    summary +
+    "\n--- CSV Group Aggregation (`cantor --agg group:guild:stones ledger.csv`) ---\n" +
+    grouped
+}
+
+// ============================================================================
+// CLI Entry Point
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { Host } {
+        let raw_args = Env.args()
+        let mut cli_args: Vec<str> = Vec.new()
+        let total = raw_args.len().to_i64()
+        let mut i = 1
+        while i < total invariant { i >= 1 && i <= total } {
+            cli_args.push(raw_args[i])
+            i += 1
+        }
+
+        let cfg = parse_args(cli_args)
+        if cfg.show_help {
+            Stdio.println(usage_text())
+            return 0
+        }
+        if cfg.run_demo {
+            Stdio.println(usage_text())
+            Stdio.println("")
+            Stdio.print(run_self_demo())
+            return 0
+        }
+        if !cfg.error.is_empty() {
+            Stdio.eprintln("cantor error: ${cfg.error}")
+            Stdio.eprintln("Run `cantor --help` for usage.")
+            return 1
+        }
+
+        let res = execute_on_file(cfg)
+        if !res.ok {
+            Stdio.eprintln("cantor error: ${res.error}")
+            return 1
+        }
+        if !res.output.is_empty() {
+            Stdio.print(res.output)
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Unit, MemFs & Property Tests
+// ============================================================================
+
+test "sanctuary json parser and path queries" {
+    let raw = "{\"project\":\"Stone\",\"version\":1,\"verified\":true,\"items\":[{\"name\":\"Scribe\",\"loc\":704},{\"name\":\"Cantor\",\"loc\":650}]}"
+    let doc = parse_json(raw)
+    assert doc.error.is_empty()
+
+    assert render_json_query(doc, ".project", true, false, false, false) == "Stone\n"
+    assert render_json_query(doc, ".project", false, false, false, false) == "\"Stone\"\n"
+    assert render_json_query(doc, ".items[0].name", true, false, false, false) == "Scribe\n"
+    assert render_json_query(doc, ".items[-1].loc", false, false, false, false) == "650\n"
+    assert render_json_query(doc, ".items[*].name", true, false, false, false) == "Scribe\nCantor\n"
+    assert render_json_query(doc, ".items", false, false, false, true) == "2\n"
+    assert render_json_query(doc, ".", false, false, true, false) == "project\nversion\nverified\nitems\n"
+}
+
+test "sanctuary json syntax error detection" {
+    let bad = "{\"a\": [1, 2, }"
+    let doc = parse_json(bad)
+    assert !doc.error.is_empty()
+}
+
+test "sanctuary csv rfc4180 parsing, filtering, aggregation and to-json" {
+    let csv = "title,author,pages,category\n\"Summa, Part I\",Aquinas,520,Theology\nConfessions,Augustine,340,Memoir\n\"City of God\",Augustine,980,Theology\n"
+    let tbl = parse_csv(csv)
+    assert tbl.headers.len() == 4
+    assert tbl.rows.len() == 3
+    assert tbl.rows[0][0] == "Summa, Part I"
+
+    let theo = csv_filter_rows(tbl, "category=Theology")
+    assert theo.rows.len() == 2
+
+    let big = csv_filter_rows(tbl, "pages>400")
+    assert big.rows.len() == 2
+
+    assert csv_aggregate(tbl, "sum:pages") == "sum(pages) = 1840\n"
+    assert csv_aggregate(tbl, "min:pages") == "min(pages) = 340\n"
+    assert csv_aggregate(tbl, "max:pages") == "max(pages) = 980\n"
+    assert csv_aggregate(tbl, "count:author") == "count(author) = 3\n"
+
+    let grouped = csv_aggregate(tbl, "group:author:pages")
+    assert grouped.contains("Aquinas")
+    assert grouped.contains("Augustine")
+    assert grouped.contains("1320")
+
+    let jdoc = csv_to_json(theo)
+    assert render_json_query(jdoc, "[*].author", true, false, false, false) == "Aquinas\nAugustine\n"
+}
+
+test "memfs json, csv and stone metadata queries" {
+    entrust { MemFs } {
+        try {
+            Fs.mkdir("data")
+            Fs.write_text("data/config.json", "{\"suite\":\"cathedral-cli\",\"tools\":[\"scribe\",\"cantor\",\"mason\"]}")
+            Fs.write_text("data/metrics.csv", "tool,tests,proofs\nscribe,6,14\ncantor,6,10\nmason,6,12\n")
+            Fs.write_text("data/sample.stone", "@sanctuary\npub fn alpha() -> i64 { 1 }\npub struct Boxed { pub x: i64 }\ntest \"basic\" { assert true }\nverify \"model\" {}\n")
+        } catch {
+            IoError => {}
+        }
+
+        // 1. JSON query via MemFs
+        let mut a1: Vec<str> = Vec.new()
+        a1.push("-r")
+        a1.push(".tools[2]")
+        a1.push("data/config.json")
+        let r1 = execute_on_file(parse_args(a1))
+        assert r1.ok
+        assert r1.output == "mason\n"
+
+        // 2. CSV filter + aggregation via MemFs
+        let mut a2: Vec<str> = Vec.new()
+        a2.push("--where")
+        a2.push("proofs>=12")
+        a2.push("--agg")
+        a2.push("sum:proofs")
+        a2.push("data/metrics.csv")
+        let r2 = execute_on_file(parse_args(a2))
+        assert r2.ok
+        assert r2.output == "sum(proofs) = 26\n"
+
+        // 3. CSV to JSON + query via MemFs
+        let mut a3: Vec<str> = Vec.new()
+        a3.push("--to-json")
+        a3.push("-r")
+        a3.push("[1].tool")
+        a3.push("data/metrics.csv")
+        let r3 = execute_on_file(parse_args(a3))
+        assert r3.ok
+        assert r3.output == "cantor\n"
+
+        // 4. Stone source metadata query via MemFs
+        let mut a4: Vec<str> = Vec.new()
+        a4.push(".sanctuary_count")
+        a4.push("data/sample.stone")
+        let r4 = execute_on_file(parse_args(a4))
+        assert r4.ok
+        assert r4.output == "1\n"
+
+        let mut a5: Vec<str> = Vec.new()
+        a5.push("-r")
+        a5.push(".functions[0]")
+        a5.push("data/sample.stone")
+        let r5 = execute_on_file(parse_args(a5))
+        assert r5.ok
+        assert r5.output == "alpha\n"
+    }
+}
+
+test "self demo produces json and csv showcase" {
+    let d = run_self_demo()
+    assert d.contains("Blessed Sacrament")
+    assert d.contains("Choir")
+    assert d.contains("CSV Summary: 3 rows x 4 columns")
+    assert d.contains("550")
+}
+
+test "prop: parse_i64_opt round-trips non-negative integers" (seed: u64, mut rng: Tape) {
+    let v = rng.range(0, 100000)
+    let parsed = parse_i64_opt(v.to_str())
+    assert parsed == Option.Some(v)
+}

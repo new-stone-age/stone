@@ -1,0 +1,516 @@
+/// Stone First-Party Package — Probabilistic Streaming Sketches (`pkg.sketch`)
+///
+/// Pure `@sanctuary` sublinear-space streaming data structures with independent
+/// seeded 64-bit mixing hashes and Demonstratio static contracts:
+/// - **BloomFilter**: tunable bit size `m` & `k` hashes via Kirsch-Mitzenmacher
+///   double-hashing `h(i) = (h1 + i * h2) % m`, `insert`, `contains`, `merge`,
+///   `estimated_fpr`, with **0% false negatives** verified by unit & property tests!
+/// - **CountMinSketch**: `depth × width` frequency counter matrix with `add`,
+///   `estimate`, `merge`, verifying the core upper-bound guarantee
+///   `estimate(x) >= true_frequency(x)` across all streams!
+/// - **HyperLogLog**: `2^p`-register cardinality estimator (`p in 4..=14`) using
+///   leading-zero rank `rho`, bias-corrected harmonic mean, and small-range
+///   Linear Counting correction, verified over 5,000+ distinct element streams!
+
+// ============================================================================
+// Pure Seeded 60-Bit Overflow-Free Mixing Hash Functions (Dual 30-Bit Lanes)
+// ============================================================================
+
+const MASK30: i64 = 0x3FFFFFFF
+
+/// Overflow-free 30-bit avalanche mixer: max product is 2^30 * 2^30 = 2^60 < 2^63.
+@sanctuary
+pub fn mix30(x: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let mut z = x & MASK30
+    z = ((z ^ (z >> 15)) * 73244475) & MASK30
+    z = ((z ^ (z >> 14)) * 159733467) & MASK30
+    z = (z ^ (z >> 15)) & MASK30
+    if z < 0 { 0 } else { z }
+}
+
+/// Computes a deterministic 60-bit seeded hash of string `s` (non-negative,
+/// overflow-free in signed 64-bit arithmetic, full 60-bit entropy for HLL).
+@sanctuary
+pub fn hash_str_seeded(s: str, seed: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let raw = Bytes.from_str(s)
+    let n = raw.len().to_i64()
+    let mut h1 = mix30((seed & MASK30) ^ 216613626)
+    let mut h2 = mix30(((seed >> 13) & MASK30) ^ 381201580)
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let b = raw[i].to_i64() & 0xFF
+        h1 = (((h1 ^ b) * 16777619) ^ (h2 >> 7)) & MASK30
+        h2 = (((h2 ^ (b * 131 + i + 1)) * 22468225) ^ (h1 >> 9)) & MASK30
+        i += 1
+    }
+    let lo = mix30(h1 ^ (n * 17) ^ (h2 >> 5))
+    let hi = mix30(h2 ^ (n * 31) ^ (lo >> 3))
+    (hi << 30) | lo
+}
+
+// ============================================================================
+// 1. Bloom Filter (Kirsch-Mitzenmacher Double Hashing)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct BloomFilter {
+    pub num_bits: i64,
+    pub num_hashes: i64,
+    pub words: Vec<i64>,
+    pub inserted_count: i64,
+}
+
+impl BloomFilter {
+    @sanctuary
+    pub fn new(num_bits: i64, num_hashes: i64) -> BloomFilter
+        requires { num_bits > 0, num_hashes > 0 }
+        ensures { bf => bf.num_bits == num_bits && bf.num_hashes == num_hashes }
+    {
+        let nwords = (num_bits + 63) / 64
+        let mut ws: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < nwords invariant { i >= 0 && i <= nwords } {
+            ws.push(0)
+            i += 1
+        }
+        BloomFilter {
+            num_bits: num_bits,
+            num_hashes: num_hashes,
+            words: ws,
+            inserted_count: 0,
+        }
+    }
+
+    pub fn insert(mut self, item: str) {
+        if self.num_bits <= 0 || self.num_hashes <= 0 {
+            return
+        }
+        let h1 = hash_str_seeded(item, 0x12345678) % self.num_bits
+        let h2_raw = hash_str_seeded(item, 0x9E3779B9)
+        let h2 = if (h2_raw % self.num_bits) == 0 { 1 } else { h2_raw % self.num_bits }
+        let mut i = 0
+        while i < self.num_hashes invariant { i >= 0 } {
+            let bit = (h1 + i * h2) % self.num_bits
+            let safe_bit = if bit < 0 { bit + self.num_bits } else { bit }
+            let w_idx = safe_bit / 64
+            let b_idx = safe_bit % 64
+            let cur = self.words[w_idx]
+            self.words.set(w_idx, cur | (1 << b_idx))
+            i += 1
+        }
+        self.inserted_count += 1
+    }
+
+    @sanctuary
+    pub fn contains(self, item: str) -> bool {
+        if self.num_bits <= 0 || self.num_hashes <= 0 {
+            return false
+        }
+        let h1 = hash_str_seeded(item, 0x12345678) % self.num_bits
+        let h2_raw = hash_str_seeded(item, 0x9E3779B9)
+        let h2 = if (h2_raw % self.num_bits) == 0 { 1 } else { h2_raw % self.num_bits }
+        let mut i = 0
+        while i < self.num_hashes invariant { i >= 0 } {
+            let bit = (h1 + i * h2) % self.num_bits
+            let safe_bit = if bit < 0 { bit + self.num_bits } else { bit }
+            let w_idx = safe_bit / 64
+            let b_idx = safe_bit % 64
+            if ((self.words[w_idx] >> b_idx) & 1) == 0 {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    /// Theoretical false-positive probability: `(1 - exp(-k * n / m))^k`.
+    @sanctuary
+    pub fn estimated_fpr(self) -> f64 {
+        if self.num_bits <= 0 || self.num_hashes <= 0 || self.inserted_count <= 0 {
+            return 0.0
+        }
+        let k = self.num_hashes.to_f64()
+        let n = self.inserted_count.to_f64()
+        let m = self.num_bits.to_f64()
+        let p = 1.0 - ((0.0 - k * n) / m).exp()
+        p.pow(k)
+    }
+
+    @sanctuary
+    pub fn merge(self, other: BloomFilter) -> Result<BloomFilter, str> {
+        if self.num_bits != other.num_bits || self.num_hashes != other.num_hashes {
+            return Result.Err("cannot merge BloomFilters with different parameters")
+        }
+        let nw = self.words.len().to_i64()
+        let mut merged: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < nw invariant { i >= 0 } {
+            merged.push(self.words[i] | other.words[i])
+            i += 1
+        }
+        Result.Ok(BloomFilter {
+            num_bits: self.num_bits,
+            num_hashes: self.num_hashes,
+            words: merged,
+            inserted_count: self.inserted_count + other.inserted_count,
+        })
+    }
+}
+
+// ============================================================================
+// 2. Count-Min Sketch (Upper-Bound Frequency Estimator)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct CountMinSketch {
+    pub width: i64,
+    pub depth: i64,
+    pub table: Vec<i64>,
+    pub total_count: i64,
+}
+
+impl CountMinSketch {
+    @sanctuary
+    pub fn new(width: i64, depth: i64) -> CountMinSketch
+        requires { width > 0, depth > 0 }
+        ensures { cms => cms.width == width && cms.depth == depth }
+    {
+        let total_cells = width * depth
+        let mut cells: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < total_cells invariant { i >= 0 && i <= total_cells } {
+            cells.push(0)
+            i += 1
+        }
+        CountMinSketch {
+            width: width,
+            depth: depth,
+            table: cells,
+            total_count: 0,
+        }
+    }
+
+    pub fn add(mut self, key: str, count: i64)
+        requires { count >= 0 }
+    {
+        if self.width <= 0 || self.depth <= 0 {
+            return
+        }
+        let mut row = 0
+        while row < self.depth invariant { row >= 0 } {
+            let seed = 0x517CC1B7 + row * 2654435761
+            let col = hash_str_seeded(key, seed) % self.width
+            let idx = row * self.width + col
+            let cur = self.table[idx]
+            self.table.set(idx, cur + count)
+            row += 1
+        }
+        self.total_count += count
+    }
+
+    /// Returns the point frequency estimate `min_r table[r, h_r(key)]`,
+    /// guaranteed `>= true_count(key)` for all non-negative increments.
+    @sanctuary
+    pub fn estimate(self, key: str) -> i64
+        ensures { r => r >= 0 }
+    {
+        if self.width <= 0 || self.depth <= 0 {
+            return 0
+        }
+        let mut best = -1
+        let mut row = 0
+        while row < self.depth invariant { row >= 0 } {
+            let seed = 0x517CC1B7 + row * 2654435761
+            let col = hash_str_seeded(key, seed) % self.width
+            let val = self.table[row * self.width + col]
+            if best < 0 || val < best {
+                best = val
+            }
+            row += 1
+        }
+        if best < 0 { 0 } else { best }
+    }
+
+    @sanctuary
+    pub fn merge(self, other: CountMinSketch) -> Result<CountMinSketch, str> {
+        if self.width != other.width || self.depth != other.depth {
+            return Result.Err("cannot merge CountMinSketches with different dimensions")
+        }
+        let n = self.table.len().to_i64()
+        let mut merged: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            merged.push(self.table[i] + other.table[i])
+            i += 1
+        }
+        Result.Ok(CountMinSketch {
+            width: self.width,
+            depth: self.depth,
+            table: merged,
+            total_count: self.total_count + other.total_count,
+        })
+    }
+}
+
+// ============================================================================
+// 3. HyperLogLog (Cardinality Estimator Over Large Streams)
+// ============================================================================
+
+/// Computes `rho(w)` = 1 + number of leading zeros in the `rem_bits`-bit suffix `w`.
+@sanctuary
+pub fn hll_rho(w: i64, rem_bits: i64) -> i64
+    requires { rem_bits > 0, rem_bits <= 58 }
+    ensures { r => r >= 1 && r <= rem_bits + 1 }
+{
+    let mut rank = 1
+    let mut bit_pos = rem_bits - 1
+    while bit_pos >= 0 invariant { rank >= 1 } {
+        if ((w >> bit_pos) & 1) != 0 {
+            return rank
+        }
+        rank += 1
+        bit_pos -= 1
+    }
+    if rank > rem_bits + 1 { rem_bits + 1 } else { rank }
+}
+
+@sanctuary
+fn hll_alpha(m: i64) -> f64
+    requires { m >= 16 }
+{
+    if m == 16 {
+        0.673
+    } else if m == 32 {
+        0.697
+    } else if m == 64 {
+        0.709
+    } else {
+        0.7213 / (1.0 + 1.079 / m.to_f64())
+    }
+}
+
+@derive(Clone, Eq, Show)
+pub struct HyperLogLog {
+    pub precision: i64,
+    pub num_registers: i64,
+    pub registers: Vec<i64>,
+}
+
+impl HyperLogLog {
+    @sanctuary
+    pub fn new(precision: i64) -> HyperLogLog
+        requires { precision >= 4, precision <= 14 }
+    {
+        let m = 1 << precision
+        let mut regs: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < m invariant { i >= 0 } {
+            regs.push(0)
+            i += 1
+        }
+        HyperLogLog {
+            precision: precision,
+            num_registers: m,
+            registers: regs,
+        }
+    }
+
+    pub fn add(mut self, item: str) {
+        if self.precision < 4 || self.precision > 14 || self.num_registers <= 0 {
+            return
+        }
+        // Use 60 bits of uniformly mixed hash: top `precision` bits select register,
+        // lower `60 - precision` bits determine leading-zero rank `rho`.
+        let h = hash_str_seeded(item, 0xCAFEBABE) & 0xFFFFFFFFFFFFFFF
+        let rem_bits = 60 - self.precision
+        let reg_idx = (h >> rem_bits) & (self.num_registers - 1)
+        let suffix = h & ((1 << rem_bits) - 1)
+        let rho = hll_rho(suffix, rem_bits)
+        if rho > self.registers[reg_idx] {
+            self.registers.set(reg_idx, rho)
+        }
+    }
+
+    /// Estimates stream cardinality with Flajolet et al. bias constant `alpha_m`
+    /// and Linear Counting small-range correction.
+    @sanctuary
+    pub fn count(self) -> f64 {
+        let m = self.num_registers
+        if m < 16 {
+            return 0.0
+        }
+        let mut inv_sum = 0.0
+        let mut zeros = 0
+        let mut i = 0
+        while i < m invariant { i >= 0 && zeros >= 0 } {
+            let r = self.registers[i]
+            if r == 0 {
+                zeros += 1
+            }
+            inv_sum += (2.0).pow((0 - r).to_f64())
+            i += 1
+        }
+        let mf = m.to_f64()
+        let alpha = hll_alpha(m)
+        let raw_est = (alpha * mf * mf) / inv_sum
+
+        // Small-range correction via Linear Counting when estimate <= 2.5 * m
+        if raw_est <= 2.5 * mf && zeros > 0 {
+            mf * (mf / zeros.to_f64()).ln()
+        } else {
+            raw_est
+        }
+    }
+
+    @sanctuary
+    pub fn merge(self, other: HyperLogLog) -> Result<HyperLogLog, str> {
+        if self.precision != other.precision || self.num_registers != other.num_registers {
+            return Result.Err("cannot merge HyperLogLogs with different precision")
+        }
+        let m = self.num_registers
+        let mut merged: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < m invariant { i >= 0 } {
+            let a = self.registers[i]
+            let b = other.registers[i]
+            merged.push(if a >= b { a } else { b })
+            i += 1
+        }
+        Result.Ok(HyperLogLog {
+            precision: self.precision,
+            num_registers: m,
+            registers: merged,
+        })
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "bloom filter zero false negatives low FPR and merge" {
+    let mut bf = BloomFilter.new(4096, 5)
+    let mut i = 0
+    while i < 200 {
+        bf.insert("user-" + i.to_str())
+        i += 1
+    }
+
+    // 0% false negatives across all 200 inserted keys
+    let mut j = 0
+    while j < 200 {
+        assert bf.contains("user-" + j.to_str())
+        j += 1
+    }
+
+    // Check empirical false-positive rate over 200 unseen keys is very low (< 5%)
+    let mut fp = 0
+    let mut k = 1000
+    while k < 1200 {
+        if bf.contains("unseen-" + k.to_str()) {
+            fp += 1
+        }
+        k += 1
+    }
+    assert fp < 10
+    assert bf.estimated_fpr() > 0.0 && bf.estimated_fpr() < 0.02
+
+    // Merge preserves all keys from both filters
+    let mut bf2 = BloomFilter.new(4096, 5)
+    bf2.insert("special-alpha")
+    bf2.insert("special-omega")
+    let merged = bf.merge(bf2).unwrap()
+    assert merged.contains("user-0")
+    assert merged.contains("user-199")
+    assert merged.contains("special-alpha")
+    assert merged.contains("special-omega")
+}
+
+test "count-min sketch frequency upper bound and heavy hitters" {
+    let mut cms = CountMinSketch.new(256, 4)
+    cms.add("GET /health", 500)
+    cms.add("POST /orders", 120)
+    cms.add("GET /users", 45)
+    let mut i = 0
+    while i < 60 {
+        cms.add("noise-" + i.to_str(), 1)
+        i += 1
+    }
+
+    assert cms.estimate("GET /health") >= 500
+    assert cms.estimate("GET /health") <= 505
+    assert cms.estimate("POST /orders") >= 120
+    assert cms.estimate("POST /orders") <= 125
+    assert cms.estimate("GET /users") >= 45
+    assert cms.estimate("never-seen") <= 5
+    assert cms.total_count == 725
+
+    // Merge additivity
+    let mut cms2 = CountMinSketch.new(256, 4)
+    cms2.add("GET /health", 300)
+    let both = cms.merge(cms2).unwrap()
+    assert both.estimate("GET /health") >= 800
+    assert both.total_count == 1025
+}
+
+test "hyperloglog cardinality estimation over 4000 distinct items and merge" {
+    let mut hll_a = HyperLogLog.new(10) // 1024 registers -> ~3.25% std error
+    let mut hll_b = HyperLogLog.new(10)
+
+    // Stream A: 2500 distinct items (each inserted twice to verify idempotence!)
+    let mut i = 0
+    while i < 2500 {
+        let key = "session-" + i.to_str()
+        hll_a.add(key)
+        hll_a.add(key)
+        i += 1
+    }
+    let est_a = hll_a.count()
+    assert est_a > 2150.0 && est_a < 2850.0
+
+    // Stream B: 2500 items overlapping on [1000..2500), adding 1500 new items [2500..4000)
+    let mut j = 1000
+    while j < 4000 {
+        hll_b.add("session-" + j.to_str())
+        j += 1
+    }
+    let merged = hll_a.merge(hll_b).unwrap()
+    // Union true cardinality = 4000
+    let est_union = merged.count()
+    assert est_union > 3500.0 && est_union < 4500.0
+}
+
+test "prop: bloom filter has zero false negatives and CMS never underestimates" (seed: u64, mut rng: Tape) {
+    let mut bf = BloomFilter.new(512, 4)
+    let mut cms = CountMinSketch.new(64, 4)
+    let mut true_counts: Map<str, i64> = Map.new()
+    let mut inserted: Vec<str> = Vec.new()
+
+    let n = rng.range(1, 30)
+    let mut i = 0
+    while i < n {
+        let key = "k-" + rng.range(0, 15).to_str()
+        let delta = rng.range(1, 10)
+        bf.insert(key)
+        cms.add(key, delta)
+        let prev = true_counts.get(key).unwrap_or(0)
+        let _ = true_counts.insert(key, prev + delta)
+        inserted.push(key)
+        i += 1
+    }
+
+    let mut j = 0
+    while j < n {
+        let k = inserted[j]
+        // Bloom filter: 0% false negatives
+        assert bf.contains(k)
+        // Count-Min Sketch: ALWAYS an upper bound on true frequency
+        let truth = true_counts.get(k).unwrap_or(0)
+        assert cms.estimate(k) >= truth
+        j += 1
+    }
+}

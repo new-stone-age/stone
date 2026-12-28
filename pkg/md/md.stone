@@ -1,0 +1,1138 @@
+/// Stone First-Party Package — CommonMark-Subset Markdown Parser & Renderer (`pkg.md`)
+///
+/// Pure `@sanctuary` arena-backed Markdown AST parser, HTML5 renderer,
+/// plain-text renderer, and Table-of-Contents (TOC) extractor:
+/// - **Block AST**: `Heading` (H1–H6), `Paragraph`, `CodeBlock` (fenced + language),
+///   `BlockQuote` (recursive), `List` (ordered & unordered), `ThematicBreak`, `Table` (GFM)
+/// - **Inline AST**: `Text`, `Emphasis`, `Strong`, `Code`, `Link`, `Image`
+/// - **Renderers**: HTML5 with entity escaping & heading `id` slugs, Plaintext, and TOC
+
+// ============================================================================
+// Core AST Types
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub enum InlineKind {
+    Text,
+    Emphasis,
+    Strong,
+    Code,
+    Link,
+    Image,
+}
+
+@derive(Clone, Eq, Show)
+pub struct MdInline {
+    pub kind: InlineKind,
+    pub text: str,
+    pub url: str,
+    pub children: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+pub enum BlockKind {
+    Heading,
+    Paragraph,
+    CodeBlock,
+    BlockQuote,
+    List,
+    ListItem,
+    ThematicBreak,
+    Table,
+}
+
+@derive(Clone, Eq, Show)
+pub struct MdBlock {
+    pub kind: BlockKind,
+    pub level: i64,
+    pub ordered: bool,
+    pub lang: str,
+    pub code: str,
+    pub inlines: Vec<i64>,
+    pub children: Vec<i64>,
+    pub table_cols: i64,
+    pub table_headers: Vec<str>,
+    pub table_cells: Vec<str>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct TocEntry {
+    pub level: i64,
+    pub text: str,
+    pub slug: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct MdDocument {
+    pub blocks: Vec<MdBlock>,
+    pub inlines: Vec<MdInline>,
+    pub root_blocks: Vec<i64>,
+}
+
+// ============================================================================
+// String, Escaping & Slug Helpers (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn escape_html(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn slugify(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut prev_dash = true
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let code = chars[i].to_i64()
+        if code >= 65 && code <= 90 {
+            out.push_str((code + 32).to_char().to_str())
+            prev_dash = false
+        } else if (code >= 97 && code <= 122) || (code >= 48 && code <= 57) {
+            out.push_str(chars[i].to_str())
+            prev_dash = false
+        } else if (code == 32 || code == 45 || code == 95) && !prev_dash {
+            out.push_str("-")
+            prev_dash = true
+        }
+        i += 1
+    }
+    // Strip trailing '-'
+    let oc = out.chars()
+    let mut end = oc.len().to_i64()
+    while end > 0 && oc[end - 1] == '-' invariant { end >= 0 } {
+        end -= 1
+    }
+    let mut clean = ""
+    let mut k = 0
+    while k < end invariant { k >= 0 && k <= end } {
+        clean.push_str(oc[k].to_str())
+        k += 1
+    }
+    clean
+}
+
+@sanctuary
+fn chars_slice(chars: Vec<char>, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn is_digit(c: char) -> bool {
+    let code = c.to_i64()
+    code >= 48 && code <= 57
+}
+
+@sanctuary
+fn is_thematic_break(line: str) -> bool {
+    let t = line.trim()
+    let chars = t.chars()
+    let n = chars.len().to_i64()
+    if n < 3 {
+        return false
+    }
+    let marker = chars[0]
+    if marker != '-' && marker != '*' && marker != '_' {
+        return false
+    }
+    let mut count = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == marker {
+            count += 1
+        } else if c != ' ' && c != '\t' {
+            return false
+        }
+        i += 1
+    }
+    count >= 3
+}
+
+@sanctuary
+fn parse_heading_level(line: str) -> i64
+    ensures { r => r >= 0 && r <= 6 }
+{
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    let mut h = 0
+    while h < n && h < 6 && chars[h] == '#' invariant { h >= 0 && h <= 6 } {
+        h += 1
+    }
+    if h >= 1 && h <= 6 && h < n && chars[h] == ' ' {
+        h
+    } else {
+        0
+    }
+}
+
+@sanctuary
+fn is_unordered_item(line: str) -> bool {
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    if n < 2 {
+        return false
+    }
+    let c0 = chars[0]
+    (c0 == '-' || c0 == '*' || c0 == '+') && chars[1] == ' '
+}
+
+@sanctuary
+fn ordered_item_content_start(line: str) -> i64 {
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    while i < n && is_digit(chars[i]) invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i >= 1 && i + 1 < n && (chars[i] == '.' || chars[i] == ')') && chars[i + 1] == ' ' {
+        i + 2
+    } else {
+        -1
+    }
+}
+
+@sanctuary
+fn split_table_row(line: str) -> Vec<str> {
+    let t = line.trim()
+    let chars = t.chars()
+    let n = chars.len().to_i64()
+    let start = if n > 0 && chars[0] == '|' { 1 } else { 0 }
+    let end = if n > start && chars[n - 1] == '|' { n - 1 } else { n }
+    let mut cells: Vec<str> = Vec.new()
+    let mut cur = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        if chars[i] == '|' {
+            cells.push(cur.trim())
+            cur = ""
+        } else {
+            cur.push_str(chars[i].to_str())
+        }
+        i += 1
+    }
+    cells.push(cur.trim())
+    cells
+}
+
+@sanctuary
+fn is_table_separator(line: str) -> bool {
+    let t = line.trim()
+    if !t.contains("|") && !t.contains("-") {
+        return false
+    }
+    let cells = split_table_row(t)
+    let cn = cells.len().to_i64()
+    if cn == 0 {
+        return false
+    }
+    let mut i = 0
+    while i < cn invariant { i >= 0 && i <= cn } {
+        let c = cells[i]
+        let cc = c.chars()
+        let clen = cc.len().to_i64()
+        let mut dashes = 0
+        let mut j = 0
+        while j < clen invariant { j >= 0 && j <= clen } {
+            let ch = cc[j]
+            if ch == '-' {
+                dashes += 1
+            } else if ch != ':' && ch != ' ' {
+                return false
+            }
+            j += 1
+        }
+        if dashes < 1 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// ============================================================================
+// Arena Builders & Inline / Block Parser
+// ============================================================================
+
+impl MdDocument {
+    @sanctuary
+    pub fn new() -> MdDocument {
+        MdDocument {
+            blocks: Vec.new(),
+            inlines: Vec.new(),
+            root_blocks: Vec.new(),
+        }
+    }
+
+    fn push_inline(mut self, node: MdInline) -> i64 {
+        let id = self.inlines.len().to_i64()
+        self.inlines.push(node)
+        id + 0
+    }
+
+    fn push_block(mut self, block: MdBlock) -> i64 {
+        let id = self.blocks.len().to_i64()
+        self.blocks.push(block)
+        id + 0
+    }
+
+    /// Parses inline Markdown syntax into arena `MdInline` node IDs.
+    fn parse_inlines(mut self, src: str) -> Vec<i64> {
+        let chars = src.chars()
+        let n = chars.len().to_i64()
+        let mut out: Vec<i64> = Vec.new()
+        let mut plain = ""
+        let mut i = 0
+
+        while i < n invariant { i >= 0 && i <= n } {
+            let c = chars[i]
+
+            // Backslash escape
+            if c == '\\' && i + 1 < n {
+                plain.push_str(chars[i + 1].to_str())
+                i += 2
+                continue
+            }
+
+            // Inline code: `...`
+            if c == '`' {
+                let mut j = i + 1
+                let mut found = -1
+                while j < n invariant { j >= i } {
+                    if chars[j] == '`' {
+                        found = j
+                        break
+                    }
+                    j += 1
+                }
+                if found > i {
+                    if !plain.is_empty() {
+                        out.push(self.push_inline(MdInline {
+                            kind: InlineKind.Text,
+                            text: plain.clone(),
+                            url: "",
+                            children: Vec.new(),
+                        }))
+                        plain = ""
+                    }
+                    let code_txt = chars_slice(chars.clone(), i + 1, found)
+                    out.push(self.push_inline(MdInline {
+                        kind: InlineKind.Code,
+                        text: code_txt,
+                        url: "",
+                        children: Vec.new(),
+                    }))
+                    i = found + 1
+                    continue
+                }
+            }
+
+            // Image: ![alt](url)
+            if c == '!' && i + 1 < n && chars[i + 1] == '[' {
+                let mut rb = i + 2
+                let mut close_b = -1
+                while rb < n invariant { rb >= i } {
+                    if chars[rb] == ']' {
+                        close_b = rb
+                        break
+                    }
+                    rb += 1
+                }
+                if close_b > 0 && close_b + 1 < n && chars[close_b + 1] == '(' {
+                    let mut rp = close_b + 2
+                    let mut close_p = -1
+                    while rp < n invariant { rp >= close_b } {
+                        if chars[rp] == ')' {
+                            close_p = rp
+                            break
+                        }
+                        rp += 1
+                    }
+                    if close_p > close_b {
+                        if !plain.is_empty() {
+                            out.push(self.push_inline(MdInline {
+                                kind: InlineKind.Text,
+                                text: plain.clone(),
+                                url: "",
+                                children: Vec.new(),
+                            }))
+                            plain = ""
+                        }
+                        let alt = chars_slice(chars.clone(), i + 2, close_b)
+                        let url = chars_slice(chars.clone(), close_b + 2, close_p)
+                        out.push(self.push_inline(MdInline {
+                            kind: InlineKind.Image,
+                            text: alt,
+                            url: url,
+                            children: Vec.new(),
+                        }))
+                        i = close_p + 1
+                        continue
+                    }
+                }
+            }
+
+            // Link: [label](url)
+            if c == '[' {
+                let mut rb = i + 1
+                let mut close_b = -1
+                while rb < n invariant { rb >= i } {
+                    if chars[rb] == ']' {
+                        close_b = rb
+                        break
+                    }
+                    rb += 1
+                }
+                if close_b > i && close_b + 1 < n && chars[close_b + 1] == '(' {
+                    let mut rp = close_b + 2
+                    let mut close_p = -1
+                    while rp < n invariant { rp >= close_b } {
+                        if chars[rp] == ')' {
+                            close_p = rp
+                            break
+                        }
+                        rp += 1
+                    }
+                    if close_p > close_b {
+                        if !plain.is_empty() {
+                            out.push(self.push_inline(MdInline {
+                                kind: InlineKind.Text,
+                                text: plain.clone(),
+                                url: "",
+                                children: Vec.new(),
+                            }))
+                            plain = ""
+                        }
+                        let label_src = chars_slice(chars.clone(), i + 1, close_b)
+                        let url = chars_slice(chars.clone(), close_b + 2, close_p)
+                        let kids = self.parse_inlines(label_src)
+                        out.push(self.push_inline(MdInline {
+                            kind: InlineKind.Link,
+                            text: "",
+                            url: url,
+                            children: kids,
+                        }))
+                        i = close_p + 1
+                        continue
+                    }
+                }
+            }
+
+            // Strong: **...** or __...__
+            if (c == '*' || c == '_') && i + 1 < n && chars[i + 1] == c {
+                let mut j = i + 2
+                let mut found = -1
+                while j + 1 < n invariant { j >= i } {
+                    if chars[j] == c && chars[j + 1] == c {
+                        found = j
+                        break
+                    }
+                    j += 1
+                }
+                if found > i + 2 {
+                    if !plain.is_empty() {
+                        out.push(self.push_inline(MdInline {
+                            kind: InlineKind.Text,
+                            text: plain.clone(),
+                            url: "",
+                            children: Vec.new(),
+                        }))
+                        plain = ""
+                    }
+                    let inner = chars_slice(chars.clone(), i + 2, found)
+                    let kids = self.parse_inlines(inner)
+                    out.push(self.push_inline(MdInline {
+                        kind: InlineKind.Strong,
+                        text: "",
+                        url: "",
+                        children: kids,
+                    }))
+                    i = found + 2
+                    continue
+                }
+            }
+
+            // Emphasis: *...* or _..._
+            if c == '*' || c == '_' {
+                let mut j = i + 1
+                let mut found = -1
+                while j < n invariant { j >= i } {
+                    if chars[j] == c {
+                        found = j
+                        break
+                    }
+                    j += 1
+                }
+                if found > i + 1 {
+                    if !plain.is_empty() {
+                        out.push(self.push_inline(MdInline {
+                            kind: InlineKind.Text,
+                            text: plain.clone(),
+                            url: "",
+                            children: Vec.new(),
+                        }))
+                        plain = ""
+                    }
+                    let inner = chars_slice(chars.clone(), i + 1, found)
+                    let kids = self.parse_inlines(inner)
+                    out.push(self.push_inline(MdInline {
+                        kind: InlineKind.Emphasis,
+                        text: "",
+                        url: "",
+                        children: kids,
+                    }))
+                    i = found + 1
+                    continue
+                }
+            }
+
+            plain.push_str(c.to_str())
+            i += 1
+        }
+
+        if !plain.is_empty() {
+            out.push(self.push_inline(MdInline {
+                kind: InlineKind.Text,
+                text: plain,
+                url: "",
+                children: Vec.new(),
+            }))
+        }
+        out
+    }
+
+    /// Parses a vector of Markdown lines into arena block IDs.
+    fn parse_block_lines(mut self, lines: Vec<str>) -> Vec<i64> {
+        let n = lines.len().to_i64()
+        let mut block_ids: Vec<i64> = Vec.new()
+        let mut i = 0
+
+        while i < n invariant { i >= 0 && i <= n } {
+            let raw_line = lines[i]
+            let trimmed = raw_line.trim()
+
+            // Blank line
+            if trimmed.is_empty() {
+                i += 1
+                continue
+            }
+
+            // Fenced CodeBlock: ```lang
+            if trimmed.starts_with("```") {
+                let tc = trimmed.chars()
+                let tlen = tc.len().to_i64()
+                let lang = if tlen > 3 { chars_slice(tc, 3, tlen).trim() } else { "" }
+                i += 1
+                let mut code_body = ""
+                let mut first_line = true
+                while i < n invariant { i >= 0 && i <= n } {
+                    if lines[i].trim().starts_with("```") {
+                        i += 1
+                        break
+                    }
+                    if !first_line {
+                        code_body.push_str("\n")
+                    }
+                    code_body.push_str(lines[i])
+                    first_line = false
+                    i += 1
+                }
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.CodeBlock,
+                    level: 0,
+                    ordered: false,
+                    lang: lang,
+                    code: code_body,
+                    inlines: Vec.new(),
+                    children: Vec.new(),
+                    table_cols: 0,
+                    table_headers: Vec.new(),
+                    table_cells: Vec.new(),
+                }))
+                continue
+            }
+
+            // Thematic Break: --- / *** / ___
+            if is_thematic_break(trimmed) {
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.ThematicBreak,
+                    level: 0,
+                    ordered: false,
+                    lang: "",
+                    code: "",
+                    inlines: Vec.new(),
+                    children: Vec.new(),
+                    table_cols: 0,
+                    table_headers: Vec.new(),
+                    table_cells: Vec.new(),
+                }))
+                i += 1
+                continue
+            }
+
+            // ATX Heading: # .. ######
+            let hlevel = parse_heading_level(trimmed)
+            if hlevel > 0 {
+                let tc = trimmed.chars()
+                let tlen = tc.len().to_i64()
+                let heading_txt = chars_slice(tc, hlevel + 1, tlen).trim()
+                let inl = self.parse_inlines(heading_txt)
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.Heading,
+                    level: hlevel,
+                    ordered: false,
+                    lang: "",
+                    code: "",
+                    inlines: inl,
+                    children: Vec.new(),
+                    table_cols: 0,
+                    table_headers: Vec.new(),
+                    table_cells: Vec.new(),
+                }))
+                i += 1
+                continue
+            }
+
+            // BlockQuote: > ...
+            if trimmed.starts_with(">") {
+                let mut q_lines: Vec<str> = Vec.new()
+                while i < n invariant { i >= 0 && i <= n } {
+                    let lt = lines[i].trim()
+                    if !lt.starts_with(">") {
+                        break
+                    }
+                    let lc = lt.chars()
+                    let llen = lc.len().to_i64()
+                    let stripped = if llen > 1 && lc[1] == ' ' {
+                        chars_slice(lc, 2, llen)
+                    } else if llen > 1 {
+                        chars_slice(lc, 1, llen)
+                    } else {
+                        ""
+                    }
+                    q_lines.push(stripped)
+                    i += 1
+                }
+                let q_kids = self.parse_block_lines(q_lines)
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.BlockQuote,
+                    level: 0,
+                    ordered: false,
+                    lang: "",
+                    code: "",
+                    inlines: Vec.new(),
+                    children: q_kids,
+                    table_cols: 0,
+                    table_headers: Vec.new(),
+                    table_cells: Vec.new(),
+                }))
+                continue
+            }
+
+            // GFM Pipe Table
+            if trimmed.contains("|") && i + 1 < n && is_table_separator(lines[i + 1]) {
+                let headers = split_table_row(trimmed)
+                let cols = headers.len().to_i64()
+                let mut cells: Vec<str> = Vec.new()
+                i += 2
+                while i < n invariant { i >= 0 && i <= n } {
+                    let rt = lines[i].trim()
+                    if rt.is_empty() || !rt.contains("|") {
+                        break
+                    }
+                    let row = split_table_row(rt)
+                    let rn = row.len().to_i64()
+                    let mut c = 0
+                    while c < cols invariant { c >= 0 && c <= cols } {
+                        if c < rn {
+                            cells.push(row[c])
+                        } else {
+                            cells.push("")
+                        }
+                        c += 1
+                    }
+                    i += 1
+                }
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.Table,
+                    level: 0,
+                    ordered: false,
+                    lang: "",
+                    code: "",
+                    inlines: Vec.new(),
+                    children: Vec.new(),
+                    table_cols: cols,
+                    table_headers: headers,
+                    table_cells: cells,
+                }))
+                continue
+            }
+
+            // Unordered List: - / * / +
+            if is_unordered_item(trimmed) {
+                let mut item_ids: Vec<i64> = Vec.new()
+                while i < n invariant { i >= 0 && i <= n } {
+                    let lt = lines[i].trim()
+                    if !is_unordered_item(lt) {
+                        break
+                    }
+                    let lc = lt.chars()
+                    let llen = lc.len().to_i64()
+                    let item_txt = chars_slice(lc, 2, llen).trim()
+                    let inl = self.parse_inlines(item_txt)
+                    item_ids.push(self.push_block(MdBlock {
+                        kind: BlockKind.ListItem,
+                        level: 0,
+                        ordered: false,
+                        lang: "",
+                        code: "",
+                        inlines: inl,
+                        children: Vec.new(),
+                        table_cols: 0,
+                        table_headers: Vec.new(),
+                        table_cells: Vec.new(),
+                    }))
+                    i += 1
+                }
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.List,
+                    level: 0,
+                    ordered: false,
+                    lang: "",
+                    code: "",
+                    inlines: Vec.new(),
+                    children: item_ids,
+                    table_cols: 0,
+                    table_headers: Vec.new(),
+                    table_cells: Vec.new(),
+                }))
+                continue
+            }
+
+            // Ordered List: 1. / 2.
+            if ordered_item_content_start(trimmed) > 0 {
+                let mut item_ids: Vec<i64> = Vec.new()
+                while i < n invariant { i >= 0 && i <= n } {
+                    let lt = lines[i].trim()
+                    let start = ordered_item_content_start(lt)
+                    if start < 0 {
+                        break
+                    }
+                    let lc = lt.chars()
+                    let llen = lc.len().to_i64()
+                    let item_txt = chars_slice(lc, start, llen).trim()
+                    let inl = self.parse_inlines(item_txt)
+                    item_ids.push(self.push_block(MdBlock {
+                        kind: BlockKind.ListItem,
+                        level: 0,
+                        ordered: true,
+                        lang: "",
+                        code: "",
+                        inlines: inl,
+                        children: Vec.new(),
+                        table_cols: 0,
+                        table_headers: Vec.new(),
+                        table_cells: Vec.new(),
+                    }))
+                    i += 1
+                }
+                block_ids.push(self.push_block(MdBlock {
+                    kind: BlockKind.List,
+                    level: 0,
+                    ordered: true,
+                    lang: "",
+                    code: "",
+                    inlines: Vec.new(),
+                    children: item_ids,
+                    table_cols: 0,
+                    table_headers: Vec.new(),
+                    table_cells: Vec.new(),
+                }))
+                continue
+            }
+
+            // Paragraph: collect contiguous normal text lines
+            let mut para_text = ""
+            while i < n invariant { i >= 0 && i <= n } {
+                let lt = lines[i].trim()
+                if lt.is_empty()
+                    || lt.starts_with("```")
+                    || lt.starts_with(">")
+                    || parse_heading_level(lt) > 0
+                    || is_thematic_break(lt)
+                    || is_unordered_item(lt)
+                    || ordered_item_content_start(lt) > 0
+                {
+                    break
+                }
+                if lt.contains("|") && i + 1 < n && is_table_separator(lines[i + 1]) {
+                    break
+                }
+                if !para_text.is_empty() {
+                    para_text.push_str(" ")
+                }
+                para_text.push_str(lt)
+                i += 1
+            }
+            let inl = self.parse_inlines(para_text)
+            block_ids.push(self.push_block(MdBlock {
+                kind: BlockKind.Paragraph,
+                level: 0,
+                ordered: false,
+                lang: "",
+                code: "",
+                inlines: inl,
+                children: Vec.new(),
+                table_cols: 0,
+                table_headers: Vec.new(),
+                table_cells: Vec.new(),
+            }))
+        }
+
+        block_ids
+    }
+
+    /// Parses a complete Markdown document into an arena AST.
+    @sanctuary
+    pub fn parse(markdown: str) -> MdDocument {
+        let mut doc = MdDocument.new()
+        let lines = markdown.lines()
+        let roots = doc.parse_block_lines(lines)
+        doc.root_blocks = roots
+        doc
+    }
+
+    // ========================================================================
+    // HTML5 Renderer
+    // ========================================================================
+
+    @sanctuary
+    fn render_inlines_html(self, ids: Vec<i64>) -> str {
+        let n = ids.len().to_i64()
+        let mut out = ""
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let node = self.inlines[ids[i]]
+            match node.kind {
+                InlineKind.Text => {
+                    out.push_str(escape_html(node.text))
+                }
+                InlineKind.Code => {
+                    out.push_str("<code>${escape_html(node.text)}</code>")
+                }
+                InlineKind.Emphasis => {
+                    let inner = self.render_inlines_html(node.children)
+                    out.push_str("<em>${inner}</em>")
+                }
+                InlineKind.Strong => {
+                    let inner = self.render_inlines_html(node.children)
+                    out.push_str("<strong>${inner}</strong>")
+                }
+                InlineKind.Link => {
+                    let inner = self.render_inlines_html(node.children)
+                    out.push_str("<a href=\"${escape_html(node.url)}\">${inner}</a>")
+                }
+                InlineKind.Image => {
+                    out.push_str("<img src=\"${escape_html(node.url)}\" alt=\"${escape_html(node.text)}\" />")
+                }
+            }
+            i += 1
+        }
+        out
+    }
+
+    @sanctuary
+    fn render_inlines_plain(self, ids: Vec<i64>) -> str {
+        let n = ids.len().to_i64()
+        let mut out = ""
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let node = self.inlines[ids[i]]
+            match node.kind {
+                InlineKind.Text => { out.push_str(node.text) }
+                InlineKind.Code => { out.push_str(node.text) }
+                InlineKind.Image => { out.push_str(node.text) }
+                InlineKind.Emphasis => { out.push_str(self.render_inlines_plain(node.children)) }
+                InlineKind.Strong => { out.push_str(self.render_inlines_plain(node.children)) }
+                InlineKind.Link => { out.push_str(self.render_inlines_plain(node.children)) }
+            }
+            i += 1
+        }
+        out
+    }
+
+    @sanctuary
+    fn render_blocks_html(self, ids: Vec<i64>) -> str {
+        let n = ids.len().to_i64()
+        let mut out = ""
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let blk = self.blocks[ids[i]]
+            match blk.kind {
+                BlockKind.Heading => {
+                    let plain = self.render_inlines_plain(blk.inlines.clone())
+                    let slug = slugify(plain)
+                    let inner = self.render_inlines_html(blk.inlines)
+                    out.push_str("<h${blk.level} id=\"${slug}\">${inner}</h${blk.level}>\n")
+                }
+                BlockKind.Paragraph => {
+                    let inner = self.render_inlines_html(blk.inlines)
+                    out.push_str("<p>${inner}</p>\n")
+                }
+                BlockKind.CodeBlock => {
+                    if blk.lang.is_empty() {
+                        out.push_str("<pre><code>${escape_html(blk.code)}</code></pre>\n")
+                    } else {
+                        out.push_str("<pre><code class=\"language-${escape_html(blk.lang)}\">${escape_html(blk.code)}</code></pre>\n")
+                    }
+                }
+                BlockKind.BlockQuote => {
+                    let inner = self.render_blocks_html(blk.children)
+                    out.push_str("<blockquote>\n${inner}</blockquote>\n")
+                }
+                BlockKind.List => {
+                    let tag = if blk.ordered { "ol" } else { "ul" }
+                    let inner = self.render_blocks_html(blk.children)
+                    out.push_str("<${tag}>\n${inner}</${tag}>\n")
+                }
+                BlockKind.ListItem => {
+                    let inner = self.render_inlines_html(blk.inlines)
+                    out.push_str("<li>${inner}</li>\n")
+                }
+                BlockKind.ThematicBreak => {
+                    out.push_str("<hr />\n")
+                }
+                BlockKind.Table => {
+                    out.push_str("<table>\n<thead><tr>")
+                    let hc = blk.table_headers.len().to_i64()
+                    let mut hi = 0
+                    while hi < hc invariant { hi >= 0 && hi <= hc } {
+                        let cell_doc = MdDocument.parse(blk.table_headers[hi])
+                        let cell_html = if cell_doc.root_blocks.len().to_i64() > 0 {
+                            cell_doc.render_inlines_html(cell_doc.blocks[cell_doc.root_blocks[0]].inlines)
+                        } else {
+                            escape_html(blk.table_headers[hi])
+                        }
+                        out.push_str("<th>${cell_html}</th>")
+                        hi += 1
+                    }
+                    out.push_str("</tr></thead>\n<tbody>\n")
+                    let total_cells = blk.table_cells.len().to_i64()
+                    let cols = if blk.table_cols > 0 { blk.table_cols + 0 } else { 1 }
+                    let mut ci = 0
+                    while ci < total_cells invariant { ci >= 0 && ci <= total_cells } {
+                        if ci % cols == 0 {
+                            out.push_str("<tr>")
+                        }
+                        let cell_doc = MdDocument.parse(blk.table_cells[ci])
+                        let cell_html = if cell_doc.root_blocks.len().to_i64() > 0 {
+                            cell_doc.render_inlines_html(cell_doc.blocks[cell_doc.root_blocks[0]].inlines)
+                        } else {
+                            escape_html(blk.table_cells[ci])
+                        }
+                        out.push_str("<td>${cell_html}</td>")
+                        if (ci + 1) % cols == 0 {
+                            out.push_str("</tr>\n")
+                        }
+                        ci += 1
+                    }
+                    out.push_str("</tbody>\n</table>\n")
+                }
+            }
+            i += 1
+        }
+        out
+    }
+
+    /// Renders the AST into clean HTML5.
+    @sanctuary
+    pub fn render_html(self) -> str {
+        self.render_blocks_html(self.root_blocks.clone())
+    }
+
+    // ========================================================================
+    // Plaintext Renderer & TOC Extractor
+    // ========================================================================
+
+    @sanctuary
+    fn render_blocks_plain(self, ids: Vec<i64>) -> str {
+        let n = ids.len().to_i64()
+        let mut out = ""
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let blk = self.blocks[ids[i]]
+            match blk.kind {
+                BlockKind.Heading => {
+                    out.push_str(self.render_inlines_plain(blk.inlines))
+                    out.push_str("\n\n")
+                }
+                BlockKind.Paragraph => {
+                    out.push_str(self.render_inlines_plain(blk.inlines))
+                    out.push_str("\n\n")
+                }
+                BlockKind.CodeBlock => {
+                    out.push_str(blk.code)
+                    out.push_str("\n\n")
+                }
+                BlockKind.BlockQuote => {
+                    out.push_str(self.render_blocks_plain(blk.children))
+                }
+                BlockKind.List => {
+                    out.push_str(self.render_blocks_plain(blk.children))
+                    out.push_str("\n")
+                }
+                BlockKind.ListItem => {
+                    out.push_str("- ")
+                    out.push_str(self.render_inlines_plain(blk.inlines))
+                    out.push_str("\n")
+                }
+                BlockKind.ThematicBreak => {
+                    out.push_str("---\n\n")
+                }
+                BlockKind.Table => {
+                    let hc = blk.table_headers.len().to_i64()
+                    let mut hi = 0
+                    while hi < hc invariant { hi >= 0 && hi <= hc } {
+                        if hi > 0 { out.push_str(" | ") }
+                        out.push_str(blk.table_headers[hi])
+                        hi += 1
+                    }
+                    out.push_str("\n")
+                    let total = blk.table_cells.len().to_i64()
+                    let cols = if blk.table_cols > 0 { blk.table_cols + 0 } else { 1 }
+                    let mut ci = 0
+                    while ci < total invariant { ci >= 0 && ci <= total } {
+                        if ci % cols > 0 { out.push_str(" | ") }
+                        out.push_str(blk.table_cells[ci])
+                        if (ci + 1) % cols == 0 { out.push_str("\n") }
+                        ci += 1
+                    }
+                    out.push_str("\n")
+                }
+            }
+            i += 1
+        }
+        out
+    }
+
+    /// Renders the AST into clean plain text without Markdown syntax.
+    @sanctuary
+    pub fn render_plaintext(self) -> str {
+        self.render_blocks_plain(self.root_blocks.clone()).trim()
+    }
+
+    /// Extracts all headings into a structured Table of Contents (`level`, `text`, `slug`).
+    @sanctuary
+    pub fn extract_toc(self) -> Vec<TocEntry> {
+        let mut toc: Vec<TocEntry> = Vec.new()
+        let n = self.blocks.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let blk = self.blocks[i]
+            match blk.kind {
+                BlockKind.Heading => {
+                    let plain = self.render_inlines_plain(blk.inlines)
+                    toc.push(TocEntry {
+                        level: blk.level,
+                        text: plain.clone(),
+                        slug: slugify(plain),
+                    })
+                }
+                _ => {}
+            }
+            i += 1
+        }
+        toc
+    }
+}
+
+// ============================================================================
+// Convenience Top-Level Functions
+// ============================================================================
+
+@sanctuary
+pub fn to_html(markdown: str) -> str {
+    MdDocument.parse(markdown).render_html()
+}
+
+@sanctuary
+pub fn to_plaintext(markdown: str) -> str {
+    MdDocument.parse(markdown).render_plaintext()
+}
+
+@sanctuary
+pub fn extract_toc(markdown: str) -> Vec<TocEntry> {
+    MdDocument.parse(markdown).extract_toc()
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "md headings inline formatting links images and html escaping" {
+    let src = "# Stone *Language* Spec\n\nBuilt on **Rock** with `sanctuary` & [Docs](https://stone.dev) plus ![Logo](logo.png).\n"
+    let doc = MdDocument.parse(src)
+    let html = doc.render_html()
+    assert html.contains("<h1 id=\"stone-language-spec\">Stone <em>Language</em> Spec</h1>")
+    assert html.contains("<strong>Rock</strong>")
+    assert html.contains("<code>sanctuary</code>")
+    assert html.contains("&amp;")
+    assert html.contains("<a href=\"https://stone.dev\">Docs</a>")
+    assert html.contains("<img src=\"logo.png\" alt=\"Logo\" />")
+
+    let plain = doc.render_plaintext()
+    assert plain.contains("Stone Language Spec")
+    assert plain.contains("Built on Rock with sanctuary & Docs plus Logo.")
+}
+
+test "md code blocks blockquotes lists thematic breaks and GFM tables" {
+    let src = "## Overview\n\n> Quoted **wisdom** here\n\n- Alpha\n- Beta\n\n1. First\n2. Second\n\n---\n\n```stone\nfn add(a: i64, b: i64) -> i64 { a + b }\n```\n\n| Name | Status |\n| --- | --- |\n| ZIP | **Pass** |\n| LZ4 | `Fast` |\n"
+    let html = to_html(src)
+    assert html.contains("<blockquote>\n<p>Quoted <strong>wisdom</strong> here</p>\n</blockquote>")
+    assert html.contains("<ul>\n<li>Alpha</li>\n<li>Beta</li>\n</ul>")
+    assert html.contains("<ol>\n<li>First</li>\n<li>Second</li>\n</ol>")
+    assert html.contains("<hr />")
+    assert html.contains("<pre><code class=\"language-stone\">fn add(a: i64, b: i64) -&gt; i64 { a + b }</code></pre>")
+    assert html.contains("<table>\n<thead><tr><th>Name</th><th>Status</th></tr></thead>")
+    assert html.contains("<td><strong>Pass</strong></td>")
+    assert html.contains("<td><code>Fast</code></td>")
+}
+
+test "md TOC extractor generates nested levels and URL-safe slugs" {
+    let src = "# Architecture Guide\n\nIntro paragraph.\n\n## Core Memory Safety\n\n### Linear Types & Views\n\n## Verification Engine\n"
+    let toc = extract_toc(src)
+    assert toc.len().to_i64() == 4
+    assert toc[0].level == 1 && toc[0].text == "Architecture Guide" && toc[0].slug == "architecture-guide"
+    assert toc[1].level == 2 && toc[1].slug == "core-memory-safety"
+    assert toc[2].level == 3 && toc[2].slug == "linear-types-views"
+    assert toc[3].level == 2 && toc[3].slug == "verification-engine"
+}

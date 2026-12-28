@@ -1,0 +1,903 @@
+/// Stone-KiCad Core — KiCad 10 S-Expression Parser & Span-Preserving Incremental Editor (`sexpr`)
+///
+/// 100% `@sanctuary` pure, zero imports, zero recursion.
+/// - Scans `src.as_bytes()` (`Bytes`) directly in a single iterative pass using an explicit
+///   open-list stack (handles 50,000+ deep nested parentheses with O(1) call-stack depth).
+/// - Extracts atoms and unescaped quoted strings with O(len) `src.slice_bytes(start, end)`.
+/// - Tracks exact UTF-8 byte spans `[start, end)` on every `SNode` so `apply_span_edits`
+///   can perform KiCad Blood-style smart selective saving, leaving 100% of untouched bytes verbatim.
+
+// ============================================================================
+// Public Data Structures
+// ============================================================================
+
+/// Node kind tags (`0 = List`, `1 = Atom`, `2 = QuotedString`).
+pub const SNODE_LIST: i64 = 0
+pub const SNODE_ATOM: i64 = 1
+pub const SNODE_STRING: i64 = 2
+
+pub struct SNode {
+    pub kind: i64,
+    pub text: str,
+    pub start: i64,
+    pub end: i64,
+    pub children: Vec<i64>,
+}
+
+pub struct SExprDoc {
+    pub src: str,
+    pub nodes: Vec<SNode>,
+    pub root: i64,
+}
+
+pub struct SpanEdit {
+    pub start: i64,
+    pub end: i64,
+    pub replacement: str,
+}
+
+// ============================================================================
+// Internal Pure Helpers
+// ============================================================================
+
+@sanctuary
+fn is_ws_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@sanctuary
+fn is_atom_delim(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 40u8 || c == 41u8 || c == 34u8
+}
+
+/// Decodes backslash escapes inside `src[start..end)` using UTF-8-safe byte slicing.
+/// All escape introducers (`\`, `"`, `n`, `t`, `r`) are ASCII < 0x80, so every
+/// `slice_bytes` boundary is guaranteed to lie on a valid UTF-8 codepoint boundary.
+@sanctuary
+fn unescape_sexpr_string(src: str, bytes: Bytes, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let mut out = ""
+    let mut chunk_start = start
+    let mut i = start
+    while i < end invariant { i >= start && chunk_start >= start && chunk_start <= end } {
+        if bytes[i] == 92u8 && i + 1 < end {
+            if i > chunk_start {
+                out.push_str(src.slice_bytes(chunk_start, i))
+            }
+            let esc = bytes[i + 1]
+            if esc == 34u8 {
+                out.push_str("\"")
+                i += 2
+                chunk_start = i
+            } else if esc == 92u8 {
+                out.push_str("\\")
+                i += 2
+                chunk_start = i
+            } else if esc == 110u8 {
+                out.push_str("\n")
+                i += 2
+                chunk_start = i
+            } else if esc == 116u8 {
+                out.push_str("\t")
+                i += 2
+                chunk_start = i
+            } else if esc == 114u8 {
+                out.push_str("\r")
+                i += 2
+                chunk_start = i
+            } else {
+                // Unknown escape: drop the backslash, keep the following UTF-8 char intact.
+                i += 1
+                chunk_start = i
+            }
+        } else {
+            i += 1
+        }
+    }
+    if chunk_start < end {
+        out.push_str(src.slice_bytes(chunk_start, end))
+    }
+    out
+}
+
+/// Computes `10.0^exp` for non-negative `exp` using binary exponentiation.
+@sanctuary
+fn pow10_pos(exp: i64) -> f64
+    requires { exp >= 0 }
+{
+    if exp == 0 {
+        return 1.0
+    }
+    if exp == 1 {
+        return 10.0
+    }
+    if exp == 2 {
+        return 100.0
+    }
+    if exp == 3 {
+        return 1000.0
+    }
+    if exp == 4 {
+        return 10000.0
+    }
+    if exp == 5 {
+        return 100000.0
+    }
+    if exp == 6 {
+        return 1000000.0
+    }
+    let mut res = 1.0
+    let mut base = 10.0
+    let mut e = exp
+    while e > 0 invariant { e >= 0 } {
+        if (e & 1) != 0 {
+            res = res * base
+        }
+        e = e >> 1
+        if e > 0 {
+            base = base * base
+        }
+    }
+    res
+}
+
+// ============================================================================
+// Iterative KiCad 10 S-Expression Parser
+// ============================================================================
+
+/// Parses a KiCad 10 S-expression document into a flat arena `SExprDoc`.
+/// Iterative (zero recursion): safe on 50,000+ deep nested parentheses and malformed input.
+@sanctuary
+pub fn parse_sexpr(src: str) -> Result<SExprDoc, str> {
+    let bytes = src.as_bytes()
+    let n = bytes.len().to_i64()
+
+    let mut est_nodes = (n / 12) + 16
+    if est_nodes > 2097152 {
+        est_nodes = 2097152
+    }
+    let mut nodes: Vec<SNode> = Vec.with_capacity(est_nodes)
+    let mut open_stack: Vec<i64> = Vec.with_capacity(64)
+    let mut top_roots: Vec<i64> = Vec.new()
+
+    let mut pos: i64 = 0
+    // Skip optional UTF-8 BOM (EF BB BF).
+    if n >= 3 && bytes[0] == 239u8 && bytes[1] == 187u8 && bytes[2] == 191u8 {
+        pos = 3
+    }
+
+    let mut cur_parent: i64 = -1
+
+    while pos < n invariant { pos >= 0 && pos <= n } {
+        // Fast inner loop over ASCII whitespace runs without outer loop overhead.
+        while pos < n && is_ws_byte(bytes[pos]) invariant { pos >= 0 && pos <= n } {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let c = bytes[pos]
+
+        // Skip line comments (`;` or `#`) to end of line.
+        if c == 59u8 || c == 35u8 {
+            pos += 1
+            while pos < n && bytes[pos] != 10u8 invariant { pos >= 0 && pos <= n } {
+                pos += 1
+            }
+            continue
+        }
+
+        // Open list `(`
+        if c == 40u8 {
+            let node_idx: i64 = nodes.len().to_i64()
+            nodes.push(SNode {
+                kind: SNODE_LIST,
+                text: "",
+                start: pos,
+                end: pos + 1,
+                children: Vec.new(),
+            })
+            if cur_parent >= 0 {
+                nodes[cur_parent].children.push(node_idx)
+            } else {
+                top_roots.push(node_idx)
+            }
+            open_stack.push(node_idx)
+            cur_parent = node_idx
+            pos += 1
+            continue
+        }
+
+        // Close list `)`
+        if c == 41u8 {
+            let stack_len: i64 = open_stack.len().to_i64()
+            if stack_len == 0 {
+                return Result.Err("unexpected closing ')' at byte ${pos}")
+            }
+            let open_idx: i64 = cur_parent
+            let _ = open_stack.pop()
+            pos += 1
+            nodes[open_idx].end = pos
+            if stack_len > 1 {
+                cur_parent = open_stack[stack_len - 2]
+            } else {
+                cur_parent = -1
+            }
+            continue
+        }
+
+        // Double-quoted string `"..."`
+        if c == 34u8 {
+            let span_start: i64 = pos
+            pos += 1
+            let content_start: i64 = pos
+            let mut has_escape = false
+            let mut closed = false
+            let mut content_end: i64 = pos
+
+            while pos < n invariant { pos >= 0 && pos <= n } {
+                let b = bytes[pos]
+                if b == 92u8 {
+                    has_escape = true
+                    if pos + 1 >= n {
+                        return Result.Err("unterminated escape sequence in string at byte ${span_start}")
+                    }
+                    pos += 2
+                } else if b == 34u8 {
+                    content_end = pos
+                    pos += 1
+                    closed = true
+                    break
+                } else {
+                    pos += 1
+                }
+            }
+
+            if !closed {
+                return Result.Err("unterminated quoted string starting at byte ${span_start}")
+            }
+
+            let text = if has_escape {
+                unescape_sexpr_string(src, bytes, content_start, content_end)
+            } else {
+                src.slice_bytes(content_start, content_end)
+            }
+
+            let node_idx: i64 = nodes.len().to_i64()
+            nodes.push(SNode {
+                kind: SNODE_STRING,
+                text: text,
+                start: span_start,
+                end: pos,
+                children: Vec.new(),
+            })
+            if cur_parent >= 0 {
+                nodes[cur_parent].children.push(node_idx)
+            } else {
+                top_roots.push(node_idx)
+            }
+            continue
+        }
+
+        // Unquoted atom
+        let atom_start: i64 = pos
+        while pos < n && !is_atom_delim(bytes[pos]) invariant { pos >= 0 && pos <= n } {
+            pos += 1
+        }
+        let atom_text = src.slice_bytes(atom_start, pos)
+        let node_idx: i64 = nodes.len().to_i64()
+        nodes.push(SNode {
+            kind: SNODE_ATOM,
+            text: atom_text,
+            start: atom_start,
+            end: pos,
+            children: Vec.new(),
+        })
+        if cur_parent >= 0 {
+            nodes[cur_parent].children.push(node_idx)
+        } else {
+            top_roots.push(node_idx)
+        }
+    }
+
+    let rem_open = open_stack.len().to_i64()
+    if rem_open > 0 {
+        let unclosed_idx = open_stack[rem_open - 1]
+        let unclosed_at = nodes[unclosed_idx].start
+        return Result.Err("unclosed '(' starting at byte ${unclosed_at}")
+    }
+
+    let root_count = top_roots.len().to_i64()
+    if root_count == 0 {
+        return Result.Err("empty S-expression document")
+    }
+    if root_count > 1 {
+        let extra_idx = top_roots[1]
+        let extra_at = nodes[extra_idx].start
+        return Result.Err("unexpected trailing S-expression at byte ${extra_at}")
+    }
+
+    Result.Ok(SExprDoc {
+        src: src.clone(),
+        nodes: move nodes,
+        root: top_roots[0],
+    })
+}
+
+// ============================================================================
+// Fast Non-Cloning Arena Accessors
+// ============================================================================
+
+@sanctuary
+pub fn snode_tag(doc: SExprDoc, idx: i64) -> str {
+    let n = doc.nodes.len().to_i64()
+    if idx < 0 || idx >= n {
+        return ""
+    }
+    if doc.nodes[idx].kind != SNODE_LIST {
+        return ""
+    }
+    if doc.nodes[idx].children.len().to_i64() == 0 {
+        return ""
+    }
+    let first = doc.nodes[idx].children[0]
+    if first < 0 || first >= n {
+        return ""
+    }
+    doc.nodes[first].text.clone()
+}
+
+@sanctuary
+pub fn snode_child_count(doc: SExprDoc, idx: i64) -> i64 {
+    let n = doc.nodes.len().to_i64()
+    if idx < 0 || idx >= n {
+        return 0
+    }
+    doc.nodes[idx].children.len().to_i64()
+}
+
+@sanctuary
+pub fn snode_child_at(doc: SExprDoc, idx: i64, pos: i64) -> i64 {
+    let n = doc.nodes.len().to_i64()
+    if idx < 0 || idx >= n || pos < 0 {
+        return -1
+    }
+    let cnt = doc.nodes[idx].children.len().to_i64()
+    if pos >= cnt {
+        return -1
+    }
+    doc.nodes[idx].children[pos]
+}
+
+@sanctuary
+pub fn snode_atom_at(doc: SExprDoc, idx: i64, pos: i64) -> str {
+    let cid = snode_child_at(doc, idx, pos)
+    let n = doc.nodes.len().to_i64()
+    if cid < 0 || cid >= n {
+        return ""
+    }
+    if doc.nodes[cid].kind == SNODE_LIST {
+        return ""
+    }
+    doc.nodes[cid].text.clone()
+}
+
+@sanctuary
+pub fn snode_f64_at(doc: SExprDoc, idx: i64, pos: i64, fallback: f64) -> f64 {
+    let cid = snode_child_at(doc, idx, pos)
+    let n = doc.nodes.len().to_i64()
+    if cid < 0 || cid >= n {
+        return fallback
+    }
+    if doc.nodes[cid].kind == SNODE_LIST {
+        return fallback
+    }
+    parse_f64_fast(doc.nodes[cid].text, fallback)
+}
+
+@sanctuary
+pub fn snode_i64_at(doc: SExprDoc, idx: i64, pos: i64, fallback: i64) -> i64 {
+    let cid = snode_child_at(doc, idx, pos)
+    let n = doc.nodes.len().to_i64()
+    if cid < 0 || cid >= n {
+        return fallback
+    }
+    if doc.nodes[cid].kind == SNODE_LIST {
+        return fallback
+    }
+    parse_i64_fast(doc.nodes[cid].text, fallback)
+}
+
+@sanctuary
+pub fn snode_find_child(doc: SExprDoc, idx: i64, tag: str) -> i64 {
+    let n = doc.nodes.len().to_i64()
+    if idx < 0 || idx >= n {
+        return -1
+    }
+    let cnt = doc.nodes[idx].children.len().to_i64()
+    let mut i = 0
+    while i < cnt invariant { i >= 0 && i <= cnt } {
+        let cid = doc.nodes[idx].children[i]
+        if cid >= 0 && cid < n && doc.nodes[cid].kind == SNODE_LIST {
+            if doc.nodes[cid].children.len().to_i64() > 0 {
+                let first = doc.nodes[cid].children[0]
+                if first >= 0 && first < n && doc.nodes[first].text == tag {
+                    return cid
+                }
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+// ============================================================================
+// Fast Non-Trapping Byte-Loop Numeric Parsers
+// ============================================================================
+
+/// Fast byte-loop `i64` parser that never traps or overflows; returns `fallback` on invalid input.
+@sanctuary
+pub fn parse_i64_fast(s: str, fallback: i64) -> i64 {
+    let b = s.as_bytes()
+    let n = b.len().to_i64()
+    let mut i: i64 = 0
+
+    while i < n && is_ws_byte(b[i]) invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i >= n {
+        return fallback
+    }
+
+    let mut neg = false
+    if b[i] == 45u8 {
+        neg = true
+        i += 1
+    } else if b[i] == 43u8 {
+        i += 1
+    }
+
+    let mut has_digit = false
+    let mut acc: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            has_digit = true
+            let d = (ch - 48u8).to_i64()
+            if neg {
+                // Accumulate negatively so i64::MIN (-9223372036854775808) parses without overflow.
+                if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
+                    return fallback
+                }
+                acc = acc * 10 - d
+            } else {
+                if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+                    return fallback
+                }
+                acc = acc * 10 + d
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+
+    if !has_digit {
+        return fallback
+    }
+
+    while i < n && is_ws_byte(b[i]) invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i < n {
+        return fallback
+    }
+    acc
+}
+
+/// Fast byte-loop `f64` parser handling sign, decimals, and scientific `e`/`E` without trapping.
+@sanctuary
+pub fn parse_f64_fast(s: str, fallback: f64) -> f64 {
+    let b = s.as_bytes()
+    let n = b.len().to_i64()
+    let mut i: i64 = 0
+
+    while i < n && is_ws_byte(b[i]) invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i >= n {
+        return fallback
+    }
+
+    let mut neg = false
+    if b[i] == 45u8 {
+        neg = true
+        i += 1
+    } else if b[i] == 43u8 {
+        i += 1
+    }
+
+    let mut has_digit = false
+    let mut mant: i64 = 0
+    let mut sig_digits: i64 = 0
+    let mut exp10: i64 = 0
+
+    // Integer part
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = b[i]
+        if ch >= 48u8 && ch <= 57u8 {
+            has_digit = true
+            let d = (ch - 48u8).to_i64()
+            if sig_digits > 0 || d != 0 {
+                if sig_digits < 18 {
+                    mant = mant * 10 + d
+                    sig_digits += 1
+                } else {
+                    exp10 += 1
+                }
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+
+    // Fractional part
+    if i < n && b[i] == 46u8 {
+        i += 1
+        while i < n invariant { i >= 0 && i <= n } {
+            let ch = b[i]
+            if ch >= 48u8 && ch <= 57u8 {
+                has_digit = true
+                let d = (ch - 48u8).to_i64()
+                if sig_digits == 0 && d == 0 {
+                    exp10 -= 1
+                } else if sig_digits < 18 {
+                    mant = mant * 10 + d
+                    sig_digits += 1
+                    exp10 -= 1
+                }
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if !has_digit {
+        return fallback
+    }
+
+    // Optional scientific exponent (`e` / `E`)
+    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1
+        let mut exp_neg = false
+        if i < n && b[i] == 45u8 {
+            exp_neg = true
+            i += 1
+        } else if i < n && b[i] == 43u8 {
+            i += 1
+        }
+        let mut has_exp_digit = false
+        let mut exp_val: i64 = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let ch = b[i]
+            if ch >= 48u8 && ch <= 57u8 {
+                has_exp_digit = true
+                if exp_val < 10000 {
+                    exp_val = exp_val * 10 + (ch - 48u8).to_i64()
+                }
+                i += 1
+            } else {
+                break
+            }
+        }
+        if !has_exp_digit {
+            return fallback
+        }
+        if exp_neg {
+            exp10 -= exp_val
+        } else {
+            exp10 += exp_val
+        }
+    }
+
+    while i < n && is_ws_byte(b[i]) invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i < n {
+        return fallback
+    }
+
+    if mant == 0 {
+        return 0.0
+    }
+
+    let mut val = mant.to_f64()
+    if exp10 > 0 {
+        if exp10 > 308 {
+            return fallback
+        }
+        val = val * pow10_pos(exp10)
+    } else if exp10 < 0 {
+        let neg_e = 0 - exp10
+        if neg_e > 350 {
+            val = 0.0
+        } else if neg_e > 300 {
+            val = (val / pow10_pos(300)) / pow10_pos(neg_e - 300)
+        } else {
+            val = val / pow10_pos(neg_e)
+        }
+    }
+
+    if neg {
+        0.0 - val
+    } else {
+        val
+    }
+}
+
+// ============================================================================
+// Smart Selective Incremental Span Editing
+// ============================================================================
+
+/// Applies non-overlapping byte-span edits to `src` in ascending `start` order.
+/// Copies untouched regions verbatim via O(len) `src.slice_bytes(...)`.
+@sanctuary
+pub fn apply_span_edits(src: str, edits: Vec<SpanEdit>) -> str {
+    let edit_count = edits.len().to_i64()
+    if edit_count == 0 {
+        return src.clone()
+    }
+
+    let mut sorted: Vec<SpanEdit> = edits.clone()
+    sorted.sort_by(|a: SpanEdit, b: SpanEdit| {
+        if a.start != b.start {
+            a.start - b.start
+        } else {
+            a.end - b.end
+        }
+    })
+
+    let src_len: i64 = src.len().to_i64()
+    let mut cursor: i64 = 0
+    let mut out = ""
+    let mut i: i64 = 0
+
+    while i < edit_count invariant { i >= 0 && i <= edit_count && cursor >= 0 && cursor <= src_len } {
+        let mut s: i64 = sorted[i].start + 0
+        let mut e: i64 = sorted[i].end + 0
+        if s < 0 {
+            s = 0
+        }
+        if s > src_len {
+            s = src_len
+        }
+        if e < s {
+            e = s
+        }
+        if e > src_len {
+            e = src_len
+        }
+        // Maintain strict monotonicity: skip any edit overlapping an already-applied span.
+        if s >= cursor {
+            if s > cursor {
+                out.push_str(src.slice_bytes(cursor, s))
+            }
+            out.push_str(sorted[i].replacement)
+            cursor = e
+        }
+        i += 1
+    }
+
+    if cursor < src_len {
+        out.push_str(src.slice_bytes(cursor, src_len))
+    }
+    out
+}
+
+// ============================================================================
+// BFS Model Checking (`verify`)
+// ============================================================================
+
+/// Exhaustive finite-state verification of monotonic span-edit splicing & byte conservation.
+verify "sexpr_span_edit_monotonic" {
+    state src_len: i64 = 12
+    state cursor: i64 = 0
+    state out_len: i64 = 0
+    state applied: i64 = 0
+    state skipped: i64 = 0
+    state total_removed: i64 = 0
+    state total_inserted: i64 = 0
+    state finished: bool = false
+
+    // Apply a non-overlapping replacement span of length 2 after a 1-byte untouched gap.
+    action apply_replace when !finished && cursor + 3 <= src_len && applied < 4 {
+        // Untouched gap of 1 byte + replaced span of 2 bytes with 3-byte replacement.
+        cursor += 3
+        total_removed += 2
+        total_inserted += 3
+        out_len += 4
+        applied += 1
+    }
+
+    // Apply a zero-width insertion at the current cursor.
+    action apply_insert when !finished && applied < 4 {
+        total_inserted += 2
+        out_len += 2
+        applied += 1
+    }
+
+    // Delete a 2-byte span immediately at cursor.
+    action apply_delete when !finished && cursor + 2 <= src_len && applied < 4 {
+        cursor += 2
+        total_removed += 2
+        applied += 1
+    }
+
+    // Skip an overlapping edit (`s < cursor`) without moving cursor or emitting bytes.
+    action skip_overlap when !finished && cursor > 0 && skipped < 2 {
+        skipped += 1
+    }
+
+    // Copy remaining untouched tail bytes `[cursor, src_len)`.
+    action finalize_tail when !finished {
+        let tail = src_len - cursor
+        out_len += tail
+        cursor = src_len
+        finished = true
+    }
+
+    invariant { cursor >= 0 && cursor <= src_len }
+    invariant { out_len >= 0 }
+    invariant { total_removed >= 0 && total_removed <= cursor }
+    invariant { out_len == cursor - total_removed + total_inserted }
+    invariant { !finished || cursor == src_len }
+    invariant { !finished || out_len == src_len - total_removed + total_inserted }
+    max_states = 512
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "sexpr parse basic kicad tree, escapes, comments, and exact spans" {
+    let src = "; header comment\n(kicad_pcb (version 20240108) (generator \"pcbnew \\\"10\\\"\\n\\t\\\\ok\") (segment (start 10.5 -2.25) (end 20 30) (net 3)))"
+    let mut parsed_ok = true
+    let doc = match parse_sexpr(src) {
+        Result.Ok(d) => d,
+        Result.Err(_) => {
+            parsed_ok = false
+            SExprDoc { src: "", nodes: Vec.new(), root: -1 }
+        }
+    }
+    assert parsed_ok
+    assert snode_tag(doc, doc.root) == "kicad_pcb"
+    assert snode_child_count(doc, doc.root) == 4
+
+    let ver = snode_find_child(doc, doc.root, "version")
+    assert ver >= 0
+    assert snode_i64_at(doc, ver, 1, -1) == 20240108
+
+    let gen = snode_find_child(doc, doc.root, "generator")
+    assert gen >= 0
+    assert snode_atom_at(doc, gen, 1) == "pcbnew \"10\"\n\t\\ok"
+
+    let seg = snode_find_child(doc, doc.root, "segment")
+    assert seg >= 0
+    let st = snode_find_child(doc, seg, "start")
+    assert (snode_f64_at(doc, st, 1, 0.0) - 10.5).abs() < 1.0e-12
+    assert (snode_f64_at(doc, st, 2, 0.0) - (-2.25)).abs() < 1.0e-12
+
+    // Exact byte span verification
+    let seg_start: i64 = doc.nodes[seg].start + 0
+    let seg_end: i64 = doc.nodes[seg].end + 0
+    let seg_slice = src.slice_bytes(seg_start, seg_end)
+    assert seg_slice == "(segment (start 10.5 -2.25) (end 20 30) (net 3))"
+    assert snode_child_at(doc, seg, 99) == -1
+    assert snode_find_child(doc, doc.root, "nonexistent") == -1
+}
+
+test "sexpr rejects malformed inputs without trapping" {
+    let mut all_rejected = true
+    match parse_sexpr("") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    match parse_sexpr("(a (b c)") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    match parse_sexpr("(a b))") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    match parse_sexpr("(a \"unterminated)") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    match parse_sexpr("(a) (b)") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    assert all_rejected
+}
+
+test "sexpr iterative parser handles deep nesting" {
+    let depth: i64 = 2000
+    let mut s = ""
+    let mut i: i64 = 0
+    while i < depth invariant { i >= 0 && i <= depth } {
+        s.push_str("(")
+        i += 1
+    }
+    s.push_str("leaf")
+    i = 0
+    while i < depth invariant { i >= 0 && i <= depth } {
+        s.push_str(")")
+        i += 1
+    }
+    let mut parsed_ok = true
+    let doc = match parse_sexpr(s) {
+        Result.Ok(d) => d,
+        Result.Err(_) => {
+            parsed_ok = false
+            SExprDoc { src: "", nodes: Vec.new(), root: -1 }
+        }
+    }
+    assert parsed_ok
+    assert doc.nodes.len().to_i64() == depth + 1
+    assert doc.nodes[doc.root].start == 0
+    assert doc.nodes[doc.root].end == s.len().to_i64()
+}
+
+test "sexpr fast numeric parsers handle edge cases safely" {
+    assert parse_i64_fast("42", -1) == 42
+    assert parse_i64_fast("  -12345  ", 0) == -12345
+    assert parse_i64_fast("+99", 0) == 99
+    let min_i64: i64 = -9223372036854775807 - 1
+    assert parse_i64_fast("-9223372036854775808", 0) == min_i64
+    assert parse_i64_fast("9223372036854775807", 0) == 9223372036854775807
+    assert parse_i64_fast("9223372036854775808", -7) == -7
+    assert parse_i64_fast("12.5", -7) == -7
+    assert parse_i64_fast("abc", -7) == -7
+    assert parse_i64_fast("", -7) == -7
+
+    assert (parse_f64_fast("0.2", -1.0) - 0.2).abs() < 1.0e-12
+    assert (parse_f64_fast("-123.456", 0.0) - (-123.456)).abs() < 1.0e-12
+    assert (parse_f64_fast("1.5e-6", 0.0) - 1.5e-6).abs() < 1.0e-18
+    assert (parse_f64_fast("2.5E+3", 0.0) - 2500.0).abs() < 1.0e-9
+    assert (parse_f64_fast("0", 9.0) - 0.0).abs() < 1.0e-12
+    assert (parse_f64_fast("bad", 9.5) - 9.5).abs() < 1.0e-12
+    assert (parse_f64_fast("1.2e", 9.5) - 9.5).abs() < 1.0e-12
+}
+
+test "sexpr apply_span_edits sorts unsorted edits and leaves untouched bytes verbatim" {
+    let src = "(root (keep \"unchanged\") (a 1) (mid 0) (b 2))"
+    let mut parsed_ok = true
+    let doc = match parse_sexpr(src) {
+        Result.Ok(d) => d,
+        Result.Err(_) => {
+            parsed_ok = false
+            SExprDoc { src: "", nodes: Vec.new(), root: -1 }
+        }
+    }
+    assert parsed_ok
+    let na: i64 = snode_find_child(doc, doc.root, "a")
+    let nb: i64 = snode_find_child(doc, doc.root, "b")
+    let na_s: i64 = doc.nodes[na].start + 0
+    let na_e: i64 = doc.nodes[na].end + 0
+    let nb_s: i64 = doc.nodes[nb].start + 0
+    let nb_e: i64 = doc.nodes[nb].end + 0
+    let mut edits: Vec<SpanEdit> = Vec.new()
+    // Push intentionally out-of-order to verify ascending sort.
+    edits.push(SpanEdit { start: nb_s, end: nb_e, replacement: "(b 200)" })
+    edits.push(SpanEdit { start: na_s, end: na_e, replacement: "(a 100)" })
+
+    let patched = apply_span_edits(src, edits)
+    assert patched == "(root (keep \"unchanged\") (a 100) (mid 0) (b 200))"
+
+    let empty_edits: Vec<SpanEdit> = Vec.new()
+    assert apply_span_edits(src, empty_edits) == src
+}

@@ -1,0 +1,1398 @@
+/// Stone First-Party Package — PostgreSQL Wire Protocol v3.0 Client & Codec (`pkg.pg`)
+///
+/// Full binary PostgreSQL v3.0 (protocol version `196608` / `0x00030000`) frontend
+/// and backend wire message encoder, decoder, stream frame reader, and `Net` /
+/// `LoopbackNet` client + mock Postgres wire server harness:
+/// - **Frontend Messages**: `StartupMessage`, `Query ('Q')`, `Parse ('P')`,
+///   `Bind ('B')`, `Execute ('E')`, `Sync ('S')`, `Terminate ('X')`
+/// - **Backend Messages**: `AuthenticationOk ('R')`, `RowDescription ('T')`,
+///   `DataRow ('D')`, `CommandComplete ('C')`, `ReadyForQuery ('Z')`,
+///   `ErrorResponse ('E')`
+/// - Verified with Demonstratio contracts, unit/property roundtrip tests,
+///   `LoopbackNet` end-to-end wire sessions, and native `-O3` compilation.
+
+// ============================================================================
+// Protocol Constants
+// ============================================================================
+
+pub const PG_PROTOCOL_V3: i64 = 196608 // (3 << 16) | 0
+
+// Frontend message type tags
+pub const MSG_QUERY: i64 = 81      // 'Q'
+pub const MSG_PARSE: i64 = 80      // 'P'
+pub const MSG_BIND: i64 = 66       // 'B'
+pub const MSG_EXECUTE: i64 = 69    // 'E'
+pub const MSG_SYNC: i64 = 83       // 'S'
+pub const MSG_TERMINATE: i64 = 88  // 'X'
+
+// Backend message type tags
+pub const MSG_AUTH: i64 = 82             // 'R'
+pub const MSG_ROW_DESC: i64 = 84         // 'T'
+pub const MSG_DATA_ROW: i64 = 68         // 'D'
+pub const MSG_CMD_COMPLETE: i64 = 67     // 'C'
+pub const MSG_READY_FOR_QUERY: i64 = 90  // 'Z'
+pub const MSG_ERROR_RESP: i64 = 69       // 'E'
+
+// Common PostgreSQL Type OIDs
+pub const OID_BOOL: i64 = 16
+pub const OID_INT8: i64 = 20
+pub const OID_INT2: i64 = 21
+pub const OID_INT4: i64 = 23
+pub const OID_TEXT: i64 = 25
+pub const OID_VARCHAR: i64 = 1043
+
+// Transaction status indicators in ReadyForQuery
+pub const TX_IDLE: i64 = 73        // 'I'
+pub const TX_IN_TX: i64 = 84       // 'T'
+pub const TX_FAILED_TX: i64 = 69   // 'E'
+
+// ============================================================================
+// Pure Binary Big-Endian & C-String Helpers (@sanctuary)
+// ============================================================================
+
+fn push_u8(mut out: Bytes, v: i64) {
+    let m = v % 256
+    let n = if m < 0 { m + 256 } else { m }
+    out.push(n.to_u8())
+}
+
+fn push_u16_be(mut out: Bytes, v: i64) {
+    let u = if v < 0 { v + 65536 } else { v }
+    push_u8(mut out, (u / 256) % 256)
+    push_u8(mut out, u % 256)
+}
+
+fn push_i32_be(mut out: Bytes, v: i64) {
+    let u = if v < 0 { v + 4294967296 } else { v }
+    push_u8(mut out, (u / 16777216) % 256)
+    push_u8(mut out, (u / 65536) % 256)
+    push_u8(mut out, (u / 256) % 256)
+    push_u8(mut out, u % 256)
+}
+
+fn push_cstr(mut out: Bytes, s: str) {
+    let raw = Bytes.from_str(s)
+    let n = raw.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push(raw[i])
+        i += 1
+    }
+    out.push((0).to_u8())
+}
+
+fn push_bytes(mut out: Bytes, src: Bytes) {
+    let n = src.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push(src[i])
+        i += 1
+    }
+}
+
+@sanctuary
+pub fn read_u16_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 2 > total {
+        return .Err("pg: truncated u16")
+    }
+    let b0 = data[pos].to_i64()
+    let b1 = data[pos + 1].to_i64()
+    .Ok(b0 * 256 + b1)
+}
+
+@sanctuary
+pub fn read_i16_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    let u = match read_u16_be(data, pos) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    if u >= 32768 { .Ok(u - 65536) } else { .Ok(u) }
+}
+
+@sanctuary
+pub fn read_i32_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 4 > total {
+        return .Err("pg: truncated i32")
+    }
+    let b0 = data[pos].to_i64()
+    let b1 = data[pos + 1].to_i64()
+    let b2 = data[pos + 2].to_i64()
+    let b3 = data[pos + 3].to_i64()
+    let u = ((b0 * 256 + b1) * 256 + b2) * 256 + b3
+    if u >= 2147483648 { .Ok(u - 4294967296) } else { .Ok(u) }
+}
+
+@derive(Clone, Eq, Show)
+struct CStrStep {
+    value: str,
+    next_pos: i64,
+}
+
+@sanctuary
+fn decode_utf8_range(data: Bytes, start: i64, end: i64) -> Result<str, str>
+    requires { start >= 0, end >= start }
+{
+    let total = data.len().to_i64()
+    if end > total {
+        return .Err("pg: truncated string bytes")
+    }
+    let mut out = ""
+    let mut i = start
+    while i < end invariant { i >= start && i <= end } {
+        let b0 = data[i].to_i64()
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < end {
+            let b1 = data[i + 1].to_i64()
+            let cp = (b0 - 192) * 64 + (b1 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < end {
+            let b1 = data[i + 1].to_i64()
+            let b2 = data[i + 2].to_i64()
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < end {
+            let b1 = data[i + 1].to_i64()
+            let b2 = data[i + 2].to_i64()
+            let b3 = data[i + 3].to_i64()
+            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return .Err("pg: invalid UTF-8 byte")
+        }
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn read_cstr(data: Bytes, pos: i64, limit: i64) -> Result<CStrStep, str>
+    requires { pos >= 0, limit >= pos }
+{
+    let total = data.len().to_i64()
+    let cap = if limit > total { total } else { limit }
+    let mut i = pos
+    while i < cap invariant { i >= pos } {
+        if data[i].to_i64() == 0 {
+            let s = match decode_utf8_range(data, pos, i) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            return .Ok(CStrStep { value: s, next_pos: i + 1 })
+        }
+        i += 1
+    }
+    .Err("pg: unterminated cstring")
+}
+
+@sanctuary
+fn wrap_tagged_frame(tag: i64, body: Bytes) -> Bytes
+    requires { tag >= 0, tag <= 255 }
+{
+    let mut out = Bytes.new()
+    let total_len = 4 + body.len().to_i64()
+    push_u8(mut out, tag)
+    push_i32_be(mut out, total_len)
+    push_bytes(mut out, body)
+    out
+}
+
+// ============================================================================
+// Wire Protocol Message Data Model
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct StartupParam {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct StartupMessage {
+    pub protocol_version: i64,
+    pub params: Vec<StartupParam>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ParseMessage {
+    pub stmt_name: str,
+    pub query: str,
+    pub param_oids: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct BindParam {
+    pub is_null: bool,
+    pub data: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct BindMessage {
+    pub portal: str,
+    pub stmt_name: str,
+    pub param_formats: Vec<i64>,
+    pub params: Vec<BindParam>,
+    pub result_formats: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ExecuteMessage {
+    pub portal: str,
+    pub max_rows: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub enum FrontendMsg {
+    Startup(StartupMessage),
+    Query(str),
+    Parse(ParseMessage),
+    Bind(BindMessage),
+    Execute(ExecuteMessage),
+    Sync,
+    Terminate,
+}
+
+@derive(Clone, Eq, Show)
+pub struct FieldDesc {
+    pub name: str,
+    pub table_oid: i64,
+    pub col_attr: i64,
+    pub type_oid: i64,
+    pub type_size: i64,
+    pub type_mod: i64,
+    pub format_code: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DataColumn {
+    pub is_null: bool,
+    pub data: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ErrorField {
+    pub code: i64,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub enum BackendMsg {
+    AuthenticationOk,
+    AuthenticationOther(i64),
+    RowDescription(Vec<FieldDesc>),
+    DataRow(Vec<DataColumn>),
+    CommandComplete(str),
+    ReadyForQuery(i64),
+    ErrorResponse(Vec<ErrorField>),
+}
+
+@derive(Clone, Eq, Show)
+pub struct DecodedFrontend {
+    pub msg: FrontendMsg,
+    pub next_pos: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DecodedBackend {
+    pub msg: BackendMsg,
+    pub next_pos: i64,
+}
+
+// ============================================================================
+// Frontend Encoders (Client -> Server)
+// ============================================================================
+
+@sanctuary
+pub fn encode_startup(user: str, database: str) -> Bytes {
+    let mut params: Vec<StartupParam> = Vec.new()
+    params.push(StartupParam { key: "user", value: user.clone() })
+    params.push(StartupParam { key: "database", value: database.clone() })
+    encode_startup_msg(StartupMessage {
+        protocol_version: PG_PROTOCOL_V3,
+        params: params,
+    })
+}
+
+@sanctuary
+pub fn encode_startup_msg(msg: StartupMessage) -> Bytes {
+    let mut body = Bytes.new()
+    push_i32_be(mut body, msg.protocol_version)
+    let n = msg.params.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        push_cstr(mut body, msg.params[i].key)
+        push_cstr(mut body, msg.params[i].value)
+        i += 1
+    }
+    push_u8(mut body, 0) // final null terminator
+    let mut out = Bytes.new()
+    push_i32_be(mut out, 4 + body.len().to_i64())
+    push_bytes(mut out, body)
+    out
+}
+
+@sanctuary
+pub fn encode_query(sql: str) -> Bytes {
+    let mut body = Bytes.new()
+    push_cstr(mut body, sql)
+    wrap_tagged_frame(MSG_QUERY, body)
+}
+
+@sanctuary
+pub fn encode_parse(msg: ParseMessage) -> Bytes {
+    let mut body = Bytes.new()
+    push_cstr(mut body, msg.stmt_name)
+    push_cstr(mut body, msg.query)
+    let n = msg.param_oids.len().to_i64()
+    push_u16_be(mut body, n)
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        push_i32_be(mut body, msg.param_oids[i])
+        i += 1
+    }
+    wrap_tagged_frame(MSG_PARSE, body)
+}
+
+@sanctuary
+pub fn encode_bind(msg: BindMessage) -> Bytes {
+    let mut body = Bytes.new()
+    push_cstr(mut body, msg.portal)
+    push_cstr(mut body, msg.stmt_name)
+
+    let nf = msg.param_formats.len().to_i64()
+    push_u16_be(mut body, nf)
+    let mut i = 0
+    while i < nf invariant { i >= 0 && i <= nf } {
+        push_u16_be(mut body, msg.param_formats[i])
+        i += 1
+    }
+
+    let np = msg.params.len().to_i64()
+    push_u16_be(mut body, np)
+    let mut j = 0
+    while j < np invariant { j >= 0 && j <= np } {
+        let p = msg.params[j]
+        if p.is_null {
+            push_i32_be(mut body, -1)
+        } else {
+            push_i32_be(mut body, p.data.len().to_i64())
+            push_bytes(mut body, p.data)
+        }
+        j += 1
+    }
+
+    let nr = msg.result_formats.len().to_i64()
+    push_u16_be(mut body, nr)
+    let mut k = 0
+    while k < nr invariant { k >= 0 && k <= nr } {
+        push_u16_be(mut body, msg.result_formats[k])
+        k += 1
+    }
+
+    wrap_tagged_frame(MSG_BIND, body)
+}
+
+@sanctuary
+pub fn encode_execute(portal: str, max_rows: i64) -> Bytes {
+    let mut body = Bytes.new()
+    push_cstr(mut body, portal)
+    push_i32_be(mut body, max_rows)
+    wrap_tagged_frame(MSG_EXECUTE, body)
+}
+
+@sanctuary
+pub fn encode_sync() -> Bytes {
+    wrap_tagged_frame(MSG_SYNC, Bytes.new())
+}
+
+@sanctuary
+pub fn encode_terminate() -> Bytes {
+    wrap_tagged_frame(MSG_TERMINATE, Bytes.new())
+}
+
+@sanctuary
+pub fn encode_frontend(msg: FrontendMsg) -> Bytes {
+    match msg {
+        FrontendMsg.Startup(s) => encode_startup_msg(s),
+        FrontendMsg.Query(sql) => encode_query(sql),
+        FrontendMsg.Parse(p) => encode_parse(p),
+        FrontendMsg.Bind(b) => encode_bind(b),
+        FrontendMsg.Execute(e) => encode_execute(e.portal, e.max_rows),
+        FrontendMsg.Sync => encode_sync(),
+        FrontendMsg.Terminate => encode_terminate(),
+    }
+}
+
+// ============================================================================
+// Backend Encoders (Server -> Client)
+// ============================================================================
+
+@sanctuary
+pub fn encode_auth_ok() -> Bytes {
+    let mut body = Bytes.new()
+    push_i32_be(mut body, 0)
+    wrap_tagged_frame(MSG_AUTH, body)
+}
+
+@sanctuary
+pub fn encode_row_description(fields: Vec<FieldDesc>) -> Bytes {
+    let mut body = Bytes.new()
+    let n = fields.len().to_i64()
+    push_u16_be(mut body, n)
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let f = fields[i]
+        push_cstr(mut body, f.name)
+        push_i32_be(mut body, f.table_oid)
+        push_u16_be(mut body, f.col_attr)
+        push_i32_be(mut body, f.type_oid)
+        push_u16_be(mut body, f.type_size)
+        push_i32_be(mut body, f.type_mod)
+        push_u16_be(mut body, f.format_code)
+        i += 1
+    }
+    wrap_tagged_frame(MSG_ROW_DESC, body)
+}
+
+@sanctuary
+pub fn encode_data_row(cols: Vec<DataColumn>) -> Bytes {
+    let mut body = Bytes.new()
+    let n = cols.len().to_i64()
+    push_u16_be(mut body, n)
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = cols[i]
+        if c.is_null {
+            push_i32_be(mut body, -1)
+        } else {
+            push_i32_be(mut body, c.data.len().to_i64())
+            push_bytes(mut body, c.data)
+        }
+        i += 1
+    }
+    wrap_tagged_frame(MSG_DATA_ROW, body)
+}
+
+@sanctuary
+pub fn encode_command_complete(tag: str) -> Bytes {
+    let mut body = Bytes.new()
+    push_cstr(mut body, tag)
+    wrap_tagged_frame(MSG_CMD_COMPLETE, body)
+}
+
+@sanctuary
+pub fn encode_ready_for_query(tx_status: i64) -> Bytes {
+    let mut body = Bytes.new()
+    push_u8(mut body, tx_status)
+    wrap_tagged_frame(MSG_READY_FOR_QUERY, body)
+}
+
+@sanctuary
+pub fn encode_error_response(fields: Vec<ErrorField>) -> Bytes {
+    let mut body = Bytes.new()
+    let n = fields.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        push_u8(mut body, fields[i].code)
+        push_cstr(mut body, fields[i].value)
+        i += 1
+    }
+    push_u8(mut body, 0)
+    wrap_tagged_frame(MSG_ERROR_RESP, body)
+}
+
+@sanctuary
+pub fn encode_backend(msg: BackendMsg) -> Bytes {
+    match msg {
+        BackendMsg.AuthenticationOk => encode_auth_ok(),
+        BackendMsg.AuthenticationOther(code) => {
+            let mut body = Bytes.new()
+            push_i32_be(mut body, code)
+            wrap_tagged_frame(MSG_AUTH, body)
+        }
+        BackendMsg.RowDescription(fields) => encode_row_description(fields),
+        BackendMsg.DataRow(cols) => encode_data_row(cols),
+        BackendMsg.CommandComplete(tag) => encode_command_complete(tag),
+        BackendMsg.ReadyForQuery(tx) => encode_ready_for_query(tx),
+        BackendMsg.ErrorResponse(fields) => encode_error_response(fields),
+    }
+}
+
+// ============================================================================
+// Frontend & Backend Decoders
+// ============================================================================
+
+@sanctuary
+pub fn decode_startup_at(data: Bytes, pos: i64) -> Result<DecodedFrontend, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 8 > total {
+        return .Err("pg: truncated startup message")
+    }
+    let msg_len = match read_i32_be(data, pos) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    if msg_len < 8 || pos + msg_len > total {
+        return .Err("pg: invalid startup message length")
+    }
+    let proto = match read_i32_be(data, pos + 4) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let end = pos + msg_len
+    let mut cur = pos + 8
+    let mut params: Vec<StartupParam> = Vec.new()
+    while cur < end invariant { cur >= pos } {
+        if data[cur].to_i64() == 0 {
+            cur += 1
+            break
+        }
+        let kstep = match read_cstr(data, cur, end) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        cur = kstep.next_pos
+        if cur < 0 || cur > end {
+            return .Err("pg: truncated startup param value")
+        }
+        let vstep = match read_cstr(data, cur, end) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        cur = vstep.next_pos
+        params.push(StartupParam { key: kstep.value, value: vstep.value })
+    }
+    .Ok(DecodedFrontend {
+        msg: FrontendMsg.Startup(StartupMessage { protocol_version: proto, params: params }),
+        next_pos: end,
+    })
+}
+
+@sanctuary
+pub fn decode_frontend_at(data: Bytes, pos: i64) -> Result<DecodedFrontend, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 5 > total {
+        return .Err("pg: truncated frontend header")
+    }
+    let tag = data[pos].to_i64()
+    let msg_len = match read_i32_be(data, pos + 1) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    if msg_len < 4 || pos + 1 + msg_len > total {
+        return .Err("pg: invalid frontend message length")
+    }
+    let body_start = pos + 5
+    let end = pos + 1 + msg_len
+
+    if tag == MSG_QUERY {
+        let s = match read_cstr(data, body_start, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(DecodedFrontend { msg: FrontendMsg.Query(s.value), next_pos: end })
+    }
+    if tag == MSG_PARSE {
+        let s1 = match read_cstr(data, body_start, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        if s1.next_pos < 0 || s1.next_pos > end {
+            return .Err("pg: truncated Parse query")
+        }
+        let s2 = match read_cstr(data, s1.next_pos, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        if s2.next_pos < 0 || s2.next_pos + 2 > end {
+            return .Err("pg: truncated Parse oid count")
+        }
+        let n_oids = match read_u16_be(data, s2.next_pos) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        let mut cur = s2.next_pos + 0 + 2
+        let mut oids: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < n_oids invariant { i >= 0 } {
+            if cur < 0 || cur + 4 > end {
+                return .Err("pg: truncated Parse oid")
+            }
+            let oid = match read_i32_be(data, cur) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            oids.push(oid)
+            cur += 4
+            i += 1
+        }
+        return .Ok(DecodedFrontend {
+            msg: FrontendMsg.Parse(ParseMessage { stmt_name: s1.value, query: s2.value, param_oids: oids }),
+            next_pos: end,
+        })
+    }
+    if tag == MSG_BIND {
+        let s1 = match read_cstr(data, body_start, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        if s1.next_pos < 0 || s1.next_pos > end {
+            return .Err("pg: truncated Bind stmt")
+        }
+        let s2 = match read_cstr(data, s1.next_pos, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        let mut cur = s2.next_pos + 0
+        if cur < 0 || cur + 2 > end {
+            return .Err("pg: truncated Bind format count")
+        }
+        let nf = match read_u16_be(data, cur) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        cur += 2
+        let mut fmts: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < nf invariant { i >= 0 } {
+            if cur < 0 || cur + 2 > end {
+                return .Err("pg: truncated Bind format code")
+            }
+            let fc = match read_u16_be(data, cur) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            fmts.push(fc)
+            cur += 2
+            i += 1
+        }
+        if cur < 0 || cur + 2 > end {
+            return .Err("pg: truncated Bind param count")
+        }
+        let np = match read_u16_be(data, cur) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        cur += 2
+        let mut params: Vec<BindParam> = Vec.new()
+        let mut j = 0
+        while j < np invariant { j >= 0 } {
+            if cur < 0 || cur + 4 > end {
+                return .Err("pg: truncated Bind param length")
+            }
+            let plen = match read_i32_be(data, cur) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            cur += 4
+            if plen == -1 {
+                params.push(BindParam { is_null: true, data: Bytes.new() })
+            } else {
+                if plen < 0 || cur + plen > end {
+                    return .Err("pg: invalid Bind param length")
+                }
+                let mut val = Bytes.new()
+                let mut b = 0
+                while b < plen invariant { b >= 0 } {
+                    val.push(data[cur + b])
+                    b += 1
+                }
+                params.push(BindParam { is_null: false, data: val })
+                cur += plen
+            }
+            j += 1
+        }
+        if cur < 0 || cur + 2 > end {
+            return .Err("pg: truncated Bind result format count")
+        }
+        let nr = match read_u16_be(data, cur) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        cur += 2
+        let mut rfmts: Vec<i64> = Vec.new()
+        let mut k = 0
+        while k < nr invariant { k >= 0 } {
+            if cur < 0 || cur + 2 > end {
+                return .Err("pg: truncated Bind result format")
+            }
+            let rc = match read_u16_be(data, cur) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            rfmts.push(rc)
+            cur += 2
+            k += 1
+        }
+        return .Ok(DecodedFrontend {
+            msg: FrontendMsg.Bind(BindMessage {
+                portal: s1.value,
+                stmt_name: s2.value,
+                param_formats: fmts,
+                params: params,
+                result_formats: rfmts,
+            }),
+            next_pos: end,
+        })
+    }
+    if tag == MSG_EXECUTE {
+        let s1 = match read_cstr(data, body_start, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        if s1.next_pos < 0 || s1.next_pos + 4 > end {
+            return .Err("pg: truncated Execute max_rows")
+        }
+        let max_rows = match read_i32_be(data, s1.next_pos) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(DecodedFrontend {
+            msg: FrontendMsg.Execute(ExecuteMessage { portal: s1.value, max_rows: max_rows }),
+            next_pos: end,
+        })
+    }
+    if tag == MSG_SYNC {
+        return .Ok(DecodedFrontend { msg: FrontendMsg.Sync, next_pos: end })
+    }
+    if tag == MSG_TERMINATE {
+        return .Ok(DecodedFrontend { msg: FrontendMsg.Terminate, next_pos: end })
+    }
+    .Err("pg: unknown frontend tag ${tag}")
+}
+
+@sanctuary
+pub fn decode_backend_at(data: Bytes, pos: i64) -> Result<DecodedBackend, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 5 > total {
+        return .Err("pg: truncated backend header")
+    }
+    let tag = data[pos].to_i64()
+    let msg_len = match read_i32_be(data, pos + 1) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    if msg_len < 4 || pos + 1 + msg_len > total {
+        return .Err("pg: invalid backend message length")
+    }
+    let body_start = pos + 5
+    let end = pos + 1 + msg_len
+
+    if tag == MSG_AUTH {
+        if body_start + 4 > end {
+            return .Err("pg: truncated Authentication payload")
+        }
+        let code = match read_i32_be(data, body_start) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        let m = if code == 0 { BackendMsg.AuthenticationOk } else { BackendMsg.AuthenticationOther(code) }
+        return .Ok(DecodedBackend { msg: m, next_pos: end })
+    }
+    if tag == MSG_ROW_DESC {
+        if body_start + 2 > end {
+            return .Err("pg: truncated RowDescription field count")
+        }
+        let nf = match read_u16_be(data, body_start) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        let mut cur = body_start + 2
+        let mut fields: Vec<FieldDesc> = Vec.new()
+        let mut i = 0
+        while i < nf invariant { i >= 0 } {
+            if cur < 0 || cur > end {
+                return .Err("pg: truncated RowDescription field")
+            }
+            let ns = match read_cstr(data, cur, end) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            cur = ns.next_pos
+            if cur < 0 || cur + 18 > end {
+                return .Err("pg: truncated RowDescription metadata")
+            }
+            let table_oid = match read_i32_be(data, cur) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            let col_attr = match read_i16_be(data, cur + 4) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            let type_oid = match read_i32_be(data, cur + 6) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            let type_size = match read_i16_be(data, cur + 10) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            let type_mod = match read_i32_be(data, cur + 12) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            let fmt_code = match read_u16_be(data, cur + 16) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            cur += 18
+            fields.push(FieldDesc {
+                name: ns.value,
+                table_oid: table_oid,
+                col_attr: col_attr,
+                type_oid: type_oid,
+                type_size: type_size,
+                type_mod: type_mod,
+                format_code: fmt_code,
+            })
+            i += 1
+        }
+        return .Ok(DecodedBackend { msg: BackendMsg.RowDescription(fields), next_pos: end })
+    }
+    if tag == MSG_DATA_ROW {
+        if body_start + 2 > end {
+            return .Err("pg: truncated DataRow column count")
+        }
+        let nc = match read_u16_be(data, body_start) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        let mut cur = body_start + 2
+        let mut cols: Vec<DataColumn> = Vec.new()
+        let mut i = 0
+        while i < nc invariant { i >= 0 } {
+            if cur < 0 || cur + 4 > end {
+                return .Err("pg: truncated DataRow column length")
+            }
+            let clen = match read_i32_be(data, cur) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            cur += 4
+            if clen == -1 {
+                cols.push(DataColumn { is_null: true, data: Bytes.new() })
+            } else {
+                if clen < 0 || cur + clen > end {
+                    return .Err("pg: invalid DataRow column length")
+                }
+                let mut val = Bytes.new()
+                let mut b = 0
+                while b < clen invariant { b >= 0 } {
+                    val.push(data[cur + b])
+                    b += 1
+                }
+                cols.push(DataColumn { is_null: false, data: val })
+                cur += clen
+            }
+            i += 1
+        }
+        return .Ok(DecodedBackend { msg: BackendMsg.DataRow(cols), next_pos: end })
+    }
+    if tag == MSG_CMD_COMPLETE {
+        let s = match read_cstr(data, body_start, end) {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(DecodedBackend { msg: BackendMsg.CommandComplete(s.value), next_pos: end })
+    }
+    if tag == MSG_READY_FOR_QUERY {
+        if body_start + 1 > end {
+            return .Err("pg: truncated ReadyForQuery")
+        }
+        let tx = data[body_start].to_i64()
+        return .Ok(DecodedBackend { msg: BackendMsg.ReadyForQuery(tx), next_pos: end })
+    }
+    if tag == MSG_ERROR_RESP {
+        let mut cur = body_start
+        let mut fields: Vec<ErrorField> = Vec.new()
+        while cur < end invariant { cur >= body_start } {
+            let code = data[cur].to_i64()
+            cur += 1
+            if code == 0 {
+                break
+            }
+            let s = match read_cstr(data, cur, end) {
+                .Ok(v) => v,
+                .Err(e) => { return .Err(e) }
+            }
+            fields.push(ErrorField { code: code, value: s.value })
+            cur = s.next_pos
+        }
+        return .Ok(DecodedBackend { msg: BackendMsg.ErrorResponse(fields), next_pos: end })
+    }
+    .Err("pg: unknown backend tag ${tag}")
+}
+
+/// Decodes a sequence of concatenated backend wire messages from a TCP read buffer.
+@sanctuary
+pub fn decode_backend_stream(data: Bytes) -> Result<Vec<BackendMsg>, str> {
+    let total = data.len().to_i64()
+    let mut pos = 0
+    let mut out: Vec<BackendMsg> = Vec.new()
+    while pos < total invariant { pos >= 0 } {
+        let step = match decode_backend_at(data, pos) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        out.push(step.msg)
+        if step.next_pos <= pos {
+            return .Err("pg: decoder made no progress")
+        }
+        pos = step.next_pos
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// High-Level Query Result & `Net` / `LoopbackNet` Client + Mock Wire Server
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct QueryResult {
+    pub columns: Vec<FieldDesc>,
+    pub rows: Vec<Vec<DataColumn>>,
+    pub command_tag: str,
+    pub tx_status: i64,
+}
+
+/// Mock PostgreSQL v3.0 wire server responder for deterministic `LoopbackNet` tests.
+@sanctuary
+pub fn mock_pg_handle_bytes(req_bytes: Bytes, is_startup: bool) -> Bytes {
+    if is_startup {
+        let mut resp = Bytes.new()
+        match decode_startup_at(req_bytes, 0) {
+            .Ok(dec) => {
+                match dec.msg {
+                    FrontendMsg.Startup(sm) => {
+                        if sm.protocol_version == PG_PROTOCOL_V3 {
+                            push_bytes(mut resp, encode_auth_ok())
+                            push_bytes(mut resp, encode_ready_for_query(TX_IDLE))
+                        } else {
+                            let mut ef: Vec<ErrorField> = Vec.new()
+                            ef.push(ErrorField { code: 83, value: "FATAL" })
+                            ef.push(ErrorField { code: 67, value: "0A000" })
+                            ef.push(ErrorField { code: 77, value: "unsupported protocol version" })
+                            push_bytes(mut resp, encode_error_response(ef))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Err(e) => {
+                let mut ef: Vec<ErrorField> = Vec.new()
+                ef.push(ErrorField { code: 83, value: "FATAL" })
+                ef.push(ErrorField { code: 77, value: e })
+                push_bytes(mut resp, encode_error_response(ef))
+            }
+        }
+        return resp
+    }
+
+    let mut resp = Bytes.new()
+    match decode_frontend_at(req_bytes, 0) {
+        .Ok(dec) => {
+            match dec.msg {
+                FrontendMsg.Query(sql) => {
+                    if sql == "SELECT id, name FROM users" {
+                        let mut cols: Vec<FieldDesc> = Vec.new()
+                        cols.push(FieldDesc {
+                            name: "id",
+                            table_oid: 16384,
+                            col_attr: 1,
+                            type_oid: OID_INT4,
+                            type_size: 4,
+                            type_mod: -1,
+                            format_code: 0,
+                        })
+                        cols.push(FieldDesc {
+                            name: "name",
+                            table_oid: 16384,
+                            col_attr: 2,
+                            type_oid: OID_TEXT,
+                            type_size: -1,
+                            type_mod: -1,
+                            format_code: 0,
+                        })
+                        push_bytes(mut resp, encode_row_description(cols))
+
+                        let mut r1: Vec<DataColumn> = Vec.new()
+                        r1.push(DataColumn { is_null: false, data: Bytes.from_str("1") })
+                        r1.push(DataColumn { is_null: false, data: Bytes.from_str("Aquinas") })
+                        push_bytes(mut resp, encode_data_row(r1))
+
+                        let mut r2: Vec<DataColumn> = Vec.new()
+                        r2.push(DataColumn { is_null: false, data: Bytes.from_str("2") })
+                        r2.push(DataColumn { is_null: true, data: Bytes.new() })
+                        push_bytes(mut resp, encode_data_row(r2))
+
+                        push_bytes(mut resp, encode_command_complete("SELECT 2"))
+                        push_bytes(mut resp, encode_ready_for_query(TX_IDLE))
+                    } else {
+                        let mut ef: Vec<ErrorField> = Vec.new()
+                        ef.push(ErrorField { code: 83, value: "ERROR" })
+                        ef.push(ErrorField { code: 67, value: "42601" })
+                        ef.push(ErrorField { code: 77, value: "syntax error at: " + sql })
+                        push_bytes(mut resp, encode_error_response(ef))
+                        push_bytes(mut resp, encode_ready_for_query(TX_IDLE))
+                    }
+                }
+                FrontendMsg.Terminate => {}
+                _ => {
+                    push_bytes(mut resp, encode_command_complete("OK"))
+                    push_bytes(mut resp, encode_ready_for_query(TX_IDLE))
+                }
+            }
+        }
+        .Err(e) => {
+            let mut ef: Vec<ErrorField> = Vec.new()
+            ef.push(ErrorField { code: 83, value: "ERROR" })
+            ef.push(ErrorField { code: 77, value: e })
+            push_bytes(mut resp, encode_error_response(ef))
+            push_bytes(mut resp, encode_ready_for_query(TX_IDLE))
+        }
+    }
+    resp
+}
+
+/// Runs a full Postgres v3 Startup + Simple Query + Terminate session over `Net`
+/// against a mock wire server bound on `host:port` (works deterministically with `LoopbackNet`).
+pub fn pg_loopback_query(
+    host: str,
+    port: i64,
+    user: str,
+    database: str,
+    sql: str,
+) -> Result<QueryResult, str> needs { Net } {
+    let lfd = Net.tcp_listen(host, port)
+    if lfd < 0 {
+        return .Err("pg: tcp_listen failed")
+    }
+    let cfd = Net.tcp_connect(host, port)
+    if cfd < 0 {
+        Net.tcp_close(lfd)
+        return .Err("pg: tcp_connect failed")
+    }
+
+    // 1. Startup handshake
+    let _ = Net.send(cfd, encode_startup(user, database)) ?? 0
+    let sfd = Net.tcp_accept(lfd)
+    let startup_raw = Net.recv(sfd, 65536) ?? Bytes.new()
+    let _ = Net.send(sfd, mock_pg_handle_bytes(startup_raw, true)) ?? 0
+    let auth_raw = Net.recv(cfd, 65536) ?? Bytes.new()
+    let auth_msgs = match decode_backend_stream(auth_raw) {
+        .Ok(ms) => ms,
+        .Err(e) => {
+            Net.tcp_close(sfd)
+            Net.tcp_close(cfd)
+            Net.tcp_close(lfd)
+            return .Err(e)
+        }
+    }
+    let mut authed = false
+    let na = auth_msgs.len().to_i64()
+    let mut ai = 0
+    while ai < na invariant { ai >= 0 && ai <= na } {
+        match auth_msgs[ai] {
+            BackendMsg.AuthenticationOk => { authed = true }
+            _ => {}
+        }
+        ai += 1
+    }
+    if !authed {
+        Net.tcp_close(sfd)
+        Net.tcp_close(cfd)
+        Net.tcp_close(lfd)
+        return .Err("pg: server did not send AuthenticationOk")
+    }
+
+    // 2. Simple Query ('Q')
+    let _ = Net.send(cfd, encode_query(sql)) ?? 0
+    let query_raw = Net.recv(sfd, 65536) ?? Bytes.new()
+    let _ = Net.send(sfd, mock_pg_handle_bytes(query_raw, false)) ?? 0
+    let resp_raw = Net.recv(cfd, 65536) ?? Bytes.new()
+
+    // 3. Terminate ('X')
+    let _ = Net.send(cfd, encode_terminate()) ?? 0
+    let _ = Net.recv(sfd, 65536) ?? Bytes.new()
+    Net.tcp_close(sfd)
+    Net.tcp_close(cfd)
+    Net.tcp_close(lfd)
+
+    let msgs = match decode_backend_stream(resp_raw) {
+        .Ok(ms) => ms,
+        .Err(e) => { return .Err(e) }
+    }
+    let mut cols: Vec<FieldDesc> = Vec.new()
+    let mut rows: Vec<Vec<DataColumn>> = Vec.new()
+    let mut tag = ""
+    let mut tx_status = TX_IDLE
+    let nm = msgs.len().to_i64()
+    let mut i = 0
+    while i < nm invariant { i >= 0 && i <= nm } {
+        match msgs[i] {
+            BackendMsg.RowDescription(fs) => { cols = fs }
+            BackendMsg.DataRow(r) => { rows.push(r) }
+            BackendMsg.CommandComplete(t) => { tag = t }
+            BackendMsg.ReadyForQuery(s) => { tx_status = s }
+            BackendMsg.ErrorResponse(ef) => {
+                let mut emsg = "pg server error"
+                let ne = ef.len().to_i64()
+                let mut k = 0
+                while k < ne invariant { k >= 0 && k <= ne } {
+                    if ef[k].code == 77 {
+                        emsg = ef[k].value.clone()
+                    }
+                    k += 1
+                }
+                return .Err(emsg)
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    .Ok(QueryResult {
+        columns: cols,
+        rows: rows,
+        command_tag: tag,
+        tx_status: tx_status,
+    })
+}
+
+// ============================================================================
+// Native `-O3` Verification Driver (`main`)
+// ============================================================================
+
+pub fn main() -> u8 {
+    // Verify StartupMessage binary header (protocol 196608 = 0x00030000)
+    let st = encode_startup("postgres", "stone_db")
+    let st_dec = match decode_startup_at(st, 0) {
+        .Ok(d) => d,
+        .Err(_) => { return 1 }
+    }
+    let st_ok = match st_dec.msg {
+        FrontendMsg.Startup(sm) => sm.protocol_version == PG_PROTOCOL_V3 && sm.params.len().to_i64() == 2,
+        _ => false,
+    }
+    if !st_ok {
+        return 2
+    }
+
+    // Verify Extended Query pipeline: Parse + Bind + Execute + Sync
+    let mut oids: Vec<i64> = Vec.new()
+    oids.push(OID_INT4)
+    let p_wire = encode_parse(ParseMessage {
+        stmt_name: "s1",
+        query: "SELECT name FROM users WHERE id = $1",
+        param_oids: oids,
+    })
+    let mut fmts: Vec<i64> = Vec.new()
+    fmts.push(0)
+    let mut bparams: Vec<BindParam> = Vec.new()
+    bparams.push(BindParam { is_null: false, data: Bytes.from_str("42") })
+    let mut rfmts: Vec<i64> = Vec.new()
+    rfmts.push(0)
+    let b_wire = encode_bind(BindMessage {
+        portal: "p1",
+        stmt_name: "s1",
+        param_formats: fmts,
+        params: bparams,
+        result_formats: rfmts,
+    })
+    let e_wire = encode_execute("p1", 100)
+    let s_wire = encode_sync()
+
+    let p_dec = match decode_frontend_at(p_wire, 0) { .Ok(d) => d, .Err(_) => { return 3 } }
+    let b_dec = match decode_frontend_at(b_wire, 0) { .Ok(d) => d, .Err(_) => { return 4 } }
+    let e_dec = match decode_frontend_at(e_wire, 0) { .Ok(d) => d, .Err(_) => { return 5 } }
+    let s_dec = match decode_frontend_at(s_wire, 0) { .Ok(d) => d, .Err(_) => { return 6 } }
+    if p_dec.next_pos != p_wire.len().to_i64()
+        || b_dec.next_pos != b_wire.len().to_i64()
+        || e_dec.next_pos != e_wire.len().to_i64()
+        || s_dec.next_pos != s_wire.len().to_i64()
+    {
+        return 7
+    }
+
+    // Verify Backend stream (AuthenticationOk + RowDescription + DataRow + CommandComplete + ReadyForQuery)
+    let mut stream = Bytes.new()
+    push_bytes(mut stream, encode_auth_ok())
+    push_bytes(mut stream, mock_pg_handle_bytes(encode_query("SELECT id, name FROM users"), false))
+    let msgs = match decode_backend_stream(stream) {
+        .Ok(ms) => ms,
+        .Err(_) => { return 8 }
+    }
+    if msgs.len().to_i64() != 6 {
+        return 9
+    }
+    0
+}
+
+// ============================================================================
+// Unit, LoopbackNet & Property Tests
+// ============================================================================
+
+test "pg v3 StartupMessage exact binary layout (protocol 196608)" {
+    let wire = encode_startup("alice", "mydb")
+    // Bytes 4..8 must be 0x00, 0x03, 0x00, 0x00 (196608)
+    assert wire[4].to_i64() == 0
+    assert wire[5].to_i64() == 3
+    assert wire[6].to_i64() == 0
+    assert wire[7].to_i64() == 0
+    assert read_i32_be(wire, 0).unwrap() == wire.len().to_i64()
+    assert read_i32_be(wire, 4).unwrap() == 196608
+
+    let dec = decode_startup_at(wire, 0).unwrap()
+    assert dec.next_pos == wire.len().to_i64()
+    let ok = match dec.msg {
+        FrontendMsg.Startup(sm) => sm.protocol_version == 196608
+            && sm.params.len().to_i64() == 2
+            && sm.params[0].key == "user"
+            && sm.params[0].value == "alice"
+            && sm.params[1].key == "database"
+            && sm.params[1].value == "mydb",
+        _ => false,
+    }
+    assert ok
+}
+
+test "pg v3 all frontend messages roundtrip (Query, Parse, Bind, Execute, Sync, Terminate)" {
+    let q = encode_query("SELECT 1")
+    assert q[0].to_i64() == 81 // 'Q'
+    assert decode_frontend_at(q, 0).unwrap().msg == FrontendMsg.Query("SELECT 1")
+
+    let mut oids: Vec<i64> = Vec.new()
+    oids.push(OID_INT4)
+    oids.push(OID_TEXT)
+    let pmsg = ParseMessage { stmt_name: "st_users", query: "SELECT $1, $2", param_oids: oids }
+    let p = encode_parse(pmsg.clone())
+    assert p[0].to_i64() == 80 // 'P'
+    assert decode_frontend_at(p, 0).unwrap().msg == FrontendMsg.Parse(pmsg)
+
+    let mut fmts: Vec<i64> = Vec.new()
+    fmts.push(0)
+    fmts.push(0)
+    let mut bparams: Vec<BindParam> = Vec.new()
+    bparams.push(BindParam { is_null: false, data: Bytes.from_str("99") })
+    bparams.push(BindParam { is_null: true, data: Bytes.new() })
+    let mut rfmts: Vec<i64> = Vec.new()
+    rfmts.push(0)
+    let bmsg = BindMessage {
+        portal: "p0",
+        stmt_name: "st_users",
+        param_formats: fmts,
+        params: bparams,
+        result_formats: rfmts,
+    }
+    let b = encode_bind(bmsg.clone())
+    assert b[0].to_i64() == 66 // 'B'
+    assert decode_frontend_at(b, 0).unwrap().msg == FrontendMsg.Bind(bmsg)
+
+    let ex = encode_execute("p0", 50)
+    assert ex[0].to_i64() == 69 // 'E'
+    assert decode_frontend_at(ex, 0).unwrap().msg == FrontendMsg.Execute(ExecuteMessage { portal: "p0", max_rows: 50 })
+
+    let sy = encode_sync()
+    assert sy.len().to_i64() == 5 && sy[0].to_i64() == 83 // 'S'
+    assert decode_frontend_at(sy, 0).unwrap().msg == FrontendMsg.Sync
+
+    let tm = encode_terminate()
+    assert tm.len().to_i64() == 5 && tm[0].to_i64() == 88 // 'X'
+    assert decode_frontend_at(tm, 0).unwrap().msg == FrontendMsg.Terminate
+}
+
+test "pg v3 all backend messages roundtrip including NULLs and ErrorResponse" {
+    let a = encode_auth_ok()
+    assert a.len().to_i64() == 9 && a[0].to_i64() == 82 // 'R'
+    assert decode_backend_at(a, 0).unwrap().msg == BackendMsg.AuthenticationOk
+
+    let mut fields: Vec<FieldDesc> = Vec.new()
+    fields.push(FieldDesc {
+        name: "balance",
+        table_oid: 24576,
+        col_attr: 3,
+        type_oid: OID_INT8,
+        type_size: 8,
+        type_mod: -1,
+        format_code: 0,
+    })
+    let rd = encode_row_description(fields.clone())
+    assert rd[0].to_i64() == 84 // 'T'
+    assert decode_backend_at(rd, 0).unwrap().msg == BackendMsg.RowDescription(fields)
+
+    let mut cols: Vec<DataColumn> = Vec.new()
+    cols.push(DataColumn { is_null: false, data: Bytes.from_str("1000") })
+    cols.push(DataColumn { is_null: true, data: Bytes.new() })
+    let dr = encode_data_row(cols.clone())
+    assert dr[0].to_i64() == 68 // 'D'
+    assert decode_backend_at(dr, 0).unwrap().msg == BackendMsg.DataRow(cols)
+
+    let cc = encode_command_complete("INSERT 0 1")
+    assert cc[0].to_i64() == 67 // 'C'
+    assert decode_backend_at(cc, 0).unwrap().msg == BackendMsg.CommandComplete("INSERT 0 1")
+
+    let rfq = encode_ready_for_query(TX_IN_TX)
+    assert rfq.len().to_i64() == 6 && rfq[0].to_i64() == 90 // 'Z'
+    assert decode_backend_at(rfq, 0).unwrap().msg == BackendMsg.ReadyForQuery(TX_IN_TX)
+
+    let mut ef: Vec<ErrorField> = Vec.new()
+    ef.push(ErrorField { code: 83, value: "ERROR" })
+    ef.push(ErrorField { code: 67, value: "23505" })
+    ef.push(ErrorField { code: 77, value: "duplicate key value" })
+    let er = encode_error_response(ef.clone())
+    assert er[0].to_i64() == 69 // 'E'
+    assert decode_backend_at(er, 0).unwrap().msg == BackendMsg.ErrorResponse(ef)
+
+    // Native driver check
+    assert main() == 0
+}
+
+test "pg v3 LoopbackNet mock Postgres wire server session" {
+    entrust { LoopbackNet } {
+        let res = pg_loopback_query(
+            "127.0.0.1",
+            15432,
+            "stone_admin",
+            "petra",
+            "SELECT id, name FROM users",
+        ).unwrap()
+        assert res.columns.len().to_i64() == 2
+        assert res.columns[0].name == "id"
+        assert res.columns[0].type_oid == OID_INT4
+        assert res.columns[1].name == "name"
+        assert res.columns[1].type_size == -1
+        assert res.rows.len().to_i64() == 2
+        assert !res.rows[0][1].is_null
+        assert res.rows[0][1].data == Bytes.from_str("Aquinas")
+        assert res.rows[1][1].is_null
+        assert res.command_tag == "SELECT 2"
+        assert res.tx_status == TX_IDLE
+
+        // Invalid query yields ErrorResponse from mock wire server
+        let err_res = pg_loopback_query(
+            "127.0.0.1",
+            15433,
+            "stone_admin",
+            "petra",
+            "BOGUS SQL",
+        )
+        assert err_res.is_err()
+    }
+}
+
+test "prop: pg DataRow with mixed values and NULLs roundtrips losslessly" (seed: u64, mut rng: Tape) {
+    let ncols = rng.range(0, 8)
+    let mut cols: Vec<DataColumn> = Vec.new()
+    let mut i = 0
+    while i < ncols {
+        if rng.next_bool() {
+            cols.push(DataColumn { is_null: true, data: Bytes.new() })
+        } else {
+            cols.push(DataColumn { is_null: false, data: rng.next_bytes(6) })
+        }
+        i += 1
+    }
+    let wire = encode_data_row(cols.clone())
+    let dec = decode_backend_at(wire, 0).unwrap()
+    assert dec.next_pos == wire.len().to_i64()
+    assert dec.msg == BackendMsg.DataRow(cols)
+}

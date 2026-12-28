@@ -1,0 +1,1107 @@
+/// Stone-KiCad 3D CAD Exporters — ISO 10303-21 STEP (AP214) & VRML 2.0 (`.wrl`) (`export3d.stone`)
+///
+/// Pure `@sanctuary` geometry builders (`export_step_str`, `export_vrml_str`) +
+/// `Fs` output wrappers (`export_step`, `export_vrml`):
+/// - Zero-allocation fast fixed-point formatting (`dig3` / `dot3` tables).
+/// - STEP AP214 (`ISO-10303-21`, `AUTOMOTIVE_DESIGN`):
+///   - Board substrate solid (`MANIFOLD_SOLID_BREP` / `CLOSED_SHELL` / 6 `ADVANCED_FACE`s)
+///     extruded from `Edge.Cuts` bounding box + board thickness (default `1.6 mm`).
+///   - Drilled via & through-hole barrels (`CYLINDRICAL_SURFACE` / `CIRCLE` / `ADVANCED_FACE`).
+///   - 3D component package solids (`MANIFOLD_SOLID_BREP`) for all board footprints.
+/// - VRML 2.0 (`#VRML V2.0 utf8`):
+///   - Green soldermask PCB slab (`IndexedFaceSet`).
+///   - Copper tracks, gold pads, metallic vias + drill bores, white silkscreen highlights,
+///     and 3D component package `Box` solids.
+
+use geom
+use pcb
+
+// ============================================================================
+// Fast Zero-Allocation Fixed-Point Formatting Helpers
+// ============================================================================
+
+const E3D_DIG1: str = "0123456789"
+const E3D_DIG2: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+@sanctuary
+fn e3d_build_dig3() -> str {
+    let mut s = ""
+    let mut h: i64 = 0
+    while h < 10 {
+        let mut lo: i64 = 0
+        while lo < 100 {
+            s.push_str(E3D_DIG1.slice_bytes(h, h + 1))
+            let off: i64 = lo * 2
+            s.push_str(E3D_DIG2.slice_bytes(off, off + 2))
+            lo += 1
+        }
+        h += 1
+    }
+    s
+}
+
+@sanctuary
+fn e3d_build_dot3() -> str {
+    let mut s = ""
+    let mut h: i64 = 0
+    while h < 10 {
+        let mut lo: i64 = 0
+        while lo < 100 {
+            s.push_str(".")
+            s.push_str(E3D_DIG1.slice_bytes(h, h + 1))
+            let off: i64 = lo * 2
+            s.push_str(E3D_DIG2.slice_bytes(off, off + 2))
+            lo += 1
+        }
+        h += 1
+    }
+    s
+}
+
+@inline
+@sanctuary
+fn e3d_push_u64(mut out: str, mag_in: i64, dig3: str) -> () {
+    let mut mag: i64 = mag_in
+    if mag < 0 { mag = 0 }
+    if mag < 1000 {
+        let off: i64 = mag * 3
+        if mag < 10 {
+            out.push_str(dig3.slice_bytes(off + 2, off + 3))
+        } else if mag < 100 {
+            out.push_str(dig3.slice_bytes(off + 1, off + 3))
+        } else {
+            out.push_str(dig3.slice_bytes(off, off + 3))
+        }
+        return ()
+    }
+    if mag < 1000000 {
+        let hi: i64 = mag / 1000
+        let lo: i64 = mag - hi * 1000
+        let hoff: i64 = hi * 3
+        if hi < 10 {
+            out.push_str(dig3.slice_bytes(hoff + 2, hoff + 3))
+        } else if hi < 100 {
+            out.push_str(dig3.slice_bytes(hoff + 1, hoff + 3))
+        } else {
+            out.push_str(dig3.slice_bytes(hoff, hoff + 3))
+        }
+        let loff: i64 = lo * 3
+        out.push_str(dig3.slice_bytes(loff, loff + 3))
+        return ()
+    }
+    out.push_str(mag.to_str())
+}
+
+@inline
+@sanctuary
+fn e3d_push_f3(mut out: str, v: f64, dig3: str, dot3: str) -> () {
+    if !v.is_finite() {
+        out.push_str("0.000")
+        return ()
+    }
+    let clamped: f64 = if v > 1.0e11 { 1.0e11 } else if v < -1.0e11 { -1.0e11 } else { v }
+    let scaled: i64 = (clamped * 1000.0).round().to_i64()
+    if scaled == 0 {
+        out.push_str("0.000")
+        return ()
+    }
+    let mut mag: i64 = scaled
+    if scaled < 0 {
+        out.push_str("-")
+        mag = 0 - scaled
+    }
+    let whole: i64 = mag / 1000
+    let frac: i64 = mag - whole * 1000
+    e3d_push_u64(mut out, whole, dig3)
+    let foff: i64 = frac * 4
+    out.push_str(dot3.slice_bytes(foff, foff + 4))
+}
+
+@sanctuary
+fn e3d_atan_unit(z: f64) -> f64 {
+    let z2: f64 = z * z
+    z * (0.9999993329 + z2 * (-0.3332985605 + z2 * (0.1994653599 + z2 * (-0.1390853351 + z2 * (0.0964200441 + z2 * (-0.0559098861 + z2 * (0.0218612288 - 0.0040540580 * z2)))))))
+}
+
+@sanctuary
+fn e3d_atan2(y: f64, x: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let half_pi: f64 = 1.5707963267948966
+    if x.abs() < 1.0e-15 {
+        if y > 0.0 { return half_pi }
+        if y < 0.0 { return 0.0 - half_pi }
+        return 0.0
+    }
+    let ax: f64 = x.abs()
+    let ay: f64 = y.abs()
+    let base: f64 = if ay <= ax {
+        e3d_atan_unit(ay / ax)
+    } else {
+        half_pi - e3d_atan_unit(ax / ay)
+    }
+    if x > 0.0 {
+        if y >= 0.0 { base } else { 0.0 - base }
+    } else {
+        if y >= 0.0 { pi - base } else { base - pi }
+    }
+}
+
+@sanctuary
+fn e3d_sanitize_step_label(s: str) -> str {
+    let n: i64 = s.len().to_i64()
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == 39u8 || c == 92u8 || c < 32u8 || c > 126u8 {
+            out.push_str("_")
+        } else {
+            out.push_str(s.slice_bytes(i, i + 1))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Computes the 2D board substrate bounding box: prefers `Edge.Cuts`, falls back to
+/// pads, tracks, vias, courtyards, and zones (with 2 mm margin), or default `[0, 100] x [0, 80]`.
+@sanctuary
+fn e3d_board_bounds(board: PcbBoard) -> BBox {
+    if board.has_edge_cuts && board.edge_max_x > board.edge_min_x && board.edge_max_y > board.edge_min_y {
+        return BBox {
+            min_x: board.edge_min_x,
+            min_y: board.edge_min_y,
+            max_x: board.edge_max_x,
+            max_y: board.edge_max_y,
+        }
+    }
+    let mut has: bool = false
+    let mut min_x: f64 = 0.0
+    let mut min_y: f64 = 0.0
+    let mut max_x: f64 = 100.0
+    let mut max_y: f64 = 80.0
+
+    let n_tracks: i64 = board.tracks.len().to_i64()
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let mut i: i64 = 0
+    while i < n_tracks {
+        let x1 = tracks_v[i].x1
+        let x2 = tracks_v[i].x2
+        let y1 = tracks_v[i].y1
+        let y2 = tracks_v[i].y2
+        let lo_x = if x1 < x2 { x1 } else { x2 }
+        let hi_x = if x1 > x2 { x1 } else { x2 }
+        let lo_y = if y1 < y2 { y1 } else { y2 }
+        let hi_y = if y1 > y2 { y1 } else { y2 }
+        if !has {
+            min_x = lo_x; max_x = hi_x; min_y = lo_y; max_y = hi_y; has = true
+        } else {
+            if lo_x < min_x { min_x = lo_x }
+            if hi_x > max_x { max_x = hi_x }
+            if lo_y < min_y { min_y = lo_y }
+            if hi_y > max_y { max_y = hi_y }
+        }
+        i += 1
+    }
+
+    let n_pads: i64 = board.pads.len().to_i64()
+    let pads_v: view Vec<BoardPad> = view board.pads
+    i = 0
+    while i < n_pads {
+        let lo_x = pads_v[i].x - 0.5 * pads_v[i].sx
+        let hi_x = pads_v[i].x + 0.5 * pads_v[i].sx
+        let lo_y = pads_v[i].y - 0.5 * pads_v[i].sy
+        let hi_y = pads_v[i].y + 0.5 * pads_v[i].sy
+        if !has {
+            min_x = lo_x; max_x = hi_x; min_y = lo_y; max_y = hi_y; has = true
+        } else {
+            if lo_x < min_x { min_x = lo_x }
+            if hi_x > max_x { max_x = hi_x }
+            if lo_y < min_y { min_y = lo_y }
+            if hi_y > max_y { max_y = hi_y }
+        }
+        i += 1
+    }
+
+    let n_fps: i64 = board.footprints.len().to_i64()
+    let fps_v: view Vec<BoardFootprint> = view board.footprints
+    i = 0
+    while i < n_fps {
+        if fps_v[i].has_crtyd {
+            if !has {
+                min_x = fps_v[i].crtyd_min_x
+                max_x = fps_v[i].crtyd_max_x
+                min_y = fps_v[i].crtyd_min_y
+                max_y = fps_v[i].crtyd_max_y
+                has = true
+            } else {
+                if fps_v[i].crtyd_min_x < min_x { min_x = fps_v[i].crtyd_min_x }
+                if fps_v[i].crtyd_max_x > max_x { max_x = fps_v[i].crtyd_max_x }
+                if fps_v[i].crtyd_min_y < min_y { min_y = fps_v[i].crtyd_min_y }
+                if fps_v[i].crtyd_max_y > max_y { max_y = fps_v[i].crtyd_max_y }
+            }
+        }
+        i += 1
+    }
+
+    if !has {
+        return BBox { min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 80.0 }
+    }
+    BBox {
+        min_x: min_x - 2.0,
+        min_y: min_y - 2.0,
+        max_x: max_x + 2.0,
+        max_y: max_y + 2.0,
+    }
+}
+
+/// Computes per-footprint 2D package body BBox (courtyard -> pad union -> fallback 2x2 mm).
+@sanctuary
+fn e3d_fp_boxes(board: PcbBoard) -> Vec<BBox> {
+    let n_fps: i64 = board.footprints.len().to_i64()
+    let n_pads: i64 = board.pads.len().to_i64()
+    let fps_v: view Vec<BoardFootprint> = view board.footprints
+    let pads_v: view Vec<BoardPad> = view board.pads
+
+    let mut has_box: Vec<i64> = Vec.new()
+    has_box.resize(n_fps, 0)
+    let mut boxes: Vec<BBox> = Vec.with_capacity(n_fps)
+    let mut i: i64 = 0
+    while i < n_fps {
+        if fps_v[i].has_crtyd && fps_v[i].crtyd_max_x > fps_v[i].crtyd_min_x && fps_v[i].crtyd_max_y > fps_v[i].crtyd_min_y {
+            has_box.set(i, 1)
+            boxes.push(BBox {
+                min_x: fps_v[i].crtyd_min_x,
+                min_y: fps_v[i].crtyd_min_y,
+                max_x: fps_v[i].crtyd_max_x,
+                max_y: fps_v[i].crtyd_max_y,
+            })
+        } else {
+            boxes.push(BBox {
+                min_x: fps_v[i].x - 1.0,
+                min_y: fps_v[i].y - 1.0,
+                max_x: fps_v[i].x + 1.0,
+                max_y: fps_v[i].y + 1.0,
+            })
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < n_pads {
+        let fi: i64 = pads_v[i].fp_idx
+        if fi >= 0 && fi < n_fps && has_box[fi] != 1 {
+            let lo_x = pads_v[i].x - 0.5 * pads_v[i].sx
+            let hi_x = pads_v[i].x + 0.5 * pads_v[i].sx
+            let lo_y = pads_v[i].y - 0.5 * pads_v[i].sy
+            let hi_y = pads_v[i].y + 0.5 * pads_v[i].sy
+            if has_box[fi] == 0 {
+                has_box.set(fi, 2)
+                boxes.set(fi, BBox { min_x: lo_x, min_y: lo_y, max_x: hi_x, max_y: hi_y })
+            } else {
+                let mut b = boxes[fi]
+                if lo_x < b.min_x { b.min_x = lo_x }
+                if hi_x > b.max_x { b.max_x = hi_x }
+                if lo_y < b.min_y { b.min_y = lo_y }
+                if hi_y > b.max_y { b.max_y = hi_y }
+                boxes.set(fi, b)
+            }
+        }
+        i += 1
+    }
+    boxes
+}
+
+// ============================================================================
+// 1. ISO 10303-21 STEP AP214 Exporter (`export_step_str`, `export_step`)
+// ============================================================================
+
+@sanctuary
+fn step_alloc_id(mut id_box: Vec<i64>) -> i64 {
+    let cur: i64 = id_box[0]
+    id_box.set(0, cur + 1)
+    cur
+}
+
+@sanctuary
+fn step_emit_pt(mut out: str, mut id_box: Vec<i64>, x: f64, y: f64, z: f64, dig3: str, dot3: str) -> i64 {
+    let id: i64 = step_alloc_id(mut id_box)
+    out.push_str("#")
+    e3d_push_u64(mut out, id, dig3)
+    out.push_str("=CARTESIAN_POINT('',(")
+    e3d_push_f3(mut out, x, dig3, dot3)
+    out.push_str(",")
+    e3d_push_f3(mut out, y, dig3, dot3)
+    out.push_str(",")
+    e3d_push_f3(mut out, z, dig3, dot3)
+    out.push_str("));\n")
+    id
+}
+
+@sanctuary
+fn step_emit_dir(mut out: str, mut id_box: Vec<i64>, dx: f64, dy: f64, dz: f64, dig3: str, dot3: str) -> i64 {
+    let id: i64 = step_alloc_id(mut id_box)
+    out.push_str("#")
+    e3d_push_u64(mut out, id, dig3)
+    out.push_str("=DIRECTION('',(")
+    e3d_push_f3(mut out, dx, dig3, dot3)
+    out.push_str(",")
+    e3d_push_f3(mut out, dy, dig3, dot3)
+    out.push_str(",")
+    e3d_push_f3(mut out, dz, dig3, dot3)
+    out.push_str("));\n")
+    id
+}
+
+@sanctuary
+fn step_emit_edge(
+    mut out: str,
+    mut id_box: Vec<i64>,
+    vp_a: i64,
+    vp_b: i64,
+    pt_a: i64,
+    dir_id: i64,
+    dig3: str,
+) -> i64 {
+    let vec_id: i64 = step_alloc_id(mut id_box)
+    out.push_str("#")
+    e3d_push_u64(mut out, vec_id, dig3)
+    out.push_str("=VECTOR('',#")
+    e3d_push_u64(mut out, dir_id, dig3)
+    out.push_str(",1.0);\n")
+
+    let line_id: i64 = step_alloc_id(mut id_box)
+    out.push_str("#")
+    e3d_push_u64(mut out, line_id, dig3)
+    out.push_str("=LINE('',#")
+    e3d_push_u64(mut out, pt_a, dig3)
+    out.push_str(",#")
+    e3d_push_u64(mut out, vec_id, dig3)
+    out.push_str(");\n")
+
+    let ec_id: i64 = step_alloc_id(mut id_box)
+    out.push_str("#")
+    e3d_push_u64(mut out, ec_id, dig3)
+    out.push_str("=EDGE_CURVE('',#")
+    e3d_push_u64(mut out, vp_a, dig3)
+    out.push_str(",#")
+    e3d_push_u64(mut out, vp_b, dig3)
+    out.push_str(",#")
+    e3d_push_u64(mut out, line_id, dig3)
+    out.push_str(",.T.);\n")
+    ec_id
+}
+
+@sanctuary
+fn step_emit_quad_face(
+    mut out: str,
+    mut id_box: Vec<i64>,
+    e0: i64, s0: bool,
+    e1: i64, s1: bool,
+    e2: i64, s2: bool,
+    e3: i64, s3: bool,
+    plane_pt: i64,
+    norm_dir: i64,
+    ref_dir: i64,
+    dig3: str,
+) -> i64 {
+    let oe0 = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, oe0, dig3)
+    out.push_str("=ORIENTED_EDGE('',*,*,#"); e3d_push_u64(mut out, e0, dig3)
+    out.push_str(if s0 { ",.T.);\n" } else { ",.F.);\n" })
+
+    let oe1 = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, oe1, dig3)
+    out.push_str("=ORIENTED_EDGE('',*,*,#"); e3d_push_u64(mut out, e1, dig3)
+    out.push_str(if s1 { ",.T.);\n" } else { ",.F.);\n" })
+
+    let oe2 = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, oe2, dig3)
+    out.push_str("=ORIENTED_EDGE('',*,*,#"); e3d_push_u64(mut out, e2, dig3)
+    out.push_str(if s2 { ",.T.);\n" } else { ",.F.);\n" })
+
+    let oe3 = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, oe3, dig3)
+    out.push_str("=ORIENTED_EDGE('',*,*,#"); e3d_push_u64(mut out, e3, dig3)
+    out.push_str(if s3 { ",.T.);\n" } else { ",.F.);\n" })
+
+    let loop_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, loop_id, dig3)
+    out.push_str("=EDGE_LOOP('',(#"); e3d_push_u64(mut out, oe0, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, oe1, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, oe2, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, oe3, dig3)
+    out.push_str("));\n")
+
+    let fob_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, fob_id, dig3)
+    out.push_str("=FACE_OUTER_BOUND('',#"); e3d_push_u64(mut out, loop_id, dig3)
+    out.push_str(",.T.);\n")
+
+    let ax_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, ax_id, dig3)
+    out.push_str("=AXIS2_PLACEMENT_3D('',#"); e3d_push_u64(mut out, plane_pt, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, norm_dir, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, ref_dir, dig3)
+    out.push_str(");\n")
+
+    let pl_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, pl_id, dig3)
+    out.push_str("=PLANE('',#"); e3d_push_u64(mut out, ax_id, dig3)
+    out.push_str(");\n")
+
+    let af_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, af_id, dig3)
+    out.push_str("=ADVANCED_FACE('',(#"); e3d_push_u64(mut out, fob_id, dig3)
+    out.push_str("),#"); e3d_push_u64(mut out, pl_id, dig3)
+    out.push_str(",.T.);\n")
+    af_id
+}
+
+/// Emits a watertight 6-face rectangular prism `MANIFOLD_SOLID_BREP` with exact topology.
+@sanctuary
+fn step_emit_box_solid(
+    mut out: str,
+    mut id_box: Vec<i64>,
+    name: str,
+    x0: f64, y0: f64, z0: f64,
+    x1: f64, y1: f64, z1: f64,
+    dx_pos: i64, dy_pos: i64, dz_pos: i64,
+    dx_neg: i64, dy_neg: i64, dz_neg: i64,
+    dig3: str,
+    dot3: str,
+) -> i64 {
+    // 8 corner points: bottom 0..3, top 4..7
+    let p0 = step_emit_pt(mut out, mut id_box, x0, y0, z0, dig3, dot3)
+    let p1 = step_emit_pt(mut out, mut id_box, x1, y0, z0, dig3, dot3)
+    let p2 = step_emit_pt(mut out, mut id_box, x1, y1, z0, dig3, dot3)
+    let p3 = step_emit_pt(mut out, mut id_box, x0, y1, z0, dig3, dot3)
+    let p4 = step_emit_pt(mut out, mut id_box, x0, y0, z1, dig3, dot3)
+    let p5 = step_emit_pt(mut out, mut id_box, x1, y0, z1, dig3, dot3)
+    let p6 = step_emit_pt(mut out, mut id_box, x1, y1, z1, dig3, dot3)
+    let p7 = step_emit_pt(mut out, mut id_box, x0, y1, z1, dig3, dot3)
+
+    let mut vps: Vec<i64> = Vec.with_capacity(8)
+    let pts_ids: Vec<i64> = [p0, p1, p2, p3, p4, p5, p6, p7]
+    let mut k: i64 = 0
+    while k < 8 {
+        let vid = step_alloc_id(mut id_box)
+        out.push_str("#"); e3d_push_u64(mut out, vid, dig3)
+        out.push_str("=VERTEX_POINT('',#"); e3d_push_u64(mut out, pts_ids[k], dig3)
+        out.push_str(");\n")
+        vps.push(vid)
+        k += 1
+    }
+
+    // 12 edges: 4 bottom, 4 top, 4 vertical
+    let e01 = step_emit_edge(mut out, mut id_box, vps[0], vps[1], p0, dx_pos, dig3)
+    let e12 = step_emit_edge(mut out, mut id_box, vps[1], vps[2], p1, dy_pos, dig3)
+    let e23 = step_emit_edge(mut out, mut id_box, vps[2], vps[3], p2, dx_neg, dig3)
+    let e30 = step_emit_edge(mut out, mut id_box, vps[3], vps[0], p3, dy_neg, dig3)
+
+    let e45 = step_emit_edge(mut out, mut id_box, vps[4], vps[5], p4, dx_pos, dig3)
+    let e56 = step_emit_edge(mut out, mut id_box, vps[5], vps[6], p5, dy_pos, dig3)
+    let e67 = step_emit_edge(mut out, mut id_box, vps[6], vps[7], p6, dx_neg, dig3)
+    let e74 = step_emit_edge(mut out, mut id_box, vps[7], vps[4], p7, dy_neg, dig3)
+
+    let e04 = step_emit_edge(mut out, mut id_box, vps[0], vps[4], p0, dz_pos, dig3)
+    let e15 = step_emit_edge(mut out, mut id_box, vps[1], vps[5], p1, dz_pos, dig3)
+    let e26 = step_emit_edge(mut out, mut id_box, vps[2], vps[6], p2, dz_pos, dig3)
+    let e37 = step_emit_edge(mut out, mut id_box, vps[3], vps[7], p3, dz_pos, dig3)
+
+    // 6 faces: bottom (-Z), top (+Z), front (-Y), back (+Y), left (-X), right (+X)
+    let f_bot = step_emit_quad_face(mut out, mut id_box, e01, false, e30, false, e23, false, e12, false, p0, dz_neg, dx_pos, dig3)
+    let f_top = step_emit_quad_face(mut out, mut id_box, e45, true, e56, true, e67, true, e74, true, p4, dz_pos, dx_pos, dig3)
+    let f_frt = step_emit_quad_face(mut out, mut id_box, e01, true, e15, true, e45, false, e04, false, p0, dy_neg, dx_pos, dig3)
+    let f_bck = step_emit_quad_face(mut out, mut id_box, e23, true, e37, true, e67, false, e26, false, p2, dy_pos, dx_neg, dig3)
+    let f_lft = step_emit_quad_face(mut out, mut id_box, e30, true, e04, true, e74, false, e37, false, p3, dx_neg, dy_neg, dig3)
+    let f_rgt = step_emit_quad_face(mut out, mut id_box, e12, true, e26, true, e56, false, e15, false, p1, dx_pos, dy_pos, dig3)
+
+    let shell_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, shell_id, dig3)
+    out.push_str("=CLOSED_SHELL('',(#"); e3d_push_u64(mut out, f_bot, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, f_top, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, f_frt, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, f_bck, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, f_lft, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, f_rgt, dig3)
+    out.push_str("));\n")
+
+    let brep_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, brep_id, dig3)
+    out.push_str("=MANIFOLD_SOLID_BREP('")
+    out.push_str(e3d_sanitize_step_label(name))
+    out.push_str("',#"); e3d_push_u64(mut out, shell_id, dig3)
+    out.push_str(");\n")
+    brep_id
+}
+
+/// Emits a drilled via / through-hole cylindrical barrel surface entity for STEP AP214.
+@sanctuary
+fn step_emit_drill_hole(
+    mut out: str,
+    mut id_box: Vec<i64>,
+    hx: f64,
+    hy: f64,
+    radius: f64,
+    thickness: f64,
+    dz_pos: i64,
+    dx_pos: i64,
+    dig3: str,
+    dot3: str,
+) -> i64 {
+    let p_bot = step_emit_pt(mut out, mut id_box, hx, hy, 0.0, dig3, dot3)
+    let ax_bot = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, ax_bot, dig3)
+    out.push_str("=AXIS2_PLACEMENT_3D('',#"); e3d_push_u64(mut out, p_bot, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, dz_pos, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, dx_pos, dig3)
+    out.push_str(");\n")
+
+    let cyl_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, cyl_id, dig3)
+    out.push_str("=CYLINDRICAL_SURFACE('',#"); e3d_push_u64(mut out, ax_bot, dig3)
+    out.push_str(","); e3d_push_f3(mut out, radius, dig3, dot3)
+    out.push_str(");\n")
+
+    let p_seam_b = step_emit_pt(mut out, mut id_box, hx + radius, hy, 0.0, dig3, dot3)
+    let vp_b = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, vp_b, dig3)
+    out.push_str("=VERTEX_POINT('',#"); e3d_push_u64(mut out, p_seam_b, dig3)
+    out.push_str(");\n")
+
+    let c_bot = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, c_bot, dig3)
+    out.push_str("=CIRCLE('',#"); e3d_push_u64(mut out, ax_bot, dig3)
+    out.push_str(","); e3d_push_f3(mut out, radius, dig3, dot3)
+    out.push_str(");\n")
+
+    let ec_b = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, ec_b, dig3)
+    out.push_str("=EDGE_CURVE('',#"); e3d_push_u64(mut out, vp_b, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, vp_b, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, c_bot, dig3)
+    out.push_str(",.T.);\n")
+
+    let oe_b = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, oe_b, dig3)
+    out.push_str("=ORIENTED_EDGE('',*,*,#"); e3d_push_u64(mut out, ec_b, dig3)
+    out.push_str(",.T.);\n")
+
+    let el_b = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, el_b, dig3)
+    out.push_str("=EDGE_LOOP('',(#"); e3d_push_u64(mut out, oe_b, dig3)
+    out.push_str("));\n")
+
+    let fb_b = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, fb_b, dig3)
+    out.push_str("=FACE_BOUND('',#"); e3d_push_u64(mut out, el_b, dig3)
+    out.push_str(",.T.);\n")
+
+    let p_top = step_emit_pt(mut out, mut id_box, hx, hy, thickness, dig3, dot3)
+    let ax_top = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, ax_top, dig3)
+    out.push_str("=AXIS2_PLACEMENT_3D('',#"); e3d_push_u64(mut out, p_top, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, dz_pos, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, dx_pos, dig3)
+    out.push_str(");\n")
+
+    let p_seam_t = step_emit_pt(mut out, mut id_box, hx + radius, hy, thickness, dig3, dot3)
+    let vp_t = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, vp_t, dig3)
+    out.push_str("=VERTEX_POINT('',#"); e3d_push_u64(mut out, p_seam_t, dig3)
+    out.push_str(");\n")
+
+    let c_top = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, c_top, dig3)
+    out.push_str("=CIRCLE('',#"); e3d_push_u64(mut out, ax_top, dig3)
+    out.push_str(","); e3d_push_f3(mut out, radius, dig3, dot3)
+    out.push_str(");\n")
+
+    let ec_t = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, ec_t, dig3)
+    out.push_str("=EDGE_CURVE('',#"); e3d_push_u64(mut out, vp_t, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, vp_t, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, c_top, dig3)
+    out.push_str(",.T.);\n")
+
+    let oe_t = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, oe_t, dig3)
+    out.push_str("=ORIENTED_EDGE('',*,*,#"); e3d_push_u64(mut out, ec_t, dig3)
+    out.push_str(",.F.);\n")
+
+    let el_t = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, el_t, dig3)
+    out.push_str("=EDGE_LOOP('',(#"); e3d_push_u64(mut out, oe_t, dig3)
+    out.push_str("));\n")
+
+    let fb_t = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, fb_t, dig3)
+    out.push_str("=FACE_BOUND('',#"); e3d_push_u64(mut out, el_t, dig3)
+    out.push_str(",.T.);\n")
+
+    let af_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, af_id, dig3)
+    out.push_str("=ADVANCED_FACE('',(#"); e3d_push_u64(mut out, fb_b, dig3)
+    out.push_str(",#"); e3d_push_u64(mut out, fb_t, dig3)
+    out.push_str("),#"); e3d_push_u64(mut out, cyl_id, dig3)
+    out.push_str(",.F.);\n")
+    af_id
+}
+
+/// Generates a structurally valid ISO 10303-21 STEP AP214 3D PCB assembly string.
+@sanctuary
+pub fn export_step_str(board: PcbBoard) -> str {
+    let dig3 = e3d_build_dig3()
+    let dot3 = e3d_build_dot3()
+    let bb: BBox = e3d_board_bounds(board)
+    let thick: f64 = if board.board_thickness > 0.0 { board.board_thickness } else { 1.6 }
+
+    let mut out = "ISO-10303-21;\n"
+    out.push_str("HEADER;\n")
+    out.push_str("FILE_DESCRIPTION(('Stone-KiCad 3D PCB Assembly'),'2;1');\n")
+    out.push_str("FILE_NAME('board.step','2026-12-27T00:00:00',('Stone-KiCad'),('Stone-KiCad'),'Stone-KiCad STEP AP214 Exporter','Stone-KiCad 0.2.0','');\n")
+    out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n")
+    out.push_str("ENDSEC;\n")
+    out.push_str("DATA;\n")
+
+    // Fixed AP214 root metadata & SI millimeter geometric context (#1..#20)
+    out.push_str("#1=APPLICATION_CONTEXT('automotive design');\n")
+    out.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n")
+    out.push_str("#3=PRODUCT_CONTEXT('',#1,'mechanical');\n")
+    out.push_str("#4=PRODUCT('PCB_Assembly','PCB_Assembly','Stone-KiCad Exported PCB',(#3));\n")
+    out.push_str("#5=PRODUCT_DEFINITION_FORMATION('1.0','',#4);\n")
+    out.push_str("#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n")
+    out.push_str("#7=PRODUCT_DEFINITION('design','',#5,#6);\n")
+    out.push_str("#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
+    out.push_str("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+    out.push_str("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n")
+    out.push_str("#11=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));\n")
+    out.push_str("#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.0E-06),#9,'distance_accuracy_value','confusion accuracy');\n")
+    out.push_str("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context with UNIT and UNCERTAINTY'));\n")
+    out.push_str("#14=CARTESIAN_POINT('',(0.000,0.000,0.000));\n")
+    out.push_str("#15=DIRECTION('',(1.000,0.000,0.000));\n")
+    out.push_str("#16=DIRECTION('',(0.000,1.000,0.000));\n")
+    out.push_str("#17=DIRECTION('',(0.000,0.000,1.000));\n")
+    out.push_str("#18=DIRECTION('',(-1.000,0.000,0.000));\n")
+    out.push_str("#19=DIRECTION('',(0.000,-1.000,0.000));\n")
+    out.push_str("#20=DIRECTION('',(0.000,0.000,-1.000));\n")
+    out.push_str("#21=AXIS2_PLACEMENT_3D('',#14,#17,#15);\n")
+
+    let mut id_box: Vec<i64> = Vec.new()
+    id_box.push(22)
+
+    let mut solid_ids: Vec<i64> = Vec.new()
+
+    // 1. PCB Substrate Solid extruded from Edge.Cuts bbox + board_thickness
+    let sub_id = step_emit_box_solid(
+        mut out,
+        mut id_box,
+        "PCB_Substrate",
+        bb.min_x, bb.min_y, 0.0,
+        bb.max_x, bb.max_y, thick,
+        15, 16, 17, 18, 19, 20,
+        dig3, dot3,
+    )
+    solid_ids.push(sub_id)
+
+    // 2. 3D Component Body Solids for footprints
+    let fp_boxes: Vec<BBox> = e3d_fp_boxes(board)
+    let n_fps: i64 = board.footprints.len().to_i64()
+    let n_refs: i64 = board.fp_refs.len().to_i64()
+    let mut fi: i64 = 0
+    while fi < n_fps {
+        let fb: BBox = fp_boxes[fi]
+        let w: f64 = fb.max_x - fb.min_x
+        let h: f64 = fb.max_y - fb.min_y
+        let span: f64 = if w > h { w } else { h }
+        let pkg_h: f64 = if span < 2.5 { 1.0 } else if span < 8.0 { 1.75 } else { 3.2 }
+        let is_bot: bool = (board.footprints[fi].layer_mask & LAYER_B_CU) != 0u64
+        let z0: f64 = if is_bot { 0.0 - pkg_h } else { thick }
+        let z1: f64 = if is_bot { 0.0 } else { thick + pkg_h }
+        let rname: str = if fi < n_refs && !board.fp_refs[fi].is_empty() {
+            "FP_" + board.fp_refs[fi].clone()
+        } else {
+            "FP_" + fi.to_str()
+        }
+        let cid = step_emit_box_solid(
+            mut out,
+            mut id_box,
+            rname,
+            fb.min_x, fb.min_y, z0,
+            fb.max_x, fb.max_y, z1,
+            15, 16, 17, 18, 19, 20,
+            dig3, dot3,
+        )
+        solid_ids.push(cid)
+        fi += 1
+    }
+
+    // 3. Drilled Via & Through-Hole Pad Cylinders
+    let mut hole_faces: Vec<i64> = Vec.new()
+    let n_vias: i64 = board.vias.len().to_i64()
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let mut vi: i64 = 0
+    while vi < n_vias {
+        let dr: f64 = vias_v[vi].drill
+        if dr > 0.0 {
+            let hf = step_emit_drill_hole(
+                mut out, mut id_box,
+                vias_v[vi].x, vias_v[vi].y, 0.5 * dr, thick,
+                17, 15, dig3, dot3,
+            )
+            hole_faces.push(hf)
+        }
+        vi += 1
+    }
+    let n_pads: i64 = board.pads.len().to_i64()
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let mut pi: i64 = 0
+    while pi < n_pads {
+        let dr: f64 = pads_v[pi].drill
+        if dr > 0.0 && pads_v[pi].pad_kind != 0 {
+            let hf = step_emit_drill_hole(
+                mut out, mut id_box,
+                pads_v[pi].x, pads_v[pi].y, 0.5 * dr, thick,
+                17, 15, dig3, dot3,
+            )
+            hole_faces.push(hf)
+        }
+        pi += 1
+    }
+
+    let n_holes: i64 = hole_faces.len().to_i64()
+    if n_holes > 0 {
+        let os_id = step_alloc_id(mut id_box)
+        out.push_str("#"); e3d_push_u64(mut out, os_id, dig3)
+        out.push_str("=OPEN_SHELL('Drilled_Holes',(")
+        let mut hi: i64 = 0
+        while hi < n_holes {
+            if hi > 0 { out.push_str(",") }
+            out.push_str("#"); e3d_push_u64(mut out, hole_faces[hi], dig3)
+            hi += 1
+        }
+        out.push_str("));\n")
+        let sbsm_id = step_alloc_id(mut id_box)
+        out.push_str("#"); e3d_push_u64(mut out, sbsm_id, dig3)
+        out.push_str("=SHELL_BASED_SURFACE_MODEL('Drilled_Holes',(#")
+        e3d_push_u64(mut out, os_id, dig3)
+        out.push_str("));\n")
+        solid_ids.push(sbsm_id)
+    }
+
+    // Root shape representation tying all solids + placement to product definition
+    let rep_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, rep_id, dig3)
+    out.push_str("=ADVANCED_BREP_SHAPE_REPRESENTATION('PCB_Assembly',(#21")
+    let ns: i64 = solid_ids.len().to_i64()
+    let mut si: i64 = 0
+    while si < ns {
+        out.push_str(",#"); e3d_push_u64(mut out, solid_ids[si], dig3)
+        si += 1
+    }
+    out.push_str("),#13);\n")
+
+    let sdr_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, sdr_id, dig3)
+    out.push_str("=SHAPE_DEFINITION_REPRESENTATION(#8,#")
+    e3d_push_u64(mut out, rep_id, dig3)
+    out.push_str(");\n")
+
+    out.push_str("ENDSEC;\n")
+    out.push_str("END-ISO-10303-21;\n")
+    out
+}
+
+/// Writes an ISO 10303-21 STEP AP214 3D PCB assembly file to `out_path`, returning byte count.
+pub fn export_step(board: PcbBoard, out_path: str) -> Result<i64, str> needs { Fs } {
+    let data = export_step_str(board)
+    let len: i64 = data.len().to_i64()
+    try {
+        Fs.write_text(out_path.clone(), data)
+        Result.Ok(len)
+    } catch {
+        _ => Result.Err("failed to write STEP file: " + out_path)
+    }
+}
+
+// ============================================================================
+// 2. VRML 2.0 (`.wrl`) 3D Scene Exporter (`export_vrml_str`, `export_vrml`)
+// ============================================================================
+
+/// Generates a valid `#VRML V2.0 utf8` 3D PCB scene containing green soldermask
+/// `IndexedFaceSet` substrate, copper tracks, gold pads, plated vias + drill holes,
+/// white silkscreen highlights, and 3D component package boxes.
+@sanctuary
+pub fn export_vrml_str(board: PcbBoard) -> str {
+    let dig3 = e3d_build_dig3()
+    let dot3 = e3d_build_dot3()
+    let bb: BBox = e3d_board_bounds(board)
+    let thick: f64 = if board.board_thickness > 0.0 { board.board_thickness } else { 1.6 }
+
+    let mut out = "#VRML V2.0 utf8\n"
+    out.push_str("# Exported by Stone-KiCad 0.2.0 VRML 2.0 3D Engine (millimeters)\n")
+    out.push_str("WorldInfo { title \"Stone-KiCad 3D PCB\" }\n")
+    out.push_str("NavigationInfo { type [\"EXAMINE\", \"ANY\"] }\n\n")
+
+    // 1. Green Soldermask PCB Substrate Slab (`IndexedFaceSet`)
+    out.push_str("Shape {\n")
+    out.push_str("  appearance Appearance { material Material { diffuseColor 0.05 0.35 0.12 specularColor 0.15 0.25 0.15 shininess 0.3 } }\n")
+    out.push_str("  geometry IndexedFaceSet {\n")
+    out.push_str("    solid TRUE\n")
+    out.push_str("    coord Coordinate {\n")
+    out.push_str("      point [\n")
+    // 0..3 bottom (z = 0), 4..7 top (z = thick)
+    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" 0.000,\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" 0.000,\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" 0.000,\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" 0.000,\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str(",\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str(",\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str(",\n")
+    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str("\n")
+    out.push_str("      ]\n")
+    out.push_str("    }\n")
+    out.push_str("    coordIndex [\n")
+    out.push_str("      0, 3, 2, 1, -1,\n")
+    out.push_str("      4, 5, 6, 7, -1,\n")
+    out.push_str("      0, 1, 5, 4, -1,\n")
+    out.push_str("      1, 2, 6, 5, -1,\n")
+    out.push_str("      2, 3, 7, 6, -1,\n")
+    out.push_str("      3, 0, 4, 7, -1\n")
+    out.push_str("    ]\n")
+    out.push_str("  }\n")
+    out.push_str("}\n\n")
+
+    // 2. Copper Tracks (F.Cu top & B.Cu bottom)
+    let n_tracks: i64 = board.tracks.len().to_i64()
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let mut def_copper: bool = false
+    let mut i: i64 = 0
+    while i < n_tracks {
+        let lm: u64 = tracks_v[i].layer_mask
+        if (lm & (LAYER_F_CU | LAYER_B_CU)) != 0u64 {
+            let x1 = tracks_v[i].x1
+            let y1 = tracks_v[i].y1
+            let x2 = tracks_v[i].x2
+            let y2 = tracks_v[i].y2
+            let dx = x2 - x1
+            let dy = y2 - y1
+            let len = (dx * dx + dy * dy).sqrt()
+            if len > 1.0e-4 {
+                let w: f64 = if tracks_v[i].width > 0.0 { tracks_v[i].width } else { 0.2 }
+                let mx = 0.5 * (x1 + x2)
+                let my = 0.5 * (y1 + y2)
+                let mz: f64 = if (lm & LAYER_F_CU) != 0u64 { thick + 0.02 } else { -0.02 }
+                let ang: f64 = e3d_atan2(dy, dx)
+                out.push_str("Transform { translation ")
+                e3d_push_f3(mut out, mx, dig3, dot3); out.push_str(" ")
+                e3d_push_f3(mut out, my, dig3, dot3); out.push_str(" ")
+                e3d_push_f3(mut out, mz, dig3, dot3)
+                out.push_str(" rotation 0 0 1 ")
+                e3d_push_f3(mut out, ang, dig3, dot3)
+                out.push_str(" children [ Shape { appearance ")
+                if !def_copper {
+                    out.push_str("DEF CopperApp Appearance { material Material { diffuseColor 0.80 0.52 0.20 specularColor 0.4 0.3 0.1 shininess 0.5 } }")
+                    def_copper = true
+                } else {
+                    out.push_str("USE CopperApp")
+                }
+                out.push_str(" geometry Box { size ")
+                e3d_push_f3(mut out, len, dig3, dot3); out.push_str(" ")
+                e3d_push_f3(mut out, w, dig3, dot3)
+                out.push_str(" 0.035 } } ] }\n")
+            }
+        }
+        i += 1
+    }
+
+    // 3. Gold Copper Pads
+    let n_pads: i64 = board.pads.len().to_i64()
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let mut def_pad: bool = false
+    i = 0
+    while i < n_pads {
+        if pads_v[i].pad_kind != 2 && (pads_v[i].layer_mask & (LAYER_F_CU | LAYER_B_CU)) != 0u64 {
+            let sx: f64 = if pads_v[i].sx > 0.0 { pads_v[i].sx } else { 0.5 }
+            let sy: f64 = if pads_v[i].sy > 0.0 { pads_v[i].sy } else { 0.5 }
+            let pz: f64 = if (pads_v[i].layer_mask & LAYER_F_CU) != 0u64 { thick + 0.025 } else { -0.025 }
+            out.push_str("Transform { translation ")
+            e3d_push_f3(mut out, pads_v[i].x, dig3, dot3); out.push_str(" ")
+            e3d_push_f3(mut out, pads_v[i].y, dig3, dot3); out.push_str(" ")
+            e3d_push_f3(mut out, pz, dig3, dot3)
+            out.push_str(" children [ Shape { appearance ")
+            if !def_pad {
+                out.push_str("DEF PadApp Appearance { material Material { diffuseColor 0.90 0.74 0.22 specularColor 0.5 0.4 0.2 shininess 0.7 } }")
+                def_pad = true
+            } else {
+                out.push_str("USE PadApp")
+            }
+            out.push_str(" geometry Box { size ")
+            e3d_push_f3(mut out, sx, dig3, dot3); out.push_str(" ")
+            e3d_push_f3(mut out, sy, dig3, dot3)
+            out.push_str(" 0.040 } } ] }\n")
+        }
+        i += 1
+    }
+
+    // 4. Plated Vias & Dark Drill Bores
+    let n_vias: i64 = board.vias.len().to_i64()
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let mut def_via: bool = false
+    let mut def_drill: bool = false
+    let z_mid: f64 = 0.5 * thick
+    i = 0
+    while i < n_vias {
+        let vr: f64 = if vias_v[i].size > 0.0 { 0.5 * vias_v[i].size } else { 0.3 }
+        let dr: f64 = if vias_v[i].drill > 0.0 { 0.5 * vias_v[i].drill } else { 0.15 }
+        out.push_str("Transform { translation ")
+        e3d_push_f3(mut out, vias_v[i].x, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, vias_v[i].y, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, z_mid, dig3, dot3)
+        out.push_str(" rotation 1 0 0 1.571 children [ Shape { appearance ")
+        if !def_via {
+            out.push_str("DEF ViaApp Appearance { material Material { diffuseColor 0.85 0.85 0.88 specularColor 0.5 0.5 0.5 shininess 0.6 } }")
+            def_via = true
+        } else {
+            out.push_str("USE ViaApp")
+        }
+        out.push_str(" geometry Cylinder { radius ")
+        e3d_push_f3(mut out, vr, dig3, dot3)
+        out.push_str(" height ")
+        e3d_push_f3(mut out, thick + 0.06, dig3, dot3)
+        out.push_str(" } } Shape { appearance ")
+        if !def_drill {
+            out.push_str("DEF DrillApp Appearance { material Material { diffuseColor 0.06 0.06 0.08 } }")
+            def_drill = true
+        } else {
+            out.push_str("USE DrillApp")
+        }
+        out.push_str(" geometry Cylinder { radius ")
+        e3d_push_f3(mut out, dr, dig3, dot3)
+        out.push_str(" height ")
+        e3d_push_f3(mut out, thick + 0.09, dig3, dot3)
+        out.push_str(" } } ] }\n")
+        i += 1
+    }
+
+    // 5. Silkscreen Highlights & 3D Component Package Boxes
+    let fp_boxes: Vec<BBox> = e3d_fp_boxes(board)
+    let n_fps: i64 = board.footprints.len().to_i64()
+    let mut def_pkg: bool = false
+    let mut def_silk: bool = false
+    i = 0
+    while i < n_fps {
+        let fb: BBox = fp_boxes[i]
+        let w: f64 = fb.max_x - fb.min_x
+        let h: f64 = fb.max_y - fb.min_y
+        let cx: f64 = 0.5 * (fb.min_x + fb.max_x)
+        let cy: f64 = 0.5 * (fb.min_y + fb.max_y)
+        let span: f64 = if w > h { w } else { h }
+        let pkg_h: f64 = if span < 2.5 { 1.0 } else if span < 8.0 { 1.75 } else { 3.2 }
+        let is_bot: bool = (board.footprints[i].layer_mask & LAYER_B_CU) != 0u64
+        let cz: f64 = if is_bot { 0.0 - 0.5 * pkg_h } else { thick + 0.5 * pkg_h }
+        let sz: f64 = if is_bot { -0.04 } else { thick + 0.04 }
+
+        // Silkscreen outline highlight strip
+        out.push_str("Transform { translation ")
+        e3d_push_f3(mut out, cx, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, fb.min_y, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, sz, dig3, dot3)
+        out.push_str(" children [ Shape { appearance ")
+        if !def_silk {
+            out.push_str("DEF SilkApp Appearance { material Material { diffuseColor 0.95 0.95 0.95 } }")
+            def_silk = true
+        } else {
+            out.push_str("USE SilkApp")
+        }
+        out.push_str(" geometry Box { size ")
+        e3d_push_f3(mut out, if w > 0.2 { w } else { 0.2 }, dig3, dot3)
+        out.push_str(" 0.120 0.020 } } ] }\n")
+
+        // 3D component body box
+        out.push_str("Transform { translation ")
+        e3d_push_f3(mut out, cx, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, cy, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, cz, dig3, dot3)
+        out.push_str(" children [ Shape { appearance ")
+        if !def_pkg {
+            out.push_str("DEF PkgApp Appearance { material Material { diffuseColor 0.18 0.19 0.22 specularColor 0.25 0.25 0.28 shininess 0.4 } }")
+            def_pkg = true
+        } else {
+            out.push_str("USE PkgApp")
+        }
+        out.push_str(" geometry Box { size ")
+        e3d_push_f3(mut out, if w > 0.2 { w * 0.85 } else { 0.2 }, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, if h > 0.2 { h * 0.85 } else { 0.2 }, dig3, dot3); out.push_str(" ")
+        e3d_push_f3(mut out, pkg_h, dig3, dot3)
+        out.push_str(" } } ] }\n")
+        i += 1
+    }
+
+    out
+}
+
+/// Writes a `#VRML V2.0 utf8` 3D PCB scene to `out_path`, returning byte count.
+pub fn export_vrml(board: PcbBoard, out_path: str) -> Result<i64, str> needs { Fs } {
+    let data = export_vrml_str(board)
+    let len: i64 = data.len().to_i64()
+    try {
+        Fs.write_text(out_path.clone(), data)
+        Result.Ok(len)
+    } catch {
+        _ => Result.Err("failed to write VRML file: " + out_path)
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "export3d emits valid ISO-10303-21 STEP AP214 and VRML 2.0 3D scenes" {
+    let mut src = "(kicad_pcb (version 20241229)\n"
+    src.push_str("  (general (thickness 1.6))\n")
+    src.push_str("  (gr_line (start 0 0) (end 80 0) (layer \"Edge.Cuts\"))\n")
+    src.push_str("  (gr_line (start 80 0) (end 80 50) (layer \"Edge.Cuts\"))\n")
+    src.push_str("  (net 0 \"\") (net 1 \"GND\")\n")
+    src.push_str("  (segment (start 10 10) (end 40 10) (width 0.25) (layer \"F.Cu\") (net 1))\n")
+    src.push_str("  (via (at 40 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 1))\n")
+    src.push_str("  (footprint \"Package_SO:SOIC-8\"\n")
+    src.push_str("    (layer \"F.Cu\") (at 25 25 0)\n")
+    src.push_str("    (property \"Reference\" \"U1\")\n")
+    src.push_str("    (fp_rect (start -3.0 -2.5) (end 3.0 2.5) (layer \"F.CrtYd\"))\n")
+    src.push_str("    (pad \"1\" smd rect (at -2.0 -1.0) (size 1.2 0.6) (layers \"F.Cu\") (net 1 \"GND\"))\n")
+    src.push_str("  )\n")
+    src.push_str(")\n")
+
+    let bres = parse_kicad_pcb(src)
+    assert bres.is_ok()
+    let board = bres.unwrap()
+
+    let step = export_step_str(board)
+    assert step.starts_with("ISO-10303-21;")
+    assert step.contains("HEADER;")
+    assert step.contains("FILE_DESCRIPTION(")
+    assert step.contains("FILE_NAME(")
+    assert step.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN")
+    assert step.contains("DATA;")
+    assert step.contains("MANIFOLD_SOLID_BREP('PCB_Substrate'")
+    assert step.contains("MANIFOLD_SOLID_BREP('FP_U1'")
+    assert step.contains("CLOSED_SHELL(")
+    assert step.contains("ADVANCED_FACE(")
+    assert step.contains("CYLINDRICAL_SURFACE(")
+    assert step.contains("ADVANCED_BREP_SHAPE_REPRESENTATION(")
+    assert step.contains("ENDSEC;\nEND-ISO-10303-21;")
+
+    let wrl = export_vrml_str(board)
+    assert wrl.starts_with("#VRML V2.0 utf8")
+    assert wrl.contains("diffuseColor 0.05 0.35 0.12")
+    assert wrl.contains("IndexedFaceSet")
+    assert wrl.contains("CopperApp")
+    assert wrl.contains("PadApp")
+    assert wrl.contains("ViaApp")
+    assert wrl.contains("SilkApp")
+    assert wrl.contains("PkgApp")
+    assert wrl.contains("Box { size ")
+    assert wrl.contains("Cylinder { radius ")
+}

@@ -1,0 +1,709 @@
+/// Sanctum Playable — Pure @sanctuary Stone-to-WASM32 Game Engine Core
+///
+/// Compiles cleanly to standalone WebAssembly (`wasm32-unknown-unknown`) via:
+///   stone build --emit wasm opus/sanctum-playable/wasm_engine.stone -o opus/sanctum-playable/web/sanctum_engine.wasm
+///
+/// Architecture:
+///   - 16x16 Gothic Abbey & Cloister floorplan encoded as 48-bit octal row words
+///     (3 bits/cell, left-to-right readable directly in source!):
+///       0 = Open cloister floor
+///       1 = Carved limestone masonry wall
+///       2 = Gothic lancet arch colonnade
+///       3 = Golden Sanctuary Altar (eastern apse)
+///       4 = Chartres stained-glass mosaic window
+///       5 = Collectible Relic Pedestal (4 sacred relics)
+///   - Axis-separated wall-sliding collision physics (`step_move_x`, `step_move_y`)
+///   - Exact fisheye-free 2.5D DDA raycaster (`cast_ray_dist`, `cast_ray_hit`)
+///   - Pure Stone trigonometric & 3D perspective projection kernel
+///     (`project_3d_depth`, `project_3d_x`, `project_3d_y`) for floating 3D relics,
+///     rotating Sanctuary Cross, and 3D Cathedral Vault Vista
+///   - Verified relic collection, lantern oil, sanctuary arrival & scoring contracts
+///     proven statically by Demonstratio (`stone check --prove`).
+
+pub const MAP_W: i64 = 16
+pub const MAP_H: i64 = 16
+
+pub const TILE_EMPTY: i64 = 0
+pub const TILE_LIMESTONE: i64 = 1
+pub const TILE_GOTHIC_ARCH: i64 = 2
+pub const TILE_SANCTUARY_ALTAR: i64 = 3
+pub const TILE_STAINED_GLASS: i64 = 4
+pub const TILE_RELIC_PEDESTAL: i64 = 5
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TAU: f64 = 6.28318530717958647692
+pub const HALF_PI: f64 = 1.57079632679489661923
+
+pub const RELIC0_X: f64 = 5.5
+pub const RELIC0_Y: f64 = 1.5
+pub const RELIC1_X: f64 = 12.5
+pub const RELIC1_Y: f64 = 3.5
+pub const RELIC2_X: f64 = 9.5
+pub const RELIC2_Y: f64 = 12.5
+pub const RELIC3_X: f64 = 3.5
+pub const RELIC3_Y: f64 = 12.5
+
+pub const PICKUP_RADIUS: f64 = 0.85
+
+// ============================================================================
+// Verified Arithmetic & Pure Stone Trigonometric Helpers
+// ============================================================================
+
+@export
+@sanctuary
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures { r => r >= lo && r <= hi }
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Pure @sanctuary sine approximation (no libc / host import needed in WASM32).
+/// Range-reduces angle to [-PI/2, PI/2] and evaluates an 11th-order Taylor series
+/// accurate to < 1e-9 across all real angles.
+@export
+@sanctuary
+pub fn sin_f64(angle: f64) -> f64 {
+    let k = (angle / TAU + 0.5).floor()
+    let mut x = angle - k * TAU
+    if x > HALF_PI {
+        x = PI - x
+    } else if x < -HALF_PI {
+        x = -PI - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    let x9 = x7 * x2
+    let x11 = x9 * x2
+    let x13 = x11 * x2
+    x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0 + x9 / 362880.0 - x11 / 39916800.0 + x13 / 6227020800.0
+}
+
+/// Pure @sanctuary cosine via phase-shifted `sin_f64`.
+@export
+@sanctuary
+pub fn cos_f64(angle: f64) -> f64 {
+    sin_f64(angle + HALF_PI)
+}
+
+// ============================================================================
+// 16x16 Gothic Abbey & Cloister Map (Octal Row-Packed, 3 Bits/Cell)
+// ============================================================================
+
+@export
+@sanctuary
+pub fn get_map_width() -> i64
+    ensures { r => r == 16 }
+{
+    MAP_W
+}
+
+@export
+@sanctuary
+pub fn get_map_height() -> i64
+    ensures { r => r == 16 }
+{
+    MAP_H
+}
+
+@sanctuary
+fn map_row_octal(gy: i64) -> i64 {
+    match gy {
+        // Each octal digit is one tile (x = 0 .. 15 left-to-right):
+        //   0=Floor 1=Limestone 2=GothicArch 3=GoldenAltar 4=StainedGlass 5=RelicPedestal
+        0 => 0o1114114114114111,
+        1 => 0o1000050000000001,
+        2 => 0o1000200200200004,
+        3 => 0o4000000000005001,
+        4 => 0o1011001110020141,
+        5 => 0o1010000000000104,
+        6 => 0o4000200200200004,
+        7 => 0o1000000000000331,
+        8 => 0o1000000000000331,
+        9 => 0o4000200200200004,
+        10 => 0o1010000000000104,
+        11 => 0o1011001110020141,
+        12 => 0o4005000005000001,
+        13 => 0o1000200200200004,
+        14 => 0o1000000000000001,
+        15 => 0o1114114114114111,
+        _ => 0o1111111111111111,
+    }
+}
+
+/// Returns the architectural tile ID at `(gx, gy)` in the 16x16 Gothic Abbey.
+/// Out-of-bounds coordinates return `1` (Carved Limestone Masonry).
+@export
+@sanctuary
+pub fn get_tile(gx: i64, gy: i64) -> i64
+    ensures { r => r >= 0 && r <= 7 }
+{
+    if gx < 0 || gx >= MAP_W || gy < 0 || gy >= MAP_H {
+        TILE_LIMESTONE
+    } else {
+        let row = map_row_octal(gy)
+        let shift = (15 - gx) * 3
+        (row >> shift) & 7
+    }
+}
+
+/// Returns `1` if tile is solid architectural masonry/altar/window (1..4), `0` if walkable (0 or 5).
+@export
+@sanctuary
+pub fn is_solid_tile(tile: i64) -> i64
+    ensures { r => r >= 0 && r <= 1 }
+{
+    if tile >= 1 && tile <= 4 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns `1` if a circle/AABB of `radius` centered at `(px, py)` clears all solid abbey walls.
+@export
+@sanctuary
+pub fn is_walkable(px: f64, py: f64, radius: f64) -> i64
+    ensures { r => r >= 0 && r <= 1 }
+{
+    let x0 = (px - radius).floor().to_i64()
+    let x1 = (px + radius).floor().to_i64()
+    let y0 = (py - radius).floor().to_i64()
+    let y1 = (py + radius).floor().to_i64()
+    let blocked = is_solid_tile(get_tile(x0, y0))
+        + is_solid_tile(get_tile(x1, y0))
+        + is_solid_tile(get_tile(x0, y1))
+        + is_solid_tile(get_tile(x1, y1))
+    if blocked == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// Player Wall-Sliding Collision Physics
+// ============================================================================
+
+/// Attempts X-axis movement by `dx` with wall-sliding collision & outer abbey clamping.
+@export
+@sanctuary
+pub fn step_move_x(px: f64, py: f64, dx: f64, radius: f64) -> f64 {
+    let r = clamp_f64(radius, 0.1, 0.45)
+    let cand = clamp_f64(px + dx, 1.0 + r, 15.0 - r)
+    if is_walkable(cand, py, r) == 1 {
+        cand
+    } else {
+        px
+    }
+}
+
+/// Attempts Y-axis movement by `dy` (using updated `nx` from `step_move_x`) with wall-sliding collision.
+@export
+@sanctuary
+pub fn step_move_y(px: f64, py: f64, dy: f64, radius: f64) -> f64 {
+    let r = clamp_f64(radius, 0.1, 0.45)
+    let cand = clamp_f64(py + dy, 1.0 + r, 15.0 - r)
+    if is_walkable(px, cand, r) == 1 {
+        cand
+    } else {
+        py
+    }
+}
+
+// ============================================================================
+// Exact Fisheye-Free 2.5D DDA Raycaster Kernel
+// ============================================================================
+
+/// Casts a ray from `(px, py)` along `(rdx, rdy)` using exact DDA grid traversal
+/// and returns the fisheye-free perpendicular distance to the hit wall (clamped >= 0.05).
+@export
+@sanctuary
+pub fn cast_ray_dist(px: f64, py: f64, rdx: f64, rdy: f64) -> f64 {
+    let mut map_x = px.floor().to_i64()
+    let mut map_y = py.floor().to_i64()
+
+    let delta_x = if rdx.abs() < 1.0e-12 {
+        1.0e30
+    } else {
+        (1.0 / rdx).abs()
+    }
+    let delta_y = if rdy.abs() < 1.0e-12 {
+        1.0e30
+    } else {
+        (1.0 / rdy).abs()
+    }
+
+    let mut step_x: i64 = 1
+    let mut side_x: f64 = 0.0
+    if rdx < 0.0 {
+        step_x = -1
+        side_x = (px - map_x.to_f64()) * delta_x
+    } else {
+        step_x = 1
+        side_x = ((map_x + 1).to_f64() - px) * delta_x
+    }
+
+    let mut step_y: i64 = 1
+    let mut side_y: f64 = 0.0
+    if rdy < 0.0 {
+        step_y = -1
+        side_y = (py - map_y.to_f64()) * delta_y
+    } else {
+        step_y = 1
+        side_y = ((map_y + 1).to_f64() - py) * delta_y
+    }
+
+    let mut hit: i64 = 0
+    let mut side: i64 = 0
+    let mut steps: i64 = 0
+
+    while hit == 0 && steps < 64 invariant { steps >= 0 && steps <= 64 } {
+        if side_x < side_y {
+            side_x += delta_x
+            map_x += step_x
+            side = 0
+        } else {
+            side_y += delta_y
+            map_y += step_y
+            side = 1
+        }
+        steps += 1
+        let t = get_tile(map_x, map_y)
+        if is_solid_tile(t) == 1 {
+            hit = 1
+        }
+    }
+
+    let raw_perp = if side == 0 {
+        side_x - delta_x
+    } else {
+        side_y - delta_y
+    }
+    if raw_perp < 0.05 {
+        0.05
+    } else {
+        raw_perp
+    }
+}
+
+/// Casts a ray from `(px, py)` along `(rdx, rdy)` and returns a bit-packed `i64`:
+///   bits  0..3  (`& 15`)          : hit tile material (`1..4`)
+///   bit   4     (`(h >> 4) & 1`)  : wall side (`0` = E/W face, `1` = N/S face)
+///   bits  5..14 (`(h >> 5) & 1023`): texture U coordinate (`0..1023`, `wall_x * 1024`)
+///   bits 15..18 (`(h >> 15) & 15`): hit grid `map_x` (`0..15`)
+///   bits 19..22 (`(h >> 19) & 15`): hit grid `map_y` (`0..15`)
+///   bits 23..29 (`(h >> 23) & 127`): DDA step count (`1..64`)
+@export
+@sanctuary
+pub fn cast_ray_hit(px: f64, py: f64, rdx: f64, rdy: f64) -> i64 {
+    let mut map_x = px.floor().to_i64()
+    let mut map_y = py.floor().to_i64()
+
+    let delta_x = if rdx.abs() < 1.0e-12 {
+        1.0e30
+    } else {
+        (1.0 / rdx).abs()
+    }
+    let delta_y = if rdy.abs() < 1.0e-12 {
+        1.0e30
+    } else {
+        (1.0 / rdy).abs()
+    }
+
+    let mut step_x: i64 = 1
+    let mut side_x: f64 = 0.0
+    if rdx < 0.0 {
+        step_x = -1
+        side_x = (px - map_x.to_f64()) * delta_x
+    } else {
+        step_x = 1
+        side_x = ((map_x + 1).to_f64() - px) * delta_x
+    }
+
+    let mut step_y: i64 = 1
+    let mut side_y: f64 = 0.0
+    if rdy < 0.0 {
+        step_y = -1
+        side_y = (py - map_y.to_f64()) * delta_y
+    } else {
+        step_y = 1
+        side_y = ((map_y + 1).to_f64() - py) * delta_y
+    }
+
+    let mut hit: i64 = 0
+    let mut side: i64 = 0
+    let mut mat: i64 = TILE_LIMESTONE
+    let mut steps: i64 = 0
+
+    while hit == 0 && steps < 64 invariant { steps >= 0 && steps <= 64 } {
+        if side_x < side_y {
+            side_x += delta_x
+            map_x += step_x
+            side = 0
+        } else {
+            side_y += delta_y
+            map_y += step_y
+            side = 1
+        }
+        steps += 1
+        let t = get_tile(map_x, map_y)
+        if is_solid_tile(t) == 1 {
+            hit = 1
+            mat = t
+        }
+    }
+
+    let raw_perp = if side == 0 {
+        side_x - delta_x
+    } else {
+        side_y - delta_y
+    }
+    let perp = if raw_perp < 0.05 { 0.05 } else { raw_perp }
+
+    let raw_wall_x = if side == 0 {
+        py + perp * rdy
+    } else {
+        px + perp * rdx
+    }
+    let wall_x = raw_wall_x - raw_wall_x.floor()
+    let tex_u = clamp_i64((wall_x * 1024.0).floor().to_i64(), 0, 1023)
+    let gx_clamped = clamp_i64(map_x, 0, 15)
+    let gy_clamped = clamp_i64(map_y, 0, 15)
+
+    let p0 = (mat & 15) | ((side & 1) << 4)
+    let p1 = p0 | ((tex_u & 1023) << 5)
+    let p2 = p1 | ((gx_clamped & 15) << 15)
+    let p3 = p2 | ((gy_clamped & 15) << 19)
+    p3 | ((steps & 127) << 23)
+}
+
+// ============================================================================
+// 3D Perspective Projection Kernel (Floating Relics, Golden Cross & Vaults)
+// ============================================================================
+
+/// Transforms world point `(wx, wy, wz)` into camera space and returns forward depth.
+/// Values `> 0.05` are in front of the camera plane.
+@export
+@sanctuary
+pub fn project_3d_depth(
+    wx: f64,
+    wy: f64,
+    wz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yaw: f64,
+    pitch: f64,
+) -> f64 {
+    let dx = wx - cam_x
+    let dy = wy - cam_y
+    let dz = wz - cam_z
+    let cy = cos_f64(yaw)
+    let sy = sin_f64(yaw)
+    let cp = cos_f64(pitch)
+    let sp = sin_f64(pitch)
+    let horiz_fwd = dx * cy + dy * sy
+    horiz_fwd * cp + dz * sp
+}
+
+/// Projects a 3D world point `(wx, wy, wz)` to screen X coordinate given camera pose,
+/// focal length, and horizontal screen center `half_w`. Returns `-10000.0` if behind camera.
+@export
+@sanctuary
+pub fn project_3d_x(
+    wx: f64,
+    wy: f64,
+    wz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yaw: f64,
+    pitch: f64,
+    focal: f64,
+    half_w: f64,
+) -> f64 {
+    let dx = wx - cam_x
+    let dy = wy - cam_y
+    let dz = wz - cam_z
+    let cy = cos_f64(yaw)
+    let sy = sin_f64(yaw)
+    let cp = cos_f64(pitch)
+    let sp = sin_f64(pitch)
+
+    let cam_right = -dx * sy + dy * cy
+    let horiz_fwd = dx * cy + dy * sy
+    let cam_fwd = horiz_fwd * cp + dz * sp
+    if cam_fwd <= 0.05 {
+        -10000.0
+    } else {
+        half_w + (cam_right / cam_fwd) * focal
+    }
+}
+
+/// Projects a 3D world point `(wx, wy, wz)` to screen Y coordinate given camera pose,
+/// focal length, and vertical screen center `half_h`. Returns `-10000.0` if behind camera.
+@export
+@sanctuary
+pub fn project_3d_y(
+    wx: f64,
+    wy: f64,
+    wz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yaw: f64,
+    pitch: f64,
+    focal: f64,
+    half_h: f64,
+) -> f64 {
+    let dx = wx - cam_x
+    let dy = wy - cam_y
+    let dz = wz - cam_z
+    let cy = cos_f64(yaw)
+    let sy = sin_f64(yaw)
+    let cp = cos_f64(pitch)
+    let sp = sin_f64(pitch)
+
+    let horiz_fwd = dx * cy + dy * sy
+    let cam_fwd = horiz_fwd * cp + dz * sp
+    let cam_up = -horiz_fwd * sp + dz * cp
+    if cam_fwd <= 0.05 {
+        -10000.0
+    } else {
+        half_h - (cam_up / cam_fwd) * focal
+    }
+}
+
+// ============================================================================
+// Relic Pedestals, Lantern Oil, Sanctuary Victory & Verified Scoring
+// ============================================================================
+
+@export
+@sanctuary
+pub fn get_relic_x(idx: i64) -> f64 {
+    match idx {
+        0 => RELIC0_X,
+        1 => RELIC1_X,
+        2 => RELIC2_X,
+        3 => RELIC3_X,
+        _ => 0.0,
+    }
+}
+
+@export
+@sanctuary
+pub fn get_relic_y(idx: i64) -> f64 {
+    match idx {
+        0 => RELIC0_Y,
+        1 => RELIC1_Y,
+        2 => RELIC2_Y,
+        3 => RELIC3_Y,
+        _ => 0.0,
+    }
+}
+
+@sanctuary
+fn dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Evaluates proximity to all 4 relic pedestals and returns updated 4-bit relic bitmask.
+@export
+@sanctuary
+pub fn check_relic_pickup(px: f64, py: f64, relic_mask: i64) -> i64
+    ensures { r => r >= 0 && r <= 15 }
+{
+    let mut m = relic_mask & 15
+    if (m & 1) == 0 && dist2d(px, py, RELIC0_X, RELIC0_Y) <= PICKUP_RADIUS {
+        m = m | 1
+    }
+    if (m & 2) == 0 && dist2d(px, py, RELIC1_X, RELIC1_Y) <= PICKUP_RADIUS {
+        m = m | 2
+    }
+    if (m & 4) == 0 && dist2d(px, py, RELIC2_X, RELIC2_Y) <= PICKUP_RADIUS {
+        m = m | 4
+    }
+    if (m & 8) == 0 && dist2d(px, py, RELIC3_X, RELIC3_Y) <= PICKUP_RADIUS {
+        m = m | 8
+    }
+    m
+}
+
+/// Counts collected relics in the 4-bit `relic_mask` (0..4).
+@export
+@sanctuary
+pub fn count_relics(relic_mask: i64) -> i64
+    ensures { r => r >= 0 && r <= 4 }
+{
+    let b0 = relic_mask & 1
+    let b1 = (relic_mask >> 1) & 1
+    let b2 = (relic_mask >> 2) & 1
+    let b3 = (relic_mask >> 3) & 1
+    b0 + b1 + b2 + b3
+}
+
+/// Updates lantern oil with Demonstratio-proven `[0, 100]` bounds.
+@export
+@sanctuary
+pub fn step_lantern_oil(oil: i64, drain: i64, boost: i64) -> i64
+    requires { oil >= 0, oil <= 100, drain >= 0, boost >= 0 }
+    ensures { r => r >= 0 && r <= 100 }
+{
+    let raw = oil - drain + boost
+    clamp_i64(raw, 0, 100)
+}
+
+/// Returns `1` when all 4 relics are gathered and the Pilgrim stands before the Golden Sanctuary Altar.
+@export
+@sanctuary
+pub fn is_at_sanctuary(px: f64, py: f64, relic_mask: i64) -> i64
+    ensures { r => r >= 0 && r <= 1 }
+{
+    if (relic_mask & 15) == 15 && px >= 11.6 && py >= 6.4 && py <= 9.6 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Computes Pilgrimage score with Demonstratio-proven division check elision (`denom > 0`).
+@export
+@sanctuary
+pub fn compute_pilgrimage_score(
+    relic_mask: i64,
+    oil: i64,
+    sanctuary_reached: i64,
+    steps: i64,
+) -> i64
+    requires { oil >= 0, oil <= 100, steps >= 0 }
+    ensures { r => r >= 0 }
+{
+    let relics = count_relics(relic_mask)
+    let denom = steps + 100
+    let pace_bonus = 25000 / denom
+    let sanc_bonus = if sanctuary_reached != 0 { 1000 } else { 0 }
+    relics * 250 + oil * 5 + sanc_bonus + pace_bonus
+}
+
+// ============================================================================
+// Unit & Property Tests (`stone test`)
+// ============================================================================
+
+test "map lookup returns all 6 tile types accurately" {
+    assert get_map_width() == 16
+    assert get_map_height() == 16
+    assert get_tile(0, 0) == TILE_LIMESTONE
+    assert get_tile(1, 1) == TILE_EMPTY
+    assert get_tile(4, 2) == TILE_GOTHIC_ARCH
+    assert get_tile(13, 7) == TILE_SANCTUARY_ALTAR
+    assert get_tile(3, 0) == TILE_STAINED_GLASS
+    assert get_tile(5, 1) == TILE_RELIC_PEDESTAL
+    assert get_tile(12, 3) == TILE_RELIC_PEDESTAL
+    assert get_tile(9, 12) == TILE_RELIC_PEDESTAL
+    assert get_tile(3, 12) == TILE_RELIC_PEDESTAL
+    assert get_tile(-1, 5) == TILE_LIMESTONE
+    assert get_tile(16, 5) == TILE_LIMESTONE
+    assert is_solid_tile(TILE_EMPTY) == 0
+    assert is_solid_tile(TILE_RELIC_PEDESTAL) == 0
+    assert is_solid_tile(TILE_LIMESTONE) == 1
+    assert is_solid_tile(TILE_SANCTUARY_ALTAR) == 1
+}
+
+test "dda raycaster hits altar, arches, glass, and limestone without fisheye" {
+    // Straight East down Grand Nave from (6.5, 7.5) hits Golden Sanctuary Altar at (13, 7)
+    let d_altar = cast_ray_dist(6.5, 7.5, 1.0, 0.0)
+    let h_altar = cast_ray_hit(6.5, 7.5, 1.0, 0.0)
+    assert (d_altar - 6.5).abs() < 1.0e-6
+    assert (h_altar & 15) == TILE_SANCTUARY_ALTAR
+    assert ((h_altar >> 4) & 1) == 0
+    assert ((h_altar >> 15) & 15) == 13
+    assert ((h_altar >> 19) & 15) == 7
+
+    // Angled camera ray hitting the same x=13 altar face must preserve exact perpendicular distance 6.5
+    let d_angled = cast_ray_dist(6.5, 7.5, 1.0, 0.12)
+    assert (d_angled - 6.5).abs() < 1.0e-6
+
+    // Looking North from (7.5, 7.5) hits Gothic Lancet Arch at (7, 6)
+    let d_arch = cast_ray_dist(7.5, 7.5, 0.0, -1.0)
+    let h_arch = cast_ray_hit(7.5, 7.5, 0.0, -1.0)
+    assert (d_arch - 0.5).abs() < 1.0e-6
+    assert (h_arch & 15) == TILE_GOTHIC_ARCH
+    assert ((h_arch >> 4) & 1) == 1
+
+    // Looking North from (3.5, 1.5) hits Stained-Glass Window at (3, 0)
+    let h_glass = cast_ray_hit(3.5, 1.5, 0.0, -1.0)
+    assert (h_glass & 15) == TILE_STAINED_GLASS
+}
+
+test "wall sliding collision prevents clipping and allows corridor slide" {
+    let r = 0.24
+    // Push West into outer limestone wall x=0 from (1.35, 1.5) -> clamped/blocked
+    let nx = step_move_x(1.35, 1.5, -0.75, r)
+    assert is_walkable(nx, 1.5, r) == 1
+    assert nx >= 1.0 + r
+
+    // Push diagonally North-East into North wall from (2.0, 1.35) -> slides East smoothly!
+    let sx = step_move_x(2.0, 1.35, 0.5, r)
+    let sy = step_move_y(sx, 1.35, -0.6, r)
+    assert (sx - 2.5).abs() < 1.0e-6
+    assert is_walkable(sx, sy, r) == 1
+}
+
+test "3d perspective projection and pure stone trig accuracy" {
+    assert sin_f64(0.0).abs() < 1.0e-9
+    assert (cos_f64(0.0) - 1.0).abs() < 1.0e-9
+    assert (sin_f64(HALF_PI) - 1.0).abs() < 1.0e-7
+    assert cos_f64(HALF_PI).abs() < 1.0e-7
+
+    // Point directly ahead at (10.0, 7.5, 0.5) from camera (6.0, 7.5, 0.5) yaw=0 pitch=0
+    let depth = project_3d_depth(10.0, 7.5, 0.5, 6.0, 7.5, 0.5, 0.0, 0.0)
+    let sx = project_3d_x(10.0, 7.5, 0.5, 6.0, 7.5, 0.5, 0.0, 0.0, 240.0, 160.0)
+    let sy = project_3d_y(10.0, 7.5, 0.5, 6.0, 7.5, 0.5, 0.0, 0.0, 240.0, 100.0)
+    assert (depth - 4.0).abs() < 1.0e-6
+    assert (sx - 160.0).abs() < 1.0e-6
+    assert (sy - 100.0).abs() < 1.0e-6
+
+    // Point elevated at z=1.5 should project higher on screen (smaller Y)
+    let sy_high = project_3d_y(10.0, 7.5, 1.5, 6.0, 7.5, 0.5, 0.0, 0.0, 240.0, 100.0)
+    assert (sy_high - 40.0).abs() < 1.0e-5
+}
+
+test "relic collection, lantern oil, sanctuary victory, and score progression" {
+    let mut mask: i64 = 0
+    assert count_relics(mask) == 0
+    mask = check_relic_pickup(RELIC0_X, RELIC0_Y, mask)
+    assert count_relics(mask) == 1
+    mask = check_relic_pickup(RELIC1_X, RELIC1_Y, mask)
+    assert count_relics(mask) == 2
+    mask = check_relic_pickup(RELIC2_X, RELIC2_Y, mask)
+    assert count_relics(mask) == 3
+    assert is_at_sanctuary(12.2, 8.0, mask) == 0
+    mask = check_relic_pickup(RELIC3_X, RELIC3_Y, mask)
+    assert count_relics(mask) == 4
+    assert is_at_sanctuary(12.2, 8.0, mask) == 1
+    assert step_lantern_oil(80, 10, 25) == 95
+    assert step_lantern_oil(10, 50, 0) == 0
+    assert compute_pilgrimage_score(mask, 90, 1, 150) == 2550
+}

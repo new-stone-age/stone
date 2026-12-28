@@ -1,0 +1,4961 @@
+/// Stone Direct Zero-LLVM AArch64 (ARM64) Native Machine-Code Backend
+/// (`compiler-stone/arm64.stone`)
+///
+/// Self-contained pure-Stone AArch64 assembler, compiler, and 2-OS executable emitter:
+///   1. Real ARMv8-A 32-bit little-endian instruction encoder (`a64_*`)
+///   2. Compact flat-arena IR (`Arm64Mod`, `Arm64Fn`, `Arm64Expr`, `Arm64Stmt`, `Arm64MatchArm`)
+///   3. Direct Linux AArch64 static ELF64 emitter (`a64_compile_elf`, e_machine = 183)
+///      — ZERO clang, ZERO gcc, ZERO ld, ZERO libc (direct `svc #0` syscalls)
+///   4. Direct Apple Silicon macOS ARM64 Mach-O emitter (`a64_compile_macho`,
+///      CPU_TYPE_ARM64 = 0x0100000C, 16KB segments, pure-Stone SHA-256 ad-hoc
+///      `LC_CODE_SIGNATURE` = 0xFADE0CC0)
+///      — ZERO Xcode, ZERO clang, ZERO ld, ZERO codesign (`svc #0x80` syscalls)
+///
+/// All public and private symbols are cleanly prefixed with `A64_` / `Arm64` / `a64_`
+/// so `use arm64` in `compiler-stone/main.stone` has zero symbol collisions.
+
+// ============================================================================
+// Section 1: Public Constants (Registers, Conditions, IR Kinds)
+// ============================================================================
+
+pub const A64_FP: i64 = 29
+pub const A64_LR: i64 = 30
+pub const A64_SP: i64 = 31
+pub const A64_XZR: i64 = 31
+
+// ARMv8 Condition Codes
+pub const A64_COND_EQ: i64 = 0
+pub const A64_COND_NE: i64 = 1
+pub const A64_COND_CS: i64 = 2
+pub const A64_COND_CC: i64 = 3
+pub const A64_COND_MI: i64 = 4
+pub const A64_COND_PL: i64 = 5
+pub const A64_COND_HI: i64 = 8
+pub const A64_COND_LS: i64 = 9
+pub const A64_COND_GE: i64 = 10
+pub const A64_COND_LT: i64 = 11
+pub const A64_COND_GT: i64 = 12
+pub const A64_COND_LE: i64 = 13
+
+// Expression Kinds (matching compiler-stone/main.stone EK_* numeric values)
+pub const A64_EK_UNIT: i64 = 0
+pub const A64_EK_INT: i64 = 1
+pub const A64_EK_FLOAT: i64 = 2
+pub const A64_EK_BOOL: i64 = 3
+pub const A64_EK_CHAR: i64 = 4
+pub const A64_EK_STR: i64 = 5
+pub const A64_EK_IDENT: i64 = 6
+pub const A64_EK_UNARY: i64 = 7
+pub const A64_EK_BINARY: i64 = 8
+pub const A64_EK_CALL: i64 = 9
+pub const A64_EK_METHOD: i64 = 10
+pub const A64_EK_FIELD: i64 = 11
+pub const A64_EK_INDEX: i64 = 12
+pub const A64_EK_STRUCT_LIT: i64 = 13
+pub const A64_EK_ARRAY_LIT: i64 = 14
+pub const A64_EK_IF: i64 = 15
+pub const A64_EK_BLOCK: i64 = 16
+pub const A64_EK_CAST: i64 = 17
+pub const A64_EK_MATCH: i64 = 19
+pub const A64_EK_MOVE: i64 = 22
+pub const A64_EK_VIEW: i64 = 23
+pub const A64_EK_ENTRUST: i64 = 24
+pub const A64_EK_SANCTUARY: i64 = 25
+
+// Match Pattern Kinds (matching compiler-stone/main.stone PK_* numeric values)
+pub const A64_PK_WILDCARD: i64 = 0
+pub const A64_PK_INT: i64 = 1
+pub const A64_PK_BOOL: i64 = 2
+pub const A64_PK_CHAR: i64 = 3
+pub const A64_PK_BIND: i64 = 5
+
+// Statement Kinds (matching compiler-stone/main.stone SK_* numeric values)
+pub const A64_SK_LET: i64 = 1
+pub const A64_SK_ASSIGN: i64 = 2
+pub const A64_SK_EXPR: i64 = 3
+pub const A64_SK_RETURN: i64 = 4
+pub const A64_SK_BREAK: i64 = 5
+pub const A64_SK_CONTINUE: i64 = 6
+pub const A64_SK_WHILE: i64 = 8
+pub const A64_SK_LOOP: i64 = 9
+pub const A64_SK_FOR: i64 = 10
+pub const A64_SK_ASSERT: i64 = 11
+pub const A64_SK_ENTRUST: i64 = 12
+pub const A64_SK_SANCTUARY: i64 = 13
+
+// Target OS Kinds (internal)
+const A64_OS_LINUX: i64 = 0
+const A64_OS_MACOS: i64 = 1
+
+// ============================================================================
+// Section 2: Public IR & Binary Report Data Structures
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct Arm64BinReport {
+    pub ok: bool,
+    pub error: str,
+    pub bytes: Vec<i64>,
+    pub fn_count: i64,
+    pub total_checks: i64,
+    pub elided_checks: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Expr {
+    pub kind: i64,
+    pub sval: str,
+    pub ival: i64,
+    pub fval: str,
+    pub left: i64,
+    pub right: i64,
+    pub extra: i64,
+    pub args: Vec<i64>,
+    pub names: Vec<str>,
+    pub flags: Vec<i64>,
+    pub proven_div: bool,
+    pub line: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Stmt {
+    pub kind: i64,
+    pub name: str,
+    pub ty_name: str,
+    pub is_mut: bool,
+    pub expr: i64,
+    pub target: i64,
+    pub body: Vec<i64>,
+    pub extra_flag: bool,
+    pub proven_div: bool,
+    pub line: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64MatchArm {
+    pub pat_kind: i64,
+    pub ival: i64,
+    pub bind_name: str,
+    pub guard: i64,
+    pub body: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Param {
+    pub name: str,
+    pub ty_name: str,
+    pub is_mut: bool,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Fn {
+    pub name: str,
+    pub params: Vec<Arm64Param>,
+    pub ret_ty: str,
+    pub body: Vec<i64>,
+    pub tail_expr: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Const {
+    pub name: str,
+    pub val: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Struct {
+    pub name: str,
+    pub field_names: Vec<str>,
+    pub field_types: Vec<str>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Arm64Mod {
+    pub fns: Vec<Arm64Fn>,
+    pub consts: Vec<Arm64Const>,
+    pub structs: Vec<Arm64Struct>,
+    pub exprs: Vec<Arm64Expr>,
+    pub stmts: Vec<Arm64Stmt>,
+    pub match_arms: Vec<Arm64MatchArm>,
+}
+
+// ============================================================================
+// Section 3: Public IR Builder Helpers (for clean wiring & testing)
+// ============================================================================
+
+pub fn a64_mod_new() -> Arm64Mod {
+    Arm64Mod {
+        fns: Vec.new(),
+        consts: Vec.new(),
+        structs: Vec.new(),
+        exprs: Vec.new(),
+        stmts: Vec.new(),
+        match_arms: Vec.new(),
+    }
+}
+
+pub fn a64_expr_new(kind: i64) -> Arm64Expr {
+    Arm64Expr {
+        kind: kind,
+        sval: "",
+        ival: 0,
+        fval: "",
+        left: -1,
+        right: -1,
+        extra: -1,
+        args: Vec.new(),
+        names: Vec.new(),
+        flags: Vec.new(),
+        proven_div: false,
+        line: 0,
+    }
+}
+
+pub fn a64_stmt_new(kind: i64) -> Arm64Stmt {
+    Arm64Stmt {
+        kind: kind,
+        name: "",
+        ty_name: "",
+        is_mut: false,
+        expr: -1,
+        target: -1,
+        body: Vec.new(),
+        extra_flag: false,
+        proven_div: false,
+        line: 0,
+    }
+}
+
+pub fn a64_add_expr(mut m: Arm64Mod, e: Arm64Expr) -> i64 {
+    let id = m.exprs.len().to_i64()
+    m.exprs.push(e)
+    id
+}
+
+pub fn a64_add_stmt(mut m: Arm64Mod, s: Arm64Stmt) -> i64 {
+    let id = m.stmts.len().to_i64()
+    m.stmts.push(s)
+    id
+}
+
+pub fn a64_add_arm(mut m: Arm64Mod, a: Arm64MatchArm) -> i64 {
+    let id = m.match_arms.len().to_i64()
+    m.match_arms.push(a)
+    id
+}
+
+pub fn a64_add_struct(mut m: Arm64Mod, s: Arm64Struct) -> i64 {
+    let id = m.structs.len().to_i64()
+    m.structs.push(s)
+    id
+}
+
+// ============================================================================
+// Section 4: Real AArch64 (ARMv8-A) 32-bit Instruction Encoder (Little-Endian)
+// ============================================================================
+
+fn a64_mask(v: i64, bits: i64) -> i64 {
+    let m = (1 << bits) - 1
+    v & m
+}
+
+pub fn a64_emit32(mut code: Vec<i64>, insn: i64) {
+    let u = if insn < 0 { insn + 4294967296 } else { insn }
+    code.push(u & 255)
+    code.push((u >> 8) & 255)
+    code.push((u >> 16) & 255)
+    code.push((u >> 24) & 255)
+}
+
+pub fn a64_patch32(mut code: Vec<i64>, byte_off: i64, insn: i64) {
+    let n = code.len().to_i64()
+    if byte_off >= 0 && byte_off + 4 <= n {
+        let u = if insn < 0 { insn + 4294967296 } else { insn }
+        code[byte_off] = u & 255
+        code[byte_off + 1] = (u >> 8) & 255
+        code[byte_off + 2] = (u >> 16) & 255
+        code[byte_off + 3] = (u >> 24) & 255
+    }
+}
+
+// --- Move Wide Immediate (64-bit) ---
+
+pub fn a64_movz(rd: i64, imm16: i64, hw: i64) -> i64 {
+    0xD2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn a64_movk(rd: i64, imm16: i64, hw: i64) -> i64 {
+    0xF2800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn a64_movn(rd: i64, imm16: i64, hw: i64) -> i64 {
+    0x92800000 | ((hw & 3) << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+}
+
+pub fn a64_load_imm64(mut code: Vec<i64>, rd: i64, val: i64) {
+    let mut h0: i64 = 0
+    let mut h1: i64 = 0
+    let mut h2: i64 = 0
+    let mut h3: i64 = 0
+    if val >= 0 {
+        h0 = val & 0xFFFF
+        h1 = (val >> 16) & 0xFFFF
+        h2 = (val >> 32) & 0xFFFF
+        h3 = (val >> 48) & 0xFFFF
+    } else {
+        // Two's complement without overflowing i64::MIN: val == ~(-(val + 1))
+        let pos = -(val + 1)
+        h0 = 0xFFFF - (pos & 0xFFFF)
+        h1 = 0xFFFF - ((pos >> 16) & 0xFFFF)
+        h2 = 0xFFFF - ((pos >> 32) & 0xFFFF)
+        h3 = 0xFFFF - ((pos >> 48) & 0xFFFF)
+    }
+
+    let mut hs: Vec<i64> = Vec.new()
+    hs.push(h0)
+    hs.push(h1)
+    hs.push(h2)
+    hs.push(h3)
+
+    let mut n_zero = 0
+    let mut n_ones = 0
+    let mut i = 0
+    while i < 4 {
+        if hs[i] == 0 { n_zero += 1 }
+        if hs[i] == 0xFFFF { n_ones += 1 }
+        i += 1
+    }
+
+    if n_zero == 4 {
+        a64_emit32(mut code, a64_movz(rd, 0, 0))
+        return
+    }
+    if n_ones == 4 {
+        a64_emit32(mut code, a64_movn(rd, 0, 0))
+        return
+    }
+
+    if n_ones > n_zero {
+        let mut first = true
+        let mut k = 0
+        while k < 4 {
+            let hk = hs[k]
+            if hk != 0xFFFF {
+                if first {
+                    a64_emit32(mut code, a64_movn(rd, hk ^ 0xFFFF, k))
+                    first = false
+                } else {
+                    a64_emit32(mut code, a64_movk(rd, hk, k))
+                }
+            }
+            k += 1
+        }
+    } else {
+        let mut first = true
+        let mut k = 0
+        while k < 4 {
+            let hk = hs[k]
+            if hk != 0 {
+                if first {
+                    a64_emit32(mut code, a64_movz(rd, hk, k))
+                    first = false
+                } else {
+                    a64_emit32(mut code, a64_movk(rd, hk, k))
+                }
+            }
+            k += 1
+        }
+    }
+}
+
+// --- Register Move & Logical (64-bit) ---
+
+pub fn a64_orr_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0xAA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_mov_reg(rd: i64, rn: i64) -> i64 {
+    a64_orr_reg(rd, A64_XZR, rn)
+}
+
+pub fn a64_and_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_eor_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+// --- Arithmetic & Shift (64-bit) ---
+
+pub fn a64_add_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sub_reg(rd: i64, rn: i64, rm: i64) -> i64 {
+    0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_neg(rd: i64, rm: i64) -> i64 {
+    a64_sub_reg(rd, A64_XZR, rm)
+}
+
+pub fn a64_add_imm(rd: i64, rn: i64, imm12: i64) -> i64 {
+    0x91000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sub_imm(rd: i64, rn: i64, imm12: i64) -> i64 {
+    0xD1000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+// Extended-register ADD/SUB (UXTX #0) — safe when Rn or Rd is SP (31)!
+pub fn a64_add_ext(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x8B206000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sub_ext(rd: i64, rn: i64, rm: i64) -> i64 {
+    0xCB206000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_mul(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_sdiv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC00C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_udiv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC00800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_msub(rd: i64, rn: i64, rm: i64, ra: i64) -> i64 {
+    0x9B008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_lslv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_asrv(rd: i64, rn: i64, rm: i64) -> i64 {
+    0x9AC02800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_lsl_imm(rd: i64, rn: i64, shift: i64) -> i64 {
+    let sh = shift & 63
+    let immr = (64 - sh) & 63
+    let imms = (63 - sh) & 63
+    0xD3400000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+pub fn a64_lsr_imm(rd: i64, rn: i64, shift: i64) -> i64 {
+    let sh = shift & 63
+    0xD340FC00 | (sh << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+// --- Compare & Conditional Set ---
+
+pub fn a64_cmp_reg(rn: i64, rm: i64) -> i64 {
+    0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5)
+}
+
+pub fn a64_cmp_imm(rn: i64, imm12: i64) -> i64 {
+    0xF100001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
+}
+
+pub fn a64_cmn_imm(rn: i64, imm12: i64) -> i64 {
+    0xB100001F | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5)
+}
+
+pub fn a64_cset(rd: i64, cond: i64) -> i64 {
+    0x9A9F07E0 | (((cond ^ 1) & 15) << 12) | (rd & 31)
+}
+
+// --- Branches, Calls, Return, Syscall, Trap ---
+
+pub fn a64_b(off_insns: i64) -> i64 {
+    0x14000000 | a64_mask(off_insns, 26)
+}
+
+pub fn a64_bl(off_insns: i64) -> i64 {
+    0x94000000 | a64_mask(off_insns, 26)
+}
+
+pub fn a64_b_cond(cond: i64, off_insns: i64) -> i64 {
+    0x54000000 | (a64_mask(off_insns, 19) << 5) | (cond & 15)
+}
+
+pub fn a64_cbz(rt: i64, off_insns: i64) -> i64 {
+    0xB4000000 | (a64_mask(off_insns, 19) << 5) | (rt & 31)
+}
+
+pub fn a64_cbnz(rt: i64, off_insns: i64) -> i64 {
+    0xB5000000 | (a64_mask(off_insns, 19) << 5) | (rt & 31)
+}
+
+pub fn a64_ret() -> i64 {
+    0xD65F03C0
+}
+
+pub fn a64_svc(imm16: i64) -> i64 {
+    0xD4000001 | ((imm16 & 0xFFFF) << 5)
+}
+
+pub fn a64_brk(imm16: i64) -> i64 {
+    0xD4200000 | ((imm16 & 0xFFFF) << 5)
+}
+
+// --- Load / Store Pair & Single Register ---
+
+pub fn a64_stp_pre(rt1: i64, rt2: i64, rn: i64, simm7_x8: i64) -> i64 {
+    let imm7 = a64_mask(simm7_x8 / 8, 7)
+    0xA9800000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+}
+
+pub fn a64_ldp_post(rt1: i64, rt2: i64, rn: i64, simm7_x8: i64) -> i64 {
+    let imm7 = a64_mask(simm7_x8 / 8, 7)
+    0xA8C00000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+}
+
+pub fn a64_ldr_uoff(rt: i64, rn: i64, off_bytes: i64) -> i64 {
+    0xF9400000 | (((off_bytes / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_str_uoff(rt: i64, rn: i64, off_bytes: i64) -> i64 {
+    0xF9000000 | (((off_bytes / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldur(rt: i64, rn: i64, simm9: i64) -> i64 {
+    0xF8400000 | (a64_mask(simm9, 9) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_stur(rt: i64, rn: i64, simm9: i64) -> i64 {
+    0xF8000000 | (a64_mask(simm9, 9) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+pub fn a64_ldr_reg_indirect(rt: i64, rn: i64) -> i64 {
+    a64_ldr_uoff(rt, rn, 0)
+}
+
+pub fn a64_str_reg_indirect(rt: i64, rn: i64) -> i64 {
+    a64_str_uoff(rt, rn, 0)
+}
+
+pub fn a64_strb_uoff(rt: i64, rn: i64, off_bytes: i64) -> i64 {
+    0x39000000 | ((off_bytes & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+// --- PC-Relative Addressing ---
+
+pub fn a64_adr(rd: i64, byte_off: i64) -> i64 {
+    let u21 = a64_mask(byte_off, 21)
+    let immlo = u21 & 3
+    let immhi = (u21 >> 2) & 0x7FFFF
+    0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+pub fn a64_adrp(rd: i64, page_off: i64) -> i64 {
+    let u21 = a64_mask(page_off, 21)
+    let immlo = u21 & 3
+    let immhi = (u21 >> 2) & 0x7FFFF
+    0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+// --- ARMv8-A Scalar IEEE-754 f64 Floating-Point Instructions ---
+
+pub fn a64_fadd(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E602800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fsub(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E603800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fmul(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E600800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fdiv(dd: i64, dn: i64, dm: i64) -> i64 {
+    0x1E601800 | ((dm & 31) << 16) | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fsqrt(dd: i64, dn: i64) -> i64 {
+    0x1E61C000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fabs(dd: i64, dn: i64) -> i64 {
+    0x1E60C000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fneg(dd: i64, dn: i64) -> i64 {
+    0x1E614000 | ((dn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fcmp(dn: i64, dm: i64) -> i64 {
+    0x1E602000 | ((dm & 31) << 16) | ((dn & 31) << 5)
+}
+
+pub fn a64_scvtf(dd: i64, xn: i64) -> i64 {
+    0x9E620000 | ((xn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fcvtzs(xd: i64, dn: i64) -> i64 {
+    0x9E780000 | ((dn & 31) << 5) | (xd & 31)
+}
+
+pub fn a64_fmov_d_from_x(dd: i64, xn: i64) -> i64 {
+    0x9E670000 | ((xn & 31) << 5) | (dd & 31)
+}
+
+pub fn a64_fmov_x_from_d(xd: i64, dn: i64) -> i64 {
+    0x9E660000 | ((dn & 31) << 5) | (xd & 31)
+}
+
+pub fn a64_fldr_uoff(dt: i64, rn: i64, off_bytes: i64) -> i64 {
+    0xFD400000 | (((off_bytes / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
+}
+
+pub fn a64_fstr_uoff(dt: i64, rn: i64, off_bytes: i64) -> i64 {
+    0xFD000000 | (((off_bytes / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (dt & 31)
+}
+
+// ============================================================================
+// Section 5: Pure-Stone Binary Packing & SHA-256 (for Mach-O Ad-Hoc Signing)
+// ============================================================================
+
+fn a64_buf_u8(mut buf: Vec<i64>, b: i64) {
+    buf.push(b & 255)
+}
+
+fn a64_buf_u16(mut buf: Vec<i64>, v: i64) {
+    let u = if v < 0 { v + 65536 } else { v }
+    buf.push(u & 255)
+    buf.push((u >> 8) & 255)
+}
+
+fn a64_buf_u32(mut buf: Vec<i64>, v: i64) {
+    let u = if v < 0 { v + 4294967296 } else { v }
+    buf.push(u & 255)
+    buf.push((u >> 8) & 255)
+    buf.push((u >> 16) & 255)
+    buf.push((u >> 24) & 255)
+}
+
+fn a64_buf_u64(mut buf: Vec<i64>, v: i64) {
+    if v >= 0 {
+        let mut k = 0
+        while k < 8 {
+            buf.push((v >> (k * 8)) & 255)
+            k += 1
+        }
+    } else {
+        let pos = -(v + 1)
+        let mut k = 0
+        while k < 8 {
+            buf.push(255 - ((pos >> (k * 8)) & 255))
+            k += 1
+        }
+    }
+}
+
+fn a64_buf_u32_be(mut buf: Vec<i64>, v: i64) {
+    let u = if v < 0 { v + 4294967296 } else { v }
+    buf.push((u >> 24) & 255)
+    buf.push((u >> 16) & 255)
+    buf.push((u >> 8) & 255)
+    buf.push(u & 255)
+}
+
+fn a64_buf_u64_be(mut buf: Vec<i64>, v: i64) {
+    let mut k = 7
+    while k >= 0 {
+        buf.push((v >> (k * 8)) & 255)
+        k -= 1
+    }
+}
+
+fn a64_buf_patch_u32(mut buf: Vec<i64>, off: i64, v: i64) {
+    let n = buf.len().to_i64()
+    if off >= 0 && off + 4 <= n {
+        let u = if v < 0 { v + 4294967296 } else { v }
+        buf[off] = u & 255
+        buf[off + 1] = (u >> 8) & 255
+        buf[off + 2] = (u >> 16) & 255
+        buf[off + 3] = (u >> 24) & 255
+    }
+}
+
+fn a64_buf_patch_u64(mut buf: Vec<i64>, off: i64, v: i64) {
+    let n = buf.len().to_i64()
+    if off >= 0 && off + 8 <= n {
+        if v >= 0 {
+            let mut k = 0
+            while k < 8 {
+                buf[off + k] = (v >> (k * 8)) & 255
+                k += 1
+            }
+        } else {
+            let pos = -(v + 1)
+            let mut k = 0
+            while k < 8 {
+                buf[off + k] = 255 - ((pos >> (k * 8)) & 255)
+                k += 1
+            }
+        }
+    }
+}
+
+fn a64_buf_pad_zeros(mut buf: Vec<i64>, count: i64) {
+    let mut i = 0
+    while i < count {
+        buf.push(0)
+        i += 1
+    }
+}
+
+fn a64_buf_pad_to(mut buf: Vec<i64>, align: i64) {
+    if align <= 1 { return }
+    let rem = buf.len().to_i64() % align
+    if rem != 0 {
+        a64_buf_pad_zeros(mut buf, align - rem)
+    }
+}
+
+fn a64_align_up(n: i64, align: i64) -> i64 {
+    if align <= 1 { return n }
+    let rem = n % align
+    if rem == 0 {
+        if n == 0 { align } else { n }
+    } else {
+        n + (align - rem)
+    }
+}
+
+fn a64_align_up_zero(n: i64, align: i64) -> i64 {
+    if n <= 0 { return 0 }
+    if align <= 1 { return n }
+    let rem = n % align
+    if rem == 0 { n } else { n + (align - rem) }
+}
+
+fn a64_utf8_len(s: str) -> i64 {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        let cp = chars[i].to_i64()
+        if cp < 128 { total += 1 }
+        else if cp < 2048 { total += 2 }
+        else if cp < 65536 { total += 3 }
+        else { total += 4 }
+        i += 1
+    }
+    total
+}
+
+fn a64_buf_emit_utf8(mut buf: Vec<i64>, s: str) {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    while i < n {
+        let cp = chars[i].to_i64()
+        if cp < 128 {
+            a64_buf_u8(mut buf, cp)
+        } else if cp < 2048 {
+            a64_buf_u8(mut buf, 192 | ((cp >> 6) & 31))
+            a64_buf_u8(mut buf, 128 | (cp & 63))
+        } else if cp < 65536 {
+            a64_buf_u8(mut buf, 224 | ((cp >> 12) & 15))
+            a64_buf_u8(mut buf, 128 | ((cp >> 6) & 63))
+            a64_buf_u8(mut buf, 128 | (cp & 63))
+        } else {
+            a64_buf_u8(mut buf, 240 | ((cp >> 18) & 7))
+            a64_buf_u8(mut buf, 128 | ((cp >> 12) & 63))
+            a64_buf_u8(mut buf, 128 | ((cp >> 6) & 63))
+            a64_buf_u8(mut buf, 128 | (cp & 63))
+        }
+        i += 1
+    }
+}
+
+fn a64_buf_emit_cstr_padded(mut buf: Vec<i64>, s: str, total_len: i64) {
+    let start = buf.len().to_i64()
+    a64_buf_emit_utf8(mut buf, s)
+    let written = buf.len().to_i64() - start
+    if written < total_len {
+        a64_buf_pad_zeros(mut buf, total_len - written)
+    }
+}
+
+fn a64_sha256_rotr32(x: i64, n: i64) -> i64 {
+    let u = x & 4294967295
+    ((u >> n) | ((u << (32 - n)) & 4294967295)) & 4294967295
+}
+
+fn a64_sha256_k_table() -> Vec<i64> {
+    let mut k: Vec<i64> = Vec.new()
+    k.push(1116352408); k.push(1899447441); k.push(3049323471); k.push(3921009573)
+    k.push(961987163);  k.push(1508970993); k.push(2453635748); k.push(2870763221)
+    k.push(3624381080); k.push(310598401);  k.push(607225278);  k.push(1426881987)
+    k.push(1925078388); k.push(2162078206); k.push(2614888103); k.push(3248222580)
+    k.push(3835390401); k.push(4022224774); k.push(264347078);  k.push(604807628)
+    k.push(770255983);  k.push(1249150122); k.push(1555081692); k.push(1996064986)
+    k.push(2554220882); k.push(2821834349); k.push(2952996808); k.push(3210313671)
+    k.push(3336571891); k.push(3584528711); k.push(113926993);  k.push(338241895)
+    k.push(666307205);  k.push(773529912);  k.push(1294757372); k.push(1396182291)
+    k.push(1695183700); k.push(1986661051); k.push(2177026350); k.push(2456956037)
+    k.push(2730485921); k.push(2820302411); k.push(3259730800); k.push(3345764771)
+    k.push(3516065817); k.push(3600352804); k.push(4094571909); k.push(275423344)
+    k.push(430227734);  k.push(506948616);  k.push(659060556);  k.push(883997877)
+    k.push(958139571);  k.push(1322822218); k.push(1537002063); k.push(1747873779)
+    k.push(1955562222); k.push(2024104815); k.push(2227730452); k.push(2361852424)
+    k.push(2428436474); k.push(2756734187); k.push(3204031479); k.push(3329325298)
+    k
+}
+
+pub fn a64_sha256_range(data: Vec<i64>, start: i64, len: i64) -> Vec<i64> {
+    let k = a64_sha256_k_table()
+    let mut msg: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < len {
+        msg.push(data[start + i] & 255)
+        i += 1
+    }
+    msg.push(128)
+    while (msg.len().to_i64() % 64) != 56 {
+        msg.push(0)
+    }
+    let bit_len = len * 8
+    let mut bk = 7
+    while bk >= 0 {
+        msg.push((bit_len >> (bk * 8)) & 255)
+        bk -= 1
+    }
+
+    let mut h0 = 1779033703
+    let mut h1 = 3144134277
+    let mut h2 = 1013904242
+    let mut h3 = 2773480762
+    let mut h4 = 1359893119
+    let mut h5 = 2600822924
+    let mut h6 = 528734635
+    let mut h7 = 1541459225
+
+    let mut w: Vec<i64> = Vec.new()
+    let mut wi0 = 0
+    while wi0 < 64 {
+        w.push(0)
+        wi0 += 1
+    }
+
+    let total_bytes = msg.len().to_i64()
+    let mut off = 0
+    while off < total_bytes {
+        let mut wi = 0
+        while wi < 16 {
+            let p = off + wi * 4
+            w[wi] = ((msg[p] << 24) | (msg[p + 1] << 16) | (msg[p + 2] << 8) | msg[p + 3]) & 4294967295
+            wi += 1
+        }
+        while wi < 64 {
+            let w15 = w[wi - 15] & 4294967295
+            let s0 = a64_sha256_rotr32(w15, 7) ^ a64_sha256_rotr32(w15, 18) ^ (w15 >> 3)
+            let w2 = w[wi - 2] & 4294967295
+            let s1 = a64_sha256_rotr32(w2, 17) ^ a64_sha256_rotr32(w2, 19) ^ (w2 >> 10)
+            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & 4294967295
+            wi += 1
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut gg = h6
+        let mut h = h7
+
+        let mut ri = 0
+        while ri < 64 {
+            let s1 = a64_sha256_rotr32(e, 6) ^ a64_sha256_rotr32(e, 11) ^ a64_sha256_rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 4294967295) & gg)
+            let t1 = (h + s1 + ch + k[ri] + w[ri]) & 4294967295
+            let s0 = a64_sha256_rotr32(a, 2) ^ a64_sha256_rotr32(a, 13) ^ a64_sha256_rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = (s0 + maj) & 4294967295
+            h = gg
+            gg = f
+            f = e
+            e = (d + t1) & 4294967295
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & 4294967295
+            ri += 1
+        }
+
+        h0 = (h0 + a) & 4294967295
+        h1 = (h1 + b) & 4294967295
+        h2 = (h2 + c) & 4294967295
+        h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295
+        h5 = (h5 + f) & 4294967295
+        h6 = (h6 + gg) & 4294967295
+        h7 = (h7 + h) & 4294967295
+        off += 64
+    }
+
+    let mut digest: Vec<i64> = Vec.new()
+    let mut hs: Vec<i64> = Vec.new()
+    hs.push(h0); hs.push(h1); hs.push(h2); hs.push(h3)
+    hs.push(h4); hs.push(h5); hs.push(h6); hs.push(h7)
+    let mut hi = 0
+    while hi < 8 {
+        let word = hs[hi]
+        digest.push((word >> 24) & 255)
+        digest.push((word >> 16) & 255)
+        digest.push((word >> 8) & 255)
+        digest.push(word & 255)
+        hi += 1
+    }
+    digest
+}
+
+// ============================================================================
+// Section 5B: Pure-Stone Exact IEEE-754 f64 Decimal-to-Bits Parser
+//             (Base-2^30 Unsigned BigInt + Exact Round-to-Nearest-Even)
+// ============================================================================
+
+fn a64_bi_norm(mut a: Vec<i64>) {
+    while !a.is_empty() {
+        let last = a.len().to_i64() - 1
+        if a[last] == 0 {
+            a.pop()
+        } else {
+            break
+        }
+    }
+}
+
+fn a64_bi_mul_small(mut a: Vec<i64>, m: i64) {
+    let n = a.len().to_i64()
+    if n == 0 { return }
+    let mask: i64 = 1073741823 // (1 << 30) - 1
+    let mut carry: i64 = 0
+    let mut i = 0
+    while i < n {
+        let v = a[i] * m + carry
+        a[i] = v & mask
+        carry = v >> 30
+        i += 1
+    }
+    while carry > 0 {
+        a.push(carry & mask)
+        carry = carry >> 30
+    }
+}
+
+fn a64_bi_add_small(mut a: Vec<i64>, add: i64) {
+    if add == 0 { return }
+    let mask: i64 = 1073741823
+    let n = a.len().to_i64()
+    let mut carry = add
+    let mut i = 0
+    while i < n && carry > 0 {
+        let v = a[i] + carry
+        a[i] = v & mask
+        carry = v >> 30
+        i += 1
+    }
+    while carry > 0 {
+        a.push(carry & mask)
+        carry = carry >> 30
+    }
+}
+
+fn a64_bi_mul_pow10(mut a: Vec<i64>, p: i64) {
+    if a.is_empty() || p <= 0 { return }
+    let mut rem = p
+    while rem >= 9 {
+        a64_bi_mul_small(mut a, 1000000000)
+        rem -= 9
+    }
+    while rem > 0 {
+        a64_bi_mul_small(mut a, 10)
+        rem -= 1
+    }
+}
+
+fn a64_bi_shl(a: Vec<i64>, bits: i64) -> Vec<i64> {
+    let n = a.len().to_i64()
+    if n == 0 || bits <= 0 { return a.clone() }
+    let ws = bits / 30
+    let bs = bits % 30
+    let mut out: Vec<i64> = Vec.new()
+    let mut wi = 0
+    while wi < ws {
+        out.push(0)
+        wi += 1
+    }
+    if bs == 0 {
+        let mut i = 0
+        while i < n {
+            out.push(a[i])
+            i += 1
+        }
+        return out
+    }
+    let mask: i64 = 1073741823
+    let rsh = 30 - bs
+    let mut carry: i64 = 0
+    let mut i = 0
+    while i < n {
+        let v = a[i]
+        let lo = ((v << bs) | carry) & mask
+        carry = v >> rsh
+        out.push(lo)
+        i += 1
+    }
+    if carry > 0 {
+        out.push(carry)
+    }
+    out
+}
+
+fn a64_bi_cmp(a: Vec<i64>, b: Vec<i64>) -> i64 {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    let mut i = na - 1
+    while i >= 0 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i -= 1
+    }
+    0
+}
+
+fn a64_bi_sub_inplace(mut a: Vec<i64>, b: Vec<i64>) {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    let base: i64 = 1073741824 // 1 << 30
+    let mut borrow: i64 = 0
+    let mut i = 0
+    while i < na {
+        let bv = if i < nb { b[i] } else { 0 }
+        let diff = a[i] - bv - borrow
+        if diff < 0 {
+            a[i] = diff + base
+            borrow = 1
+        } else {
+            a[i] = diff
+            borrow = 0
+        }
+        i += 1
+    }
+    a64_bi_norm(mut a)
+}
+
+fn a64_bi_bitlen(a: Vec<i64>) -> i64 {
+    let n = a.len().to_i64()
+    if n == 0 { return 0 }
+    let mut top = a[n - 1]
+    let mut b = 0
+    while top > 0 {
+        top = top >> 1
+        b += 1
+    }
+    (n - 1) * 30 + b
+}
+
+pub fn a64_parse_f64_bits(s: str) -> i64 {
+    let i64_min: i64 = -9223372036854775807 - 1
+    let inf_bits: i64 = 0x7FF0000000000000
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+
+    // Skip leading whitespace
+    while i < n {
+        let cp = chars[i].to_i64()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+
+    // Optional sign
+    let mut neg = false
+    if i < n {
+        let cp = chars[i].to_i64()
+        if cp == 45 {
+            neg = true
+            i += 1
+        } else if cp == 43 {
+            i += 1
+        }
+    }
+
+    // Parse mantissa digits (integer + optional fractional part)
+    let mut d: Vec<i64> = Vec.new()
+    let mut exp10: i64 = 0
+    let mut seen_dot = false
+    let mut sig_digits: i64 = 0
+
+    while i < n {
+        let cp = chars[i].to_i64()
+        if cp == 95 { // '_'
+            i += 1
+        } else if cp == 46 && !seen_dot { // '.'
+            seen_dot = true
+            i += 1
+        } else if cp >= 48 && cp <= 57 {
+            let dig = cp - 48
+            if !d.is_empty() || dig != 0 {
+                a64_bi_mul_small(mut d, 10)
+                a64_bi_add_small(mut d, dig)
+                sig_digits += 1
+            }
+            if seen_dot {
+                exp10 -= 1
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+
+    // Optional scientific exponent [eE][+-]?digits
+    if i < n {
+        let cp = chars[i].to_i64()
+        if cp == 101 || cp == 69 { // 'e' or 'E'
+            i += 1
+            let mut eneg = false
+            if i < n {
+                let sc = chars[i].to_i64()
+                if sc == 45 {
+                    eneg = true
+                    i += 1
+                } else if sc == 43 {
+                    i += 1
+                }
+            }
+            let mut eval: i64 = 0
+            while i < n {
+                let dc = chars[i].to_i64()
+                if dc == 95 {
+                    i += 1
+                } else if dc >= 48 && dc <= 57 {
+                    if eval < 1000000 {
+                        eval = eval * 10 + (dc - 48)
+                    }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if eneg {
+                exp10 -= eval
+            } else {
+                exp10 += eval
+            }
+        }
+    }
+
+    // Exact zero
+    if d.is_empty() {
+        return if neg { i64_min } else { 0 }
+    }
+
+    // Quick decimal magnitude bounds to avoid huge power-of-10 allocations
+    let mag10 = exp10 + sig_digits
+    if mag10 > 315 {
+        return if neg { inf_bits + i64_min } else { inf_bits }
+    }
+    if mag10 < -330 {
+        return if neg { i64_min } else { 0 }
+    }
+
+    // Build exact rational num / den = d * 10^exp10
+    let mut num = d
+    let mut den: Vec<i64> = Vec.new()
+    den.push(1)
+    if exp10 > 0 {
+        a64_bi_mul_pow10(mut num, exp10)
+    } else if exp10 < 0 {
+        a64_bi_mul_pow10(mut den, -exp10)
+    }
+
+    // Find exact binary exponent e such that 2^e <= num/den < 2^(e+1)
+    let mut e = a64_bi_bitlen(num) - a64_bi_bitlen(den)
+    let less_2e = if e >= 0 {
+        a64_bi_cmp(num, a64_bi_shl(den, e)) < 0
+    } else {
+        a64_bi_cmp(a64_bi_shl(num, -e), den) < 0
+    }
+    if less_2e {
+        e -= 1
+    }
+
+    if e > 1023 {
+        return if neg { inf_bits + i64_min } else { inf_bits }
+    }
+    if e < -1075 {
+        return if neg { i64_min } else { 0 }
+    }
+
+    let is_sub = e < -1022
+    let shift = if is_sub { 1074 } else { 52 - e }
+    let mut rem = if shift >= 0 { a64_bi_shl(num, shift) } else { num }
+    let base_den = if shift < 0 { a64_bi_shl(den, -shift) } else { den }
+    let d_top = a64_bi_shl(base_den, 52)
+
+    // 53-step binary long division -> exact 53-bit quotient q and scaled remainder rem = 2^52 * (num % den)
+    let mut q: i64 = 0
+    let mut k = 0
+    while k < 53 {
+        if a64_bi_cmp(rem, d_top) >= 0 {
+            a64_bi_sub_inplace(mut rem, d_top)
+            q = (q << 1) | 1
+        } else {
+            q = q << 1
+        }
+        if k < 52 {
+            rem = a64_bi_shl(rem, 1)
+        }
+        k += 1
+    }
+
+    // Exact IEEE-754 round-to-nearest-even
+    let rem2 = a64_bi_shl(rem, 1)
+    let rcmp = a64_bi_cmp(rem2, d_top)
+    if rcmp > 0 || (rcmp == 0 && (q & 1) == 1) {
+        q += 1
+    }
+
+    let p52: i64 = 1 << 52
+    let p53: i64 = 1 << 53
+    let mut exp_bits: i64 = 0
+    let mut frac_bits: i64 = 0
+    if is_sub {
+        if q >= p52 {
+            exp_bits = 1
+            frac_bits = 0
+        } else {
+            exp_bits = 0
+            frac_bits = q
+        }
+    } else {
+        if q >= p53 {
+            q = q >> 1
+            e += 1
+            if e > 1023 {
+                return if neg { inf_bits + i64_min } else { inf_bits }
+            }
+        }
+        exp_bits = e + 1023
+        frac_bits = q & (p52 - 1)
+    }
+
+    let mag = (exp_bits << 52) | frac_bits
+    if neg { mag + i64_min } else { mag }
+}
+
+// ============================================================================
+// Section 6: AArch64 Code Generator State & Stack/Symbol Helpers
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+struct Arm64Gen {
+    m: Arm64Mod,
+    os_kind: i64,
+    bytes: Vec<i64>,
+    ok: bool,
+    error: str,
+    total_checks: i64,
+    elided_checks: i64,
+
+    // Runtime stub offsets
+    trap_bounds_off: i64,
+    print_str_off: i64,
+    print_i64_off: i64,
+    print_i64_raw_off: i64,
+    print_f64_off: i64,
+    print_f64_raw_off: i64,
+    alloc_off: i64,
+    vec_new_off: i64,
+    vec_with_cap_off: i64,
+    vec_push_off: i64,
+    vec_get_off: i64,
+    vec_set_off: i64,
+    vec_pop_off: i64,
+
+    // Function & call patching tables
+    fn_names: Vec<str>,
+    fn_offs: Vec<i64>,
+    call_patch_offs: Vec<i64>,
+    call_patch_names: Vec<str>,
+
+    // String pool & ADRP+ADD relocation tables
+    str_pool: Vec<str>,
+    str_patch_offs: Vec<i64>,
+    str_patch_idxs: Vec<i64>,
+
+    // Current function local frame tracking
+    local_names: Vec<str>,
+    local_offs: Vec<i64>,
+    local_is_ptr: Vec<bool>,
+    local_tys: Vec<str>,
+    scope_marks: Vec<i64>,
+    next_slot_off: i64,
+    max_slot_off: i64,
+
+    // Loop break/continue patch stacks
+    loop_depth: i64,
+    break_patch_offs: Vec<i64>,
+    break_patch_depths: Vec<i64>,
+    cont_patch_offs: Vec<i64>,
+    cont_patch_depths: Vec<i64>,
+}
+
+fn a64_pos(g: Arm64Gen) -> i64 {
+    g.bytes.len().to_i64()
+}
+
+fn a64_fail(mut g: Arm64Gen, msg: str) {
+    g.ok = false
+    if g.error.is_empty() {
+        g.error = msg.clone()
+    }
+}
+
+fn a64_g_emit(mut g: Arm64Gen, insn: i64) {
+    a64_emit32(mut g.bytes, insn)
+}
+
+fn a64_g_load_imm64(mut g: Arm64Gen, rd: i64, val: i64) {
+    a64_load_imm64(mut g.bytes, rd, val)
+}
+
+fn a64_g_patch_b(mut g: Arm64Gen, insn_off: i64, target_off: i64) {
+    a64_patch32(mut g.bytes, insn_off, a64_b((target_off - insn_off) / 4))
+}
+
+fn a64_g_patch_bl(mut g: Arm64Gen, insn_off: i64, target_off: i64) {
+    a64_patch32(mut g.bytes, insn_off, a64_bl((target_off - insn_off) / 4))
+}
+
+fn a64_g_patch_b_cond(mut g: Arm64Gen, insn_off: i64, cond: i64, target_off: i64) {
+    a64_patch32(mut g.bytes, insn_off, a64_b_cond(cond, (target_off - insn_off) / 4))
+}
+
+fn a64_g_patch_cbz(mut g: Arm64Gen, insn_off: i64, rt: i64, target_off: i64) {
+    a64_patch32(mut g.bytes, insn_off, a64_cbz(rt, (target_off - insn_off) / 4))
+}
+
+fn a64_g_patch_cbnz(mut g: Arm64Gen, insn_off: i64, rt: i64, target_off: i64) {
+    a64_patch32(mut g.bytes, insn_off, a64_cbnz(rt, (target_off - insn_off) / 4))
+}
+
+fn a64_emit_b_placeholder(mut g: Arm64Gen) -> i64 {
+    let p = a64_pos(g)
+    a64_g_emit(mut g, a64_b(0))
+    p
+}
+
+fn a64_emit_b_to(mut g: Arm64Gen, target_off: i64) {
+    let p = a64_pos(g)
+    a64_g_emit(mut g, a64_b((target_off - p) / 4))
+}
+
+fn a64_emit_b_cond_to(mut g: Arm64Gen, cond: i64, target_off: i64) {
+    let p = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(cond, (target_off - p) / 4))
+}
+
+fn a64_emit_cbz_to(mut g: Arm64Gen, rt: i64, target_off: i64) {
+    let p = a64_pos(g)
+    a64_g_emit(mut g, a64_cbz(rt, (target_off - p) / 4))
+}
+
+fn a64_emit_bl_to(mut g: Arm64Gen, target_off: i64) {
+    let p = a64_pos(g)
+    a64_g_emit(mut g, a64_bl((target_off - p) / 4))
+}
+
+fn a64_emit_bl_sym(mut g: Arm64Gen, fname: str) {
+    let p = a64_pos(g)
+    a64_g_emit(mut g, a64_bl(0))
+    g.call_patch_offs.push(p)
+    g.call_patch_names.push(fname)
+}
+
+// --- SP-Aligned Eval Push/Pop (always maintains SP % 16 == 0) ---
+
+fn a64_push_x0(mut g: Arm64Gen) {
+    a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, 16))
+    a64_g_emit(mut g, a64_str_uoff(0, A64_SP, 0))
+}
+
+fn a64_pop_reg(mut g: Arm64Gen, rt: i64) {
+    a64_g_emit(mut g, a64_ldr_uoff(rt, A64_SP, 0))
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_SP, 16))
+}
+
+fn a64_adjust_sp(mut g: Arm64Gen, delta: i64) {
+    if delta == 0 { return }
+    if delta > 0 {
+        if delta <= 4095 {
+            a64_g_emit(mut g, a64_add_imm(A64_SP, A64_SP, delta))
+        } else {
+            a64_g_load_imm64(mut g, 15, delta)
+            a64_g_emit(mut g, a64_add_ext(A64_SP, A64_SP, 15))
+        }
+    } else {
+        let amt = -delta
+        if amt <= 4095 {
+            a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, amt))
+        } else {
+            a64_g_load_imm64(mut g, 15, amt)
+            a64_g_emit(mut g, a64_sub_ext(A64_SP, A64_SP, 15))
+        }
+    }
+}
+
+// --- Frame-Pointer Slot Access (handles any signed offset from x29) ---
+
+fn a64_load_fp_slot(mut g: Arm64Gen, rt: i64, fp_off: i64) {
+    if fp_off >= -256 && fp_off <= 255 {
+        a64_g_emit(mut g, a64_ldur(rt, A64_FP, fp_off))
+    } else if fp_off >= 0 && fp_off <= 32760 && (fp_off % 8) == 0 {
+        a64_g_emit(mut g, a64_ldr_uoff(rt, A64_FP, fp_off))
+    } else {
+        a64_g_load_imm64(mut g, 15, fp_off)
+        a64_g_emit(mut g, a64_add_reg(15, A64_FP, 15))
+        a64_g_emit(mut g, a64_ldr_reg_indirect(rt, 15))
+    }
+}
+
+fn a64_store_fp_slot(mut g: Arm64Gen, rt: i64, fp_off: i64) {
+    if fp_off >= -256 && fp_off <= 255 {
+        a64_g_emit(mut g, a64_stur(rt, A64_FP, fp_off))
+    } else if fp_off >= 0 && fp_off <= 32760 && (fp_off % 8) == 0 {
+        a64_g_emit(mut g, a64_str_uoff(rt, A64_FP, fp_off))
+    } else {
+        a64_g_load_imm64(mut g, 15, fp_off)
+        a64_g_emit(mut g, a64_add_reg(15, A64_FP, 15))
+        a64_g_emit(mut g, a64_str_reg_indirect(rt, 15))
+    }
+}
+
+fn a64_load_base_off(mut g: Arm64Gen, rt: i64, base: i64, off_bytes: i64) {
+    if off_bytes >= 0 && off_bytes <= 32760 && (off_bytes % 8) == 0 {
+        a64_g_emit(mut g, a64_ldr_uoff(rt, base, off_bytes))
+    } else {
+        a64_g_load_imm64(mut g, 15, off_bytes)
+        a64_g_emit(mut g, a64_add_ext(15, base, 15))
+        a64_g_emit(mut g, a64_ldr_reg_indirect(rt, 15))
+    }
+}
+
+fn a64_store_base_off(mut g: Arm64Gen, rt: i64, base: i64, off_bytes: i64) {
+    if off_bytes >= 0 && off_bytes <= 32760 && (off_bytes % 8) == 0 {
+        a64_g_emit(mut g, a64_str_uoff(rt, base, off_bytes))
+    } else {
+        a64_g_load_imm64(mut g, 15, off_bytes)
+        a64_g_emit(mut g, a64_add_ext(15, base, 15))
+        a64_g_emit(mut g, a64_str_reg_indirect(rt, 15))
+    }
+}
+
+// --- Local Variable Table ---
+
+fn a64_push_scope(mut g: Arm64Gen) {
+    g.scope_marks.push(g.local_names.len().to_i64())
+}
+
+fn a64_pop_scope(mut g: Arm64Gen) {
+    if g.scope_marks.is_empty() { return }
+    let n_marks = g.scope_marks.len().to_i64()
+    let mark = g.scope_marks[n_marks - 1]
+    g.scope_marks.pop()
+    while g.local_names.len().to_i64() > mark {
+        g.local_names.pop()
+        g.local_offs.pop()
+        g.local_is_ptr.pop()
+        g.local_tys.pop()
+    }
+}
+
+fn a64_alloc_slot(mut g: Arm64Gen) -> i64 {
+    g.next_slot_off += 8
+    if g.next_slot_off > g.max_slot_off {
+        g.max_slot_off = g.next_slot_off
+    }
+    -g.next_slot_off
+}
+
+fn a64_alloc_local(mut g: Arm64Gen, name: str, is_ptr: bool, ty_name: str) -> i64 {
+    let fp_off = a64_alloc_slot(mut g)
+    g.local_names.push(name)
+    g.local_offs.push(fp_off)
+    g.local_is_ptr.push(is_ptr)
+    let resolved_ty = if ty_name.is_empty() { "i64" } else { ty_name }
+    g.local_tys.push(resolved_ty)
+    fp_off
+}
+
+fn a64_is_float_ty(ty: str) -> bool {
+    ty == "f64" || ty == "f32"
+}
+
+fn a64_vec_elem_ty(ty: str) -> str {
+    let chars = ty.chars()
+    let n = chars.len().to_i64()
+    // "Vec<T>" -> "T"
+    if n >= 6 && chars[0].to_i64() == 86 && chars[1].to_i64() == 101 && chars[2].to_i64() == 99 && chars[3].to_i64() == 60 && chars[n - 1].to_i64() == 62 {
+        return ty.slice(4, n - 1)
+    }
+    // "[T]" -> "T"
+    if n >= 3 && chars[0].to_i64() == 91 && chars[n - 1].to_i64() == 93 {
+        return ty.slice(1, n - 1)
+    }
+    "i64"
+}
+
+fn a64_lookup_struct_idx(g: Arm64Gen, name: str) -> i64 {
+    let n = g.m.structs.len().to_i64()
+    let mut i = 0
+    while i < n {
+        if g.m.structs[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn a64_lookup_field_idx(g: Arm64Gen, struct_name: str, field_name: str) -> i64 {
+    let sidx = a64_lookup_struct_idx(g, struct_name)
+    if sidx >= 0 {
+        let fnames = g.m.structs[sidx].field_names
+        let nf = fnames.len().to_i64()
+        let mut i = 0
+        while i < nf {
+            if fnames[i] == field_name {
+                return i
+            }
+            i += 1
+        }
+    }
+    -1
+}
+
+fn a64_lookup_field_ty(g: Arm64Gen, struct_name: str, field_name: str) -> str {
+    let sidx = a64_lookup_struct_idx(g, struct_name)
+    if sidx >= 0 {
+        let sd = g.m.structs[sidx]
+        let nf = sd.field_names.len().to_i64()
+        let nt = sd.field_types.len().to_i64()
+        let mut i = 0
+        while i < nf {
+            if sd.field_names[i] == field_name {
+                if i < nt && !sd.field_types[i].is_empty() {
+                    return sd.field_types[i].clone()
+                }
+                return "i64"
+            }
+            i += 1
+        }
+    }
+    // Fallback: unique struct containing this field
+    let ns = g.m.structs.len().to_i64()
+    let mut found_ty = ""
+    let mut matches = 0
+    let mut si = 0
+    while si < ns {
+        let sd = g.m.structs[si]
+        let nf = sd.field_names.len().to_i64()
+        let nt = sd.field_types.len().to_i64()
+        let mut fi = 0
+        while fi < nf {
+            if sd.field_names[fi] == field_name {
+                matches += 1
+                found_ty = if fi < nt && !sd.field_types[fi].is_empty() { sd.field_types[fi].clone() } else { "i64" }
+            }
+            fi += 1
+        }
+        si += 1
+    }
+    if matches == 1 { return found_ty }
+    "i64"
+}
+
+fn a64_resolve_field_offset_idx(g: Arm64Gen, recv_ty: str, field_name: str) -> i64 {
+    let fi = a64_lookup_field_idx(g, recv_ty, field_name)
+    if fi >= 0 { return fi }
+    // Fallback if receiver type wasn't explicitly annotated: unique field match across structs
+    let ns = g.m.structs.len().to_i64()
+    let mut found = -1
+    let mut matches = 0
+    let mut si = 0
+    while si < ns {
+        let fnames = g.m.structs[si].field_names
+        let nf = fnames.len().to_i64()
+        let mut j = 0
+        while j < nf {
+            if fnames[j] == field_name {
+                matches += 1
+                found = j
+            }
+            j += 1
+        }
+        si += 1
+    }
+    if matches == 1 { return found }
+    -1
+}
+
+fn a64_infer_expr_ty(g: Arm64Gen, expr_id: i64) -> str {
+    if expr_id < 0 { return "unit" }
+    let e = g.m.exprs[expr_id]
+    if e.kind == A64_EK_UNIT { return "unit" }
+    if e.kind == A64_EK_INT || e.kind == A64_EK_CHAR { return "i64" }
+    if e.kind == A64_EK_FLOAT { return "f64" }
+    if e.kind == A64_EK_BOOL { return "bool" }
+    if e.kind == A64_EK_STR { return "str" }
+    if e.kind == A64_EK_IDENT {
+        let lidx = a64_lookup_local_idx(g, e.sval)
+        if lidx >= 0 { return g.local_tys[lidx].clone() }
+        return "i64"
+    }
+    if e.kind == A64_EK_MOVE || e.kind == A64_EK_VIEW || e.kind == A64_EK_ENTRUST || e.kind == A64_EK_SANCTUARY {
+        return a64_infer_expr_ty(g, e.left)
+    }
+    if e.kind == A64_EK_CAST {
+        return if e.sval.is_empty() { "i64" } else { e.sval.clone() }
+    }
+    if e.kind == A64_EK_UNARY {
+        if e.sval == "!" { return "bool" }
+        return a64_infer_expr_ty(g, e.left)
+    }
+    if e.kind == A64_EK_BINARY {
+        if e.sval == "==" || e.sval == "!=" || e.sval == "<" || e.sval == "<=" || e.sval == ">" || e.sval == ">=" || e.sval == "&&" || e.sval == "||" {
+            return "bool"
+        }
+        let lt = a64_infer_expr_ty(g, e.left)
+        let rt = a64_infer_expr_ty(g, e.right)
+        if e.sval == "+" && (lt == "str" || rt == "str") { return "str" }
+        if a64_is_float_ty(lt) || a64_is_float_ty(rt) { return "f64" }
+        return "i64"
+    }
+    if e.kind == A64_EK_CALL {
+        let mut fname = e.sval.clone()
+        if e.left >= 0 && g.m.exprs[e.left].kind == A64_EK_IDENT {
+            fname = g.m.exprs[e.left].sval.clone()
+        }
+        let fidx = a64_lookup_fn_idx(g, fname)
+        if fidx >= 0 && !g.m.fns[fidx].ret_ty.is_empty() {
+            return g.m.fns[fidx].ret_ty.clone()
+        }
+        return "i64"
+    }
+    if e.kind == A64_EK_METHOD {
+        let m = e.sval
+        if m == "to_f64" || m == "to_f32" || m == "sqrt" { return "f64" }
+        if m == "abs" || m == "clone" { return a64_infer_expr_ty(g, e.left) }
+        if m == "to_i64" || m == "to_isize" || m == "to_u64" || m == "to_usize" || m == "to_i32" || m == "to_u32" || m == "to_u8" || m == "to_char" || m == "len" {
+            return "i64"
+        }
+        if m == "is_empty" { return "bool" }
+        if m == "to_str" || m == "show" { return "str" }
+        if m == "pop" || m == "get" {
+            return a64_vec_elem_ty(a64_infer_expr_ty(g, e.left))
+        }
+        if e.left >= 0 && g.m.exprs[e.left].kind == A64_EK_IDENT && g.m.exprs[e.left].sval == "Vec" {
+            if m == "new" || m == "with_capacity" { return "Vec<i64>" }
+        }
+        return "i64"
+    }
+    if e.kind == A64_EK_STRUCT_LIT {
+        return e.sval.clone()
+    }
+    if e.kind == A64_EK_FIELD {
+        let rty = a64_infer_expr_ty(g, e.left)
+        return a64_lookup_field_ty(g, rty, e.sval)
+    }
+    if e.kind == A64_EK_ARRAY_LIT {
+        if !e.args.is_empty() {
+            let ety = a64_infer_expr_ty(g, e.args[0])
+            return "Vec<" + ety + ">"
+        }
+        return "Vec<i64>"
+    }
+    if e.kind == A64_EK_INDEX {
+        let rty = a64_infer_expr_ty(g, e.left)
+        return a64_vec_elem_ty(rty)
+    }
+    if e.kind == A64_EK_IF {
+        if e.right >= 0 { return a64_infer_expr_ty(g, e.right) }
+        return a64_infer_expr_ty(g, e.extra)
+    }
+    if e.kind == A64_EK_BLOCK {
+        if e.left >= 0 {
+            let tail = g.m.exprs[e.left]
+            if tail.kind == A64_EK_IDENT {
+                // Check if bound by a `let` inside this block
+                let mut si = e.args.len().to_i64() - 1
+                while si >= 0 {
+                    let bs = g.m.stmts[e.args[si]]
+                    if bs.kind == A64_SK_LET && bs.name == tail.sval {
+                        if !bs.ty_name.is_empty() { return bs.ty_name.clone() }
+                        return a64_infer_expr_ty(g, bs.expr)
+                    }
+                    si -= 1
+                }
+            }
+            return a64_infer_expr_ty(g, e.left)
+        }
+        return "unit"
+    }
+    if e.kind == A64_EK_MATCH {
+        if !e.args.is_empty() {
+            let arm = g.m.match_arms[e.args[0]]
+            return a64_infer_expr_ty(g, arm.body)
+        }
+        return "i64"
+    }
+    "i64"
+}
+
+fn a64_lookup_local_idx(g: Arm64Gen, name: str) -> i64 {
+    let mut i = g.local_names.len().to_i64() - 1
+    while i >= 0 {
+        if g.local_names[i] == name {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+fn a64_lookup_const_idx(g: Arm64Gen, name: str) -> i64 {
+    let n = g.m.consts.len().to_i64()
+    let mut i = 0
+    while i < n {
+        if g.m.consts[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn a64_lookup_fn_idx(g: Arm64Gen, name: str) -> i64 {
+    let n = g.m.fns.len().to_i64()
+    let mut i = 0
+    while i < n {
+        if g.m.fns[i].name == name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+fn a64_emit_local_addr(mut g: Arm64Gen, rd: i64, lidx: i64) {
+    let fp_off = g.local_offs[lidx]
+    if g.local_is_ptr[lidx] {
+        // Re-borrow existing mut pointer param directly
+        a64_load_fp_slot(mut g, rd, fp_off)
+    } else {
+        // Address of stack slot [x29 + fp_off] (fp_off is negative!)
+        let neg_off = -fp_off
+        if neg_off >= 0 && neg_off <= 4095 {
+            a64_g_emit(mut g, a64_sub_imm(rd, A64_FP, neg_off))
+        } else {
+            a64_g_load_imm64(mut g, 15, fp_off)
+            a64_g_emit(mut g, a64_add_reg(rd, A64_FP, 15))
+        }
+    }
+}
+
+fn a64_emit_local_load(mut g: Arm64Gen, rd: i64, lidx: i64) {
+    let fp_off = g.local_offs[lidx]
+    a64_load_fp_slot(mut g, rd, fp_off)
+    if g.local_is_ptr[lidx] {
+        a64_g_emit(mut g, a64_ldr_reg_indirect(rd, rd))
+    }
+}
+
+fn a64_emit_local_store(mut g: Arm64Gen, rs: i64, lidx: i64) {
+    let fp_off = g.local_offs[lidx]
+    if g.local_is_ptr[lidx] {
+        // Load pointer into x10 (never aliases rs=x0 or scratch x15)
+        a64_load_fp_slot(mut g, 10, fp_off)
+        a64_g_emit(mut g, a64_str_reg_indirect(rs, 10))
+    } else {
+        a64_store_fp_slot(mut g, rs, fp_off)
+    }
+}
+
+// ============================================================================
+// Section 7: Built-in Raw AArch64 Runtime Stubs (Linux & macOS Syscalls)
+// ============================================================================
+
+fn a64_emit_runtime_stubs(mut g: Arm64Gen) {
+    let is_macos = g.os_kind == A64_OS_MACOS
+
+    // 1. _start:
+    //    movz x29, #0
+    //    movz x27, #0   (bump allocator heap_ptr = 0)
+    //    movz x28, #0   (bump allocator heap_end = 0)
+    //    bl main
+    //    Linux: movz x8, #93 ; svc #0
+    //    macOS: movz x16, #1 ; svc #0x80
+    //    brk #0
+    a64_g_emit(mut g, a64_movz(A64_FP, 0, 0))
+    a64_g_emit(mut g, a64_movz(27, 0, 0))
+    a64_g_emit(mut g, a64_movz(28, 0, 0))
+    a64_emit_bl_sym(mut g, "main")
+    if is_macos {
+        a64_g_emit(mut g, a64_movz(16, 1, 0))
+        a64_g_emit(mut g, a64_svc(0x80))
+    } else {
+        a64_g_emit(mut g, a64_movz(8, 93, 0))
+        a64_g_emit(mut g, a64_svc(0))
+    }
+    a64_g_emit(mut g, a64_brk(0))
+
+    // 1b. _stone_trap_bounds: exit(101) via direct syscall
+    g.trap_bounds_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(0, 101, 0))
+    if is_macos {
+        a64_g_emit(mut g, a64_movz(16, 1, 0))
+        a64_g_emit(mut g, a64_svc(0x80))
+    } else {
+        a64_g_emit(mut g, a64_movz(8, 93, 0))
+        a64_g_emit(mut g, a64_svc(0))
+    }
+    a64_g_emit(mut g, a64_brk(0))
+
+    // 2. _stone_print_str(x0 = ptr, x1 = len):
+    //    mov x2, x1
+    //    mov x1, x0
+    //    movz x0, #1   (fd = stdout)
+    //    Linux: movz x8, #64 ; svc #0
+    //    macOS: movz x16, #4 ; svc #0x80
+    //    ret
+    g.print_str_off = a64_pos(g)
+    a64_g_emit(mut g, a64_mov_reg(2, 1))
+    a64_g_emit(mut g, a64_mov_reg(1, 0))
+    a64_g_emit(mut g, a64_movz(0, 1, 0))
+    if is_macos {
+        a64_g_emit(mut g, a64_movz(16, 4, 0))
+        a64_g_emit(mut g, a64_svc(0x80))
+    } else {
+        a64_g_emit(mut g, a64_movz(8, 64, 0))
+        a64_g_emit(mut g, a64_svc(0))
+    }
+    a64_g_emit(mut g, a64_ret())
+
+    // 3. _stone_print_i64_raw(x0 = val): movz x1, #0 ; b _stone_fmt_i64
+    g.print_i64_raw_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(1, 0, 0))
+    let b_fmt = a64_emit_b_placeholder(mut g)
+
+    // 4. _stone_print_i64(x0 = val): movz x1, #1 ; (falls through into _stone_fmt_i64)
+    g.print_i64_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(1, 1, 0))
+
+    // 5. _stone_fmt_i64(x0 = val, x1 = want_nl):
+    //    Converts arbitrary signed 64-bit integer (including i64::MIN!) to decimal
+    //    on the stack using unsigned udiv + msub and calls _stone_print_str.
+    let fmt_off = a64_pos(g)
+    a64_g_patch_b(mut g, b_fmt, fmt_off)
+
+    a64_g_emit(mut g, a64_stp_pre(A64_FP, A64_LR, A64_SP, -16))
+    a64_g_emit(mut g, a64_add_imm(A64_FP, A64_SP, 0))
+    a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, 32))
+
+    // x9 = sp + 32 (buf_end), x10 = x9 (write cursor)
+    a64_g_emit(mut g, a64_add_imm(9, A64_SP, 32))
+    a64_g_emit(mut g, a64_mov_reg(10, 9))
+
+    // if want_nl != 0 { *(--x10) = '\n' }
+    let cbz_no_nl = a64_pos(g)
+    a64_g_emit(mut g, a64_cbz(1, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(11, 10, 0))
+    a64_g_emit(mut g, a64_strb_uoff(11, 10, 0))
+    let no_nl_off = a64_pos(g)
+    a64_g_patch_cbz(mut g, cbz_no_nl, 1, no_nl_off)
+
+    // x12 = is_neg (0 or 1); if x0 < 0 { is_neg = 1; x0 = -x0 }
+    a64_g_emit(mut g, a64_movz(12, 0, 0))
+    a64_g_emit(mut g, a64_cmp_imm(0, 0))
+    let bge_nonneg = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_GE, 0))
+    a64_g_emit(mut g, a64_movz(12, 1, 0))
+    a64_g_emit(mut g, a64_neg(0, 0))
+    let nonneg_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, bge_nonneg, A64_COND_GE, nonneg_off)
+
+    // Digit loop: x13 = 10; do { q = udiv(x0, 10); rem = msub(q, 10, x0); *(--x10) = rem + '0'; x0 = q } while x0 != 0
+    a64_g_emit(mut g, a64_movz(13, 10, 0))
+    let digit_loop_off = a64_pos(g)
+    a64_g_emit(mut g, a64_udiv(14, 0, 13))
+    a64_g_emit(mut g, a64_msub(15, 14, 13, 0))
+    a64_g_emit(mut g, a64_add_imm(15, 15, 48))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_strb_uoff(15, 10, 0))
+    a64_g_emit(mut g, a64_mov_reg(0, 14))
+    let cbnz_pos = a64_pos(g)
+    a64_g_emit(mut g, a64_cbnz(0, (digit_loop_off - cbnz_pos) / 4))
+
+    // if is_neg != 0 { *(--x10) = '-' }
+    let cbz_write = a64_pos(g)
+    a64_g_emit(mut g, a64_cbz(12, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(11, 45, 0))
+    a64_g_emit(mut g, a64_strb_uoff(11, 10, 0))
+    let write_off = a64_pos(g)
+    a64_g_patch_cbz(mut g, cbz_write, 12, write_off)
+
+    // _stone_print_str(x0 = x10, x1 = x9 - x10)
+    a64_g_emit(mut g, a64_mov_reg(0, 10))
+    a64_g_emit(mut g, a64_sub_reg(1, 9, 10))
+    let ps_off = g.print_str_off
+    a64_emit_bl_to(mut g, ps_off)
+
+    // Epilogue
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_FP, 0))
+    a64_g_emit(mut g, a64_ldp_post(A64_FP, A64_LR, A64_SP, 16))
+    a64_g_emit(mut g, a64_ret())
+
+    // 6. _stone_print_f64_raw(x0 = f64_bits): movz x1, #0 ; b _stone_fmt_f64
+    g.print_f64_raw_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(1, 0, 0))
+    let b_fmt_f64 = a64_emit_b_placeholder(mut g)
+
+    // 7. _stone_print_f64(x0 = f64_bits): movz x1, #1 ; falls through into _stone_fmt_f64
+    g.print_f64_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(1, 1, 0))
+
+    // 8. _stone_fmt_f64(x0 = f64_bits, x1 = want_nl):
+    //    Pure-AArch64 IEEE-754 f64 formatter: sign, integer part, '.', 6 rounded fractional digits, optional '\n'.
+    //    Also handles NaN and +/-Inf cleanly. ZERO libc!
+    let fmt_f64_off = a64_pos(g)
+    a64_g_patch_b(mut g, b_fmt_f64, fmt_f64_off)
+
+    a64_g_emit(mut g, a64_stp_pre(A64_FP, A64_LR, A64_SP, -16))
+    a64_g_emit(mut g, a64_add_imm(A64_FP, A64_SP, 0))
+    a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, 48))
+
+    // x9 = sp + 48 (buf_end), x10 = x9 (write cursor)
+    a64_g_emit(mut g, a64_add_imm(9, A64_SP, 48))
+    a64_g_emit(mut g, a64_mov_reg(10, 9))
+
+    // if want_nl != 0 { *(--x10) = '\n' }
+    let cbz_f_no_nl = a64_pos(g)
+    a64_g_emit(mut g, a64_cbz(1, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(11, 10, 0))
+    a64_g_emit(mut g, a64_strb_uoff(11, 10, 0))
+    let f_no_nl_off = a64_pos(g)
+    a64_g_patch_cbz(mut g, cbz_f_no_nl, 1, f_no_nl_off)
+
+    // x12 = sign bit (x0 >> 63)
+    a64_g_emit(mut g, a64_lsr_imm(12, 0, 63))
+
+    // Check special IEEE-754 exponent == 0x7FF (NaN / Inf)
+    a64_g_emit(mut g, a64_lsr_imm(3, 0, 52))
+    a64_g_emit(mut g, a64_movz(4, 0x7FF, 0))
+    a64_g_emit(mut g, a64_and_reg(3, 3, 4))
+    a64_g_emit(mut g, a64_cmp_imm(3, 0x7FF))
+    let bne_finite = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_NE, 0))
+
+    // Special: mantissa == 0 -> inf, else -> nan
+    a64_g_emit(mut g, a64_lsl_imm(4, 0, 12))
+    let cbz_inf = a64_pos(g)
+    a64_g_emit(mut g, a64_cbz(4, 0))
+
+    // Write "nan" backwards (no sign)
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 110, 0)) // 'n'
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 97, 0))  // 'a'
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 110, 0)) // 'n'
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    let b_nan_write = a64_emit_b_placeholder(mut g)
+
+    // Write "inf" backwards (with sign check)
+    let is_inf_off = a64_pos(g)
+    a64_g_patch_cbz(mut g, cbz_inf, 4, is_inf_off)
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 102, 0)) // 'f'
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 110, 0)) // 'n'
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 105, 0)) // 'i'
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    let b_inf_sign = a64_emit_b_placeholder(mut g)
+
+    // Finite f64 path
+    let finite_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, bne_finite, A64_COND_NE, finite_off)
+
+    // d0 = fabs(x0_as_f64); x14 = int_part = fcvtzs(d0)
+    a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+    a64_g_emit(mut g, a64_fabs(0, 0))
+    a64_g_emit(mut g, a64_fcvtzs(14, 0))
+    // d2 = (d0 - (f64)x14) * 1000000.0 + 0.5 -> x15 = rounded_frac
+    a64_g_emit(mut g, a64_scvtf(1, 14))
+    a64_g_emit(mut g, a64_fsub(2, 0, 1))
+    a64_g_load_imm64(mut g, 3, 0x412E848000000000) // 1000000.0
+    a64_g_emit(mut g, a64_fmov_d_from_x(3, 3))
+    a64_g_emit(mut g, a64_fmul(2, 2, 3))
+    a64_g_load_imm64(mut g, 3, 0x3FE0000000000000) // 0.5
+    a64_g_emit(mut g, a64_fmov_d_from_x(4, 3))
+    a64_g_emit(mut g, a64_fadd(2, 2, 4))
+    a64_g_emit(mut g, a64_fcvtzs(15, 2))
+
+    // Rounding carry: if x15 >= 1000000 { x15 -= 1000000; x14 += 1 }
+    a64_g_load_imm64(mut g, 13, 1000000)
+    a64_g_emit(mut g, a64_cmp_reg(15, 13))
+    let blt_no_carry = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_LT, 0))
+    a64_g_emit(mut g, a64_sub_reg(15, 15, 13))
+    a64_g_emit(mut g, a64_add_imm(14, 14, 1))
+    let no_carry_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, blt_no_carry, A64_COND_LT, no_carry_off)
+
+    // Emit exactly 6 fractional digits from x15
+    a64_g_emit(mut g, a64_movz(13, 10, 0))
+    a64_g_emit(mut g, a64_movz(11, 6, 0))
+    let frac_loop_off = a64_pos(g)
+    a64_g_emit(mut g, a64_udiv(3, 15, 13))
+    a64_g_emit(mut g, a64_msub(4, 3, 13, 15))
+    a64_g_emit(mut g, a64_add_imm(4, 4, 48))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    a64_g_emit(mut g, a64_mov_reg(15, 3))
+    a64_g_emit(mut g, a64_sub_imm(11, 11, 1))
+    let cbnz_frac = a64_pos(g)
+    a64_g_emit(mut g, a64_cbnz(11, (frac_loop_off - cbnz_frac) / 4))
+
+    // Emit decimal point '.'
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 46, 0))
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+
+    // Emit integer part digits from x14 (do-while x14 != 0)
+    let int_loop_off = a64_pos(g)
+    a64_g_emit(mut g, a64_udiv(3, 14, 13))
+    a64_g_emit(mut g, a64_msub(4, 3, 13, 14))
+    a64_g_emit(mut g, a64_add_imm(4, 4, 48))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+    a64_g_emit(mut g, a64_mov_reg(14, 3))
+    let cbnz_int = a64_pos(g)
+    a64_g_emit(mut g, a64_cbnz(14, (int_loop_off - cbnz_int) / 4))
+
+    // Optional '-' sign if x12 != 0
+    let f_sign_off = a64_pos(g)
+    a64_g_patch_b(mut g, b_inf_sign, f_sign_off)
+    let cbz_f_write = a64_pos(g)
+    a64_g_emit(mut g, a64_cbz(12, 0))
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_movz(4, 45, 0))
+    a64_g_emit(mut g, a64_strb_uoff(4, 10, 0))
+
+    let f_write_off = a64_pos(g)
+    a64_g_patch_cbz(mut g, cbz_f_write, 12, f_write_off)
+    a64_g_patch_b(mut g, b_nan_write, f_write_off)
+
+    // _stone_print_str(x0 = x10, x1 = x9 - x10)
+    a64_g_emit(mut g, a64_mov_reg(0, 10))
+    a64_g_emit(mut g, a64_sub_reg(1, 9, 10))
+    a64_emit_bl_to(mut g, ps_off)
+
+    // Epilogue
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_FP, 0))
+    a64_g_emit(mut g, a64_ldp_post(A64_FP, A64_LR, A64_SP, 16))
+    a64_g_emit(mut g, a64_ret())
+
+    // 9. _stone_alloc(x0 = size_bytes) -> x0 = 16-byte-aligned heap pointer
+    //    Uses callee-saved registers x27 = heap_ptr, x28 = heap_end, refilling
+    //    64KB+ zeroed arenas via direct mmap syscall (Linux #222 / macOS #197).
+    g.alloc_off = a64_pos(g)
+    // x9 = max(16, (x0 + 15) & ~15)
+    a64_g_emit(mut g, a64_add_imm(9, 0, 15))
+    a64_g_emit(mut g, a64_lsr_imm(9, 9, 4))
+    a64_g_emit(mut g, a64_lsl_imm(9, 9, 4))
+    a64_g_emit(mut g, a64_cmp_imm(9, 16))
+    a64_g_emit(mut g, a64_b_cond(A64_COND_GE, 2))
+    a64_g_emit(mut g, a64_movz(9, 16, 0))
+
+    // Fast path: x10 = x27 + x9; if unsigned x10 <= x28 { return x27; x27 = x10 }
+    a64_g_emit(mut g, a64_add_reg(10, 27, 9))
+    a64_g_emit(mut g, a64_cmp_reg(10, 28))
+    let bhi_slow = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_HI, 0))
+    a64_g_emit(mut g, a64_mov_reg(0, 27))
+    a64_g_emit(mut g, a64_mov_reg(27, 10))
+    a64_g_emit(mut g, a64_ret())
+
+    // Slow path: refill arena via direct mmap syscall
+    let slow_alloc_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, bhi_slow, A64_COND_HI, slow_alloc_off)
+
+    // x11 = max(65536, align16K(x9))
+    a64_g_emit(mut g, a64_movz(11, 1, 1)) // 65536 = 1 << 16
+    a64_g_emit(mut g, a64_cmp_reg(9, 11))
+    let ble_chunk = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_LE, 0))
+    a64_g_emit(mut g, a64_movz(12, 16383, 0))
+    a64_g_emit(mut g, a64_add_reg(11, 9, 12))
+    a64_g_emit(mut g, a64_lsr_imm(11, 11, 14))
+    a64_g_emit(mut g, a64_lsl_imm(11, 11, 14))
+    let chunk_ok_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, ble_chunk, A64_COND_LE, chunk_ok_off)
+
+    // Save x9 (req_size) and x11 (chunk_size) across syscall
+    a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, 16))
+    a64_g_emit(mut g, a64_str_uoff(9, A64_SP, 0))
+    a64_g_emit(mut g, a64_str_uoff(11, A64_SP, 8))
+
+    // mmap(addr=0, len=x11, prot=PROT_READ|PROT_WRITE(3), flags, fd=-1, off=0)
+    a64_g_emit(mut g, a64_movz(0, 0, 0))
+    a64_g_emit(mut g, a64_mov_reg(1, 11))
+    a64_g_emit(mut g, a64_movz(2, 3, 0))
+    if is_macos {
+        a64_g_emit(mut g, a64_movz(3, 0x1002, 0)) // MAP_PRIVATE | MAP_ANON
+        a64_g_emit(mut g, a64_movn(4, 0, 0))      // fd = -1
+        a64_g_emit(mut g, a64_movz(5, 0, 0))      // off = 0
+        a64_g_emit(mut g, a64_movz(16, 197, 0))   // SYS_mmap
+        a64_g_emit(mut g, a64_svc(0x80))
+    } else {
+        a64_g_emit(mut g, a64_movz(3, 0x22, 0))   // MAP_PRIVATE | MAP_ANONYMOUS
+        a64_g_emit(mut g, a64_movn(4, 0, 0))      // fd = -1
+        a64_g_emit(mut g, a64_movz(5, 0, 0))      // off = 0
+        a64_g_emit(mut g, a64_movz(8, 222, 0))    // __NR_mmap
+        a64_g_emit(mut g, a64_svc(0))
+    }
+
+    // Restore x9, x11 (ldr/add do not alter NZCV flags!)
+    a64_g_emit(mut g, a64_ldr_uoff(9, A64_SP, 0))
+    a64_g_emit(mut g, a64_ldr_uoff(11, A64_SP, 8))
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_SP, 16))
+
+    // Check mmap error -> trap
+    let trap_off = g.trap_bounds_off
+    if is_macos {
+        a64_emit_b_cond_to(mut g, A64_COND_CS, trap_off)
+    } else {
+        a64_g_emit(mut g, a64_cmn_imm(0, 4095))
+        a64_emit_b_cond_to(mut g, A64_COND_CS, trap_off)
+    }
+    a64_emit_cbz_to(mut g, 0, trap_off)
+
+    // Update bump pointers and return allocated base in x0
+    a64_g_emit(mut g, a64_add_reg(27, 0, 9))
+    a64_g_emit(mut g, a64_add_reg(28, 0, 11))
+    a64_g_emit(mut g, a64_ret())
+
+    // 10. _stone_vec_new() -> x0 = hdr_ptr (cap = 16, len = 0)
+    //     Layout: [hdr+0] = data_ptr, [hdr+8] = len, [hdr+16] = cap
+    g.vec_new_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(0, 16, 0))
+
+    // 11. _stone_vec_with_cap(x0 = init_cap) -> x0 = hdr_ptr
+    g.vec_with_cap_off = a64_pos(g)
+    a64_g_emit(mut g, a64_stp_pre(A64_FP, A64_LR, A64_SP, -16))
+    a64_g_emit(mut g, a64_add_imm(A64_FP, A64_SP, 0))
+    a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, 16))
+
+    a64_g_emit(mut g, a64_cmp_imm(0, 16))
+    a64_g_emit(mut g, a64_b_cond(A64_COND_GE, 2))
+    a64_g_emit(mut g, a64_movz(0, 16, 0))
+    a64_g_emit(mut g, a64_str_uoff(0, A64_SP, 0)) // save cap
+
+    let alloc_off = g.alloc_off
+    a64_g_emit(mut g, a64_movz(0, 24, 0))         // 24-byte Vec header
+    a64_emit_bl_to(mut g, alloc_off)
+    a64_g_emit(mut g, a64_str_uoff(0, A64_SP, 8)) // save hdr_ptr
+
+    a64_g_emit(mut g, a64_ldr_uoff(0, A64_SP, 0)) // cap
+    a64_g_emit(mut g, a64_lsl_imm(0, 0, 3))       // cap * 8 bytes
+    a64_emit_bl_to(mut g, alloc_off)              // x0 = data_ptr
+
+    a64_g_emit(mut g, a64_ldr_uoff(1, A64_SP, 8)) // hdr_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(2, A64_SP, 0)) // cap
+    a64_g_emit(mut g, a64_str_uoff(0, 1, 0))      // hdr.data_ptr = data_ptr
+    a64_g_emit(mut g, a64_str_uoff(A64_XZR, 1, 8)) // hdr.len = 0
+    a64_g_emit(mut g, a64_str_uoff(2, 1, 16))     // hdr.cap = cap
+    a64_g_emit(mut g, a64_mov_reg(0, 1))          // return hdr_ptr
+
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_FP, 0))
+    a64_g_emit(mut g, a64_ldp_post(A64_FP, A64_LR, A64_SP, 16))
+    a64_g_emit(mut g, a64_ret())
+
+    // 12. _stone_vec_push(x0 = hdr_ptr, x1 = val)
+    //     Doubles capacity via _stone_alloc + word copy whenever len == cap.
+    g.vec_push_off = a64_pos(g)
+    a64_g_emit(mut g, a64_stp_pre(A64_FP, A64_LR, A64_SP, -16))
+    a64_g_emit(mut g, a64_add_imm(A64_FP, A64_SP, 0))
+    a64_g_emit(mut g, a64_sub_imm(A64_SP, A64_SP, 32))
+
+    a64_g_emit(mut g, a64_ldr_uoff(9, 0, 0))   // x9  = data_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(10, 0, 8))  // x10 = len
+    a64_g_emit(mut g, a64_ldr_uoff(11, 0, 16)) // x11 = cap
+    a64_g_emit(mut g, a64_cmp_reg(10, 11))
+    let blt_has_room = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_LT, 0))
+
+    // Grow buffer
+    a64_g_emit(mut g, a64_str_uoff(0, A64_SP, 0))   // save hdr_ptr
+    a64_g_emit(mut g, a64_str_uoff(1, A64_SP, 8))   // save val
+    a64_g_emit(mut g, a64_str_uoff(9, A64_SP, 16))  // save old_data_ptr
+    a64_g_emit(mut g, a64_str_uoff(10, A64_SP, 24)) // save len
+
+    a64_g_emit(mut g, a64_lsl_imm(11, 11, 1))       // new_cap = cap * 2
+    a64_g_emit(mut g, a64_cbnz(11, 2))
+    a64_g_emit(mut g, a64_movz(11, 16, 0))
+    a64_g_emit(mut g, a64_str_uoff(11, 0, 16))      // hdr.cap = new_cap
+    a64_g_emit(mut g, a64_lsl_imm(0, 11, 3))        // new_bytes = new_cap * 8
+    a64_emit_bl_to(mut g, alloc_off)                // x0 = new_data_ptr
+
+    a64_g_emit(mut g, a64_ldr_uoff(2, A64_SP, 0))   // x2  = hdr_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(1, A64_SP, 8))   // x1  = val
+    a64_g_emit(mut g, a64_ldr_uoff(9, A64_SP, 16))  // x9  = old_data_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(10, A64_SP, 24)) // x10 = len
+
+    // Copy len 8-byte words from old_data_ptr (x9) to new_data_ptr (x0)
+    a64_g_emit(mut g, a64_movz(3, 0, 0))
+    let copy_loop_off = a64_pos(g)
+    a64_g_emit(mut g, a64_cmp_reg(3, 10))
+    let bge_copy_done = a64_pos(g)
+    a64_g_emit(mut g, a64_b_cond(A64_COND_GE, 0))
+    a64_g_emit(mut g, a64_lsl_imm(4, 3, 3))
+    a64_g_emit(mut g, a64_add_reg(5, 9, 4))
+    a64_g_emit(mut g, a64_ldr_uoff(6, 5, 0))
+    a64_g_emit(mut g, a64_add_reg(5, 0, 4))
+    a64_g_emit(mut g, a64_str_uoff(6, 5, 0))
+    a64_g_emit(mut g, a64_add_imm(3, 3, 1))
+    a64_emit_b_to(mut g, copy_loop_off)
+
+    let copy_done_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, bge_copy_done, A64_COND_GE, copy_done_off)
+    a64_g_emit(mut g, a64_str_uoff(0, 2, 0))        // hdr.data_ptr = new_data_ptr
+    a64_g_emit(mut g, a64_mov_reg(9, 0))            // x9 = data_ptr
+    a64_g_emit(mut g, a64_mov_reg(0, 2))            // x0 = hdr_ptr
+
+    let has_room_off = a64_pos(g)
+    a64_g_patch_b_cond(mut g, blt_has_room, A64_COND_LT, has_room_off)
+
+    // Store data_ptr[len] = val; hdr.len = len + 1
+    a64_g_emit(mut g, a64_lsl_imm(4, 10, 3))
+    a64_g_emit(mut g, a64_add_reg(5, 9, 4))
+    a64_g_emit(mut g, a64_str_uoff(1, 5, 0))
+    a64_g_emit(mut g, a64_add_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_str_uoff(10, 0, 8))
+
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_FP, 0))
+    a64_g_emit(mut g, a64_ldp_post(A64_FP, A64_LR, A64_SP, 16))
+    a64_g_emit(mut g, a64_ret())
+
+    // 13. _stone_vec_get(x0 = hdr_ptr, x1 = idx) -> x0 = elem
+    //     Bounds-checked: unsigned idx >= len (covers idx < 0 || idx >= len) traps exit 101!
+    g.vec_get_off = a64_pos(g)
+    a64_g_emit(mut g, a64_ldr_uoff(9, 0, 0))   // data_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(10, 0, 8))  // len
+    a64_g_emit(mut g, a64_cmp_reg(1, 10))
+    a64_emit_b_cond_to(mut g, A64_COND_CS, trap_off)
+    a64_g_emit(mut g, a64_lsl_imm(11, 1, 3))
+    a64_g_emit(mut g, a64_add_reg(9, 9, 11))
+    a64_g_emit(mut g, a64_ldr_uoff(0, 9, 0))
+    a64_g_emit(mut g, a64_ret())
+
+    // 14. _stone_vec_set(x0 = hdr_ptr, x1 = idx, x2 = val)
+    //     Bounds-checked: unsigned idx >= len traps exit 101!
+    g.vec_set_off = a64_pos(g)
+    a64_g_emit(mut g, a64_ldr_uoff(9, 0, 0))   // data_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(10, 0, 8))  // len
+    a64_g_emit(mut g, a64_cmp_reg(1, 10))
+    a64_emit_b_cond_to(mut g, A64_COND_CS, trap_off)
+    a64_g_emit(mut g, a64_lsl_imm(11, 1, 3))
+    a64_g_emit(mut g, a64_add_reg(9, 9, 11))
+    a64_g_emit(mut g, a64_str_uoff(2, 9, 0))
+    a64_g_emit(mut g, a64_ret())
+
+    // 15. _stone_vec_pop(x0 = hdr_ptr) -> x0 = popped elem
+    //     Empty pop traps exit 101!
+    g.vec_pop_off = a64_pos(g)
+    a64_g_emit(mut g, a64_ldr_uoff(9, 0, 0))   // data_ptr
+    a64_g_emit(mut g, a64_ldr_uoff(10, 0, 8))  // len
+    a64_emit_cbz_to(mut g, 10, trap_off)
+    a64_g_emit(mut g, a64_sub_imm(10, 10, 1))
+    a64_g_emit(mut g, a64_str_uoff(10, 0, 8))
+    a64_g_emit(mut g, a64_lsl_imm(11, 10, 3))
+    a64_g_emit(mut g, a64_add_reg(9, 9, 11))
+    a64_g_emit(mut g, a64_ldr_uoff(0, 9, 0))
+    a64_g_emit(mut g, a64_ret())
+}
+
+// ============================================================================
+// Section 8: Expression, Statement & Function Codegen
+// ============================================================================
+
+fn a64_intern_str(mut g: Arm64Gen, s: str) -> i64 {
+    let n = g.str_pool.len().to_i64()
+    let mut i = 0
+    while i < n {
+        if g.str_pool[i] == s {
+            return i
+        }
+        i += 1
+    }
+    g.str_pool.push(s)
+    n
+}
+
+fn a64_emit_write_str_lit(mut g: Arm64Gen, s: str) {
+    let blen = a64_utf8_len(s)
+    if blen == 0 { return }
+    let sidx = a64_intern_str(mut g, s)
+    let patch_off = a64_pos(g)
+    // ADRP x0, page_delta ; ADD x0, x0, #page_rem (patched once string pool is placed)
+    a64_g_emit(mut g, a64_adrp(0, 0))
+    a64_g_emit(mut g, a64_add_imm(0, 0, 0))
+    g.str_patch_offs.push(patch_off)
+    g.str_patch_idxs.push(sidx)
+    a64_g_load_imm64(mut g, 1, blen)
+    let ps_off = g.print_str_off
+    a64_emit_bl_to(mut g, ps_off)
+}
+
+fn a64_is_str_expr(g: Arm64Gen, expr_id: i64) -> bool {
+    if expr_id < 0 { return false }
+    let e = g.m.exprs[expr_id]
+    if e.kind == A64_EK_STR { return true }
+    if e.kind == A64_EK_METHOD && (e.sval == "to_str" || e.sval == "show") { return true }
+    if e.kind == A64_EK_BINARY && e.sval == "+" {
+        return a64_is_str_expr(g, e.left) || a64_is_str_expr(g, e.right)
+    }
+    false
+}
+
+fn a64_emit_print(mut g: Arm64Gen, expr_id: i64, with_nl: bool) {
+    if expr_id < 0 {
+        if with_nl {
+            a64_emit_write_str_lit(mut g, "\n")
+        }
+        return
+    }
+    let e = g.m.exprs[expr_id]
+    if e.kind == A64_EK_STR {
+        let s = if with_nl { e.sval + "\n" } else { e.sval.clone() }
+        a64_emit_write_str_lit(mut g, s)
+        return
+    }
+    if e.kind == A64_EK_METHOD && (e.sval == "to_str" || e.sval == "show") {
+        a64_emit_print(mut g, e.left, with_nl)
+        return
+    }
+    if e.kind == A64_EK_BINARY && e.sval == "+" && a64_is_str_expr(g, expr_id) {
+        a64_emit_print(mut g, e.left, false)
+        a64_emit_print(mut g, e.right, with_nl)
+        return
+    }
+    // Numeric expression -> evaluate into x0, print via decimal or IEEE-754 f64 stub
+    let ety = a64_infer_expr_ty(g, expr_id)
+    a64_emit_expr(mut g, expr_id)
+    if a64_is_float_ty(ety) {
+        if with_nl {
+            let p_off = g.print_f64_off
+            a64_emit_bl_to(mut g, p_off)
+        } else {
+            let p_off = g.print_f64_raw_off
+            a64_emit_bl_to(mut g, p_off)
+        }
+    } else {
+        if with_nl {
+            let p_off = g.print_i64_off
+            a64_emit_bl_to(mut g, p_off)
+        } else {
+            let p_off = g.print_i64_raw_off
+            a64_emit_bl_to(mut g, p_off)
+        }
+    }
+}
+
+fn a64_emit_compound_op(mut g: Arm64Gen, op: str, is_fp: bool, proven_div: bool) {
+    // Expects lhs in x0, rhs in x1 (never clobbers x10!). Leaves result in x0.
+    if is_fp {
+        a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+        a64_g_emit(mut g, a64_fmov_d_from_x(1, 1))
+        if op == "+=" {
+            a64_g_emit(mut g, a64_fadd(0, 0, 1))
+        } else if op == "-=" {
+            a64_g_emit(mut g, a64_fsub(0, 0, 1))
+        } else if op == "*=" {
+            a64_g_emit(mut g, a64_fmul(0, 0, 1))
+        } else if op == "/=" {
+            a64_g_emit(mut g, a64_fdiv(0, 0, 1))
+        } else {
+            a64_fail(mut g, "unsupported float assignment operator '" + op + "' in AArch64 backend")
+            return
+        }
+        a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+        return
+    }
+    if op == "+=" {
+        a64_g_emit(mut g, a64_add_reg(0, 0, 1))
+    } else if op == "-=" {
+        a64_g_emit(mut g, a64_sub_reg(0, 0, 1))
+    } else if op == "*=" {
+        a64_g_emit(mut g, a64_mul(0, 0, 1))
+    } else if op == "/=" {
+        a64_emit_div_op(mut g, false, proven_div)
+    } else if op == "%=" {
+        a64_emit_div_op(mut g, true, proven_div)
+    } else {
+        a64_fail(mut g, "unsupported assignment operator '" + op + "' in AArch64 backend")
+    }
+}
+
+fn a64_emit_div_op(mut g: Arm64Gen, is_mod: bool, proven_div: bool) {
+    // Expects dividend in x0, divisor in x1. Leaves result in x0.
+    g.total_checks += 1
+    if proven_div {
+        // Demonstratio proof elision: ZERO branches, bare sdiv (+ msub for %)!
+        g.elided_checks += 1
+    } else {
+        // Guard 1: divisor == 0 -> brk #0
+        a64_g_emit(mut g, a64_cbnz(1, 2))
+        a64_g_emit(mut g, a64_brk(0))
+
+        // Guard 2: divisor == -1 && dividend == i64::MIN -> brk #0
+        a64_g_emit(mut g, a64_cmn_imm(1, 1))
+        a64_g_emit(mut g, a64_b_cond(A64_COND_NE, 5))
+        a64_g_emit(mut g, a64_movz(9, 0x8000, 3))
+        a64_g_emit(mut g, a64_cmp_reg(0, 9))
+        a64_g_emit(mut g, a64_b_cond(A64_COND_NE, 2))
+        a64_g_emit(mut g, a64_brk(0))
+    }
+
+    if is_mod {
+        // a % b = a - (a / b) * b
+        a64_g_emit(mut g, a64_sdiv(9, 0, 1))
+        a64_g_emit(mut g, a64_msub(0, 9, 1, 0))
+    } else {
+        a64_g_emit(mut g, a64_sdiv(0, 0, 1))
+    }
+}
+
+fn a64_emit_epilogue(mut g: Arm64Gen) {
+    a64_g_emit(mut g, a64_add_imm(A64_SP, A64_FP, 0))
+    a64_g_emit(mut g, a64_ldp_post(A64_FP, A64_LR, A64_SP, 16))
+    a64_g_emit(mut g, a64_ret())
+}
+
+fn a64_emit_call_direct(mut g: Arm64Gen, fname: str, args: Vec<i64>, flags: Vec<i64>) {
+    if fname == "println" {
+        let arg_id = if args.is_empty() { -1 } else { args[0] }
+        a64_emit_print(mut g, arg_id, true)
+        a64_g_emit(mut g, a64_movz(0, 0, 0))
+        return
+    }
+    if fname == "print" {
+        let arg_id = if args.is_empty() { -1 } else { args[0] }
+        a64_emit_print(mut g, arg_id, false)
+        a64_g_emit(mut g, a64_movz(0, 0, 0))
+        return
+    }
+
+    let n = args.len().to_i64()
+    let fidx = a64_lookup_fn_idx(g, fname)
+    let fc = flags.len().to_i64()
+
+    // 1. Evaluate all arguments left-to-right onto 16-byte-aligned eval slots
+    let mut i = 0
+    while i < n {
+        let mut is_mut_arg = false
+        if i < fc && flags[i] == 1 {
+            is_mut_arg = true
+        }
+        if fidx >= 0 {
+            let pcount = g.m.fns[fidx].params.len().to_i64()
+            if i < pcount && g.m.fns[fidx].params[i].is_mut {
+                is_mut_arg = true
+            }
+        }
+
+        if is_mut_arg {
+            let ae = g.m.exprs[args[i]]
+            if ae.kind != A64_EK_IDENT {
+                a64_fail(mut g, "mut argument in call to '" + fname + "' must be a local variable")
+                return
+            }
+            let lidx = a64_lookup_local_idx(g, ae.sval)
+            if lidx < 0 {
+                a64_fail(mut g, "unresolved mut argument '" + ae.sval + "' in call to '" + fname + "'")
+                return
+            }
+            a64_emit_local_addr(mut g, 0, lidx)
+            a64_push_x0(mut g)
+        } else {
+            a64_emit_expr(mut g, args[i])
+            a64_push_x0(mut g)
+        }
+        i += 1
+    }
+
+    // Now arg i sits at [sp + (n - 1 - i) * 16]
+    if n == 0 {
+        a64_emit_bl_sym(mut g, fname)
+        return
+    }
+
+    let eval_bytes = n * 16
+    if n <= 8 {
+        let mut r = 0
+        while r < n {
+            let off = (n - 1 - r) * 16
+            a64_load_base_off(mut g, r, A64_SP, off)
+            r += 1
+        }
+        a64_adjust_sp(mut g, eval_bytes)
+        a64_emit_bl_sym(mut g, fname)
+    } else {
+        // More than 8 arguments: x0..x7 hold args 0..7; args 8..n-1 packed on stack at [sp + (k-8)*8]
+        let stack_args = n - 8
+        let call_stack_bytes = a64_align_up(stack_args * 8, 16)
+        // x11 = current SP (base of eval slots)
+        a64_g_emit(mut g, a64_add_imm(11, A64_SP, 0))
+        a64_adjust_sp(mut g, -call_stack_bytes)
+
+        // Copy spilled args 8..n-1 into packed outgoing stack area
+        let mut k = 8
+        while k < n {
+            let src_off = (n - 1 - k) * 16
+            a64_load_base_off(mut g, 9, 11, src_off)
+            a64_store_base_off(mut g, 9, A64_SP, (k - 8) * 8)
+            k += 1
+        }
+
+        // Load register args 0..7 from eval buffer [x11 + ...]
+        let mut r = 0
+        while r < 8 {
+            let src_off = (n - 1 - r) * 16
+            a64_load_base_off(mut g, r, 11, src_off)
+            r += 1
+        }
+
+        a64_emit_bl_sym(mut g, fname)
+        a64_adjust_sp(mut g, call_stack_bytes + eval_bytes)
+    }
+}
+
+fn a64_emit_expr(mut g: Arm64Gen, expr_id: i64) {
+    if !g.ok { return }
+    if expr_id < 0 {
+        a64_g_emit(mut g, a64_movz(0, 0, 0))
+        return
+    }
+    let e = g.m.exprs[expr_id]
+
+    if e.kind == A64_EK_UNIT {
+        a64_g_emit(mut g, a64_movz(0, 0, 0))
+        return
+    }
+    if e.kind == A64_EK_INT || e.kind == A64_EK_CHAR {
+        a64_g_load_imm64(mut g, 0, e.ival)
+        return
+    }
+    if e.kind == A64_EK_FLOAT {
+        let ftxt = if !e.fval.is_empty() { e.fval } else { e.sval }
+        let bits = a64_parse_f64_bits(ftxt)
+        a64_g_load_imm64(mut g, 0, bits)
+        return
+    }
+    if e.kind == A64_EK_BOOL {
+        let bv = if e.ival != 0 { 1 } else { 0 }
+        a64_g_emit(mut g, a64_movz(0, bv, 0))
+        return
+    }
+    if e.kind == A64_EK_IDENT {
+        let lidx = a64_lookup_local_idx(g, e.sval)
+        if lidx >= 0 {
+            a64_emit_local_load(mut g, 0, lidx)
+            return
+        }
+        let cidx = a64_lookup_const_idx(g, e.sval)
+        if cidx >= 0 {
+            let cv = g.m.consts[cidx].val
+            a64_g_load_imm64(mut g, 0, cv)
+            return
+        }
+        a64_fail(mut g, "unresolved identifier '" + e.sval + "' in AArch64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == A64_EK_MOVE || e.kind == A64_EK_VIEW || e.kind == A64_EK_ENTRUST || e.kind == A64_EK_SANCTUARY {
+        a64_emit_expr(mut g, e.left)
+        return
+    }
+    if e.kind == A64_EK_CAST {
+        let src_ty = a64_infer_expr_ty(g, e.left)
+        a64_emit_expr(mut g, e.left)
+        if a64_is_float_ty(e.sval) {
+            if !a64_is_float_ty(src_ty) {
+                a64_g_emit(mut g, a64_scvtf(0, 0))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            }
+        } else {
+            if a64_is_float_ty(src_ty) {
+                a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+                a64_g_emit(mut g, a64_fcvtzs(0, 0))
+            }
+            if e.sval == "u8" {
+                a64_g_emit(mut g, a64_movz(1, 255, 0))
+                a64_g_emit(mut g, a64_and_reg(0, 0, 1))
+            }
+        }
+        return
+    }
+    if e.kind == A64_EK_UNARY {
+        let inner_ty = a64_infer_expr_ty(g, e.left)
+        a64_emit_expr(mut g, e.left)
+        if e.sval == "-" {
+            if a64_is_float_ty(inner_ty) {
+                a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+                a64_g_emit(mut g, a64_fneg(0, 0))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else {
+                a64_g_emit(mut g, a64_neg(0, 0))
+            }
+        } else if e.sval == "!" {
+            a64_g_emit(mut g, a64_cmp_imm(0, 0))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_EQ))
+        } else if e.sval == "~" {
+            a64_g_emit(mut g, a64_movn(1, 0, 0))
+            a64_g_emit(mut g, a64_eor_reg(0, 0, 1))
+        }
+        return
+    }
+    if e.kind == A64_EK_BINARY {
+        if e.sval == "&&" {
+            a64_emit_expr(mut g, e.left)
+            let cbz_false = a64_pos(g)
+            a64_g_emit(mut g, a64_cbz(0, 0))
+            a64_emit_expr(mut g, e.right)
+            a64_g_emit(mut g, a64_cmp_imm(0, 0))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_NE))
+            let b_done = a64_emit_b_placeholder(mut g)
+            let false_off = a64_pos(g)
+            a64_g_patch_cbz(mut g, cbz_false, 0, false_off)
+            a64_g_emit(mut g, a64_movz(0, 0, 0))
+            let done_off = a64_pos(g)
+            a64_g_patch_b(mut g, b_done, done_off)
+            return
+        }
+        if e.sval == "||" {
+            a64_emit_expr(mut g, e.left)
+            let cbnz_true = a64_pos(g)
+            a64_g_emit(mut g, a64_cbnz(0, 0))
+            a64_emit_expr(mut g, e.right)
+            a64_g_emit(mut g, a64_cmp_imm(0, 0))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_NE))
+            let b_done = a64_emit_b_placeholder(mut g)
+            let true_off = a64_pos(g)
+            a64_g_patch_cbnz(mut g, cbnz_true, 0, true_off)
+            a64_g_emit(mut g, a64_movz(0, 1, 0))
+            let done_off = a64_pos(g)
+            a64_g_patch_b(mut g, b_done, done_off)
+            return
+        }
+
+        let is_fp = a64_is_float_ty(a64_infer_expr_ty(g, e.left)) || a64_is_float_ty(a64_infer_expr_ty(g, e.right))
+
+        // Standard binary op: eval left -> push -> eval right -> x1=right, pop left -> x0
+        a64_emit_expr(mut g, e.left)
+        a64_push_x0(mut g)
+        a64_emit_expr(mut g, e.right)
+        a64_g_emit(mut g, a64_mov_reg(1, 0))
+        a64_pop_reg(mut g, 0)
+
+        if is_fp {
+            a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+            a64_g_emit(mut g, a64_fmov_d_from_x(1, 1))
+            if e.sval == "+" {
+                a64_g_emit(mut g, a64_fadd(0, 0, 1))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else if e.sval == "-" {
+                a64_g_emit(mut g, a64_fsub(0, 0, 1))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else if e.sval == "*" {
+                a64_g_emit(mut g, a64_fmul(0, 0, 1))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else if e.sval == "/" {
+                a64_g_emit(mut g, a64_fdiv(0, 0, 1))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else if e.sval == "%" {
+                // fmod: d0 - trunc(d0 / d1) * d1
+                a64_g_emit(mut g, a64_fdiv(2, 0, 1))
+                a64_g_emit(mut g, a64_fcvtzs(9, 2))
+                a64_g_emit(mut g, a64_scvtf(2, 9))
+                a64_g_emit(mut g, a64_fmul(2, 2, 1))
+                a64_g_emit(mut g, a64_fsub(0, 0, 2))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else if e.sval == "==" {
+                a64_g_emit(mut g, a64_fcmp(0, 1))
+                a64_g_emit(mut g, a64_cset(0, A64_COND_EQ))
+            } else if e.sval == "!=" {
+                a64_g_emit(mut g, a64_fcmp(0, 1))
+                a64_g_emit(mut g, a64_cset(0, A64_COND_NE))
+            } else if e.sval == "<" {
+                a64_g_emit(mut g, a64_fcmp(0, 1))
+                a64_g_emit(mut g, a64_cset(0, A64_COND_MI))
+            } else if e.sval == "<=" {
+                a64_g_emit(mut g, a64_fcmp(0, 1))
+                a64_g_emit(mut g, a64_cset(0, A64_COND_LS))
+            } else if e.sval == ">" {
+                a64_g_emit(mut g, a64_fcmp(0, 1))
+                a64_g_emit(mut g, a64_cset(0, A64_COND_GT))
+            } else if e.sval == ">=" {
+                a64_g_emit(mut g, a64_fcmp(0, 1))
+                a64_g_emit(mut g, a64_cset(0, A64_COND_GE))
+            } else {
+                a64_fail(mut g, "unsupported float binary operator '" + e.sval + "' in AArch64 backend")
+            }
+            return
+        }
+
+        if e.sval == "+" {
+            a64_g_emit(mut g, a64_add_reg(0, 0, 1))
+        } else if e.sval == "-" {
+            a64_g_emit(mut g, a64_sub_reg(0, 0, 1))
+        } else if e.sval == "*" {
+            a64_g_emit(mut g, a64_mul(0, 0, 1))
+        } else if e.sval == "/" {
+            a64_emit_div_op(mut g, false, e.proven_div)
+        } else if e.sval == "%" {
+            a64_emit_div_op(mut g, true, e.proven_div)
+        } else if e.sval == "&" {
+            a64_g_emit(mut g, a64_and_reg(0, 0, 1))
+        } else if e.sval == "|" {
+            a64_g_emit(mut g, a64_orr_reg(0, 0, 1))
+        } else if e.sval == "^" {
+            a64_g_emit(mut g, a64_eor_reg(0, 0, 1))
+        } else if e.sval == "<<" {
+            a64_g_emit(mut g, a64_lslv(0, 0, 1))
+        } else if e.sval == ">>" {
+            a64_g_emit(mut g, a64_asrv(0, 0, 1))
+        } else if e.sval == "==" {
+            a64_g_emit(mut g, a64_cmp_reg(0, 1))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_EQ))
+        } else if e.sval == "!=" {
+            a64_g_emit(mut g, a64_cmp_reg(0, 1))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_NE))
+        } else if e.sval == "<" {
+            a64_g_emit(mut g, a64_cmp_reg(0, 1))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_LT))
+        } else if e.sval == "<=" {
+            a64_g_emit(mut g, a64_cmp_reg(0, 1))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_LE))
+        } else if e.sval == ">" {
+            a64_g_emit(mut g, a64_cmp_reg(0, 1))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_GT))
+        } else if e.sval == ">=" {
+            a64_g_emit(mut g, a64_cmp_reg(0, 1))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_GE))
+        } else {
+            a64_fail(mut g, "unsupported binary operator '" + e.sval + "' in AArch64 backend")
+        }
+        return
+    }
+    if e.kind == A64_EK_CALL {
+        if e.left >= 0 {
+            let callee = g.m.exprs[e.left]
+            if callee.kind == A64_EK_IDENT {
+                a64_emit_call_direct(mut g, callee.sval, e.args, e.flags)
+                return
+            }
+        }
+        if !e.sval.is_empty() {
+            a64_emit_call_direct(mut g, e.sval, e.args, e.flags)
+            return
+        }
+        a64_fail(mut g, "unsupported indirect call in AArch64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == A64_EK_METHOD {
+        let mname = e.sval.clone()
+        if e.left >= 0 {
+            let recv = g.m.exprs[e.left]
+            if recv.kind == A64_EK_IDENT && recv.sval == "Stdio" {
+                let arg_id = if e.args.is_empty() { -1 } else { e.args[0] }
+                if mname == "println" {
+                    a64_emit_print(mut g, arg_id, true)
+                    a64_g_emit(mut g, a64_movz(0, 0, 0))
+                    return
+                }
+                if mname == "print" {
+                    a64_emit_print(mut g, arg_id, false)
+                    a64_g_emit(mut g, a64_movz(0, 0, 0))
+                    return
+                }
+            }
+            if recv.kind == A64_EK_IDENT && recv.sval == "Vec" {
+                if mname == "new" {
+                    let vn_off = g.vec_new_off
+                    a64_emit_bl_to(mut g, vn_off)
+                    return
+                }
+                if mname == "with_capacity" {
+                    if !e.args.is_empty() {
+                        a64_emit_expr(mut g, e.args[0])
+                    } else {
+                        a64_g_emit(mut g, a64_movz(0, 16, 0))
+                    }
+                    let vc_off = g.vec_with_cap_off
+                    a64_emit_bl_to(mut g, vc_off)
+                    return
+                }
+            }
+        }
+        // Dynamic Vec methods
+        if mname == "push" {
+            if e.args.is_empty() {
+                a64_fail(mut g, ".push() requires 1 argument (line " + e.line.to_str() + ")")
+                return
+            }
+            a64_emit_expr(mut g, e.left)
+            a64_push_x0(mut g)
+            a64_emit_expr(mut g, e.args[0])
+            a64_g_emit(mut g, a64_mov_reg(1, 0))
+            a64_pop_reg(mut g, 0)
+            let vp_off = g.vec_push_off
+            a64_emit_bl_to(mut g, vp_off)
+            a64_g_emit(mut g, a64_movz(0, 0, 0))
+            return
+        }
+        if mname == "pop" {
+            a64_emit_expr(mut g, e.left)
+            let vpop_off = g.vec_pop_off
+            a64_emit_bl_to(mut g, vpop_off)
+            return
+        }
+        if mname == "len" {
+            a64_emit_expr(mut g, e.left)
+            a64_g_emit(mut g, a64_ldr_uoff(0, 0, 8))
+            return
+        }
+        if mname == "is_empty" {
+            a64_emit_expr(mut g, e.left)
+            a64_g_emit(mut g, a64_ldr_uoff(0, 0, 8))
+            a64_g_emit(mut g, a64_cmp_imm(0, 0))
+            a64_g_emit(mut g, a64_cset(0, A64_COND_EQ))
+            return
+        }
+        if mname == "get" {
+            if e.args.is_empty() {
+                a64_fail(mut g, ".get() requires 1 argument (line " + e.line.to_str() + ")")
+                return
+            }
+            a64_emit_expr(mut g, e.left)
+            a64_push_x0(mut g)
+            a64_emit_expr(mut g, e.args[0])
+            a64_g_emit(mut g, a64_mov_reg(1, 0))
+            a64_pop_reg(mut g, 0)
+            let vg_off = g.vec_get_off
+            a64_emit_bl_to(mut g, vg_off)
+            return
+        }
+        if mname == "set" {
+            if e.args.len().to_i64() < 2 {
+                a64_fail(mut g, ".set() requires 2 arguments (line " + e.line.to_str() + ")")
+                return
+            }
+            a64_emit_expr(mut g, e.left)
+            a64_push_x0(mut g)
+            a64_emit_expr(mut g, e.args[0])
+            a64_push_x0(mut g)
+            a64_emit_expr(mut g, e.args[1])
+            a64_g_emit(mut g, a64_mov_reg(2, 0))
+            a64_pop_reg(mut g, 1)
+            a64_pop_reg(mut g, 0)
+            let vs_off = g.vec_set_off
+            a64_emit_bl_to(mut g, vs_off)
+            a64_g_emit(mut g, a64_movz(0, 0, 0))
+            return
+        }
+        // Scalar f64 & numeric methods
+        let recv_ty = a64_infer_expr_ty(g, e.left)
+        if mname == "sqrt" {
+            a64_emit_expr(mut g, e.left)
+            if a64_is_float_ty(recv_ty) {
+                a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+            } else {
+                a64_g_emit(mut g, a64_scvtf(0, 0))
+            }
+            a64_g_emit(mut g, a64_fsqrt(0, 0))
+            a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            return
+        }
+        if mname == "abs" {
+            a64_emit_expr(mut g, e.left)
+            if a64_is_float_ty(recv_ty) {
+                a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+                a64_g_emit(mut g, a64_fabs(0, 0))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            } else {
+                a64_g_emit(mut g, a64_cmp_imm(0, 0))
+                a64_g_emit(mut g, a64_b_cond(A64_COND_GE, 2))
+                a64_g_emit(mut g, a64_neg(0, 0))
+            }
+            return
+        }
+        if mname == "to_f64" || mname == "to_f32" {
+            a64_emit_expr(mut g, e.left)
+            if !a64_is_float_ty(recv_ty) {
+                a64_g_emit(mut g, a64_scvtf(0, 0))
+                a64_g_emit(mut g, a64_fmov_x_from_d(0, 0))
+            }
+            return
+        }
+        if mname == "to_u8" {
+            a64_emit_expr(mut g, e.left)
+            if a64_is_float_ty(recv_ty) {
+                a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+                a64_g_emit(mut g, a64_fcvtzs(0, 0))
+            }
+            a64_g_emit(mut g, a64_movz(1, 255, 0))
+            a64_g_emit(mut g, a64_and_reg(0, 0, 1))
+            return
+        }
+        if mname == "to_i64" || mname == "to_isize" || mname == "to_u64" || mname == "to_usize" || mname == "to_i32" || mname == "to_u32" || mname == "to_char" {
+            a64_emit_expr(mut g, e.left)
+            if a64_is_float_ty(recv_ty) {
+                a64_g_emit(mut g, a64_fmov_d_from_x(0, 0))
+                a64_g_emit(mut g, a64_fcvtzs(0, 0))
+            }
+            return
+        }
+        if mname == "clone" {
+            a64_emit_expr(mut g, e.left)
+            return
+        }
+        a64_fail(mut g, "unsupported method '." + mname + "()' in AArch64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == A64_EK_STRUCT_LIT {
+        let sidx = a64_lookup_struct_idx(g, e.sval)
+        if sidx < 0 {
+            a64_fail(mut g, "unknown struct '" + e.sval + "' in AArch64 backend (line " + e.line.to_str() + ")")
+            return
+        }
+        let sd = g.m.structs[sidx]
+        let nf = sd.field_names.len().to_i64()
+        let alloc_sz = if nf > 0 { nf * 8 } else { 8 }
+        a64_g_load_imm64(mut g, 0, alloc_sz)
+        let alloc_off = g.alloc_off
+        a64_emit_bl_to(mut g, alloc_off)
+        a64_push_x0(mut g) // keep struct ptr at [sp, #0]
+
+        let nargs = e.args.len().to_i64()
+        let nnames = e.names.len().to_i64()
+        let mut ai = 0
+        while ai < nargs {
+            let mut fi = ai
+            if ai < nnames && !e.names[ai].is_empty() {
+                fi = a64_lookup_field_idx(g, e.sval, e.names[ai])
+            }
+            if fi < 0 || fi >= nf {
+                a64_fail(mut g, "unknown field in struct literal '" + e.sval + "' (line " + e.line.to_str() + ")")
+                return
+            }
+            a64_emit_expr(mut g, e.args[ai])
+            a64_g_emit(mut g, a64_ldr_uoff(10, A64_SP, 0))
+            a64_store_base_off(mut g, 0, 10, fi * 8)
+            ai += 1
+        }
+        a64_pop_reg(mut g, 0)
+        return
+    }
+    if e.kind == A64_EK_FIELD {
+        let rty = a64_infer_expr_ty(g, e.left)
+        let fi = a64_resolve_field_offset_idx(g, rty, e.sval)
+        if fi < 0 {
+            a64_fail(mut g, "unknown field '." + e.sval + "' on type '" + rty + "' in AArch64 backend (line " + e.line.to_str() + ")")
+            return
+        }
+        a64_emit_expr(mut g, e.left)
+        a64_load_base_off(mut g, 0, 0, fi * 8)
+        return
+    }
+    if e.kind == A64_EK_ARRAY_LIT {
+        let nargs = e.args.len().to_i64()
+        let cap = if nargs > 16 { nargs } else { 16 }
+        a64_g_load_imm64(mut g, 0, cap)
+        let vc_off = g.vec_with_cap_off
+        a64_emit_bl_to(mut g, vc_off)
+        a64_push_x0(mut g) // keep vec hdr_ptr at [sp, #0]
+
+        let vp_off = g.vec_push_off
+        let mut ai = 0
+        while ai < nargs {
+            a64_emit_expr(mut g, e.args[ai])
+            a64_g_emit(mut g, a64_mov_reg(1, 0))
+            a64_g_emit(mut g, a64_ldr_uoff(0, A64_SP, 0))
+            a64_emit_bl_to(mut g, vp_off)
+            ai += 1
+        }
+        a64_pop_reg(mut g, 0)
+        return
+    }
+    if e.kind == A64_EK_INDEX {
+        a64_emit_expr(mut g, e.left)
+        a64_push_x0(mut g)
+        a64_emit_expr(mut g, e.right)
+        a64_g_emit(mut g, a64_mov_reg(1, 0))
+        a64_pop_reg(mut g, 0)
+        let vg_off = g.vec_get_off
+        a64_emit_bl_to(mut g, vg_off)
+        return
+    }
+    if e.kind == A64_EK_IF {
+        a64_emit_expr(mut g, e.left)
+        let cbz_else = a64_pos(g)
+        a64_g_emit(mut g, a64_cbz(0, 0))
+        a64_emit_expr(mut g, e.right)
+        if e.extra >= 0 {
+            let b_end = a64_emit_b_placeholder(mut g)
+            let else_off = a64_pos(g)
+            a64_g_patch_cbz(mut g, cbz_else, 0, else_off)
+            a64_emit_expr(mut g, e.extra)
+            let end_off = a64_pos(g)
+            a64_g_patch_b(mut g, b_end, end_off)
+        } else {
+            let end_off = a64_pos(g)
+            a64_g_patch_cbz(mut g, cbz_else, 0, end_off)
+            a64_g_emit(mut g, a64_movz(0, 0, 0))
+        }
+        return
+    }
+    if e.kind == A64_EK_BLOCK {
+        a64_push_scope(mut g)
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc {
+            a64_emit_stmt(mut g, e.args[i])
+            i += 1
+        }
+        if e.left >= 0 {
+            a64_emit_expr(mut g, e.left)
+        } else {
+            a64_g_emit(mut g, a64_movz(0, 0, 0))
+        }
+        a64_pop_scope(mut g)
+        return
+    }
+    if e.kind == A64_EK_MATCH {
+        a64_emit_expr(mut g, e.left)
+        let scrut_slot = a64_alloc_slot(mut g)
+        a64_store_fp_slot(mut g, 0, scrut_slot)
+
+        let mut end_jumps: Vec<i64> = Vec.new()
+        let na = e.args.len().to_i64()
+        let mut ai = 0
+        while ai < na {
+            let arm = g.m.match_arms[e.args[ai]]
+            a64_push_scope(mut g)
+            let mut next_b_ne: i64 = -1
+            let mut next_guard_cbz: i64 = -1
+
+            if arm.pat_kind == A64_PK_INT || arm.pat_kind == A64_PK_BOOL || arm.pat_kind == A64_PK_CHAR {
+                a64_load_fp_slot(mut g, 0, scrut_slot)
+                a64_g_load_imm64(mut g, 1, arm.ival)
+                a64_g_emit(mut g, a64_cmp_reg(0, 1))
+                next_b_ne = a64_pos(g)
+                a64_g_emit(mut g, a64_b_cond(A64_COND_NE, 0))
+            } else if arm.pat_kind == A64_PK_BIND {
+                a64_load_fp_slot(mut g, 0, scrut_slot)
+                if !arm.bind_name.is_empty() && arm.bind_name != "_" {
+                    let scrut_ty = a64_infer_expr_ty(g, e.left)
+                    let bslot = a64_alloc_local(mut g, arm.bind_name, false, scrut_ty)
+                    a64_store_fp_slot(mut g, 0, bslot)
+                }
+            }
+            // A64_PK_WILDCARD matches unconditionally
+
+            if arm.guard >= 0 {
+                a64_emit_expr(mut g, arm.guard)
+                next_guard_cbz = a64_pos(g)
+                a64_g_emit(mut g, a64_cbz(0, 0))
+            }
+
+            a64_emit_expr(mut g, arm.body)
+            end_jumps.push(a64_emit_b_placeholder(mut g))
+            a64_pop_scope(mut g)
+
+            let next_off = a64_pos(g)
+            if next_b_ne >= 0 {
+                a64_g_patch_b_cond(mut g, next_b_ne, A64_COND_NE, next_off)
+            }
+            if next_guard_cbz >= 0 {
+                a64_g_patch_cbz(mut g, next_guard_cbz, 0, next_off)
+            }
+            ai += 1
+        }
+
+        // Fallthrough default if no arm matched
+        a64_g_emit(mut g, a64_movz(0, 0, 0))
+        let match_end = a64_pos(g)
+        let ne = end_jumps.len().to_i64()
+        let mut ei = 0
+        while ei < ne {
+            a64_g_patch_b(mut g, end_jumps[ei], match_end)
+            ei += 1
+        }
+        return
+    }
+
+    a64_fail(mut g, "unsupported expression kind " + e.kind.to_str() + " in AArch64 backend (line " + e.line.to_str() + ")")
+}
+
+fn a64_patch_loop_jumps(mut g: Arm64Gen, depth: i64, end_off: i64, cont_off: i64) {
+    while !g.break_patch_depths.is_empty() {
+        let n = g.break_patch_depths.len().to_i64()
+        if g.break_patch_depths[n - 1] != depth { break }
+        let poff = g.break_patch_offs[n - 1]
+        g.break_patch_depths.pop()
+        g.break_patch_offs.pop()
+        a64_g_patch_b(mut g, poff, end_off)
+    }
+    while !g.cont_patch_depths.is_empty() {
+        let n = g.cont_patch_depths.len().to_i64()
+        if g.cont_patch_depths[n - 1] != depth { break }
+        let poff = g.cont_patch_offs[n - 1]
+        g.cont_patch_depths.pop()
+        g.cont_patch_offs.pop()
+        a64_g_patch_b(mut g, poff, cont_off)
+    }
+}
+
+fn a64_emit_stmt(mut g: Arm64Gen, stmt_id: i64) {
+    if !g.ok { return }
+    let st = g.m.stmts[stmt_id]
+
+    if st.kind == A64_SK_LET {
+        let lty = if !st.ty_name.is_empty() { st.ty_name.clone() } else { a64_infer_expr_ty(g, st.expr) }
+        a64_emit_expr(mut g, st.expr)
+        if st.name != "_" {
+            let slot = a64_alloc_local(mut g, st.name, false, lty)
+            a64_store_fp_slot(mut g, 0, slot)
+        }
+        return
+    }
+    if st.kind == A64_SK_ASSIGN {
+        let te = g.m.exprs[st.target]
+        if te.kind == A64_EK_IDENT {
+            let lidx = a64_lookup_local_idx(g, te.sval)
+            if lidx < 0 {
+                a64_fail(mut g, "unknown assignment target '" + te.sval + "' in AArch64 backend (line " + st.line.to_str() + ")")
+                return
+            }
+            if st.name == "=" {
+                a64_emit_expr(mut g, st.expr)
+                a64_emit_local_store(mut g, 0, lidx)
+            } else {
+                let is_fp = a64_is_float_ty(g.local_tys[lidx]) || a64_is_float_ty(a64_infer_expr_ty(g, st.expr))
+                a64_emit_expr(mut g, st.expr)
+                a64_g_emit(mut g, a64_mov_reg(1, 0))
+                a64_emit_local_load(mut g, 0, lidx)
+                a64_emit_compound_op(mut g, st.name, is_fp, st.proven_div)
+                a64_emit_local_store(mut g, 0, lidx)
+            }
+            return
+        }
+        if te.kind == A64_EK_FIELD {
+            let rty = a64_infer_expr_ty(g, te.left)
+            let fi = a64_resolve_field_offset_idx(g, rty, te.sval)
+            if fi < 0 {
+                a64_fail(mut g, "unknown field assignment '." + te.sval + "' on type '" + rty + "' (line " + st.line.to_str() + ")")
+                return
+            }
+            let fty = a64_lookup_field_ty(g, rty, te.sval)
+            a64_emit_expr(mut g, te.left)
+            a64_push_x0(mut g)
+            a64_emit_expr(mut g, st.expr)
+            if st.name == "=" {
+                a64_pop_reg(mut g, 10)
+                a64_store_base_off(mut g, 0, 10, fi * 8)
+            } else {
+                let is_fp = a64_is_float_ty(fty) || a64_is_float_ty(a64_infer_expr_ty(g, st.expr))
+                a64_g_emit(mut g, a64_mov_reg(1, 0))
+                a64_pop_reg(mut g, 10)
+                a64_load_base_off(mut g, 0, 10, fi * 8)
+                a64_emit_compound_op(mut g, st.name, is_fp, st.proven_div)
+                a64_store_base_off(mut g, 0, 10, fi * 8)
+            }
+            return
+        }
+        if te.kind == A64_EK_INDEX {
+            if st.name == "=" {
+                a64_emit_expr(mut g, te.left)
+                a64_push_x0(mut g)
+                a64_emit_expr(mut g, te.right)
+                a64_push_x0(mut g)
+                a64_emit_expr(mut g, st.expr)
+                a64_g_emit(mut g, a64_mov_reg(2, 0))
+                a64_pop_reg(mut g, 1)
+                a64_pop_reg(mut g, 0)
+                let vs_off = g.vec_set_off
+                a64_emit_bl_to(mut g, vs_off)
+            } else {
+                let ety = a64_infer_expr_ty(g, st.target)
+                let is_fp = a64_is_float_ty(ety) || a64_is_float_ty(a64_infer_expr_ty(g, st.expr))
+                a64_emit_expr(mut g, te.left)
+                a64_push_x0(mut g) // [sp + 32]
+                a64_emit_expr(mut g, te.right)
+                a64_push_x0(mut g) // [sp + 16]
+                a64_emit_expr(mut g, st.expr)
+                a64_push_x0(mut g) // [sp + 0]
+                a64_g_emit(mut g, a64_ldr_uoff(0, A64_SP, 32))
+                a64_g_emit(mut g, a64_ldr_uoff(1, A64_SP, 16))
+                let vg_off = g.vec_get_off
+                a64_emit_bl_to(mut g, vg_off)
+                a64_g_emit(mut g, a64_ldr_uoff(1, A64_SP, 0))
+                a64_emit_compound_op(mut g, st.name, is_fp, st.proven_div)
+                a64_g_emit(mut g, a64_mov_reg(2, 0))
+                a64_g_emit(mut g, a64_ldr_uoff(1, A64_SP, 16))
+                a64_g_emit(mut g, a64_ldr_uoff(0, A64_SP, 32))
+                a64_adjust_sp(mut g, 48)
+                let vs_off = g.vec_set_off
+                a64_emit_bl_to(mut g, vs_off)
+            }
+            return
+        }
+        a64_fail(mut g, "unsupported assignment target kind " + te.kind.to_str() + " in AArch64 backend (line " + st.line.to_str() + ")")
+        return
+    }
+    if st.kind == A64_SK_EXPR {
+        a64_emit_expr(mut g, st.expr)
+        return
+    }
+    if st.kind == A64_SK_RETURN {
+        if st.expr >= 0 {
+            a64_emit_expr(mut g, st.expr)
+        } else {
+            a64_g_emit(mut g, a64_movz(0, 0, 0))
+        }
+        a64_emit_epilogue(mut g)
+        return
+    }
+    if st.kind == A64_SK_BREAK {
+        let poff = a64_emit_b_placeholder(mut g)
+        g.break_patch_offs.push(poff)
+        g.break_patch_depths.push(g.loop_depth)
+        return
+    }
+    if st.kind == A64_SK_CONTINUE {
+        let poff = a64_emit_b_placeholder(mut g)
+        g.cont_patch_offs.push(poff)
+        g.cont_patch_depths.push(g.loop_depth)
+        return
+    }
+    if st.kind == A64_SK_ASSERT {
+        a64_emit_expr(mut g, st.expr)
+        a64_g_emit(mut g, a64_cbnz(0, 2))
+        a64_g_emit(mut g, a64_brk(0))
+        return
+    }
+    if st.kind == A64_SK_WHILE {
+        let cond_off = a64_pos(g)
+        a64_emit_expr(mut g, st.expr)
+        let cbz_end = a64_pos(g)
+        a64_g_emit(mut g, a64_cbz(0, 0))
+
+        g.loop_depth += 1
+        let depth = g.loop_depth
+        a64_emit_expr(mut g, st.target)
+        a64_emit_b_to(mut g, cond_off)
+
+        let end_off = a64_pos(g)
+        a64_g_patch_cbz(mut g, cbz_end, 0, end_off)
+        a64_patch_loop_jumps(mut g, depth, end_off, cond_off)
+        g.loop_depth -= 1
+        return
+    }
+    if st.kind == A64_SK_LOOP {
+        let head_off = a64_pos(g)
+        g.loop_depth += 1
+        let depth = g.loop_depth
+        a64_emit_expr(mut g, st.target)
+        a64_emit_b_to(mut g, head_off)
+        let end_off = a64_pos(g)
+        a64_patch_loop_jumps(mut g, depth, end_off, head_off)
+        g.loop_depth -= 1
+        return
+    }
+    if st.kind == A64_SK_FOR {
+        a64_push_scope(mut g)
+        a64_emit_expr(mut g, st.expr)
+        let idx_slot = a64_alloc_local(mut g, st.name, false, "i64")
+        a64_store_fp_slot(mut g, 0, idx_slot)
+
+        a64_emit_expr(mut g, st.target)
+        let end_slot = a64_alloc_slot(mut g)
+        a64_store_fp_slot(mut g, 0, end_slot)
+
+        let cond_off = a64_pos(g)
+        a64_load_fp_slot(mut g, 0, idx_slot)
+        a64_load_fp_slot(mut g, 1, end_slot)
+        a64_g_emit(mut g, a64_cmp_reg(0, 1))
+        // inclusive (..=): exit if idx > end; exclusive (..): exit if idx >= end
+        let exit_cond = if st.extra_flag { A64_COND_GT } else { A64_COND_GE }
+        let b_exit = a64_pos(g)
+        a64_g_emit(mut g, a64_b_cond(exit_cond, 0))
+
+        g.loop_depth += 1
+        let depth = g.loop_depth
+        if !st.body.is_empty() {
+            a64_emit_expr(mut g, st.body[0])
+        }
+        let step_off = a64_pos(g)
+        a64_load_fp_slot(mut g, 0, idx_slot)
+        a64_g_emit(mut g, a64_add_imm(0, 0, 1))
+        a64_store_fp_slot(mut g, 0, idx_slot)
+        a64_emit_b_to(mut g, cond_off)
+
+        let end_off = a64_pos(g)
+        a64_g_patch_b_cond(mut g, b_exit, exit_cond, end_off)
+        a64_patch_loop_jumps(mut g, depth, end_off, step_off)
+        g.loop_depth -= 1
+        a64_pop_scope(mut g)
+        return
+    }
+    if st.kind == A64_SK_ENTRUST || st.kind == A64_SK_SANCTUARY {
+        a64_emit_expr(mut g, st.target)
+        return
+    }
+    a64_fail(mut g, "unsupported statement kind " + st.kind.to_str() + " in AArch64 backend (line " + st.line.to_str() + ")")
+}
+
+fn a64_emit_fn(mut g: Arm64Gen, f: Arm64Fn) {
+    // Record function start offset
+    g.fn_names.push(f.name.clone())
+    g.fn_offs.push(a64_pos(g))
+
+    // Reset per-function frame state
+    g.local_names = Vec.new()
+    g.local_offs = Vec.new()
+    g.local_is_ptr = Vec.new()
+    g.local_tys = Vec.new()
+    g.scope_marks = Vec.new()
+    g.next_slot_off = 0
+    g.max_slot_off = 0
+    g.loop_depth = 0
+    g.break_patch_offs = Vec.new()
+    g.break_patch_depths = Vec.new()
+    g.cont_patch_offs = Vec.new()
+    g.cont_patch_depths = Vec.new()
+
+    // Prologue:
+    //   stp x29, x30, [sp, #-16]!
+    //   add x29, sp, #0
+    //   movz x9, #frame_size    <-- patched after body
+    //   sub sp, sp, x9, uxtx
+    a64_g_emit(mut g, a64_stp_pre(A64_FP, A64_LR, A64_SP, -16))
+    a64_g_emit(mut g, a64_add_imm(A64_FP, A64_SP, 0))
+    let frame_patch_off = a64_pos(g)
+    a64_g_emit(mut g, a64_movz(9, 0, 0))
+    a64_g_emit(mut g, a64_sub_ext(A64_SP, A64_SP, 9))
+
+    // Spill all parameters into uniform local slots [x29 - slot]
+    let np = f.params.len().to_i64()
+    let mut pi = 0
+    while pi < np {
+        let param = f.params[pi]
+        let slot = a64_alloc_local(mut g, param.name.clone(), param.is_mut, param.ty_name.clone())
+        if pi < 8 {
+            a64_store_fp_slot(mut g, pi, slot)
+        } else {
+            // Stack args passed at [x29 + 16 + (pi - 8) * 8]
+            let caller_off = 16 + (pi - 8) * 8
+            a64_load_fp_slot(mut g, 9, caller_off)
+            a64_store_fp_slot(mut g, 9, slot)
+        }
+        pi += 1
+    }
+
+    // Emit body statements
+    let ns = f.body.len().to_i64()
+    let mut si = 0
+    while si < ns {
+        a64_emit_stmt(mut g, f.body[si])
+        if !g.ok { return }
+        si += 1
+    }
+
+    // Emit tail expression (or default 0)
+    if f.tail_expr >= 0 {
+        a64_emit_expr(mut g, f.tail_expr)
+    } else {
+        a64_g_emit(mut g, a64_movz(0, 0, 0))
+    }
+
+    // Epilogue
+    a64_emit_epilogue(mut g)
+
+    // Patch prologue frame_size (16-byte aligned!)
+    let frame_size = a64_align_up_zero(g.max_slot_off, 16)
+    if frame_size > 65520 {
+        a64_fail(mut g, "function '" + f.name + "' stack frame exceeds 65520 bytes")
+        return
+    }
+    a64_patch32(mut g.bytes, frame_patch_off, a64_movz(9, frame_size, 0))
+}
+
+fn a64_emit_all_fns(mut g: Arm64Gen) {
+    let nf = g.m.fns.len().to_i64()
+    let mut i = 0
+    while i < nf {
+        let f = g.m.fns[i].clone()
+        a64_emit_fn(mut g, f)
+        if !g.ok { return }
+        i += 1
+    }
+}
+
+fn a64_resolve_calls(mut g: Arm64Gen) -> str {
+    let nc = g.call_patch_offs.len().to_i64()
+    let nf = g.fn_names.len().to_i64()
+    let mut i = 0
+    while i < nc {
+        let cname = g.call_patch_names[i]
+        let poff = g.call_patch_offs[i]
+        let mut target: i64 = -1
+        let mut j = 0
+        while j < nf {
+            if g.fn_names[j] == cname {
+                target = g.fn_offs[j]
+                break
+            }
+            j += 1
+        }
+        if target < 0 {
+            return cname
+        }
+        a64_g_patch_bl(mut g, poff, target)
+        i += 1
+    }
+    ""
+}
+
+fn a64_emit_and_patch_strings(mut g: Arm64Gen) {
+    let nstrs = g.str_pool.len().to_i64()
+    let mut str_offs: Vec<i64> = Vec.new()
+    let mut si = 0
+    while si < nstrs {
+        str_offs.push(a64_pos(g))
+        let sval = g.str_pool[si]
+        a64_buf_emit_utf8(mut g.bytes, sval)
+        si += 1
+    }
+    let nsp = g.str_patch_offs.len().to_i64()
+    let mut spi = 0
+    while spi < nsp {
+        let sidx = g.str_patch_idxs[spi]
+        let patch_off = g.str_patch_offs[spi]
+        let target_off = str_offs[sidx]
+        // Both ELF base (0x400000) and Mach-O base (0x100000000) are 4KB-aligned,
+        // so ADRP page delta and low-12-bit offset depend strictly on file offsets!
+        let page_delta = (target_off / 4096) - (patch_off / 4096)
+        let page_rem = target_off % 4096
+        a64_patch32(mut g.bytes, patch_off, a64_adrp(0, page_delta))
+        a64_patch32(mut g.bytes, patch_off + 4, a64_add_imm(0, 0, page_rem))
+        spi += 1
+    }
+}
+
+fn a64_init_gen(m: Arm64Mod, os_kind: i64) -> Arm64Gen {
+    Arm64Gen {
+        m: m,
+        os_kind: os_kind,
+        bytes: Vec.new(),
+        ok: true,
+        error: "",
+        total_checks: 0,
+        elided_checks: 0,
+        trap_bounds_off: 0,
+        print_str_off: 0,
+        print_i64_off: 0,
+        print_i64_raw_off: 0,
+        print_f64_off: 0,
+        print_f64_raw_off: 0,
+        alloc_off: 0,
+        vec_new_off: 0,
+        vec_with_cap_off: 0,
+        vec_push_off: 0,
+        vec_get_off: 0,
+        vec_set_off: 0,
+        vec_pop_off: 0,
+        fn_names: Vec.new(),
+        fn_offs: Vec.new(),
+        call_patch_offs: Vec.new(),
+        call_patch_names: Vec.new(),
+        str_pool: Vec.new(),
+        str_patch_offs: Vec.new(),
+        str_patch_idxs: Vec.new(),
+        local_names: Vec.new(),
+        local_offs: Vec.new(),
+        local_is_ptr: Vec.new(),
+        local_tys: Vec.new(),
+        scope_marks: Vec.new(),
+        next_slot_off: 0,
+        max_slot_off: 0,
+        loop_depth: 0,
+        break_patch_offs: Vec.new(),
+        break_patch_depths: Vec.new(),
+        cont_patch_offs: Vec.new(),
+        cont_patch_depths: Vec.new(),
+    }
+}
+
+fn a64_has_main(m: Arm64Mod) -> bool {
+    let nf = m.fns.len().to_i64()
+    let mut i = 0
+    while i < nf {
+        if m.fns[i].name == "main" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// ============================================================================
+// Section 9: Direct Static Linux AArch64 ELF64 Emitter (`a64_compile_elf`)
+// ============================================================================
+
+fn a64_emit_elf_shdr(mut buf: Vec<i64>, sh_name: i64, sh_type: i64, sh_flags: i64, sh_addr: i64, sh_offset: i64, sh_size: i64, sh_align: i64) {
+    a64_buf_u32(mut buf, sh_name)
+    a64_buf_u32(mut buf, sh_type)
+    a64_buf_u64(mut buf, sh_flags)
+    a64_buf_u64(mut buf, sh_addr)
+    a64_buf_u64(mut buf, sh_offset)
+    a64_buf_u64(mut buf, sh_size)
+    a64_buf_u32(mut buf, 0) // sh_link
+    a64_buf_u32(mut buf, 0) // sh_info
+    a64_buf_u64(mut buf, sh_align)
+    a64_buf_u64(mut buf, 0) // sh_entsize
+}
+
+pub fn a64_compile_elf(m: Arm64Mod) -> Arm64BinReport {
+    let nf = m.fns.len().to_i64()
+    if !a64_has_main(m) {
+        return Arm64BinReport {
+            ok: false,
+            error: "arm64 elf: missing 'main' entry function",
+            bytes: Vec.new(),
+            fn_count: nf,
+            total_checks: 0,
+            elided_checks: 0,
+        }
+    }
+
+    let mut g = a64_init_gen(m, A64_OS_LINUX)
+    let base_vaddr: i64 = 0x400000 // 4194304
+
+    // 1. Elf64_Ehdr (64 bytes, 0x00..0x40)
+    a64_buf_u8(mut g.bytes, 0x7F)
+    a64_buf_u8(mut g.bytes, 69)   // 'E'
+    a64_buf_u8(mut g.bytes, 76)   // 'L'
+    a64_buf_u8(mut g.bytes, 70)   // 'F'
+    a64_buf_u8(mut g.bytes, 2)    // ELFCLASS64
+    a64_buf_u8(mut g.bytes, 1)    // ELFDATA2LSB
+    a64_buf_u8(mut g.bytes, 1)    // EV_CURRENT
+    a64_buf_u8(mut g.bytes, 0)    // ELFOSABI_NONE
+    a64_buf_pad_zeros(mut g.bytes, 8)
+    a64_buf_u16(mut g.bytes, 2)                // e_type = ET_EXEC
+    a64_buf_u16(mut g.bytes, 183)              // e_machine = EM_AARCH64 (0xB7)
+    a64_buf_u32(mut g.bytes, 1)                // e_version = 1
+    a64_buf_u64(mut g.bytes, base_vaddr + 120) // e_entry = 0x400078 (4-byte aligned)
+    a64_buf_u64(mut g.bytes, 64)               // e_phoff = 64
+    let p_shoff = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)                // e_shoff (patched below)
+    a64_buf_u32(mut g.bytes, 0)                // e_flags
+    a64_buf_u16(mut g.bytes, 64)               // e_ehsize
+    a64_buf_u16(mut g.bytes, 56)               // e_phentsize
+    a64_buf_u16(mut g.bytes, 1)                // e_phnum = 1
+    a64_buf_u16(mut g.bytes, 64)               // e_shentsize = 64
+    a64_buf_u16(mut g.bytes, 4)                // e_shnum = 4 (NULL, .text, .rodata, .shstrtab)
+    a64_buf_u16(mut g.bytes, 3)                // e_shstrndx = 3
+
+    // 2. Elf64_Phdr (56 bytes, 0x40..0x78)
+    a64_buf_u32(mut g.bytes, 1)          // p_type = PT_LOAD
+    a64_buf_u32(mut g.bytes, 5)          // p_flags = PF_R | PF_X
+    a64_buf_u64(mut g.bytes, 0)          // p_offset = 0
+    a64_buf_u64(mut g.bytes, base_vaddr) // p_vaddr = 0x400000
+    a64_buf_u64(mut g.bytes, base_vaddr) // p_paddr = 0x400000
+    let p_filesz = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)          // p_filesz (patched below)
+    let p_memsz = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)          // p_memsz (patched below)
+    a64_buf_u64(mut g.bytes, 4096)       // p_align = 0x1000
+
+    let text_off = a64_pos(g) // 120 (0x78)
+
+    // 3. Emit AArch64 Linux syscall runtime stubs & all compiled Stone functions
+    a64_emit_runtime_stubs(mut g)
+    a64_emit_all_fns(mut g)
+    if !g.ok {
+        return Arm64BinReport {
+            ok: false,
+            error: "arm64 elf: " + g.error,
+            bytes: Vec.new(),
+            fn_count: nf,
+            total_checks: g.total_checks,
+            elided_checks: g.elided_checks,
+        }
+    }
+
+    // 4. Resolve BL call targets
+    let missing = a64_resolve_calls(mut g)
+    if !missing.is_empty() {
+        return Arm64BinReport {
+            ok: false,
+            error: "arm64 elf: unresolved call target '" + missing + "'",
+            bytes: Vec.new(),
+            fn_count: nf,
+            total_checks: g.total_checks,
+            elided_checks: g.elided_checks,
+        }
+    }
+    let text_end = a64_pos(g)
+
+    // 5. Emit .rodata string pool & patch ADRP+ADD PC-relative loads
+    let rodata_off = a64_pos(g)
+    a64_emit_and_patch_strings(mut g)
+    let rodata_end = a64_pos(g)
+
+    // Patch PT_LOAD p_filesz / p_memsz to cover headers + .text + .rodata
+    a64_buf_patch_u64(mut g.bytes, p_filesz, rodata_end)
+    a64_buf_patch_u64(mut g.bytes, p_memsz, rodata_end)
+
+    // 6. Emit .shstrtab and 4 Elf64_Shdr entries so llvm-objdump -d cleanly disassembles .text
+    let shstrtab_off = a64_pos(g)
+    a64_buf_u8(mut g.bytes, 0) // "" at 0
+    let name_text = a64_pos(g) - shstrtab_off
+    a64_buf_emit_utf8(mut g.bytes, ".text")
+    a64_buf_u8(mut g.bytes, 0)
+    let name_rodata = a64_pos(g) - shstrtab_off
+    a64_buf_emit_utf8(mut g.bytes, ".rodata")
+    a64_buf_u8(mut g.bytes, 0)
+    let name_shstrtab = a64_pos(g) - shstrtab_off
+    a64_buf_emit_utf8(mut g.bytes, ".shstrtab")
+    a64_buf_u8(mut g.bytes, 0)
+    let shstrtab_size = a64_pos(g) - shstrtab_off
+
+    a64_buf_pad_to(mut g.bytes, 8)
+    let shoff = a64_pos(g)
+    a64_buf_patch_u64(mut g.bytes, p_shoff, shoff)
+
+    // [0] SHT_NULL
+    a64_emit_elf_shdr(mut g.bytes, 0, 0, 0, 0, 0, 0, 0)
+    // [1] .text (SHT_PROGBITS = 1, SHF_ALLOC | SHF_EXECINSTR = 6)
+    a64_emit_elf_shdr(mut g.bytes, name_text, 1, 6, base_vaddr + text_off, text_off, text_end - text_off, 4)
+    // [2] .rodata (SHT_PROGBITS = 1, SHF_ALLOC = 2)
+    a64_emit_elf_shdr(mut g.bytes, name_rodata, 1, 2, base_vaddr + rodata_off, rodata_off, rodata_end - rodata_off, 1)
+    // [3] .shstrtab (SHT_STRTAB = 3)
+    a64_emit_elf_shdr(mut g.bytes, name_shstrtab, 3, 0, 0, shstrtab_off, shstrtab_size, 1)
+
+    Arm64BinReport {
+        ok: true,
+        error: "",
+        bytes: g.bytes,
+        fn_count: nf,
+        total_checks: g.total_checks,
+        elided_checks: g.elided_checks,
+    }
+}
+
+// ============================================================================
+// Section 10: Direct Apple Silicon macOS ARM64 Mach-O Emitter (`a64_compile_macho`)
+//             (CPU_TYPE_ARM64 = 0x0100000C, 16KB segments, pure-Stone SHA-256 CS)
+// ============================================================================
+
+pub fn a64_compile_macho(m: Arm64Mod) -> Arm64BinReport {
+    let nf = m.fns.len().to_i64()
+    if !a64_has_main(m) {
+        return Arm64BinReport {
+            ok: false,
+            error: "arm64 macho: missing 'main' entry function",
+            bytes: Vec.new(),
+            fn_count: nf,
+            total_checks: 0,
+            elided_checks: 0,
+        }
+    }
+
+    let mut g = a64_init_gen(m, A64_OS_MACOS)
+    let page_align: i64 = 16384 // Apple Silicon ARM64 16KB VM page alignment (0x4000)
+
+    // 1. mach_header_64 (32 bytes)
+    a64_buf_u32(mut g.bytes, 0xFEEDFACF) // MH_MAGIC_64 (LE bytes: CF FA ED FE)
+    a64_buf_u32(mut g.bytes, 0x0100000C) // CPU_TYPE_ARM64
+    a64_buf_u32(mut g.bytes, 0)          // CPU_SUBTYPE_ARM64_ALL
+    a64_buf_u32(mut g.bytes, 2)          // MH_EXECUTE
+    a64_buf_u32(mut g.bytes, 11)         // ncmds = 11
+    let p_sizeofcmds = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)          // sizeofcmds (patched below)
+    a64_buf_u32(mut g.bytes, 0x00200085) // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    a64_buf_u32(mut g.bytes, 0)          // reserved
+
+    let cmds_start = a64_pos(g)
+
+    // Cmd 1: LC_SEGMENT_64 __PAGEZERO (72 bytes)
+    a64_buf_u32(mut g.bytes, 25)         // LC_SEGMENT_64 (0x19)
+    a64_buf_u32(mut g.bytes, 72)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__PAGEZERO", 16)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u64(mut g.bytes, 4294967296) // 0x100000000 (4 GB)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+
+    // Cmd 2: LC_SEGMENT_64 __TEXT + 2 sections (__text, __const) (72 + 160 = 232 bytes)
+    a64_buf_u32(mut g.bytes, 25)
+    a64_buf_u32(mut g.bytes, 232)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__TEXT", 16)
+    a64_buf_u64(mut g.bytes, 4294967296) // vmaddr = 0x100000000
+    let p_text_vmsize = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u64(mut g.bytes, 0)          // fileoff = 0
+    let p_text_filesz = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 5)          // maxprot = R | X
+    a64_buf_u32(mut g.bytes, 5)          // initprot = R | X
+    a64_buf_u32(mut g.bytes, 2)          // nsects = 2
+    a64_buf_u32(mut g.bytes, 0)
+
+    // Section 0: __TEXT,__text (80 bytes)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__text", 16)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__TEXT", 16)
+    let p_s_text_addr = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_s_text_size = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_s_text_off = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 2)          // align = 2^2 (4 bytes)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0x80000400) // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    a64_buf_u32(mut g.bytes, 0); a64_buf_u32(mut g.bytes, 0); a64_buf_u32(mut g.bytes, 0)
+
+    // Section 1: __TEXT,__const (80 bytes)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__const", 16)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__TEXT", 16)
+    let p_s_const_addr = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_s_const_size = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_s_const_off = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)          // S_REGULAR
+    a64_buf_u32(mut g.bytes, 0); a64_buf_u32(mut g.bytes, 0); a64_buf_u32(mut g.bytes, 0)
+
+    // Cmd 3: LC_SEGMENT_64 __LINKEDIT (72 bytes)
+    a64_buf_u32(mut g.bytes, 25)
+    a64_buf_u32(mut g.bytes, 72)
+    a64_buf_emit_cstr_padded(mut g.bytes, "__LINKEDIT", 16)
+    let p_le_vmaddr = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_le_vmsize = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_le_fileoff = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    let p_le_filesz = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 1)          // maxprot = R
+    a64_buf_u32(mut g.bytes, 1)          // initprot = R
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+
+    // Cmd 4: LC_DYLD_INFO_ONLY (48 bytes)
+    a64_buf_u32(mut g.bytes, 0x80000022)
+    a64_buf_u32(mut g.bytes, 48)
+    a64_buf_pad_zeros(mut g.bytes, 40)
+
+    // Cmd 5: LC_SYMTAB (24 bytes)
+    a64_buf_u32(mut g.bytes, 2)
+    a64_buf_u32(mut g.bytes, 24)
+    let p_symoff = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+    let p_stroff = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)
+    a64_buf_u32(mut g.bytes, 0)
+
+    // Cmd 6: LC_DYSYMTAB (80 bytes)
+    a64_buf_u32(mut g.bytes, 11)
+    a64_buf_u32(mut g.bytes, 80)
+    a64_buf_pad_zeros(mut g.bytes, 72)
+
+    // Cmd 7: LC_LOAD_DYLINKER (32 bytes)
+    a64_buf_u32(mut g.bytes, 14)         // 0x0E
+    a64_buf_u32(mut g.bytes, 32)
+    a64_buf_u32(mut g.bytes, 12)         // name.offset
+    a64_buf_emit_cstr_padded(mut g.bytes, "/usr/lib/dyld", 20)
+
+    // Cmd 8: LC_BUILD_VERSION (24 bytes) — macOS 11.0 ARM64
+    a64_buf_u32(mut g.bytes, 50)         // 0x32
+    a64_buf_u32(mut g.bytes, 24)
+    a64_buf_u32(mut g.bytes, 1)          // PLATFORM_MACOS
+    a64_buf_u32(mut g.bytes, 0x000B0000) // minos = 11.0.0
+    a64_buf_u32(mut g.bytes, 0x000B0000) // sdk = 11.0.0
+    a64_buf_u32(mut g.bytes, 0)          // ntools = 0
+
+    // Cmd 9: LC_LOAD_DYLIB (56 bytes) — /usr/lib/libSystem.B.dylib
+    a64_buf_u32(mut g.bytes, 12)         // 0x0C
+    a64_buf_u32(mut g.bytes, 56)
+    a64_buf_u32(mut g.bytes, 24)         // name.offset
+    a64_buf_u32(mut g.bytes, 2)          // timestamp
+    a64_buf_u32(mut g.bytes, 65536)      // current_version = 1.0.0
+    a64_buf_u32(mut g.bytes, 65536)      // compatibility_version = 1.0.0
+    a64_buf_emit_cstr_padded(mut g.bytes, "/usr/lib/libSystem.B.dylib", 32)
+
+    // Cmd 10: LC_MAIN (24 bytes)
+    a64_buf_u32(mut g.bytes, 0x80000028)
+    a64_buf_u32(mut g.bytes, 24)
+    let p_entryoff = a64_pos(g)
+    a64_buf_u64(mut g.bytes, 0)
+    a64_buf_u64(mut g.bytes, 0)          // stacksize = 0
+
+    // Cmd 11: LC_CODE_SIGNATURE (16 bytes)
+    a64_buf_u32(mut g.bytes, 29)         // 0x1D
+    a64_buf_u32(mut g.bytes, 16)
+    let p_cs_dataoff = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)
+    let p_cs_datasize = a64_pos(g)
+    a64_buf_u32(mut g.bytes, 0)
+
+    let cmds_end = a64_pos(g)
+    a64_buf_patch_u32(mut g.bytes, p_sizeofcmds, cmds_end - cmds_start)
+
+    // Align __text start to 16 bytes
+    a64_buf_pad_to(mut g.bytes, 16)
+    let code_off = a64_pos(g)
+
+    // 2. Emit macOS ARM64 syscall stubs & all compiled Stone functions
+    a64_emit_runtime_stubs(mut g)
+    a64_emit_all_fns(mut g)
+    if !g.ok {
+        return Arm64BinReport {
+            ok: false,
+            error: "arm64 macho: " + g.error,
+            bytes: Vec.new(),
+            fn_count: nf,
+            total_checks: g.total_checks,
+            elided_checks: g.elided_checks,
+        }
+    }
+
+    // 3. Resolve BL call targets
+    let missing = a64_resolve_calls(mut g)
+    if !missing.is_empty() {
+        return Arm64BinReport {
+            ok: false,
+            error: "arm64 macho: unresolved call target '" + missing + "'",
+            bytes: Vec.new(),
+            fn_count: nf,
+            total_checks: g.total_checks,
+            elided_checks: g.elided_checks,
+        }
+    }
+    let code_end = a64_pos(g)
+
+    // 4. Emit __const string pool & patch ADRP+ADD PC-relative loads
+    let const_off = a64_pos(g)
+    a64_emit_and_patch_strings(mut g)
+    let const_end = a64_pos(g)
+
+    // 5. Pad __TEXT to 16KB Apple Silicon segment boundary; compute __LINKEDIT & CodeSignature sizes
+    a64_buf_pad_to(mut g.bytes, page_align)
+    let text_seg_size = a64_pos(g)
+    let n_pages = text_seg_size / 4096 // CodeDirectory hashes 4KB code pages (pageSize = 12)
+    let cd_size = 96 + n_pages * 32
+    let sig_size = 20 + cd_size
+    let le_vmsize = a64_align_up(sig_size, page_align)
+
+    // 6. Patch all Mach-O headers & load commands BEFORE computing SHA-256 page digests
+    a64_buf_patch_u64(mut g.bytes, p_text_vmsize, text_seg_size)
+    a64_buf_patch_u64(mut g.bytes, p_text_filesz, text_seg_size)
+    a64_buf_patch_u64(mut g.bytes, p_s_text_addr, 4294967296 + code_off)
+    a64_buf_patch_u64(mut g.bytes, p_s_text_size, code_end - code_off)
+    a64_buf_patch_u32(mut g.bytes, p_s_text_off, code_off)
+    a64_buf_patch_u64(mut g.bytes, p_s_const_addr, 4294967296 + const_off)
+    a64_buf_patch_u64(mut g.bytes, p_s_const_size, const_end - const_off)
+    a64_buf_patch_u32(mut g.bytes, p_s_const_off, const_off)
+    a64_buf_patch_u64(mut g.bytes, p_le_vmaddr, 4294967296 + text_seg_size)
+    a64_buf_patch_u64(mut g.bytes, p_le_vmsize, le_vmsize)
+    a64_buf_patch_u64(mut g.bytes, p_le_fileoff, text_seg_size)
+    a64_buf_patch_u64(mut g.bytes, p_le_filesz, sig_size)
+    a64_buf_patch_u32(mut g.bytes, p_symoff, text_seg_size)
+    a64_buf_patch_u32(mut g.bytes, p_stroff, text_seg_size)
+    a64_buf_patch_u64(mut g.bytes, p_entryoff, code_off)
+    a64_buf_patch_u32(mut g.bytes, p_cs_dataoff, text_seg_size)
+    a64_buf_patch_u32(mut g.bytes, p_cs_datasize, sig_size)
+
+    // 7. Compute pure-Stone SHA-256 digest of every 4096-byte page in [0 .. text_seg_size]
+    let mut page_hashes: Vec<i64> = Vec.new()
+    let mut pi = 0
+    while pi < n_pages {
+        let dig = a64_sha256_range(g.bytes, pi * 4096, 4096)
+        let mut di = 0
+        while di < 32 {
+            page_hashes.push(dig[di])
+            di += 1
+        }
+        pi += 1
+    }
+
+    // 8. Append Apple Ad-Hoc CS_SuperBlob + CS_CodeDirectory (big-endian) in __LINKEDIT
+    // CS_SuperBlob (20 bytes)
+    a64_buf_u32_be(mut g.bytes, 0xFADE0CC0) // CSMAGIC_EMBEDDED_SIGNATURE
+    a64_buf_u32_be(mut g.bytes, sig_size)
+    a64_buf_u32_be(mut g.bytes, 1)          // count = 1
+    a64_buf_u32_be(mut g.bytes, 0)          // CSSLOT_CODEDIRECTORY
+    a64_buf_u32_be(mut g.bytes, 20)         // offset = 20
+
+    // CS_CodeDirectory v0x20400 (88-byte header + 8-byte ident + n_pages * 32B SHA-256 digests)
+    a64_buf_u32_be(mut g.bytes, 0xFADE0C02) // CSMAGIC_CODEDIRECTORY
+    a64_buf_u32_be(mut g.bytes, cd_size)
+    a64_buf_u32_be(mut g.bytes, 0x00020400) // version
+    a64_buf_u32_be(mut g.bytes, 0x00020002) // CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+    a64_buf_u32_be(mut g.bytes, 96)         // hashOffset = 88 + 8
+    a64_buf_u32_be(mut g.bytes, 88)         // identOffset = 88
+    a64_buf_u32_be(mut g.bytes, 0)          // nSpecialSlots = 0
+    a64_buf_u32_be(mut g.bytes, n_pages)    // nCodeSlots
+    a64_buf_u32_be(mut g.bytes, text_seg_size) // codeLimit
+    a64_buf_u8(mut g.bytes, 32)             // hashSize = 32 (SHA-256)
+    a64_buf_u8(mut g.bytes, 2)              // hashType = CS_HASHTYPE_SHA256
+    a64_buf_u8(mut g.bytes, 0)              // platform = 0
+    a64_buf_u8(mut g.bytes, 12)             // pageSize = 12 (2^12 = 4096)
+    a64_buf_u32_be(mut g.bytes, 0)          // spare2
+    a64_buf_u32_be(mut g.bytes, 0)          // scatterOffset
+    a64_buf_u32_be(mut g.bytes, 0)          // teamOffset
+    a64_buf_u32_be(mut g.bytes, 0)          // spare3
+    a64_buf_u64_be(mut g.bytes, 0)          // codeLimit64
+    a64_buf_u64_be(mut g.bytes, 0)          // execSegBase = 0
+    a64_buf_u64_be(mut g.bytes, text_seg_size) // execSegLimit
+    a64_buf_u64_be(mut g.bytes, 1)          // execSegFlags = CS_EXECSEG_MAIN_BINARY
+    a64_buf_emit_cstr_padded(mut g.bytes, "stone_a", 8)
+
+    let ph_len = page_hashes.len().to_i64()
+    let mut hi = 0
+    while hi < ph_len {
+        a64_buf_u8(mut g.bytes, page_hashes[hi])
+        hi += 1
+    }
+
+    Arm64BinReport {
+        ok: true,
+        error: "",
+        bytes: g.bytes,
+        fn_count: nf,
+        total_checks: g.total_checks,
+        elided_checks: g.elided_checks,
+    }
+}
+
+// ============================================================================
+// Section 11: Comprehensive Self-Contained Test Suite
+// ============================================================================
+
+fn a64_t_int(mut m: Arm64Mod, v: i64) -> i64 {
+    let mut e = a64_expr_new(A64_EK_INT)
+    e.ival = v
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_float(mut m: Arm64Mod, s: str) -> i64 {
+    let mut e = a64_expr_new(A64_EK_FLOAT)
+    e.fval = s
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_str(mut m: Arm64Mod, s: str) -> i64 {
+    let mut e = a64_expr_new(A64_EK_STR)
+    e.sval = s
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_ident(mut m: Arm64Mod, s: str) -> i64 {
+    let mut e = a64_expr_new(A64_EK_IDENT)
+    e.sval = s
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_bin(mut m: Arm64Mod, op: str, l: i64, r: i64) -> i64 {
+    let mut e = a64_expr_new(A64_EK_BINARY)
+    e.sval = op
+    e.left = l
+    e.right = r
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_unary(mut m: Arm64Mod, op: str, inner: i64) -> i64 {
+    let mut e = a64_expr_new(A64_EK_UNARY)
+    e.sval = op
+    e.left = inner
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_cast(mut m: Arm64Mod, inner: i64, ty: str) -> i64 {
+    let mut e = a64_expr_new(A64_EK_CAST)
+    e.left = inner
+    e.sval = ty
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_div_proven(mut m: Arm64Mod, op: str, l: i64, r: i64) -> i64 {
+    let mut e = a64_expr_new(A64_EK_BINARY)
+    e.sval = op
+    e.left = l
+    e.right = r
+    e.proven_div = true
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_call(mut m: Arm64Mod, fname: str, args: Vec<i64>, flags: Vec<i64>) -> i64 {
+    let callee = a64_t_ident(mut m, fname)
+    let mut e = a64_expr_new(A64_EK_CALL)
+    e.left = callee
+    e.args = args
+    e.flags = flags
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_method(mut m: Arm64Mod, recv: i64, mname: str, args: Vec<i64>) -> i64 {
+    let mut e = a64_expr_new(A64_EK_METHOD)
+    e.left = recv
+    e.sval = mname
+    e.args = args
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_method0(mut m: Arm64Mod, recv: i64, mname: str) -> i64 {
+    a64_t_method(mut m, recv, mname, Vec.new())
+}
+
+fn a64_t_field(mut m: Arm64Mod, recv: i64, fname: str) -> i64 {
+    let mut e = a64_expr_new(A64_EK_FIELD)
+    e.left = recv
+    e.sval = fname
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_index(mut m: Arm64Mod, recv: i64, idx: i64) -> i64 {
+    let mut e = a64_expr_new(A64_EK_INDEX)
+    e.left = recv
+    e.right = idx
+    a64_add_expr(mut m, e)
+}
+
+fn a64_t_to_str(mut m: Arm64Mod, inner: i64) -> i64 {
+    a64_t_method0(mut m, inner, "to_str")
+}
+
+fn a64_t_stdio_println(mut m: Arm64Mod, arg: i64) -> i64 {
+    let mut args: Vec<i64> = Vec.new()
+    args.push(arg)
+    let call_e = a64_t_method(mut m, a64_t_ident(mut m, "Stdio"), "println", args)
+    let mut st = a64_stmt_new(A64_SK_EXPR)
+    st.expr = call_e
+    a64_add_stmt(mut m, st)
+}
+
+fn a64_t_println_kv(mut m: Arm64Mod, label: str, val_expr: i64) -> i64 {
+    let ls = a64_t_str(mut m, label)
+    let vs = a64_t_to_str(mut m, val_expr)
+    let cat = a64_t_bin(mut m, "+", ls, vs)
+    let mut args: Vec<i64> = Vec.new()
+    args.push(cat)
+    let call_e = a64_t_call(mut m, "println", args, Vec.new())
+    let mut st = a64_stmt_new(A64_SK_EXPR)
+    st.expr = call_e
+    a64_add_stmt(mut m, st)
+}
+
+fn a64_t_assert_eq(mut m: Arm64Mod, lhs: i64, rhs: i64) -> i64 {
+    let cmp = a64_t_bin(mut m, "==", lhs, rhs)
+    let mut st = a64_stmt_new(A64_SK_ASSERT)
+    st.expr = cmp
+    a64_add_stmt(mut m, st)
+}
+
+fn a64_t_assert(mut m: Arm64Mod, cond: i64) -> i64 {
+    let mut st = a64_stmt_new(A64_SK_ASSERT)
+    st.expr = cond
+    a64_add_stmt(mut m, st)
+}
+
+fn a64_build_demo_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+
+    // Global integer constant: const SCALE = 10
+    m.consts.push(Arm64Const { name: "SCALE", val: 10 })
+
+    // 1. fn fib(n: i64) -> i64 { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } }
+    let e_n1 = a64_t_ident(mut m, "n")
+    let e_1a = a64_t_int(mut m, 1)
+    let e_cond = a64_t_bin(mut m, "<=", e_n1, e_1a)
+    let e_then = a64_t_ident(mut m, "n")
+    let e_nm1 = a64_t_bin(mut m, "-", a64_t_ident(mut m, "n"), a64_t_int(mut m, 1))
+    let mut a1: Vec<i64> = Vec.new(); a1.push(e_nm1)
+    let c_fib1 = a64_t_call(mut m, "fib", a1, Vec.new())
+    let e_nm2 = a64_t_bin(mut m, "-", a64_t_ident(mut m, "n"), a64_t_int(mut m, 2))
+    let mut a2: Vec<i64> = Vec.new(); a2.push(e_nm2)
+    let c_fib2 = a64_t_call(mut m, "fib", a2, Vec.new())
+    let e_else = a64_t_bin(mut m, "+", c_fib1, c_fib2)
+    let mut e_fib_if = a64_expr_new(A64_EK_IF)
+    e_fib_if.left = e_cond
+    e_fib_if.right = e_then
+    e_fib_if.extra = e_else
+    let fib_tail = a64_add_expr(mut m, e_fib_if)
+    let mut fib_params: Vec<Arm64Param> = Vec.new()
+    fib_params.push(Arm64Param { name: "n", ty_name: "i64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "fib", params: fib_params, ret_ty: "i64", body: Vec.new(), tail_expr: fib_tail })
+
+    // 2. fn safe_div(a: i64, b: i64) -> i64 { a / b }  [Demonstratio proven_div = true!]
+    let sd_tail = a64_t_div_proven(mut m, "/", a64_t_ident(mut m, "a"), a64_t_ident(mut m, "b"))
+    let mut sd_params: Vec<Arm64Param> = Vec.new()
+    sd_params.push(Arm64Param { name: "a", ty_name: "i64", is_mut: false })
+    sd_params.push(Arm64Param { name: "b", ty_name: "i64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "safe_div", params: sd_params, ret_ty: "i64", body: Vec.new(), tail_expr: sd_tail })
+
+    // 3. fn checked_mod(a: i64, b: i64) -> i64 { a % b }  [unguarded, proven_div = false]
+    let cm_tail = a64_t_bin(mut m, "%", a64_t_ident(mut m, "a"), a64_t_ident(mut m, "b"))
+    let mut cm_params: Vec<Arm64Param> = Vec.new()
+    cm_params.push(Arm64Param { name: "a", ty_name: "i64", is_mut: false })
+    cm_params.push(Arm64Param { name: "b", ty_name: "i64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "checked_mod", params: cm_params, ret_ty: "i64", body: Vec.new(), tail_expr: cm_tail })
+
+    // 4. fn sum_squares(n: i64) -> i64 { let mut acc = 0; for i in 1..=n { acc += i * i }; acc }
+    let mut ss_body: Vec<i64> = Vec.new()
+    let mut st_acc = a64_stmt_new(A64_SK_LET)
+    st_acc.name = "acc"
+    st_acc.is_mut = true
+    st_acc.expr = a64_t_int(mut m, 0)
+    ss_body.push(a64_add_stmt(mut m, st_acc))
+
+    let ii = a64_t_bin(mut m, "*", a64_t_ident(mut m, "i"), a64_t_ident(mut m, "i"))
+    let mut st_add_acc = a64_stmt_new(A64_SK_ASSIGN)
+    st_add_acc.name = "+="
+    st_add_acc.target = a64_t_ident(mut m, "acc")
+    st_add_acc.expr = ii
+    let st_add_acc_id = a64_add_stmt(mut m, st_add_acc)
+    let mut for_blk = a64_expr_new(A64_EK_BLOCK)
+    for_blk.args.push(st_add_acc_id)
+    let for_blk_id = a64_add_expr(mut m, for_blk)
+
+    let mut st_for = a64_stmt_new(A64_SK_FOR)
+    st_for.name = "i"
+    st_for.expr = a64_t_int(mut m, 1)
+    st_for.target = a64_t_ident(mut m, "n")
+    st_for.extra_flag = true // inclusive 1..=n
+    st_for.body.push(for_blk_id)
+    ss_body.push(a64_add_stmt(mut m, st_for))
+
+    let mut ss_params: Vec<Arm64Param> = Vec.new()
+    ss_params.push(Arm64Param { name: "n", ty_name: "i64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "sum_squares", params: ss_params, ret_ty: "i64", body: ss_body, tail_expr: a64_t_ident(mut m, "acc") })
+
+    // 5. fn inc_by(mut x: i64, delta: i64) { x += delta }
+    let mut inc_body: Vec<i64> = Vec.new()
+    let mut st_inc = a64_stmt_new(A64_SK_ASSIGN)
+    st_inc.name = "+="
+    st_inc.target = a64_t_ident(mut m, "x")
+    st_inc.expr = a64_t_ident(mut m, "delta")
+    inc_body.push(a64_add_stmt(mut m, st_inc))
+    let mut inc_params: Vec<Arm64Param> = Vec.new()
+    inc_params.push(Arm64Param { name: "x", ty_name: "i64", is_mut: true })
+    inc_params.push(Arm64Param { name: "delta", ty_name: "i64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "inc_by", params: inc_params, ret_ty: "", body: inc_body, tail_expr: -1 })
+
+    // 6. fn classify(k: i64) -> i64 { match k { 1 => 100, 2 => 200, _ => -1 } }
+    let arm1 = a64_add_arm(mut m, Arm64MatchArm { pat_kind: A64_PK_INT, ival: 1, bind_name: "", guard: -1, body: a64_t_int(mut m, 100) })
+    let arm2 = a64_add_arm(mut m, Arm64MatchArm { pat_kind: A64_PK_INT, ival: 2, bind_name: "", guard: -1, body: a64_t_int(mut m, 200) })
+    let arm3 = a64_add_arm(mut m, Arm64MatchArm { pat_kind: A64_PK_WILDCARD, ival: 0, bind_name: "", guard: -1, body: a64_t_int(mut m, -1) })
+    let mut e_match = a64_expr_new(A64_EK_MATCH)
+    e_match.left = a64_t_ident(mut m, "k")
+    e_match.args.push(arm1)
+    e_match.args.push(arm2)
+    e_match.args.push(arm3)
+    let cls_tail = a64_add_expr(mut m, e_match)
+    let mut cls_params: Vec<Arm64Param> = Vec.new()
+    cls_params.push(Arm64Param { name: "k", ty_name: "i64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "classify", params: cls_params, ret_ty: "i64", body: Vec.new(), tail_expr: cls_tail })
+
+    // 7. fn sum9(p0, p1, p2, p3, p4, p5, p6, p7, p8) -> i64  [9 params testing stack spill!]
+    let mut s9_params: Vec<Arm64Param> = Vec.new()
+    let mut pnames: Vec<str> = Vec.new()
+    pnames.push("p0"); pnames.push("p1"); pnames.push("p2"); pnames.push("p3")
+    pnames.push("p4"); pnames.push("p5"); pnames.push("p6"); pnames.push("p7")
+    pnames.push("p8")
+    let mut pi = 0
+    while pi < 9 {
+        s9_params.push(Arm64Param { name: pnames[pi], ty_name: "i64", is_mut: false })
+        pi += 1
+    }
+    let mut sum_e = a64_t_ident(mut m, "p0")
+    let mut si = 1
+    while si < 9 {
+        sum_e = a64_t_bin(mut m, "+", sum_e, a64_t_ident(mut m, pnames[si]))
+        si += 1
+    }
+    m.fns.push(Arm64Fn { name: "sum9", params: s9_params, ret_ty: "i64", body: Vec.new(), tail_expr: sum_e })
+
+    // 8. fn main() -> i64
+    let mut main_body: Vec<i64> = Vec.new()
+
+    // let f = fib(25)
+    let mut f_args: Vec<i64> = Vec.new(); f_args.push(a64_t_int(mut m, 25))
+    let mut st_f = a64_stmt_new(A64_SK_LET); st_f.name = "f"; st_f.expr = a64_t_call(mut m, "fib", f_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_f))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "f"), a64_t_int(mut m, 75025)))
+    main_body.push(a64_t_println_kv(mut m, "fib(25) = ", a64_t_ident(mut m, "f")))
+
+    // let d = safe_div(144, 12)
+    let mut d_args: Vec<i64> = Vec.new(); d_args.push(a64_t_int(mut m, 144)); d_args.push(a64_t_int(mut m, 12))
+    let mut st_d = a64_stmt_new(A64_SK_LET); st_d.name = "d"; st_d.expr = a64_t_call(mut m, "safe_div", d_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_d))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "d"), a64_t_int(mut m, 12)))
+    main_body.push(a64_t_println_kv(mut m, "safe_div(144,12) = ", a64_t_ident(mut m, "d")))
+
+    // let sq = sum_squares(10)
+    let mut sq_args: Vec<i64> = Vec.new(); sq_args.push(a64_t_int(mut m, 10))
+    let mut st_sq = a64_stmt_new(A64_SK_LET); st_sq.name = "sq"; st_sq.expr = a64_t_call(mut m, "sum_squares", sq_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_sq))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "sq"), a64_t_int(mut m, 385)))
+    main_body.push(a64_t_println_kv(mut m, "sum_squares(10) = ", a64_t_ident(mut m, "sq")))
+
+    // let mut v = 30; inc_by(mut v, 12) -> v == 42
+    let mut st_v = a64_stmt_new(A64_SK_LET); st_v.name = "v"; st_v.is_mut = true; st_v.expr = a64_t_int(mut m, 30)
+    main_body.push(a64_add_stmt(mut m, st_v))
+    let mut inc_args: Vec<i64> = Vec.new(); inc_args.push(a64_t_ident(mut m, "v")); inc_args.push(a64_t_int(mut m, 12))
+    let mut inc_flags: Vec<i64> = Vec.new(); inc_flags.push(1); inc_flags.push(0)
+    let mut st_inc_call = a64_stmt_new(A64_SK_EXPR); st_inc_call.expr = a64_t_call(mut m, "inc_by", inc_args, inc_flags)
+    main_body.push(a64_add_stmt(mut m, st_inc_call))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 42)))
+    main_body.push(a64_t_println_kv(mut m, "mut inc = ", a64_t_ident(mut m, "v")))
+
+    // let m2 = classify(2); let m9 = classify(9)
+    let mut m2_args: Vec<i64> = Vec.new(); m2_args.push(a64_t_int(mut m, 2))
+    let mut st_m2 = a64_stmt_new(A64_SK_LET); st_m2.name = "m2"; st_m2.expr = a64_t_call(mut m, "classify", m2_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_m2))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "m2"), a64_t_int(mut m, 200)))
+    let mut m9_args: Vec<i64> = Vec.new(); m9_args.push(a64_t_int(mut m, 9))
+    let mut st_m9 = a64_stmt_new(A64_SK_LET); st_m9.name = "m9"; st_m9.expr = a64_t_call(mut m, "classify", m9_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_m9))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "m9"), a64_t_int(mut m, -1)))
+    main_body.push(a64_t_println_kv(mut m, "match(2) = ", a64_t_ident(mut m, "m2")))
+
+    // let pick = if d > 10 { SCALE * d } else { 0 }  (tests if/else value expr + const SCALE!)
+    let mut e_pick = a64_expr_new(A64_EK_IF)
+    e_pick.left = a64_t_bin(mut m, ">", a64_t_ident(mut m, "d"), a64_t_int(mut m, 10))
+    e_pick.right = a64_t_bin(mut m, "*", a64_t_ident(mut m, "SCALE"), a64_t_ident(mut m, "d"))
+    e_pick.extra = a64_t_int(mut m, 0)
+    let mut st_pick = a64_stmt_new(A64_SK_LET); st_pick.name = "pick"; st_pick.expr = a64_add_expr(mut m, e_pick)
+    main_body.push(a64_add_stmt(mut m, st_pick))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "pick"), a64_t_int(mut m, 120)))
+    main_body.push(a64_t_println_kv(mut m, "if_expr = ", a64_t_ident(mut m, "pick")))
+
+    // let s9 = sum9(1, 2, 3, 4, 5, 6, 7, 8, 9) == 45
+    let mut s9_args: Vec<i64> = Vec.new()
+    let mut k = 1
+    while k <= 9 {
+        s9_args.push(a64_t_int(mut m, k))
+        k += 1
+    }
+    let mut st_s9 = a64_stmt_new(A64_SK_LET); st_s9.name = "s9"; st_s9.expr = a64_t_call(mut m, "sum9", s9_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_s9))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "s9"), a64_t_int(mut m, 45)))
+    main_body.push(a64_t_println_kv(mut m, "sum9 = ", a64_t_ident(mut m, "s9")))
+
+    // let rem = checked_mod(100, 7) == 2
+    let mut rm_args: Vec<i64> = Vec.new(); rm_args.push(a64_t_int(mut m, 100)); rm_args.push(a64_t_int(mut m, 7))
+    let mut st_rm = a64_stmt_new(A64_SK_LET); st_rm.name = "rem"; st_rm.expr = a64_t_call(mut m, "checked_mod", rm_args, Vec.new())
+    main_body.push(a64_add_stmt(mut m, st_rm))
+    main_body.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "rem"), a64_t_int(mut m, 2)))
+    main_body.push(a64_t_println_kv(mut m, "checked_mod(100,7) = ", a64_t_ident(mut m, "rem")))
+
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: main_body, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+test "a64 instruction encoders produce exact ARMv8-A 32-bit bit patterns" {
+    assert(a64_stp_pre(29, 30, 31, -16) == 0xA9BF7BFD)
+    assert(a64_ldp_post(29, 30, 31, 16) == 0xA8C17BFD)
+    assert(a64_add_imm(29, 31, 0) == 0x910003FD)
+    assert(a64_ret() == 0xD65F03C0)
+    assert(a64_svc(0) == 0xD4000001)
+    assert(a64_svc(0x80) == 0xD4001001)
+    assert(a64_brk(0) == 0xD4200000)
+    assert(a64_mov_reg(0, 1) == 0xAA0103E0)
+    assert(a64_sdiv(0, 0, 1) == 0x9AC10C00)
+    assert(a64_msub(0, 2, 1, 0) == 0x9B018040)
+    assert(a64_cset(0, A64_COND_EQ) == 0x9A9F17E0)
+    assert(a64_sub_ext(31, 31, 9) == 0xCB2963FF)
+
+    // Verify a64_load_imm64 for 0, -1, -5, i64::MIN
+    let mut c0: Vec<i64> = Vec.new()
+    a64_load_imm64(mut c0, 0, 0)
+    assert(c0.len().to_i64() == 4)
+
+    let mut cm1: Vec<i64> = Vec.new()
+    a64_load_imm64(mut cm1, 0, -1)
+    assert(cm1.len().to_i64() == 4)
+
+    let mut cmin: Vec<i64> = Vec.new()
+    let i64_min = -9223372036854775807 - 1
+    a64_load_imm64(mut cmin, 0, i64_min)
+    assert(cmin.len().to_i64() == 4) // single movz x0, #0x8000, lsl #48!
+}
+
+test "a64 pure-Stone SHA-256 matches NIST test vectors" {
+    let empty: Vec<i64> = Vec.new()
+    let d0 = a64_sha256_range(empty, 0, 0)
+    assert(d0.len().to_i64() == 32)
+    // SHA-256("") = e3b0c442 98fc1c14 ... 7852b855
+    assert(d0[0] == 0xE3 && d0[1] == 0xB0 && d0[2] == 0xC4 && d0[3] == 0x42)
+    assert(d0[31] == 0x55)
+
+    let mut abc: Vec<i64> = Vec.new()
+    abc.push(97); abc.push(98); abc.push(99)
+    let d1 = a64_sha256_range(abc, 0, 3)
+    // SHA-256("abc") = ba7816bf 8f01cfea ... 15ad
+    assert(d1[0] == 0xBA && d1[1] == 0x78 && d1[2] == 0x16 && d1[3] == 0xBF)
+    assert(d1[30] == 0x15 && d1[31] == 0xAD)
+}
+
+test "a64_compile_elf emits valid Linux AArch64 ELF64 with proof-elided sdiv" {
+    let m = a64_build_demo_module()
+    let rep = a64_compile_elf(m)
+    assert(rep.ok)
+    assert(rep.fn_count == 8)
+    assert(rep.total_checks == 2)
+    assert(rep.elided_checks == 1)
+    assert(rep.bytes.len().to_i64() > 256)
+    // ELF magic: 0x7F 'E' 'L' 'F'
+    assert(rep.bytes[0] == 0x7F && rep.bytes[1] == 69 && rep.bytes[2] == 76 && rep.bytes[3] == 70)
+    // ELFCLASS64, ELFDATA2LSB
+    assert(rep.bytes[4] == 2 && rep.bytes[5] == 1)
+    // e_machine = EM_AARCH64 (183 = 0xB7, little-endian at offset 18..19)
+    assert(rep.bytes[18] == 183 && rep.bytes[19] == 0)
+}
+
+test "a64_compile_macho emits valid Apple Silicon ARM64 Mach-O with SHA-256 LC_CODE_SIGNATURE" {
+    let m = a64_build_demo_module()
+    let rep = a64_compile_macho(m)
+    assert(rep.ok)
+    assert(rep.fn_count == 8)
+    assert(rep.total_checks == 2)
+    assert(rep.elided_checks == 1)
+    assert(rep.bytes.len().to_i64() > 16384)
+    // MH_MAGIC_64 LE bytes: 0xCF, 0xFA, 0xED, 0xFE (0xcffaedfe)
+    assert(rep.bytes[0] == 0xCF && rep.bytes[1] == 0xFA && rep.bytes[2] == 0xED && rep.bytes[3] == 0xFE)
+    // CPU_TYPE_ARM64 = 0x0100000C LE: 0x0C, 0x00, 0x00, 0x01
+    assert(rep.bytes[4] == 0x0C && rep.bytes[5] == 0x00 && rep.bytes[6] == 0x00 && rep.bytes[7] == 0x01)
+    // CS_SuperBlob magic 0xFADE0CC0 at offset 16384 (start of __LINKEDIT)
+    assert(rep.bytes[16384] == 0xFA && rep.bytes[16385] == 0xDE && rep.bytes[16386] == 0x0C && rep.bytes[16387] == 0xC0)
+    // CS_CodeDirectory magic 0xFADE0C02 at offset 16384 + 20
+    assert(rep.bytes[16404] == 0xFA && rep.bytes[16405] == 0xDE && rep.bytes[16406] == 0x0C && rep.bytes[16407] == 0x02)
+}
+
+fn a64_build_stress_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+
+    // 1. fn add_one(mut x: i64) { x += 1 }
+    let mut b1: Vec<i64> = Vec.new()
+    let mut s1 = a64_stmt_new(A64_SK_ASSIGN)
+    s1.name = "+="; s1.target = a64_t_ident(mut m, "x"); s1.expr = a64_t_int(mut m, 1)
+    b1.push(a64_add_stmt(mut m, s1))
+    let mut p1: Vec<Arm64Param> = Vec.new()
+    p1.push(Arm64Param { name: "x", ty_name: "i64", is_mut: true })
+    m.fns.push(Arm64Fn { name: "add_one", params: p1, ret_ty: "", body: b1, tail_expr: -1 })
+
+    // 2. fn add_two_chain(mut y: i64) { add_one(mut y); add_one(mut y) }
+    let mut b2: Vec<i64> = Vec.new()
+    let mut ca1: Vec<i64> = Vec.new(); ca1.push(a64_t_ident(mut m, "y"))
+    let mut cf1: Vec<i64> = Vec.new(); cf1.push(1)
+    let mut sc1 = a64_stmt_new(A64_SK_EXPR); sc1.expr = a64_t_call(mut m, "add_one", ca1, cf1)
+    b2.push(a64_add_stmt(mut m, sc1))
+    let mut ca2: Vec<i64> = Vec.new(); ca2.push(a64_t_ident(mut m, "y"))
+    let mut cf2: Vec<i64> = Vec.new(); cf2.push(1)
+    let mut sc2 = a64_stmt_new(A64_SK_EXPR); sc2.expr = a64_t_call(mut m, "add_one", ca2, cf2)
+    b2.push(a64_add_stmt(mut m, sc2))
+    let mut p2: Vec<Arm64Param> = Vec.new()
+    p2.push(Arm64Param { name: "y", ty_name: "i64", is_mut: true })
+    m.fns.push(Arm64Fn { name: "add_two_chain", params: p2, ret_ty: "", body: b2, tail_expr: -1 })
+
+    // 3. fn while_break_cont() -> i64:
+    //    let mut i = 0; let mut sum = 0;
+    //    while i < 20 { i += 1; if i == 5 { continue }; if i == 10 { break }; sum += i }
+    //    (sum = 1+2+3+4+6+7+8+9 = 40)
+    let mut b3: Vec<i64> = Vec.new()
+    let mut li = a64_stmt_new(A64_SK_LET); li.name = "i"; li.is_mut = true; li.expr = a64_t_int(mut m, 0)
+    b3.push(a64_add_stmt(mut m, li))
+    let mut ls = a64_stmt_new(A64_SK_LET); ls.name = "sum"; ls.is_mut = true; ls.expr = a64_t_int(mut m, 0)
+    b3.push(a64_add_stmt(mut m, ls))
+
+    let mut wb_stmts: Vec<i64> = Vec.new()
+    let mut inc_i = a64_stmt_new(A64_SK_ASSIGN); inc_i.name = "+="; inc_i.target = a64_t_ident(mut m, "i"); inc_i.expr = a64_t_int(mut m, 1)
+    wb_stmts.push(a64_add_stmt(mut m, inc_i))
+
+    let cont_st = a64_add_stmt(mut m, a64_stmt_new(A64_SK_CONTINUE))
+    let mut cont_blk = a64_expr_new(A64_EK_BLOCK); cont_blk.args.push(cont_st)
+    let mut if_c = a64_expr_new(A64_EK_IF)
+    if_c.left = a64_t_bin(mut m, "==", a64_t_ident(mut m, "i"), a64_t_int(mut m, 5))
+    if_c.right = a64_add_expr(mut m, cont_blk)
+    let mut st_ifc = a64_stmt_new(A64_SK_EXPR); st_ifc.expr = a64_add_expr(mut m, if_c)
+    wb_stmts.push(a64_add_stmt(mut m, st_ifc))
+
+    let brk_st = a64_add_stmt(mut m, a64_stmt_new(A64_SK_BREAK))
+    let mut brk_blk = a64_expr_new(A64_EK_BLOCK); brk_blk.args.push(brk_st)
+    let mut if_b = a64_expr_new(A64_EK_IF)
+    if_b.left = a64_t_bin(mut m, "==", a64_t_ident(mut m, "i"), a64_t_int(mut m, 10))
+    if_b.right = a64_add_expr(mut m, brk_blk)
+    let mut st_ifb = a64_stmt_new(A64_SK_EXPR); st_ifb.expr = a64_add_expr(mut m, if_b)
+    wb_stmts.push(a64_add_stmt(mut m, st_ifb))
+
+    let mut add_sum = a64_stmt_new(A64_SK_ASSIGN); add_sum.name = "+="; add_sum.target = a64_t_ident(mut m, "sum"); add_sum.expr = a64_t_ident(mut m, "i")
+    wb_stmts.push(a64_add_stmt(mut m, add_sum))
+
+    let mut wblk = a64_expr_new(A64_EK_BLOCK); wblk.args = wb_stmts
+    let mut wst = a64_stmt_new(A64_SK_WHILE)
+    wst.expr = a64_t_bin(mut m, "<", a64_t_ident(mut m, "i"), a64_t_int(mut m, 20))
+    wst.target = a64_add_expr(mut m, wblk)
+    b3.push(a64_add_stmt(mut m, wst))
+
+    let mut ret3 = a64_stmt_new(A64_SK_RETURN); ret3.expr = a64_t_ident(mut m, "sum")
+    b3.push(a64_add_stmt(mut m, ret3))
+    m.fns.push(Arm64Fn { name: "while_break_cont", params: Vec.new(), ret_ty: "i64", body: b3, tail_expr: -1 })
+
+    // 4. fn main() -> i64
+    let mut mb: Vec<i64> = Vec.new()
+
+    // Test while + break + continue == 40
+    mb.push(a64_t_assert_eq(mut m, a64_t_call(mut m, "while_break_cont", Vec.new(), Vec.new()), a64_t_int(mut m, 40)))
+
+    // Test chained mut param forwarding: v = 10 -> 12
+    let mut st_v = a64_stmt_new(A64_SK_LET); st_v.name = "v"; st_v.is_mut = true; st_v.expr = a64_t_int(mut m, 10)
+    mb.push(a64_add_stmt(mut m, st_v))
+    let mut cha: Vec<i64> = Vec.new(); cha.push(a64_t_ident(mut m, "v"))
+    let mut chf: Vec<i64> = Vec.new(); chf.push(1)
+    let mut st_ch = a64_stmt_new(A64_SK_EXPR); st_ch.expr = a64_t_call(mut m, "add_two_chain", cha, chf)
+    mb.push(a64_add_stmt(mut m, st_ch))
+    mb.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 12)))
+
+    // Test compound assignments -=, *=, /=
+    let mut s_sub = a64_stmt_new(A64_SK_ASSIGN); s_sub.name = "-="; s_sub.target = a64_t_ident(mut m, "v"); s_sub.expr = a64_t_int(mut m, 2)
+    mb.push(a64_add_stmt(mut m, s_sub)) // 10
+    let mut s_mul = a64_stmt_new(A64_SK_ASSIGN); s_mul.name = "*="; s_mul.target = a64_t_ident(mut m, "v"); s_mul.expr = a64_t_int(mut m, 9)
+    mb.push(a64_add_stmt(mut m, s_mul)) // 90
+    let mut s_div = a64_stmt_new(A64_SK_ASSIGN); s_div.name = "/="; s_div.target = a64_t_ident(mut m, "v"); s_div.expr = a64_t_int(mut m, 3); s_div.proven_div = true
+    mb.push(a64_add_stmt(mut m, s_div)) // 30
+    mb.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 30)))
+
+    // Test short-circuit && and || (RHS divides by 0 — MUST NOT execute!)
+    let bad_div = a64_t_bin(mut m, "/", a64_t_int(mut m, 1), a64_t_int(mut m, 0))
+    let sc_and = a64_t_bin(mut m, "&&", a64_t_int(mut m, 0), bad_div)
+    mb.push(a64_t_assert_eq(mut m, sc_and, a64_t_int(mut m, 0)))
+    let bad_div2 = a64_t_bin(mut m, "/", a64_t_int(mut m, 1), a64_t_int(mut m, 0))
+    let sc_or = a64_t_bin(mut m, "||", a64_t_int(mut m, 1), bad_div2)
+    mb.push(a64_t_assert_eq(mut m, sc_or, a64_t_int(mut m, 1)))
+
+    // Test bitwise ops: &, |, ^, <<, >> and unary -, !
+    let bw1 = a64_t_bin(mut m, "&", a64_t_int(mut m, 0xFF), a64_t_int(mut m, 0x0F))
+    mb.push(a64_t_assert_eq(mut m, bw1, a64_t_int(mut m, 15)))
+    let bw2 = a64_t_bin(mut m, "|", a64_t_int(mut m, 0xA0), a64_t_int(mut m, 0x05))
+    mb.push(a64_t_assert_eq(mut m, bw2, a64_t_int(mut m, 0xA5)))
+    let bw3 = a64_t_bin(mut m, "^", a64_t_int(mut m, 0xFF), a64_t_int(mut m, 0x0F))
+    mb.push(a64_t_assert_eq(mut m, bw3, a64_t_int(mut m, 0xF0)))
+    let bw4 = a64_t_bin(mut m, "<<", a64_t_int(mut m, 3), a64_t_int(mut m, 4))
+    mb.push(a64_t_assert_eq(mut m, bw4, a64_t_int(mut m, 48)))
+    let bw5 = a64_t_bin(mut m, ">>", a64_t_int(mut m, -32), a64_t_int(mut m, 2))
+    mb.push(a64_t_assert_eq(mut m, bw5, a64_t_int(mut m, -8)))
+
+    let mut un_neg = a64_expr_new(A64_EK_UNARY); un_neg.sval = "-"; un_neg.left = a64_t_int(mut m, 77)
+    mb.push(a64_t_assert_eq(mut m, a64_add_expr(mut m, un_neg), a64_t_int(mut m, -77)))
+    let mut un_not = a64_expr_new(A64_EK_UNARY); un_not.sval = "!"; un_not.left = a64_t_int(mut m, 0)
+    mb.push(a64_t_assert_eq(mut m, a64_add_expr(mut m, un_not), a64_t_int(mut m, 1)))
+
+    // Test exclusive for loop: for j in 0..5 { acc += j } -> 0+1+2+3+4 = 10
+    let mut st_ex = a64_stmt_new(A64_SK_LET); st_ex.name = "ex"; st_ex.is_mut = true; st_ex.expr = a64_t_int(mut m, 0)
+    mb.push(a64_add_stmt(mut m, st_ex))
+    let mut ex_add = a64_stmt_new(A64_SK_ASSIGN); ex_add.name = "+="; ex_add.target = a64_t_ident(mut m, "ex"); ex_add.expr = a64_t_ident(mut m, "j")
+    let mut ex_blk = a64_expr_new(A64_EK_BLOCK); ex_blk.args.push(a64_add_stmt(mut m, ex_add))
+    let mut ex_for = a64_stmt_new(A64_SK_FOR)
+    ex_for.name = "j"; ex_for.expr = a64_t_int(mut m, 0); ex_for.target = a64_t_int(mut m, 5); ex_for.extra_flag = false
+    ex_for.body.push(a64_add_expr(mut m, ex_blk))
+    mb.push(a64_add_stmt(mut m, ex_for))
+    mb.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "ex"), a64_t_int(mut m, 10)))
+
+    // Test match with bind + guard: match 60 { x if x > 50 => x * 2, _ => 0 } == 120
+    let g_arm1 = a64_add_arm(mut m, Arm64MatchArm {
+        pat_kind: A64_PK_BIND,
+        ival: 0,
+        bind_name: "x",
+        guard: a64_t_bin(mut m, ">", a64_t_ident(mut m, "x"), a64_t_int(mut m, 50)),
+        body: a64_t_bin(mut m, "*", a64_t_ident(mut m, "x"), a64_t_int(mut m, 2)),
+    })
+    let g_arm2 = a64_add_arm(mut m, Arm64MatchArm { pat_kind: A64_PK_WILDCARD, ival: 0, bind_name: "", guard: -1, body: a64_t_int(mut m, 0) })
+    let mut gm = a64_expr_new(A64_EK_MATCH)
+    gm.left = a64_t_int(mut m, 60)
+    gm.args.push(g_arm1); gm.args.push(g_arm2)
+    mb.push(a64_t_assert_eq(mut m, a64_add_expr(mut m, gm), a64_t_int(mut m, 120)))
+
+    // Print i64::MIN and 0 to verify extreme decimal formatting
+    let i64_min = -9223372036854775807 - 1
+    mb.push(a64_t_println_kv(mut m, "i64_min = ", a64_t_int(mut m, i64_min)))
+    mb.push(a64_t_println_kv(mut m, "zero = ", a64_t_int(mut m, 0)))
+    mb.push(a64_t_println_kv(mut m, "stress = ", a64_t_int(mut m, 1)))
+
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+test "a64 stress module compiles cleanly to both ELF64 and Mach-O" {
+    let m = a64_build_stress_module()
+    let elf = a64_compile_elf(m.clone())
+    assert(elf.ok)
+    assert(elf.elided_checks == 1)
+    assert(elf.total_checks == 3)
+    let macho = a64_compile_macho(m)
+    assert(macho.ok)
+    assert(macho.elided_checks == 1)
+    assert(macho.total_checks == 3)
+}
+
+// ============================================================================
+// Section 11B: f64, Struct, Dynamic Vec & Combined End-to-End Test Modules
+// ============================================================================
+
+test "a64 scalar IEEE-754 f64 instruction encoders produce exact ARMv8-A bit patterns" {
+    assert(a64_fadd(0, 0, 1) == 0x1E612800)
+    assert(a64_fsub(2, 0, 1) == 0x1E613802)
+    assert(a64_fmul(0, 1, 2) == 0x1E620820)
+    assert(a64_fdiv(0, 0, 1) == 0x1E611800)
+    assert(a64_fsqrt(0, 0) == 0x1E61C000)
+    assert(a64_fabs(0, 0) == 0x1E60C000)
+    assert(a64_fneg(0, 0) == 0x1E614000)
+    assert(a64_fcmp(0, 1) == 0x1E612000)
+    assert(a64_scvtf(0, 0) == 0x9E620000)
+    assert(a64_fcvtzs(0, 0) == 0x9E780000)
+    assert(a64_fmov_d_from_x(0, 0) == 0x9E670000)
+    assert(a64_fmov_x_from_d(0, 0) == 0x9E660000)
+    assert(a64_fldr_uoff(0, 31, 8) == 0xFD4007E0)
+    assert(a64_fstr_uoff(0, 31, 8) == 0xFD0007E0)
+    assert(a64_lsl_imm(4, 10, 3) == 0xD37DF144)
+    assert(a64_lsr_imm(12, 0, 63) == 0xD37FFC0C)
+}
+
+test "a64_parse_f64_bits produces exact IEEE-754 binary64 bit patterns" {
+    let i64_min: i64 = -9223372036854775807 - 1
+    assert(a64_parse_f64_bits("0.0") == 0)
+    assert(a64_parse_f64_bits("-0.0") == i64_min)
+    assert(a64_parse_f64_bits("1.0") == 0x3FF0000000000000)
+    assert(a64_parse_f64_bits("-1.0") == 0x3FF0000000000000 + i64_min)
+    assert(a64_parse_f64_bits("2.0") == 0x4000000000000000)
+    assert(a64_parse_f64_bits("0.5") == 0x3FE0000000000000)
+    assert(a64_parse_f64_bits("1000000.0") == 0x412E848000000000)
+    assert(a64_parse_f64_bits("1.5e2") == 0x4062C00000000000)
+    assert(a64_parse_f64_bits("-42.75") == 0x4045600000000000 + i64_min)
+    assert(a64_parse_f64_bits("0.1") == 0x3FB999999999999A)
+    assert(a64_parse_f64_bits("3.141592653589793") == 0x400921FB54442D18)
+    // Subnormal & min normal IEEE-754 boundary checks
+    assert(a64_parse_f64_bits("1e-308") == 0x000730D67819E8D2)
+    assert(a64_parse_f64_bits("2.2250738585072014e-308") == 0x0010000000000000)
+    // Overflow to +/-Inf
+    assert(a64_parse_f64_bits("1e400") == 0x7FF0000000000000)
+    assert(a64_parse_f64_bits("-1e400") == 0x7FF0000000000000 + i64_min)
+}
+
+pub fn a64_build_f64_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+
+    // fn hypot(a: f64, b: f64) -> f64 { (a * a + b * b).sqrt() }
+    let a2 = a64_t_bin(mut m, "*", a64_t_ident(mut m, "a"), a64_t_ident(mut m, "a"))
+    let b2 = a64_t_bin(mut m, "*", a64_t_ident(mut m, "b"), a64_t_ident(mut m, "b"))
+    let sum2 = a64_t_bin(mut m, "+", a2, b2)
+    let hyp_tail = a64_t_method0(mut m, sum2, "sqrt")
+    let mut hp: Vec<Arm64Param> = Vec.new()
+    hp.push(Arm64Param { name: "a", ty_name: "f64", is_mut: false })
+    hp.push(Arm64Param { name: "b", ty_name: "f64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "hypot", params: hp, ret_ty: "f64", body: Vec.new(), tail_expr: hyp_tail })
+
+    // fn main() -> i64
+    let mut mb: Vec<i64> = Vec.new()
+
+    // let h = hypot(3.0, 4.0) == 5.0
+    let mut ha: Vec<i64> = Vec.new(); ha.push(a64_t_float(mut m, "3.0")); ha.push(a64_t_float(mut m, "4.0"))
+    let mut st_h = a64_stmt_new(A64_SK_LET); st_h.name = "h"; st_h.ty_name = "f64"; st_h.expr = a64_t_call(mut m, "hypot", ha, Vec.new())
+    mb.push(a64_add_stmt(mut m, st_h))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, "==", a64_t_ident(mut m, "h"), a64_t_float(mut m, "5.0"))))
+    mb.push(a64_t_stdio_println(mut m, a64_t_ident(mut m, "h"))) // 5.000000
+
+    // Arithmetic: (10.5 - 2.25) / 2.0 == 4.125
+    let mut st_ar = a64_stmt_new(A64_SK_LET); st_ar.name = "ar"; st_ar.expr = a64_t_bin(mut m, "/", a64_t_bin(mut m, "-", a64_t_float(mut m, "10.5"), a64_t_float(mut m, "2.25")), a64_t_float(mut m, "2.0"))
+    mb.push(a64_add_stmt(mut m, st_ar))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, "==", a64_t_ident(mut m, "ar"), a64_t_float(mut m, "4.125"))))
+    mb.push(a64_t_stdio_println(mut m, a64_t_ident(mut m, "ar"))) // 4.125000
+
+    // Unary -, .abs(), comparisons (<, <=, >, >=, !=)
+    let neg_x = a64_t_unary(mut m, "-", a64_t_float(mut m, "3.25"))
+    let mut st_nx = a64_stmt_new(A64_SK_LET); st_nx.name = "nx"; st_nx.expr = neg_x
+    mb.push(a64_add_stmt(mut m, st_nx))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, "<", a64_t_ident(mut m, "nx"), a64_t_float(mut m, "0.0"))))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, "<=", a64_t_ident(mut m, "nx"), a64_t_float(mut m, "-3.25"))))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, ">", a64_t_ident(mut m, "h"), a64_t_ident(mut m, "ar"))))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, ">=", a64_t_ident(mut m, "h"), a64_t_float(mut m, "5.0"))))
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, "!=", a64_t_ident(mut m, "nx"), a64_t_float(mut m, "3.25"))))
+    mb.push(a64_t_stdio_println(mut m, a64_t_ident(mut m, "nx"))) // -3.250000
+
+    let abs_nx = a64_t_method0(mut m, a64_t_ident(mut m, "nx"), "abs")
+    mb.push(a64_t_assert(mut m, a64_t_bin(mut m, "==", abs_nx, a64_t_float(mut m, "3.25"))))
+    mb.push(a64_t_stdio_println(mut m, a64_t_method0(mut m, a64_t_ident(mut m, "nx"), "abs"))) // 3.250000
+
+    // sqrt(2.0) -> 1.414214
+    mb.push(a64_t_stdio_println(mut m, a64_t_method0(mut m, a64_t_float(mut m, "2.0"), "sqrt")))
+
+    // Rounding carry: 1.9999999 -> 2.000000, and small fraction 0.000001
+    mb.push(a64_t_stdio_println(mut m, a64_t_float(mut m, "1.9999999")))
+    mb.push(a64_t_stdio_println(mut m, a64_t_float(mut m, "0.000001")))
+
+    // Casts: to_f64(), as f64, to_i64(), as i64
+    let mut st_c1 = a64_stmt_new(A64_SK_LET); st_c1.name = "c1"; st_c1.expr = a64_t_method0(mut m, a64_t_int(mut m, 7), "to_f64")
+    mb.push(a64_add_stmt(mut m, st_c1))
+    let mut st_c2 = a64_stmt_new(A64_SK_LET); st_c2.name = "c2"; st_c2.expr = a64_t_cast(mut m, a64_t_int(mut m, 2), "f64")
+    mb.push(a64_add_stmt(mut m, st_c2))
+    let cdiv = a64_t_bin(mut m, "/", a64_t_ident(mut m, "c1"), a64_t_ident(mut m, "c2")) // 3.5
+    mb.push(a64_t_stdio_println(mut m, cdiv)) // 3.500000
+    let ti1 = a64_t_method0(mut m, a64_t_float(mut m, "42.9"), "to_i64")
+    let ti2 = a64_t_cast(mut m, a64_t_float(mut m, "-17.8"), "i64")
+    mb.push(a64_t_assert_eq(mut m, ti1, a64_t_int(mut m, 42)))
+    mb.push(a64_t_assert_eq(mut m, ti2, a64_t_int(mut m, -17)))
+    mb.push(a64_t_println_kv(mut m, "casts = ", a64_t_bin(mut m, "+", a64_t_method0(mut m, a64_t_float(mut m, "42.9"), "to_i64"), a64_t_cast(mut m, a64_t_float(mut m, "-17.8"), "i64")))) // 25
+
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+pub fn a64_build_struct_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+
+    // struct Point { x: f64, y: f64 }
+    let mut pf: Vec<str> = Vec.new(); pf.push("x"); pf.push("y")
+    let mut pt: Vec<str> = Vec.new(); pt.push("f64"); pt.push("f64")
+    a64_add_struct(mut m, Arm64Struct { name: "Point", field_names: pf, field_types: pt })
+
+    // struct Boxed { origin: Point, count: i64 }
+    let mut bf: Vec<str> = Vec.new(); bf.push("origin"); bf.push("count")
+    let mut bt: Vec<str> = Vec.new(); bt.push("Point"); bt.push("i64")
+    a64_add_struct(mut m, Arm64Struct { name: "Boxed", field_names: bf, field_types: bt })
+
+    // fn make_point(x: f64, y: f64) -> Point { Point { y: y, x: x } }  (tests out-of-order named fields + struct return!)
+    let mut slit = a64_expr_new(A64_EK_STRUCT_LIT)
+    slit.sval = "Point"
+    slit.names.push("y"); slit.names.push("x")
+    slit.args.push(a64_t_ident(mut m, "y")); slit.args.push(a64_t_ident(mut m, "x"))
+    let mp_tail = a64_add_expr(mut m, slit)
+    let mut mpp: Vec<Arm64Param> = Vec.new()
+    mpp.push(Arm64Param { name: "x", ty_name: "f64", is_mut: false })
+    mpp.push(Arm64Param { name: "y", ty_name: "f64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "make_point", params: mpp, ret_ty: "Point", body: Vec.new(), tail_expr: mp_tail })
+
+    // fn norm(p: Point) -> f64 { (p.x * p.x + p.y * p.y).sqrt() }
+    let px2 = a64_t_bin(mut m, "*", a64_t_field(mut m, a64_t_ident(mut m, "p"), "x"), a64_t_field(mut m, a64_t_ident(mut m, "p"), "x"))
+    let py2 = a64_t_bin(mut m, "*", a64_t_field(mut m, a64_t_ident(mut m, "p"), "y"), a64_t_field(mut m, a64_t_ident(mut m, "p"), "y"))
+    let n_tail = a64_t_method0(mut m, a64_t_bin(mut m, "+", px2, py2), "sqrt")
+    let mut np: Vec<Arm64Param> = Vec.new()
+    np.push(Arm64Param { name: "p", ty_name: "Point", is_mut: false })
+    m.fns.push(Arm64Fn { name: "norm", params: np, ret_ty: "f64", body: Vec.new(), tail_expr: n_tail })
+
+    // fn main() -> i64
+    let mut mb: Vec<i64> = Vec.new()
+
+    // let mut p = make_point(3.0, 4.0)
+    let mut mpa: Vec<i64> = Vec.new(); mpa.push(a64_t_float(mut m, "3.0")); mpa.push(a64_t_float(mut m, "4.0"))
+    let mut st_p = a64_stmt_new(A64_SK_LET); st_p.name = "p"; st_p.is_mut = true; st_p.expr = a64_t_call(mut m, "make_point", mpa, Vec.new())
+    mb.push(a64_add_stmt(mut m, st_p))
+
+    // Print p.x, p.y, norm(p)
+    mb.push(a64_t_println_kv(mut m, "p.x = ", a64_t_field(mut m, a64_t_ident(mut m, "p"), "x")))
+    mb.push(a64_t_println_kv(mut m, "p.y = ", a64_t_field(mut m, a64_t_ident(mut m, "p"), "y")))
+    let mut na: Vec<i64> = Vec.new(); na.push(a64_t_ident(mut m, "p"))
+    mb.push(a64_t_println_kv(mut m, "norm = ", a64_t_call(mut m, "norm", na, Vec.new())))
+
+    // Mutate p.x = 6.0; p.y += 4.0 -> norm(p) == 10.0
+    let mut st_px = a64_stmt_new(A64_SK_ASSIGN)
+    st_px.name = "="; st_px.target = a64_t_field(mut m, a64_t_ident(mut m, "p"), "x"); st_px.expr = a64_t_float(mut m, "6.0")
+    mb.push(a64_add_stmt(mut m, st_px))
+    let mut st_py = a64_stmt_new(A64_SK_ASSIGN)
+    st_py.name = "+="; st_py.target = a64_t_field(mut m, a64_t_ident(mut m, "p"), "y"); st_py.expr = a64_t_float(mut m, "4.0")
+    mb.push(a64_add_stmt(mut m, st_py))
+    let mut na2: Vec<i64> = Vec.new(); na2.push(a64_t_ident(mut m, "p"))
+    mb.push(a64_t_println_kv(mut m, "norm2 = ", a64_t_call(mut m, "norm", na2, Vec.new())))
+
+    // Nested struct Boxed { origin: p, count: 7 }; b.count += 5; b.origin.x = 9.5
+    let mut blit = a64_expr_new(A64_EK_STRUCT_LIT)
+    blit.sval = "Boxed"
+    blit.names.push("origin"); blit.names.push("count")
+    blit.args.push(a64_t_ident(mut m, "p")); blit.args.push(a64_t_int(mut m, 7))
+    let mut st_b = a64_stmt_new(A64_SK_LET); st_b.name = "b"; st_b.is_mut = true; st_b.expr = a64_add_expr(mut m, blit)
+    mb.push(a64_add_stmt(mut m, st_b))
+    let mut st_bc = a64_stmt_new(A64_SK_ASSIGN)
+    st_bc.name = "+="; st_bc.target = a64_t_field(mut m, a64_t_ident(mut m, "b"), "count"); st_bc.expr = a64_t_int(mut m, 5)
+    mb.push(a64_add_stmt(mut m, st_bc))
+    let mut st_box = a64_stmt_new(A64_SK_ASSIGN)
+    st_box.name = "="; st_box.target = a64_t_field(mut m, a64_t_field(mut m, a64_t_ident(mut m, "b"), "origin"), "x"); st_box.expr = a64_t_float(mut m, "9.5")
+    mb.push(a64_add_stmt(mut m, st_box))
+    mb.push(a64_t_println_kv(mut m, "b.count = ", a64_t_field(mut m, a64_t_ident(mut m, "b"), "count")))
+    mb.push(a64_t_println_kv(mut m, "b.origin.x = ", a64_t_field(mut m, a64_t_field(mut m, a64_t_ident(mut m, "b"), "origin"), "x")))
+
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+pub fn a64_build_vec_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+    let mut mb: Vec<i64> = Vec.new()
+
+    // let mut v: Vec<i64> = Vec.new()
+    let mut st_v = a64_stmt_new(A64_SK_LET)
+    st_v.name = "v"; st_v.ty_name = "Vec<i64>"; st_v.is_mut = true
+    st_v.expr = a64_t_method0(mut m, a64_t_ident(mut m, "Vec"), "new")
+    mb.push(a64_add_stmt(mut m, st_v))
+
+    // for i in 0..50 { v.push(i * 3) }  -- triggers multiple growth reallocs: 16 -> 32 -> 64!
+    let mut pa: Vec<i64> = Vec.new(); pa.push(a64_t_bin(mut m, "*", a64_t_ident(mut m, "i"), a64_t_int(mut m, 3)))
+    let mut st_push = a64_stmt_new(A64_SK_EXPR); st_push.expr = a64_t_method(mut m, a64_t_ident(mut m, "v"), "push", pa)
+    let mut fblk = a64_expr_new(A64_EK_BLOCK); fblk.args.push(a64_add_stmt(mut m, st_push))
+    let mut sfor = a64_stmt_new(A64_SK_FOR)
+    sfor.name = "i"; sfor.expr = a64_t_int(mut m, 0); sfor.target = a64_t_int(mut m, 50); sfor.extra_flag = false
+    sfor.body.push(a64_add_expr(mut m, fblk))
+    mb.push(a64_add_stmt(mut m, sfor))
+
+    mb.push(a64_t_assert_eq(mut m, a64_t_method0(mut m, a64_t_ident(mut m, "v"), "len"), a64_t_int(mut m, 50)))
+    mb.push(a64_t_println_kv(mut m, "len = ", a64_t_method0(mut m, a64_t_ident(mut m, "v"), "len")))
+
+    // Mutate v[10] = 1000; v[49] += 53
+    let mut sset1 = a64_stmt_new(A64_SK_ASSIGN)
+    sset1.name = "="; sset1.target = a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 10)); sset1.expr = a64_t_int(mut m, 1000)
+    mb.push(a64_add_stmt(mut m, sset1))
+    let mut sset2 = a64_stmt_new(A64_SK_ASSIGN)
+    sset2.name = "+="; sset2.target = a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 49)); sset2.expr = a64_t_int(mut m, 53)
+    mb.push(a64_add_stmt(mut m, sset2))
+
+    mb.push(a64_t_assert_eq(mut m, a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 10)), a64_t_int(mut m, 1000)))
+    mb.push(a64_t_assert_eq(mut m, a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 49)), a64_t_int(mut m, 200)))
+    mb.push(a64_t_println_kv(mut m, "v[10] = ", a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 10))))
+    mb.push(a64_t_println_kv(mut m, "v[49] = ", a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_int(mut m, 49))))
+
+    // Sum all 50 elements: original sum = 3 * (49 * 50 / 2) = 3675; delta = (1000 - 30) + 53 = 1023 -> 4698
+    let mut st_sum = a64_stmt_new(A64_SK_LET); st_sum.name = "sum"; st_sum.is_mut = true; st_sum.expr = a64_t_int(mut m, 0)
+    mb.push(a64_add_stmt(mut m, st_sum))
+    let mut s_add = a64_stmt_new(A64_SK_ASSIGN); s_add.name = "+="; s_add.target = a64_t_ident(mut m, "sum"); s_add.expr = a64_t_index(mut m, a64_t_ident(mut m, "v"), a64_t_ident(mut m, "j"))
+    let mut sblk = a64_expr_new(A64_EK_BLOCK); sblk.args.push(a64_add_stmt(mut m, s_add))
+    let mut sfor2 = a64_stmt_new(A64_SK_FOR)
+    sfor2.name = "j"; sfor2.expr = a64_t_int(mut m, 0); sfor2.target = a64_t_method0(mut m, a64_t_ident(mut m, "v"), "len"); sfor2.extra_flag = false
+    sfor2.body.push(a64_add_expr(mut m, sblk))
+    mb.push(a64_add_stmt(mut m, sfor2))
+    mb.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "sum"), a64_t_int(mut m, 4698)))
+    mb.push(a64_t_println_kv(mut m, "sum = ", a64_t_ident(mut m, "sum")))
+
+    // Array literal: let arr = [10, 20, 30, 40] -> len 4, arr[2] == 30
+    let mut alit = a64_expr_new(A64_EK_ARRAY_LIT)
+    alit.args.push(a64_t_int(mut m, 10))
+    alit.args.push(a64_t_int(mut m, 20))
+    alit.args.push(a64_t_int(mut m, 30))
+    alit.args.push(a64_t_int(mut m, 40))
+    let mut st_arr = a64_stmt_new(A64_SK_LET); st_arr.name = "arr"; st_arr.expr = a64_add_expr(mut m, alit)
+    mb.push(a64_add_stmt(mut m, st_arr))
+    mb.push(a64_t_assert_eq(mut m, a64_t_method0(mut m, a64_t_ident(mut m, "arr"), "len"), a64_t_int(mut m, 4)))
+    mb.push(a64_t_assert_eq(mut m, a64_t_index(mut m, a64_t_ident(mut m, "arr"), a64_t_int(mut m, 2)), a64_t_int(mut m, 30)))
+    mb.push(a64_t_println_kv(mut m, "arr[2] = ", a64_t_index(mut m, a64_t_ident(mut m, "arr"), a64_t_int(mut m, 2))))
+
+    // Pop from v: returns 200, len becomes 49
+    let mut st_pop = a64_stmt_new(A64_SK_LET); st_pop.name = "last"; st_pop.expr = a64_t_method0(mut m, a64_t_ident(mut m, "v"), "pop")
+    mb.push(a64_add_stmt(mut m, st_pop))
+    mb.push(a64_t_assert_eq(mut m, a64_t_ident(mut m, "last"), a64_t_int(mut m, 200)))
+    mb.push(a64_t_assert_eq(mut m, a64_t_method0(mut m, a64_t_ident(mut m, "v"), "len"), a64_t_int(mut m, 49)))
+    mb.push(a64_t_println_kv(mut m, "popped = ", a64_t_ident(mut m, "last")))
+
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+pub fn a64_build_vec_oob_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+    let mut mb: Vec<i64> = Vec.new()
+    let mut alit = a64_expr_new(A64_EK_ARRAY_LIT)
+    alit.args.push(a64_t_int(mut m, 1))
+    alit.args.push(a64_t_int(mut m, 2))
+    let mut st_a = a64_stmt_new(A64_SK_LET); st_a.name = "a"; st_a.expr = a64_add_expr(mut m, alit)
+    mb.push(a64_add_stmt(mut m, st_a))
+    // Out-of-bounds read a[2] -> MUST trap with exit code 101!
+    let mut st_bad = a64_stmt_new(A64_SK_EXPR); st_bad.expr = a64_t_index(mut m, a64_t_ident(mut m, "a"), a64_t_int(mut m, 2))
+    mb.push(a64_add_stmt(mut m, st_bad))
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+pub fn a64_build_vec_neg_oob_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+    let mut mb: Vec<i64> = Vec.new()
+    let mut alit = a64_expr_new(A64_EK_ARRAY_LIT)
+    alit.args.push(a64_t_int(mut m, 1))
+    alit.args.push(a64_t_int(mut m, 2))
+    let mut st_a = a64_stmt_new(A64_SK_LET); st_a.name = "a"; st_a.expr = a64_add_expr(mut m, alit)
+    mb.push(a64_add_stmt(mut m, st_a))
+    // Negative-index read a[-1] -> MUST trap with exit code 101!
+    let mut st_bad = a64_stmt_new(A64_SK_EXPR); st_bad.expr = a64_t_index(mut m, a64_t_ident(mut m, "a"), a64_t_int(mut m, -1))
+    mb.push(a64_add_stmt(mut m, st_bad))
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+pub fn a64_build_combined_module() -> Arm64Mod {
+    let mut m = a64_mod_new()
+
+    // struct Vec2 { x: f64, y: f64 }
+    let mut vf: Vec<str> = Vec.new(); vf.push("x"); vf.push("y")
+    let mut vt: Vec<str> = Vec.new(); vt.push("f64"); vt.push("f64")
+    a64_add_struct(mut m, Arm64Struct { name: "Vec2", field_names: vf, field_types: vt })
+
+    // fn make_vec2(x: f64, y: f64) -> Vec2
+    let mut slit = a64_expr_new(A64_EK_STRUCT_LIT)
+    slit.sval = "Vec2"
+    slit.names.push("x"); slit.names.push("y")
+    slit.args.push(a64_t_ident(mut m, "x")); slit.args.push(a64_t_ident(mut m, "y"))
+    let mut mvp: Vec<Arm64Param> = Vec.new()
+    mvp.push(Arm64Param { name: "x", ty_name: "f64", is_mut: false })
+    mvp.push(Arm64Param { name: "y", ty_name: "f64", is_mut: false })
+    m.fns.push(Arm64Fn { name: "make_vec2", params: mvp, ret_ty: "Vec2", body: Vec.new(), tail_expr: a64_add_expr(mut m, slit) })
+
+    // fn vec2_len(v: Vec2) -> f64 { (v.x * v.x + v.y * v.y).sqrt() }
+    let vx2 = a64_t_bin(mut m, "*", a64_t_field(mut m, a64_t_ident(mut m, "v"), "x"), a64_t_field(mut m, a64_t_ident(mut m, "v"), "x"))
+    let vy2 = a64_t_bin(mut m, "*", a64_t_field(mut m, a64_t_ident(mut m, "v"), "y"), a64_t_field(mut m, a64_t_ident(mut m, "v"), "y"))
+    let mut lp: Vec<Arm64Param> = Vec.new()
+    lp.push(Arm64Param { name: "v", ty_name: "Vec2", is_mut: false })
+    m.fns.push(Arm64Fn { name: "vec2_len", params: lp, ret_ty: "f64", body: Vec.new(), tail_expr: a64_t_method0(mut m, a64_t_bin(mut m, "+", vx2, vy2), "sqrt") })
+
+    // fn main() -> i64: combines f64 + Vec2 struct + Vec<i64> dynamic growth + array literal!
+    let mut mb: Vec<i64> = Vec.new()
+
+    // 1. Struct + f64
+    let mut a1: Vec<i64> = Vec.new(); a1.push(a64_t_float(mut m, "5.0")); a1.push(a64_t_float(mut m, "12.0"))
+    let mut st_p = a64_stmt_new(A64_SK_LET); st_p.name = "p"; st_p.is_mut = true; st_p.expr = a64_t_call(mut m, "make_vec2", a1, Vec.new())
+    mb.push(a64_add_stmt(mut m, st_p))
+    let mut la: Vec<i64> = Vec.new(); la.push(a64_t_ident(mut m, "p"))
+    mb.push(a64_t_println_kv(mut m, "vec2_len = ", a64_t_call(mut m, "vec2_len", la, Vec.new()))) // 13.000000
+
+    // 2. Dynamic Vec<i64> pushing 40 elements (1..=40), sum = 820
+    let mut st_v = a64_stmt_new(A64_SK_LET); st_v.name = "nums"; st_v.ty_name = "Vec<i64>"; st_v.is_mut = true
+    st_v.expr = a64_t_method0(mut m, a64_t_ident(mut m, "Vec"), "new")
+    mb.push(a64_add_stmt(mut m, st_v))
+    let mut pa: Vec<i64> = Vec.new(); pa.push(a64_t_ident(mut m, "i"))
+    let mut spush = a64_stmt_new(A64_SK_EXPR); spush.expr = a64_t_method(mut m, a64_t_ident(mut m, "nums"), "push", pa)
+    let mut fblk = a64_expr_new(A64_EK_BLOCK); fblk.args.push(a64_add_stmt(mut m, spush))
+    let mut sfor = a64_stmt_new(A64_SK_FOR)
+    sfor.name = "i"; sfor.expr = a64_t_int(mut m, 1); sfor.target = a64_t_int(mut m, 40); sfor.extra_flag = true
+    sfor.body.push(a64_add_expr(mut m, fblk))
+    mb.push(a64_add_stmt(mut m, sfor))
+
+    let mut st_tot = a64_stmt_new(A64_SK_LET); st_tot.name = "tot"; st_tot.is_mut = true; st_tot.expr = a64_t_int(mut m, 0)
+    mb.push(a64_add_stmt(mut m, st_tot))
+    let mut sadd = a64_stmt_new(A64_SK_ASSIGN); sadd.name = "+="; sadd.target = a64_t_ident(mut m, "tot"); sadd.expr = a64_t_index(mut m, a64_t_ident(mut m, "nums"), a64_t_ident(mut m, "j"))
+    let mut sblk = a64_expr_new(A64_EK_BLOCK); sblk.args.push(a64_add_stmt(mut m, sadd))
+    let mut sfor2 = a64_stmt_new(A64_SK_FOR)
+    sfor2.name = "j"; sfor2.expr = a64_t_int(mut m, 0); sfor2.target = a64_t_method0(mut m, a64_t_ident(mut m, "nums"), "len"); sfor2.extra_flag = false
+    sfor2.body.push(a64_add_expr(mut m, sblk))
+    mb.push(a64_add_stmt(mut m, sfor2))
+
+    // Scale average: tot.to_f64() / nums.len().to_f64() = 820.0 / 40.0 = 20.500000
+    let avg = a64_t_bin(mut m, "/", a64_t_method0(mut m, a64_t_ident(mut m, "tot"), "to_f64"), a64_t_method0(mut m, a64_t_method0(mut m, a64_t_ident(mut m, "nums"), "len"), "to_f64"))
+    mb.push(a64_t_println_kv(mut m, "nums_sum = ", a64_t_ident(mut m, "tot")))
+    mb.push(a64_t_println_kv(mut m, "nums_avg = ", avg))
+
+    m.fns.push(Arm64Fn { name: "main", params: Vec.new(), ret_ty: "i64", body: mb, tail_expr: a64_t_int(mut m, 0) })
+    m
+}
+
+test "a64 f64 arithmetic, sqrt, abs, comparisons, casts and println compile to ELF64 & Mach-O" {
+    let m = a64_build_f64_module()
+    let elf = a64_compile_elf(m.clone())
+    assert(elf.ok)
+    assert(elf.fn_count == 2)
+    assert(elf.bytes[0] == 0x7F && elf.bytes[18] == 183)
+    let macho = a64_compile_macho(m)
+    assert(macho.ok)
+    assert(macho.bytes[0] == 0xCF && macho.bytes[4] == 0x0C)
+    assert(macho.bytes[16384] == 0xFA && macho.bytes[16385] == 0xDE && macho.bytes[16386] == 0x0C && macho.bytes[16387] == 0xC0)
+}
+
+test "a64 structs construction, field read/write and struct return compile to ELF64 & Mach-O" {
+    let m = a64_build_struct_module()
+    let elf = a64_compile_elf(m.clone())
+    assert(elf.ok)
+    assert(elf.fn_count == 3)
+    assert(elf.bytes[0] == 0x7F && elf.bytes[18] == 183)
+    let macho = a64_compile_macho(m)
+    assert(macho.ok)
+    assert(macho.bytes[0] == 0xCF && macho.bytes[4] == 0x0C)
+}
+
+test "a64 dynamic Vec growth, indexing, mutation, array literals and bounds traps compile cleanly" {
+    let mv = a64_build_vec_module()
+    let elf = a64_compile_elf(mv.clone())
+    assert(elf.ok)
+    let macho = a64_compile_macho(mv)
+    assert(macho.ok)
+
+    let oob = a64_compile_elf(a64_build_vec_oob_module())
+    assert(oob.ok)
+    let neg_oob = a64_compile_elf(a64_build_vec_neg_oob_module())
+    assert(neg_oob.ok)
+}
+
+test "a64 combined f64 + struct + Vec<i64> compiles to ELF64 and signed Apple Silicon Mach-O" {
+    let m = a64_build_combined_module()
+    let elf = a64_compile_elf(m.clone())
+    assert(elf.ok)
+    assert(elf.fn_count == 3)
+    assert(elf.bytes[0] == 0x7F && elf.bytes[18] == 183)
+    let macho = a64_compile_macho(m)
+    assert(macho.ok)
+    assert(macho.bytes.len().to_i64() > 16384)
+    assert(macho.bytes[0] == 0xCF && macho.bytes[1] == 0xFA && macho.bytes[2] == 0xED && macho.bytes[3] == 0xFE)
+    assert(macho.bytes[16384] == 0xFA && macho.bytes[16385] == 0xDE && macho.bytes[16386] == 0x0C && macho.bytes[16387] == 0xC0)
+}

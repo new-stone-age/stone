@@ -1,0 +1,444 @@
+/// Stone-KiCad Agentic IPC JSON-RPC Command Dispatcher (`ipc`)
+///
+/// 100% `@sanctuary` pure (`use sexpr`, `use geom`, `use pcb`, `use drc`).
+/// Provides a deterministic, zero-IO JSON-RPC 2.0 dispatcher suitable for
+/// AI EDA agents, interactive desktop editors, and sandboxed automation:
+/// - `"board.info"`            -> board entity counts, version, generator, design rules
+/// - `"board.drc"`             -> full DRC summary + violation list
+/// - `"board.move_track"`      -> updated `(segment ...)` S-expr + exact local clearance check
+/// - `"board.save_incremental"`-> smart selective save byte-diff statistics
+
+use sexpr
+use geom
+use pcb
+use drc
+
+// ============================================================================
+// Pure JSON Helpers
+// ============================================================================
+
+@sanctuary
+fn ipc_json_escape(s: str) -> str {
+    let n: i64 = s.len().to_i64()
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b: i64 = s.byte(i).to_i64()
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if i > seg_start {
+                out.push_str(s.slice_bytes(seg_start, i))
+            }
+            if b == 34 {
+                out.push_str("\\\"")
+            } else if b == 92 {
+                out.push_str("\\\\")
+            } else if b == 10 {
+                out.push_str("\\n")
+            } else if b == 13 {
+                out.push_str("\\r")
+            } else {
+                out.push_str("\\t")
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < n {
+        out.push_str(s.slice_bytes(seg_start, n))
+    }
+    out
+}
+
+@sanctuary
+fn ipc_json_f64(v: f64) -> str {
+    if v.is_finite() {
+        v.to_str()
+    } else {
+        "0.0"
+    }
+}
+
+/// Finds index of track with `id == arg_id` in `board.tracks` (O(1) fast path when aligned).
+@sanctuary
+fn find_track_index(board: PcbBoard, arg_id: i64) -> i64 {
+    let n: i64 = board.tracks.len().to_i64()
+    if arg_id >= 0 && arg_id < n {
+        let tid: i64 = board.tracks[arg_id].id + 0
+        if tid == arg_id {
+            return arg_id
+        }
+    }
+    let mut i: i64 = 0
+    while i < n {
+        let tid: i64 = board.tracks[i].id + 0
+        if tid == arg_id {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Counts local clearance violations for a candidate moved track `(nx1, ny1)-(nx2, ny2)`
+/// against all other tracks, vias, and copper pads in `board`.
+@sanctuary
+fn count_local_track_clearance_violations(
+    board: PcbBoard,
+    skip_idx: i64,
+    nx1: f64,
+    ny1: f64,
+    nx2: f64,
+    ny2: f64,
+    width: f64,
+    mask: u64,
+    net: i64,
+    min_clr: f64,
+) -> i64 {
+    let hw: f64 = width * 0.5
+    let tmin_x: f64 = (if nx1 < nx2 { nx1 } else { nx2 }) - hw
+    let tmax_x: f64 = (if nx1 > nx2 { nx1 } else { nx2 }) + hw
+    let tmin_y: f64 = (if ny1 < ny2 { ny1 } else { ny2 }) - hw
+    let tmax_y: f64 = (if ny1 > ny2 { ny1 } else { ny2 }) + hw
+
+    let mut violations: i64 = 0
+    let eps: f64 = 1.0e-9
+
+    // Check against other copper tracks
+    let track_cnt: i64 = board.tracks.len().to_i64()
+    let mut i: i64 = 0
+    while i < track_cnt {
+        if i != skip_idx {
+            let onet: i64 = board.tracks[i].net + 0
+            if net == 0 || onet != net {
+                let omask: u64 = board.tracks[i].layer_mask | 0u64
+                if lset_shares_copper(mask, omask) {
+                    let ow: f64 = board.tracks[i].width + 0.0
+                    let ohw: f64 = ow * 0.5
+                    let ox1: f64 = board.tracks[i].x1 + 0.0
+                    let oy1: f64 = board.tracks[i].y1 + 0.0
+                    let ox2: f64 = board.tracks[i].x2 + 0.0
+                    let oy2: f64 = board.tracks[i].y2 + 0.0
+                    let omin_x: f64 = (if ox1 < ox2 { ox1 } else { ox2 }) - ohw
+                    let omax_x: f64 = (if ox1 > ox2 { ox1 } else { ox2 }) + ohw
+                    let omin_y: f64 = (if oy1 < oy2 { oy1 } else { oy2 }) - ohw
+                    let omax_y: f64 = (if oy1 > oy2 { oy1 } else { oy2 }) + ohw
+                    if tmax_x + min_clr >= omin_x
+                        && omax_x + min_clr >= tmin_x
+                        && tmax_y + min_clr >= omin_y
+                        && omax_y + min_clr >= tmin_y
+                    {
+                        let req: f64 = hw + ohw + min_clr
+                        let dsq: f64 = seg_seg_dist_sq(nx1, ny1, nx2, ny2, ox1, oy1, ox2, oy2)
+                        if dsq + eps < req * req {
+                            violations += 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Check against vias
+    let via_cnt: i64 = board.vias.len().to_i64()
+    i = 0
+    while i < via_cnt {
+        let vnet: i64 = board.vias[i].net + 0
+        if net == 0 || vnet != net {
+            let vmask: u64 = board.vias[i].layer_mask | 0u64
+            if lset_shares_copper(mask, vmask) {
+                let vx: f64 = board.vias[i].x + 0.0
+                let vy: f64 = board.vias[i].y + 0.0
+                let vr: f64 = board.vias[i].size * 0.5
+                let margin: f64 = vr + min_clr
+                if vx + margin >= tmin_x
+                    && vx - margin <= tmax_x
+                    && vy + margin >= tmin_y
+                    && vy - margin <= tmax_y
+                {
+                    let req: f64 = hw + vr + min_clr
+                    let dsq: f64 = pt_seg_dist_sq(vx, vy, nx1, ny1, nx2, ny2)
+                    if dsq + eps < req * req {
+                        violations += 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Check against copper pads
+    let pad_cnt: i64 = board.pads.len().to_i64()
+    i = 0
+    while i < pad_cnt {
+        let pkind: i64 = board.pads[i].pad_kind + 0
+        if pkind != 2 {
+            let pnet: i64 = board.pads[i].net + 0
+            if net == 0 || pnet != net {
+                let pmask: u64 = board.pads[i].layer_mask | 0u64
+                if lset_shares_copper(mask, pmask) {
+                    let px: f64 = board.pads[i].x + 0.0
+                    let py: f64 = board.pads[i].y + 0.0
+                    let psx: f64 = board.pads[i].sx + 0.0
+                    let psy: f64 = board.pads[i].sy + 0.0
+                    let pr: f64 = (if psx > psy { psx } else { psy }) * 0.5
+                    let margin: f64 = pr + min_clr
+                    if px + margin >= tmin_x
+                        && px - margin <= tmax_x
+                        && py + margin >= tmin_y
+                        && py - margin <= tmax_y
+                    {
+                        let req: f64 = hw + pr + min_clr
+                        let dsq: f64 = pt_seg_dist_sq(px, py, nx1, ny1, nx2, ny2)
+                        if dsq + eps < req * req {
+                            violations += 1
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    violations
+}
+
+// ============================================================================
+// Public Agentic IPC JSON-RPC Dispatcher
+// ============================================================================
+
+/// Handles a single KiCad IPC JSON-RPC method against `board` cleanly inside `@sanctuary`.
+/// Supported methods:
+/// - `"board.info"`
+/// - `"board.drc"`
+/// - `"board.move_track"` (uses `arg_id`, `dx`, `dy`)
+/// - `"board.save_incremental"` (if `arg_id >= 0`, simulates 1-track selective save at `(dx, dy)`;
+///   otherwise performs 0-dirty identity save via `save_pcb_incremental`)
+@sanctuary
+pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy: f64) -> str {
+    if method == "board.info" {
+        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.info\",\"result\":{"
+        out.push_str("\"version\":")
+        out.push_str((board.version + 0).to_str())
+        out.push_str(",\"generator\":\"")
+        out.push_str(ipc_json_escape(board.generator.clone()))
+        out.push_str("\",\"tracks\":")
+        out.push_str(board.tracks.len().to_i64().to_str())
+        out.push_str(",\"vias\":")
+        out.push_str(board.vias.len().to_i64().to_str())
+        out.push_str(",\"pads\":")
+        out.push_str(board.pads.len().to_i64().to_str())
+        out.push_str(",\"footprints\":")
+        out.push_str(board.footprints.len().to_i64().to_str())
+        out.push_str(",\"zones\":")
+        out.push_str(board.zones.len().to_i64().to_str())
+        out.push_str(",\"nets\":")
+        out.push_str(board.net_names.len().to_i64().to_str())
+        out.push_str(",\"min_clearance\":")
+        out.push_str(ipc_json_f64(board.rules.min_clearance + 0.0))
+        out.push_str(",\"min_track_width\":")
+        out.push_str(ipc_json_f64(board.rules.min_track_width + 0.0))
+        out.push_str("}}\n")
+        return out
+    }
+
+    if method == "board.drc" {
+        let rep = run_pcb_drc(board)
+        let drc_json = drc_report_to_json(rep, "ipc://board")
+        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.drc\",\"result\":"
+        out.push_str(drc_json.trim())
+        out.push_str("}\n")
+        return out
+    }
+
+    if method == "board.move_track" {
+        let idx: i64 = find_track_index(board, arg_id)
+        if idx < 0 {
+            let mut err = "{\"jsonrpc\":\"2.0\",\"method\":\"board.move_track\",\"error\":{\"code\":-32602,\"message\":\"track not found\",\"track_id\":"
+            err.push_str(arg_id.to_str())
+            err.push_str("}}\n")
+            return err
+        }
+
+        let tid: i64 = board.tracks[idx].id + 0
+        let nx1: f64 = board.tracks[idx].x1 + dx
+        let ny1: f64 = board.tracks[idx].y1 + dy
+        let nx2: f64 = board.tracks[idx].x2 + dx
+        let ny2: f64 = board.tracks[idx].y2 + dy
+        let width: f64 = board.tracks[idx].width + 0.0
+        let mask: u64 = board.tracks[idx].layer_mask | 0u64
+        let net: i64 = board.tracks[idx].net + 0
+        let sp_s: i64 = board.tracks[idx].span_start + 0
+        let sp_e: i64 = board.tracks[idx].span_end + 0
+        let min_clr: f64 = board.rules.min_clearance + 0.0
+
+        let moved = TrackSeg {
+            id: tid,
+            x1: nx1,
+            y1: ny1,
+            x2: nx2,
+            y2: ny2,
+            width: width,
+            layer_mask: mask,
+            net: net,
+            span_start: sp_s,
+            span_end: sp_e,
+        }
+        let sexpr_str = format_track_sexpr(moved, layer_mask_to_name(mask))
+        let local_viols: i64 = count_local_track_clearance_violations(
+            board, idx, nx1, ny1, nx2, ny2, width, mask, net, min_clr
+        )
+        let clr_ok: bool = local_viols == 0
+
+        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.move_track\",\"result\":{"
+        out.push_str("\"track_id\":")
+        out.push_str(tid.to_str())
+        out.push_str(",\"x1\":")
+        out.push_str(ipc_json_f64(nx1))
+        out.push_str(",\"y1\":")
+        out.push_str(ipc_json_f64(ny1))
+        out.push_str(",\"x2\":")
+        out.push_str(ipc_json_f64(nx2))
+        out.push_str(",\"y2\":")
+        out.push_str(ipc_json_f64(ny2))
+        out.push_str(",\"sexpr\":\"")
+        out.push_str(ipc_json_escape(sexpr_str))
+        out.push_str("\",\"clearance_ok\":")
+        out.push_str(if clr_ok { "true" } else { "false" })
+        out.push_str(",\"local_violations\":")
+        out.push_str(local_viols.to_str())
+        out.push_str("}}\n")
+        return out
+    }
+
+    if method == "board.save_incremental" {
+        let orig_bytes: i64 = board.src.len().to_i64()
+        let mut saved = ""
+        let mut changed_spans: i64 = 0
+        let mut replaced_bytes: i64 = 0
+        let mut inserted_bytes: i64 = 0
+
+        let idx: i64 = if arg_id >= 0 { find_track_index(board, arg_id) } else { -1 }
+        if idx >= 0 && (dx != 0.0 || dy != 0.0) {
+            let sp_s: i64 = board.tracks[idx].span_start + 0
+            let sp_e: i64 = board.tracks[idx].span_end + 0
+            if sp_s >= 0 && sp_e > sp_s && sp_e <= orig_bytes {
+                let tid: i64 = board.tracks[idx].id + 0
+                let mask: u64 = board.tracks[idx].layer_mask | 0u64
+                let moved = TrackSeg {
+                    id: tid,
+                    x1: board.tracks[idx].x1 + dx,
+                    y1: board.tracks[idx].y1 + dy,
+                    x2: board.tracks[idx].x2 + dx,
+                    y2: board.tracks[idx].y2 + dy,
+                    width: board.tracks[idx].width + 0.0,
+                    layer_mask: mask,
+                    net: board.tracks[idx].net + 0,
+                    span_start: sp_s,
+                    span_end: sp_e,
+                }
+                let rep = format_track_sexpr(moved, layer_mask_to_name(mask))
+                let mut edits: Vec<SpanEdit> = Vec.new()
+                edits.push(SpanEdit {
+                    start: sp_s,
+                    end: sp_e,
+                    replacement: rep.clone(),
+                })
+                saved = apply_span_edits(board.src.clone(), edits)
+                changed_spans = 1
+                replaced_bytes = sp_e - sp_s
+                inserted_bytes = rep.len().to_i64()
+            } else {
+                let empty_dirty: Vec<i64> = Vec.new()
+                saved = save_pcb_incremental(board, empty_dirty)
+            }
+        } else {
+            let empty_dirty: Vec<i64> = Vec.new()
+            saved = save_pcb_incremental(board, empty_dirty)
+        }
+
+        let saved_bytes: i64 = saved.len().to_i64()
+        let delta_bytes: i64 = saved_bytes - orig_bytes
+        let unchanged_bytes: i64 = orig_bytes - replaced_bytes
+        let identical: bool = saved == board.src
+
+        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.save_incremental\",\"result\":{"
+        out.push_str("\"orig_bytes\":")
+        out.push_str(orig_bytes.to_str())
+        out.push_str(",\"saved_bytes\":")
+        out.push_str(saved_bytes.to_str())
+        out.push_str(",\"delta_bytes\":")
+        out.push_str(delta_bytes.to_str())
+        out.push_str(",\"changed_spans\":")
+        out.push_str(changed_spans.to_str())
+        out.push_str(",\"replaced_bytes\":")
+        out.push_str(replaced_bytes.to_str())
+        out.push_str(",\"inserted_bytes\":")
+        out.push_str(inserted_bytes.to_str())
+        out.push_str(",\"unchanged_bytes\":")
+        out.push_str(unchanged_bytes.to_str())
+        out.push_str(",\"byte_identical\":")
+        out.push_str(if identical { "true" } else { "false" })
+        out.push_str("}}\n")
+        return out
+    }
+
+    let mut err = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\",\"method\":\""
+    err.push_str(ipc_json_escape(method))
+    err.push_str("\"}}\n")
+    err
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "ipc json-rpc dispatcher handles info, drc, move_track, and save_incremental" {
+    let mut src = "(kicad_pcb\n"
+    src.push_str("  (version 20241229)\n")
+    src.push_str("  (generator \"pcbnew\")\n")
+    src.push_str("  (net 0 \"\")\n")
+    src.push_str("  (net 1 \"GND\")\n")
+    src.push_str("  (net 2 \"SIG\")\n")
+    src.push_str("  (segment (start 0 0) (end 10 0) (width 0.25) (layer \"F.Cu\") (net 1))\n")
+    src.push_str("  (segment (start 0 2) (end 10 2) (width 0.25) (layer \"F.Cu\") (net 2))\n")
+    src.push_str(")")
+
+    let mut ok = false
+    match parse_kicad_pcb(src) {
+        Result.Ok(board) => {
+            ok = true
+            let info = handle_ipc_request(board, "board.info", 0, 0.0, 0.0)
+            assert info.contains("\"tracks\":2")
+            assert info.contains("\"nets\":3")
+
+            let drc_res = handle_ipc_request(board, "board.drc", 0, 0.0, 0.0)
+            assert drc_res.contains("\"tracks_checked\": 2")
+
+            // Shift track 0 up by +1.8mm -> distance to track 1 (at y=2.0) is 0.2mm,
+            // copper edge gap is 0.2 - 0.25 = -0.05mm < 0.2mm clearance -> violation!
+            let mv_bad = handle_ipc_request(board, "board.move_track", 0, 0.0, 1.8)
+            assert mv_bad.contains("\"clearance_ok\":false")
+            assert mv_bad.contains("\"local_violations\":1")
+
+            // Shift track 0 down by -1.0mm -> clean clearance!
+            let mv_ok = handle_ipc_request(board, "board.move_track", 0, 0.0, -1.0)
+            assert mv_ok.contains("\"clearance_ok\":true")
+            assert mv_ok.contains("\"local_violations\":0")
+
+            let save_id = handle_ipc_request(board, "board.save_incremental", -1, 0.0, 0.0)
+            assert save_id.contains("\"byte_identical\":true")
+            assert save_id.contains("\"changed_spans\":0")
+
+            let save_edit = handle_ipc_request(board, "board.save_incremental", 0, 1.5, 0.0)
+            assert save_edit.contains("\"byte_identical\":false")
+            assert save_edit.contains("\"changed_spans\":1")
+
+            let unknown = handle_ipc_request(board, "board.nonexistent", 0, 0.0, 0.0)
+            assert unknown.contains("-32601")
+        }
+        Result.Err(_) => {}
+    }
+    assert ok
+}

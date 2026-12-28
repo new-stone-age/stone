@@ -1,0 +1,1128 @@
+/// Stone First-Party Package — Thompson NFA Regular Expression Engine (`pkg.regex`)
+///
+/// Pure `@sanctuary` linear-time O(n * m) Thompson NFA regular expression compiler
+/// and matcher. Immune by construction to catastrophic backtracking (ReDoS).
+///
+/// Supported syntax:
+///   - Literals and escapes: `\.`, `\*`, `\+`, `\?`, `\|`, `\(`, `\)`, `\[`, `\]`, `\\`, `\^`, `\$`, `\n`, `\t`, `\r`
+///   - Wildcard: `.` (matches any character except `\n`)
+///   - Quantifiers: `*`, `+`, `?`
+///   - Alternation and grouping: `|`, `(...)`
+///   - Character classes: `[a-z0-9_]`, negated `[^...]`, embedded shorthands
+///   - Shorthand classes: `\d`, `\D`, `\w`, `\W`, `\s`, `\S`
+///   - Anchors: `^` (start of input), `$` (end of input)
+
+// ============================================================================
+// Constants & Data Structures
+// ============================================================================
+
+pub const STATE_LIT: i64 = 0
+pub const STATE_ANY: i64 = 1
+pub const STATE_CLASS: i64 = 2
+pub const STATE_SPLIT: i64 = 3
+pub const STATE_MATCH: i64 = 4
+pub const STATE_ANCHOR_START: i64 = 5
+pub const STATE_ANCHOR_END: i64 = 6
+pub const STATE_EPSILON: i64 = 7
+pub const STATE_SHORTHAND: i64 = 8
+
+pub const SHORT_DIGIT: i64 = 1
+pub const SHORT_NON_DIGIT: i64 = 2
+pub const SHORT_WORD: i64 = 3
+pub const SHORT_NON_WORD: i64 = 4
+pub const SHORT_SPACE: i64 = 5
+pub const SHORT_NON_SPACE: i64 = 6
+
+@derive(Clone, Eq, Show)
+pub struct CharClass {
+    pub negated: bool,
+    pub range_lo: Vec<i64>,
+    pub range_hi: Vec<i64>,
+    pub shorthands: Vec<i64>,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct NfaState {
+    pub kind: i64,
+    pub ch: i64,
+    pub class_id: i64,
+    pub out1: i64,
+    pub out2: i64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct Frag {
+    pub start: i64,
+    pub end: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Match {
+    pub start: i64,
+    pub end: i64,
+    pub text: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Regex {
+    pub pattern: str,
+    pub states: Vec<NfaState>,
+    pub classes: Vec<CharClass>,
+    pub start: i64,
+    pub valid: bool,
+    pub error: str,
+}
+
+pub struct Parser {
+    pub chars: Vec<char>,
+    pub len: i64,
+    pub pos: i64,
+    pub states: Vec<NfaState>,
+    pub classes: Vec<CharClass>,
+    pub error: str,
+}
+
+// ============================================================================
+// Character Classification Helpers (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn is_digit_code(code: i64) -> bool {
+    code >= 48 && code <= 57
+}
+
+@sanctuary
+pub fn is_word_code(code: i64) -> bool {
+    (code >= 48 && code <= 57)
+        || (code >= 65 && code <= 90)
+        || (code >= 97 && code <= 122)
+        || code == 95
+}
+
+@sanctuary
+pub fn is_space_code(code: i64) -> bool {
+    code == 32 || code == 9 || code == 10 || code == 13 || code == 12 || code == 11
+}
+
+@sanctuary
+pub fn matches_shorthand(short_kind: i64, code: i64) -> bool
+    requires { short_kind >= 1, short_kind <= 6 }
+{
+    if short_kind == SHORT_DIGIT {
+        is_digit_code(code)
+    } else if short_kind == SHORT_NON_DIGIT {
+        !is_digit_code(code)
+    } else if short_kind == SHORT_WORD {
+        is_word_code(code)
+    } else if short_kind == SHORT_NON_WORD {
+        !is_word_code(code)
+    } else if short_kind == SHORT_SPACE {
+        is_space_code(code)
+    } else {
+        !is_space_code(code)
+    }
+}
+
+@sanctuary
+pub fn matches_char_class(cls: CharClass, code: i64) -> bool {
+    let mut hit = false
+    let rlen = cls.range_lo.len().to_i64()
+    let mut i = 0
+    while i < rlen invariant { i >= 0 && i <= rlen } {
+        if code >= cls.range_lo[i] && code <= cls.range_hi[i] {
+            hit = true
+            break
+        }
+        i += 1
+    }
+    if !hit {
+        let slen = cls.shorthands.len().to_i64()
+        let mut j = 0
+        while j < slen invariant { j >= 0 && j <= slen } {
+            let sk = cls.shorthands[j]
+            if sk >= 1 && sk <= 6 && matches_shorthand(sk, code) {
+                hit = true
+                break
+            }
+            j += 1
+        }
+    }
+    if cls.negated {
+        !hit
+    } else {
+        hit
+    }
+}
+
+@sanctuary
+pub fn slice_chars(chars: Vec<char>, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let n = chars.len().to_i64()
+    let limit = if end > n { n } else { end }
+    let mut out = ""
+    let mut i = start
+    while i < limit invariant { i >= start && i <= limit } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Thompson NFA Compiler (Recursive Descent -> Flat State Array)
+// ============================================================================
+
+impl Parser {
+    @sanctuary
+    pub fn new(pattern: str) -> Parser {
+        let chars = pattern.chars()
+        let len = chars.len().to_i64()
+        Parser {
+            chars: chars,
+            len: len,
+            pos: 0,
+            states: Vec.new(),
+            classes: Vec.new(),
+            error: "",
+        }
+    }
+
+    @sanctuary
+    pub fn has_error(self) -> bool {
+        !self.error.is_empty()
+    }
+
+    pub fn add_state(mut self, kind: i64, ch: i64, class_id: i64, out1: i64, out2: i64) -> i64
+        ensures { r => r >= 0 }
+    {
+        let id = self.states.len().to_i64()
+        self.states.push(NfaState {
+            kind: kind,
+            ch: ch,
+            class_id: class_id,
+            out1: out1,
+            out2: out2,
+        })
+        id
+    }
+
+    pub fn patch_out1(mut self, state_id: i64, target: i64) {
+        if state_id >= 0 && state_id < self.states.len().to_i64() {
+            let st = self.states[state_id]
+            self.states.set(state_id, NfaState {
+                kind: st.kind,
+                ch: st.ch,
+                class_id: st.class_id,
+                out1: target,
+                out2: st.out2,
+            })
+        }
+    }
+
+    pub fn make_empty_frag(mut self) -> Frag {
+        let e = self.add_state(STATE_EPSILON, 0, -1, -1, -1)
+        Frag { start: e, end: e }
+    }
+
+    pub fn make_single_frag(mut self, kind: i64, ch: i64, class_id: i64) -> Frag {
+        let e = self.add_state(STATE_EPSILON, 0, -1, -1, -1)
+        let s = self.add_state(kind, ch, class_id, e, -1)
+        Frag { start: s, end: e }
+    }
+
+    pub fn parse_alt(mut self) -> Frag {
+        let mut left = self.parse_concat()
+        if self.has_error() {
+            return left
+        }
+        while self.pos < self.len && self.chars[self.pos] == '|' {
+            self.pos += 1
+            let right = self.parse_concat()
+            if self.has_error() {
+                return left
+            }
+            let e = self.add_state(STATE_EPSILON, 0, -1, -1, -1)
+            let s = self.add_state(STATE_SPLIT, 0, -1, left.start, right.start)
+            self.patch_out1(left.end, e)
+            self.patch_out1(right.end, e)
+            left = Frag { start: s, end: e }
+        }
+        left
+    }
+
+    pub fn parse_concat(mut self) -> Frag {
+        let mut has_frag = false
+        let mut acc = Frag { start: -1, end: -1 }
+        while self.pos < self.len {
+            let ch = self.chars[self.pos]
+            if ch == '|' || ch == ')' {
+                break
+            }
+            let piece = self.parse_quantified()
+            if self.has_error() {
+                return piece
+            }
+            if !has_frag {
+                acc = piece
+                has_frag = true
+            } else {
+                self.patch_out1(acc.end, piece.start)
+                acc = Frag { start: acc.start, end: piece.end }
+            }
+        }
+        if !has_frag {
+            self.make_empty_frag()
+        } else {
+            acc
+        }
+    }
+
+    pub fn parse_quantified(mut self) -> Frag {
+        let mut frag = self.parse_atom()
+        if self.has_error() {
+            return frag
+        }
+        if self.pos < self.len {
+            let q = self.chars[self.pos]
+            if q == '*' || q == '+' || q == '?' {
+                self.pos += 1
+                // Optional lazy (non-greedy) modifier `?` (e.g. `*?`, `+?`, `??`).
+                let mut lazy = false
+                if self.pos < self.len && self.chars[self.pos] == '?' {
+                    lazy = true
+                    self.pos += 1
+                }
+                if q == '*' {
+                    let e = self.add_state(STATE_EPSILON, 0, -1, -1, -1)
+                    let s = if lazy {
+                        self.add_state(STATE_SPLIT, 0, -1, e, frag.start)
+                    } else {
+                        self.add_state(STATE_SPLIT, 0, -1, frag.start, e)
+                    }
+                    self.patch_out1(frag.end, s)
+                    frag = Frag { start: s, end: e }
+                } else if q == '+' {
+                    let e = self.add_state(STATE_EPSILON, 0, -1, -1, -1)
+                    let s = if lazy {
+                        self.add_state(STATE_SPLIT, 0, -1, e, frag.start)
+                    } else {
+                        self.add_state(STATE_SPLIT, 0, -1, frag.start, e)
+                    }
+                    self.patch_out1(frag.end, s)
+                    frag = Frag { start: frag.start, end: e }
+                } else {
+                    let e = self.add_state(STATE_EPSILON, 0, -1, -1, -1)
+                    let s = if lazy {
+                        self.add_state(STATE_SPLIT, 0, -1, e, frag.start)
+                    } else {
+                        self.add_state(STATE_SPLIT, 0, -1, frag.start, e)
+                    }
+                    self.patch_out1(frag.end, e)
+                    frag = Frag { start: s, end: e }
+                }
+                // Reject stacked quantifiers like `a++`, `a**`, `a*+`, `a+??`.
+                if self.pos < self.len {
+                    let nxt = self.chars[self.pos]
+                    if nxt == '*' || nxt == '+' || nxt == '?' {
+                        self.error = "unexpected stacked quantifier '${nxt.to_str()}'"
+                        return frag
+                    }
+                }
+            }
+        }
+        frag
+    }
+
+    pub fn parse_atom(mut self) -> Frag {
+        if self.pos >= self.len {
+            self.error = "unexpected end of pattern"
+            return self.make_empty_frag()
+        }
+        let ch = self.chars[self.pos]
+        if ch == '(' {
+            self.pos += 1
+            let inner = self.parse_alt()
+            if self.has_error() {
+                return inner
+            }
+            if self.pos >= self.len || self.chars[self.pos] != ')' {
+                self.error = "unclosed group '('"
+                return inner
+            }
+            self.pos += 1
+            inner
+        } else if ch == '[' {
+            self.parse_char_class()
+        } else if ch == '.' {
+            self.pos += 1
+            self.make_single_frag(STATE_ANY, 0, -1)
+        } else if ch == '^' {
+            self.pos += 1
+            self.make_single_frag(STATE_ANCHOR_START, 0, -1)
+        } else if ch == '$' {
+            self.pos += 1
+            self.make_single_frag(STATE_ANCHOR_END, 0, -1)
+        } else if ch == '\\' {
+            self.parse_escape_atom()
+        } else if ch == '*' || ch == '+' || ch == '?' {
+            self.error = "dangling quantifier '${ch.to_str()}'"
+            self.make_empty_frag()
+        } else {
+            self.pos += 1
+            self.make_single_frag(STATE_LIT, ch.to_i64(), -1)
+        }
+    }
+
+    pub fn parse_escape_atom(mut self) -> Frag {
+        self.pos += 1
+        if self.pos >= self.len {
+            self.error = "trailing backslash escape"
+            return self.make_empty_frag()
+        }
+        let ch = self.chars[self.pos]
+        self.pos += 1
+        if ch == 'd' {
+            self.make_single_frag(STATE_SHORTHAND, SHORT_DIGIT, -1)
+        } else if ch == 'D' {
+            self.make_single_frag(STATE_SHORTHAND, SHORT_NON_DIGIT, -1)
+        } else if ch == 'w' {
+            self.make_single_frag(STATE_SHORTHAND, SHORT_WORD, -1)
+        } else if ch == 'W' {
+            self.make_single_frag(STATE_SHORTHAND, SHORT_NON_WORD, -1)
+        } else if ch == 's' {
+            self.make_single_frag(STATE_SHORTHAND, SHORT_SPACE, -1)
+        } else if ch == 'S' {
+            self.make_single_frag(STATE_SHORTHAND, SHORT_NON_SPACE, -1)
+        } else if ch == 'n' {
+            self.make_single_frag(STATE_LIT, 10, -1)
+        } else if ch == 't' {
+            self.make_single_frag(STATE_LIT, 9, -1)
+        } else if ch == 'r' {
+            self.make_single_frag(STATE_LIT, 13, -1)
+        } else {
+            self.make_single_frag(STATE_LIT, ch.to_i64(), -1)
+        }
+    }
+
+    pub fn decode_class_escape(mut self) -> i64 {
+        // Returns positive char code, or negative shorthand (-1..-6), or -99 on error.
+        self.pos += 1
+        if self.pos >= self.len {
+            self.error = "trailing backslash in character class"
+            return -99
+        }
+        let ch = self.chars[self.pos]
+        self.pos += 1
+        if ch == 'd' {
+            0 - SHORT_DIGIT
+        } else if ch == 'D' {
+            0 - SHORT_NON_DIGIT
+        } else if ch == 'w' {
+            0 - SHORT_WORD
+        } else if ch == 'W' {
+            0 - SHORT_NON_WORD
+        } else if ch == 's' {
+            0 - SHORT_SPACE
+        } else if ch == 'S' {
+            0 - SHORT_NON_SPACE
+        } else if ch == 'n' {
+            10
+        } else if ch == 't' {
+            9
+        } else if ch == 'r' {
+            13
+        } else {
+            ch.to_i64()
+        }
+    }
+
+    pub fn parse_char_class(mut self) -> Frag {
+        self.pos += 1 // consume '['
+        let mut negated = false
+        if self.pos < self.len && self.chars[self.pos] == '^' {
+            negated = true
+            self.pos += 1
+        }
+        let mut range_lo: Vec<i64> = Vec.new()
+        let mut range_hi: Vec<i64> = Vec.new()
+        let mut shorthands: Vec<i64> = Vec.new()
+        let mut first = true
+        let mut closed = false
+
+        while self.pos < self.len {
+            let ch = self.chars[self.pos]
+            if ch == ']' && !first {
+                self.pos += 1
+                closed = true
+                break
+            }
+            first = false
+
+            let item = if ch == '\\' {
+                self.decode_class_escape()
+            } else {
+                self.pos += 1
+                ch.to_i64()
+            }
+            if self.has_error() {
+                return self.make_empty_frag()
+            }
+
+            if item < 0 {
+                shorthands.push(0 - item)
+            } else {
+                // Check for a-z range
+                if self.pos + 1 < self.len && self.chars[self.pos] == '-' && self.chars[self.pos + 1] != ']' {
+                    self.pos += 1 // consume '-'
+                    let end_ch = self.chars[self.pos]
+                    let hi = if end_ch == '\\' {
+                        self.decode_class_escape()
+                    } else {
+                        self.pos += 1
+                        end_ch.to_i64()
+                    }
+                    if self.has_error() {
+                        return self.make_empty_frag()
+                    }
+                    if hi < 0 {
+                        // Treat '-' literally and add shorthand
+                        range_lo.push(item)
+                        range_hi.push(item)
+                        range_lo.push(45)
+                        range_hi.push(45)
+                        shorthands.push(0 - hi)
+                    } else if hi < item {
+                        self.error = "invalid character range in [...]"
+                        return self.make_empty_frag()
+                    } else {
+                        range_lo.push(item)
+                        range_hi.push(hi)
+                    }
+                } else {
+                    range_lo.push(item)
+                    range_hi.push(item)
+                }
+            }
+        }
+
+        if !closed {
+            self.error = "unclosed character class '['"
+            return self.make_empty_frag()
+        }
+
+        let class_id = self.classes.len().to_i64()
+        self.classes.push(CharClass {
+            negated: negated,
+            range_lo: range_lo,
+            range_hi: range_hi,
+            shorthands: shorthands,
+        })
+        self.make_single_frag(STATE_CLASS, 0, class_id)
+    }
+}
+
+// ============================================================================
+// Thompson NFA Linear-Time Simulator (O(n * m) Worst Case)
+// ============================================================================
+
+@sanctuary
+pub fn state_consumes_char(st: NfaState, classes: Vec<CharClass>, code: i64) -> bool {
+    if st.kind == STATE_LIT {
+        code == st.ch
+    } else if st.kind == STATE_ANY {
+        code != 10
+    } else if st.kind == STATE_SHORTHAND {
+        st.ch >= 1 && st.ch <= 6 && matches_shorthand(st.ch, code)
+    } else if st.kind == STATE_CLASS {
+        st.class_id >= 0
+            && st.class_id < classes.len().to_i64()
+            && matches_char_class(classes[st.class_id], code)
+    } else {
+        false
+    }
+}
+
+@sanctuary
+pub fn is_epsilon_like(kind: i64) -> bool {
+    kind == STATE_EPSILON
+        || kind == STATE_SPLIT
+        || kind == STATE_ANCHOR_START
+        || kind == STATE_ANCHOR_END
+}
+
+impl Regex {
+    /// Compiles `pattern` into a Thompson NFA with O(|pattern|) states.
+    @sanctuary
+    pub fn compile(pattern: str) -> Regex {
+        let mut p = Parser.new(pattern)
+        let root = p.parse_alt()
+        if !p.has_error() && p.pos < p.len {
+            p.error = "unexpected ')' in pattern"
+        }
+        if p.has_error() {
+            return Regex {
+                pattern: pattern.clone(),
+                states: Vec.new(),
+                classes: Vec.new(),
+                start: -1,
+                valid: false,
+                error: p.error,
+            }
+        }
+        let match_id = p.add_state(STATE_MATCH, 0, -1, -1, -1)
+        p.patch_out1(root.end, match_id)
+        Regex {
+            pattern: pattern.clone(),
+            states: p.states,
+            classes: p.classes,
+            start: root.start,
+            valid: true,
+            error: "",
+        }
+    }
+
+    @sanctuary
+    pub fn is_valid(self) -> bool {
+        self.valid
+    }
+
+    @sanctuary
+    pub fn state_count(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        self.states.len().to_i64()
+    }
+
+    /// Single-pass O(n * m) check whether `text` contains any match.
+    @sanctuary
+    pub fn is_match(self, text: str) -> bool {
+        if !self.valid || self.start < 0 {
+            return false
+        }
+        let chars = text.chars()
+        let text_len = chars.len().to_i64()
+        let n_states = self.states.len().to_i64()
+
+        let mut visited: Vec<i64> = Vec.new()
+        let mut init_i = 0
+        while init_i < n_states invariant { init_i >= 0 && init_i <= n_states } {
+            visited.push(0)
+            init_i += 1
+        }
+
+        let mut cur: Vec<i64> = Vec.new()
+        let mut stack: Vec<i64> = Vec.new()
+        let mut gen = 1
+        let mut pos = 0
+
+        while pos <= text_len invariant { pos >= 0 && pos <= text_len + 1 && gen >= 1 } {
+            // Seed unanchored start state at every position
+            cur.push(self.start)
+
+            // Epsilon closure (with anchor evaluation at `pos`)
+            let mut active: Vec<i64> = Vec.new()
+            let cur_len = cur.len().to_i64()
+            let mut ci = 0
+            while ci < cur_len invariant { ci >= 0 && ci <= cur_len } {
+                let s0 = cur[ci]
+                if s0 >= 0 && s0 < n_states && visited[s0] != gen {
+                    visited.set(s0, gen)
+                    stack.push(s0)
+                    while !stack.is_empty() {
+                        let s = stack.pop().unwrap_or(-1)
+                        if s < 0 || s >= n_states {
+                            continue
+                        }
+                        let st = self.states[s]
+                        if st.kind == STATE_MATCH {
+                            return true
+                        } else if st.kind == STATE_EPSILON {
+                            if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else if st.kind == STATE_SPLIT {
+                            if st.out2 >= 0 && st.out2 < n_states && visited[st.out2] != gen {
+                                visited.set(st.out2, gen)
+                                stack.push(st.out2)
+                            }
+                            if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else if st.kind == STATE_ANCHOR_START {
+                            if pos == 0 && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else if st.kind == STATE_ANCHOR_END {
+                            if pos == text_len && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else {
+                            active.push(s)
+                        }
+                    }
+                }
+                ci += 1
+            }
+
+            if pos == text_len {
+                break
+            }
+
+            // Step active consuming states on `chars[pos]`
+            let code = chars[pos].to_i64()
+            gen += 1
+            let mut next: Vec<i64> = Vec.new()
+            let act_len = active.len().to_i64()
+            let mut ai = 0
+            while ai < act_len invariant { ai >= 0 && ai <= act_len } {
+                let s = active[ai]
+                let st = self.states[s]
+                if state_consumes_char(st, self.classes, code) {
+                    let nxt = st.out1
+                    if nxt >= 0 && nxt < n_states && visited[nxt] != gen {
+                        visited.set(nxt, gen)
+                        next.push(nxt)
+                    }
+                }
+                ai += 1
+            }
+            cur = next
+            gen += 1
+            pos += 1
+        }
+        false
+    }
+
+    /// Leftmost-longest Thompson NFA search starting at `search_from`, in O(n * m) time.
+    /// Anchors `^` and `$` always test against the full `chars` boundaries `0` and `chars.len()`.
+    @sanctuary
+    pub fn find_first_from_chars(self, chars: Vec<char>, search_from: i64) -> Option<Match>
+        requires { search_from >= 0 }
+    {
+        if !self.valid || self.start < 0 {
+            return Option.None
+        }
+        let text_len = chars.len().to_i64()
+        if search_from > text_len {
+            return Option.None
+        }
+        let n_states = self.states.len().to_i64()
+
+        let mut visited: Vec<i64> = Vec.new()
+        let mut init_i = 0
+        while init_i < n_states invariant { init_i >= 0 && init_i <= n_states } {
+            visited.push(0)
+            init_i += 1
+        }
+
+        // Parallel arrays maintained in non-decreasing order of start_pos
+        let mut cur_states: Vec<i64> = Vec.new()
+        let mut cur_starts: Vec<i64> = Vec.new()
+        let mut stack: Vec<i64> = Vec.new()
+        let mut gen = 1
+        let mut found_start = -1
+        let mut found_end = -1
+        let mut pos = search_from
+
+        while pos <= text_len invariant { pos >= search_from && pos <= text_len + 1 && gen >= 1 } {
+            // Only seed new candidate starts if we haven't already found a leftmost match
+            if found_start < 0 {
+                cur_states.push(self.start)
+                cur_starts.push(pos)
+            }
+
+            let mut active_states: Vec<i64> = Vec.new()
+            let mut active_starts: Vec<i64> = Vec.new()
+
+            let cur_len = cur_states.len().to_i64()
+            let mut ci = 0
+            while ci < cur_len invariant { ci >= 0 && ci <= cur_len } {
+                let s0: i64 = cur_states[ci]
+                let st_pos: i64 = cur_starts[ci] + 0
+                if found_start >= 0 && st_pos > found_start {
+                    ci += 1
+                    continue
+                }
+                if s0 >= 0 && s0 < n_states && visited[s0] != gen {
+                    visited.set(s0, gen)
+                    stack.push(s0)
+                    while !stack.is_empty() {
+                        let s = stack.pop().unwrap_or(-1)
+                        if s < 0 || s >= n_states {
+                            continue
+                        }
+                        let st = self.states[s]
+                        if st.kind == STATE_MATCH {
+                            if found_start < 0 || st_pos < found_start || (st_pos == found_start && pos > found_end) {
+                                found_start = st_pos
+                                found_end = pos
+                            }
+                        } else if st.kind == STATE_EPSILON {
+                            if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else if st.kind == STATE_SPLIT {
+                            if st.out2 >= 0 && st.out2 < n_states && visited[st.out2] != gen {
+                                visited.set(st.out2, gen)
+                                stack.push(st.out2)
+                            }
+                            if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else if st.kind == STATE_ANCHOR_START {
+                            if pos == 0 && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else if st.kind == STATE_ANCHOR_END {
+                            if pos == text_len && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                visited.set(st.out1, gen)
+                                stack.push(st.out1)
+                            }
+                        } else {
+                            active_states.push(s)
+                            active_starts.push(st_pos)
+                        }
+                    }
+                }
+                ci += 1
+            }
+
+            if pos == text_len {
+                break
+            }
+
+            let code = chars[pos].to_i64()
+            gen += 1
+            let mut next_states: Vec<i64> = Vec.new()
+            let mut next_starts: Vec<i64> = Vec.new()
+            let act_len = active_states.len().to_i64()
+            let mut ai = 0
+            while ai < act_len invariant { ai >= 0 && ai <= act_len } {
+                let s = active_states[ai]
+                let st_pos = active_starts[ai]
+                if found_start >= 0 && st_pos > found_start {
+                    ai += 1
+                    continue
+                }
+                let st = self.states[s]
+                if state_consumes_char(st, self.classes, code) {
+                    let nxt = st.out1
+                    if nxt >= 0 && nxt < n_states && visited[nxt] != gen {
+                        visited.set(nxt, gen)
+                        next_states.push(nxt)
+                        next_starts.push(st_pos)
+                    }
+                }
+                ai += 1
+            }
+
+            if found_start >= 0 && next_states.is_empty() {
+                break
+            }
+            cur_states = next_states
+            cur_starts = next_starts
+            gen += 1
+            pos += 1
+        }
+
+        if found_start >= 0 && found_end >= found_start {
+            let matched = slice_chars(chars, found_start, found_end)
+            Option.Some(Match {
+                start: found_start,
+                end: found_end,
+                text: matched,
+            })
+        } else {
+            Option.None
+        }
+    }
+
+    @sanctuary
+    pub fn find_first(self, text: str) -> Option<Match> {
+        let chars = text.chars()
+        self.find_first_from_chars(chars, 0)
+    }
+
+    @sanctuary
+    pub fn find_all(self, text: str) -> Vec<Match> {
+        let mut out: Vec<Match> = Vec.new()
+        if !self.valid {
+            return out
+        }
+        let chars = text.chars()
+        let text_len = chars.len().to_i64()
+        let mut offset = 0
+        while offset <= text_len invariant { offset >= 0 } {
+            let opt = self.find_first_from_chars(chars, offset)
+            match opt {
+                Option.Some(m) => {
+                    let next_off = if m.end > m.start { m.end + 0 } else { m.end + 1 }
+                    out.push(m)
+                    if next_off <= offset {
+                        break
+                    }
+                    offset = next_off
+                },
+                Option.None => {
+                    break
+                },
+            }
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Convenience Top-Level Functions
+// ============================================================================
+
+@sanctuary
+pub fn is_match(pattern: str, text: str) -> bool {
+    Regex.compile(pattern).is_match(text)
+}
+
+@sanctuary
+pub fn find_first(pattern: str, text: str) -> Option<Match> {
+    Regex.compile(pattern).find_first(text)
+}
+
+@sanctuary
+pub fn find_all(pattern: str, text: str) -> Vec<Match> {
+    Regex.compile(pattern).find_all(text)
+}
+
+// ============================================================================
+// Native Entry Point (Self-Check & ReDoS Linear-Time Benchmark)
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { Host } {
+        let re = Regex.compile("(a+)+b")
+        let mut evil = ""
+        let mut i = 0
+        while i < 40 invariant { i >= 0 && i <= 40 } {
+            evil.push_str("a")
+            i += 1
+        }
+        let non_match = re.is_match(evil)
+        let yes_match = re.is_match(evil + "b")
+        if !non_match && yes_match {
+            Stdio.println("stone/pkg/regex Thompson NFA OK: (a+)+b on 40x'a' -> linear O(n*m), states=${re.state_count()}")
+            return 0
+        }
+        Stdio.eprintln("stone/pkg/regex self-check failed")
+        return 1
+    }
+}
+
+// ============================================================================
+// Finite-State Verification Model (`verify`)
+// ============================================================================
+
+verify "thompson_nfa_linear_step_budget" {
+    // Models NFA frontier simulation over input of length 6 with 4 NFA states:
+    // proves total visited work is strictly bounded by (pos + 1) * num_states.
+    state pos: i64 = 0
+    state input_len: i64 = 6
+    state num_states: i64 = 4
+    state active: i64 = 1
+    state total_steps: i64 = 0
+    state matched: bool = false
+
+    action step_grow when pos < input_len && !matched && active < num_states {
+        active += 1
+        total_steps += active
+        pos += 1
+    }
+
+    action step_keep when pos < input_len && !matched && active > 0 {
+        total_steps += active
+        pos += 1
+    }
+
+    action step_shrink when pos < input_len && !matched && active > 1 {
+        active -= 1
+        total_steps += active
+        pos += 1
+    }
+
+    action accept when pos <= input_len && !matched && active > 0 {
+        matched = true
+    }
+
+    invariant { pos >= 0 && pos <= input_len }
+    invariant { active >= 1 && active <= num_states }
+    invariant { total_steps >= 0 && total_steps <= pos * num_states }
+    max_states = 512
+}
+
+// ============================================================================
+// Unit, ReDoS Stress & Property Tests
+// ============================================================================
+
+test "literals wildcards quantifiers alternation and grouping" {
+    assert is_match("petra", "super hanc petram")
+    assert !is_match("petra", "stone")
+    assert is_match("a.c", "abc")
+    assert !is_match("a.c", "a\nc")
+    assert is_match("ab*c", "ac")
+    assert is_match("ab*c", "abbbbc")
+    assert !is_match("ab+c", "ac")
+    assert is_match("ab+c", "abbc")
+    assert is_match("colou?r", "color")
+    assert is_match("colou?r", "colour")
+    assert !is_match("colou?r", "colouur")
+    assert is_match("cat|dog|stone", "written in stone")
+    assert is_match("(ab|cd)+e", "abcdabe")
+    assert !is_match("(ab|cd)+e", "abce")
+    assert is_match("a\\+b\\*c", "a+b*c")
+}
+
+test "character classes negation ranges and shorthands" {
+    assert is_match("^[a-z0-9_]+$", "stone_2026")
+    assert !is_match("^[a-z0-9_]+$", "Stone-2026")
+    assert is_match("^[^0-9]+$", "cathedral")
+    assert !is_match("^[^0-9]+$", "cathedral9")
+    assert is_match("^\\d{1}$|^\\d+$", "42019")
+    assert is_match("^\\d+$", "9876543210")
+    assert !is_match("^\\d+$", "987a")
+    assert is_match("^\\w+\\s+\\w+$", "ora\t  labora")
+    assert is_match("^\\D+$", "abcXYZ")
+    assert !is_match("^\\D+$", "abc5")
+    assert is_match("^[\\d-]+$", "2026-12-24")
+    assert is_match("^\\S+$", "veritas")
+    assert !is_match("^\\S+$", "ver itas")
+}
+
+test "anchors start and end" {
+    assert is_match("^stone", "stone language")
+    assert !is_match("^stone", "the stone language")
+    assert is_match("stone$", "written in stone")
+    assert !is_match("stone$", "stone age")
+    assert is_match("^exact$", "exact")
+    assert !is_match("^exact$", "not exact")
+    assert is_match("^$", "")
+    assert !is_match("^$", "x")
+}
+
+test "find_first and find_all leftmost longest extraction" {
+    let m1 = find_first("\\d+", "Order #42 costs 1950 denarii")
+    let mut got_m1 = false
+    match m1 {
+        Option.Some(m) => {
+            got_m1 = true
+            assert m.text == "42"
+            assert m.start == 7
+            assert m.end == 9
+        },
+        Option.None => {},
+    }
+    assert got_m1
+
+    let nums = find_all("\\d+", "v1.20.305 build 99")
+    assert nums.len().to_i64() == 4
+    assert nums[0].text == "1"
+    assert nums[1].text == "20"
+    assert nums[2].text == "305"
+    assert nums[3].text == "99"
+
+    let words = find_all("[A-Za-z]+", "Ora, et labora! 2026")
+    assert words.len().to_i64() == 3
+    assert words[0].text == "Ora"
+    assert words[1].text == "et"
+    assert words[2].text == "labora"
+
+    // Anchored find_all only matches at true string start
+    let anchored = find_all("^a+", "aaa bbb aaa")
+    assert anchored.len().to_i64() == 1
+    assert anchored[0].start == 0
+    assert anchored[0].text == "aaa"
+}
+
+test "redos immunity stress test: (a+)+b on 30 a's completes linearly" {
+    // Classic catastrophic backtracking regex that freezes backtracking engines
+    // (2^30 > 1 billion backtracks). Thompson NFA runs in O(n * m) immediately.
+    let re = Regex.compile("(a+)+b")
+    assert re.is_valid()
+    let evil30 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert evil30.len().to_i64() == 30
+    assert !re.is_match(evil30)
+    assert re.is_match(evil30 + "b")
+
+    let found = re.find_first(evil30 + "b")
+    let mut found_ok = false
+    match found {
+        Option.Some(m) => {
+            found_ok = true
+            assert m.start == 0
+            assert m.end == 31
+        },
+        Option.None => {},
+    }
+    assert found_ok
+
+    // Even nested (a*)*b on 35 a's finishes instantaneously
+    let re2 = Regex.compile("(a*)*b")
+    assert re2.is_valid()
+    assert !re2.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert re2.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+}
+
+test "lazy quantifiers preserve minimum repetition bounds" {
+    // Regression: `a+?` must require at least one 'a' (never parsed as `(a+)?`)
+    let re_plus_lazy = Regex.compile("a+?")
+    assert re_plus_lazy.is_valid()
+    assert !re_plus_lazy.is_match("")
+    assert !re_plus_lazy.is_match("bbb")
+    assert re_plus_lazy.is_match("a")
+    assert re_plus_lazy.is_match("aaa")
+    assert !is_match("^a+?$", "")
+    assert is_match("^a+?$", "a")
+    assert is_match("^a+?$", "aaa")
+    assert !is_match("^ab+?c$", "ac")
+    assert is_match("^ab+?c$", "abc")
+    assert is_match("^ab+?c$", "abbbc")
+
+    // `*?` and `??` allow zero repetitions
+    assert is_match("^a*?$", "")
+    assert is_match("^a*?$", "aaa")
+    assert is_match("^a??$", "")
+    assert is_match("^a??$", "a")
+    assert !is_match("^a??$", "aa")
+
+    // Stacked quantifiers are rejected cleanly
+    assert !Regex.compile("a++").is_valid()
+    assert !Regex.compile("a**").is_valid()
+    assert !Regex.compile("a+??").is_valid()
+}
+
+test "invalid regex patterns return invalid Regex cleanly" {
+    assert !Regex.compile("(abc").is_valid()
+    assert !Regex.compile("abc)").is_valid()
+    assert !Regex.compile("[a-z").is_valid()
+    assert !Regex.compile("*abc").is_valid()
+    assert !Regex.compile("abc\\").is_valid()
+    assert !Regex.compile("[z-a]").is_valid()
+}
+
+test "prop: compiled literal regex matches substring iff text contains it" (seed: u64, mut rng: Tape) {
+    let n = rng.range(1, 20)
+    let mut s = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let code = 97 + rng.range(0, 4)
+        s.push_str(code.to_char().to_str())
+        i += 1
+    }
+    let re = Regex.compile("ab")
+    assert re.is_valid()
+    assert re.is_match(s) == s.contains("ab")
+}

@@ -1,0 +1,2851 @@
+/// Stone-KiCad PCB Design Rules Check (DRC) Engine (`drc.stone`)
+///
+/// 100% `@sanctuary` pure (`use geom`, `use pcb`) high-performance PCB DRC:
+/// - Flat CSR-style spatial hash grid (`head`, `next_entry`, `entry_item`,
+///   `entry_kind` packed `Vec<i64>` arrays — zero `Map<i64, Vec<i64>>` heap
+///   allocations and zero inner-loop allocations).
+/// - Full KiCad 10 DRC rule suite: `track_width`, `via_diameter`,
+///   `via_hole_larger_than_pad`, `via_annular_width`, `clearance` (all 6
+///   copper pair kinds: track-track, track-via, track-pad, via-via, via-pad,
+///   pad-pad), `unconnected_items` (Union-Find ratsnest connectivity), and
+///   `courtyards_overlap` (sweep-line AABB overlap).
+/// - Both sequential (`run_pcb_drc`) and multi-core (`run_pcb_drc_parallel`
+///   via `@sanctuary` `Parallel.chunk_collect`) entrypoints returning 100%
+///   identical deterministic violation lists.
+/// - Two exhaustive BFS formal verification models:
+///   `verify "drc_undo_transaction_safety"` and
+///   `verify "netlist_union_find_invariants"`.
+
+use geom
+use pcb
+use zones
+use dru
+use lib
+
+pub struct DrcViolation {
+    pub rule: str,
+    pub rule_name: str,
+    pub severity: str,
+    pub message: str,
+    pub x: f64,
+    pub y: f64,
+    pub item_a: i64,
+    pub item_b: i64,
+}
+
+pub struct DrcReport {
+    pub violations: Vec<DrcViolation>,
+    pub tracks_checked: i64,
+    pub vias_checked: i64,
+    pub pads_checked: i64,
+    pub nets_checked: i64,
+    pub pair_tests: i64,
+}
+
+const GRID_INV_CELL: f64 = 0.5
+const GRID_MIN_BUCKETS: i64 = 256
+const GRID_MAX_BUCKETS: i64 = 131072
+const MAX_COORD_ABS: f64 = 1.0e6
+const MAX_CELLS_PER_ITEM: i64 = 4096
+
+const KIND_TRACK: i64 = 0
+const KIND_VIA: i64 = 1
+const KIND_PAD: i64 = 2
+
+struct SpatialGrid {
+    bucket_mask: i64,
+    offsets: Vec<i64>,
+    items: Vec<i64>,
+    t_cmin_x: Vec<i64>,
+    t_cmax_x: Vec<i64>,
+    t_cmin_y: Vec<i64>,
+    t_cmax_y: Vec<i64>,
+    v_cmin_x: Vec<i64>,
+    v_cmax_x: Vec<i64>,
+    v_cmin_y: Vec<i64>,
+    v_cmax_y: Vec<i64>,
+    p_cmin_x: Vec<i64>,
+    p_cmax_x: Vec<i64>,
+    p_cmin_y: Vec<i64>,
+    p_cmax_y: Vec<i64>,
+}
+
+struct TrackScanResult {
+    violations: Vec<DrcViolation>,
+    pair_tests: i64,
+}
+
+struct UnconnectedIndex {
+    total_nets_checked: i64,
+    active_net_ids: Vec<i64>,
+    active_head: Vec<i64>,
+    item_next: Vec<i64>,
+    item_kind: Vec<i64>,
+    item_idx: Vec<i64>,
+}
+
+// ============================================================================
+// Dynamic Power-of-Two Contiguous CSR Spatial Hash Grid (Zero Pointer-Chasing)
+// ============================================================================
+
+@inline
+@sanctuary
+fn coord_valid(v: f64) -> bool {
+    v.is_finite() && v.abs() <= MAX_COORD_ABS
+}
+
+@inline
+@sanctuary
+fn drc_hash_cell(cx: i64, cy: i64, mask: i64) -> i64 {
+    let mut h: u64 = ((cx as u64) & 0xFFFFFFFFu64).wrapping_mul(0x9E3779B185EBCA87u64) ^ (((cy as u64) & 0xFFFFFFFFu64).wrapping_mul(0xC2B2AE3D27D4EB4Fu64))
+    h = h ^ (h >> 33u64)
+    h = h.wrapping_mul(0xFF51AFD7ED558CCDu64)
+    h = h ^ (h >> 33u64)
+    (h as i64) & mask
+}
+
+@sanctuary
+fn build_spatial_grid(board: PcbBoard) -> SpatialGrid {
+    let n_tracks = board.tracks.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let n_pads = board.pads.len().to_i64()
+    let half_clr = if board.rules.min_clearance.is_finite() && board.rules.min_clearance > 0.0 {
+        0.5 * board.rules.min_clearance + 1.0e-6
+    } else {
+        1.0e-6
+    }
+
+    let mut t_cmin_x: Vec<i64> = Vec.with_capacity(n_tracks)
+    let mut t_cmax_x: Vec<i64> = Vec.with_capacity(n_tracks)
+    let mut t_cmin_y: Vec<i64> = Vec.with_capacity(n_tracks)
+    let mut t_cmax_y: Vec<i64> = Vec.with_capacity(n_tracks)
+    let mut total_refs: i64 = 0
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let mut i: i64 = 0
+    while i < n_tracks {
+        let x1 = tracks_v[i].x1
+        let y1 = tracks_v[i].y1
+        let x2 = tracks_v[i].x2
+        let y2 = tracks_v[i].y2
+        let w = tracks_v[i].width
+        if coord_valid(x1) && coord_valid(y1) && coord_valid(x2) && coord_valid(y2) && w.is_finite() && w >= 0.0 && w <= MAX_COORD_ABS {
+            let expand = 0.5 * w + half_clr
+            let min_x = (if x1 < x2 { x1 } else { x2 }) - expand
+            let max_x = (if x1 > x2 { x1 } else { x2 }) + expand
+            let min_y = (if y1 < y2 { y1 } else { y2 }) - expand
+            let max_y = (if y1 > y2 { y1 } else { y2 }) + expand
+            let cx0 = cell_coord(min_x, GRID_INV_CELL)
+            let cx1 = cell_coord(max_x, GRID_INV_CELL)
+            let cy0 = cell_coord(min_y, GRID_INV_CELL)
+            let cy1 = cell_coord(max_y, GRID_INV_CELL)
+            let span_x = cx1 - cx0 + 1
+            let span_y = cy1 - cy0 + 1
+            if span_x > 0 && span_y > 0 && span_x * span_y <= MAX_CELLS_PER_ITEM {
+                t_cmin_x.push(cx0)
+                t_cmax_x.push(cx1)
+                t_cmin_y.push(cy0)
+                t_cmax_y.push(cy1)
+                total_refs += span_x * span_y
+            } else {
+                t_cmin_x.push(1)
+                t_cmax_x.push(0)
+                t_cmin_y.push(1)
+                t_cmax_y.push(0)
+            }
+        } else {
+            t_cmin_x.push(1)
+            t_cmax_x.push(0)
+            t_cmin_y.push(1)
+            t_cmax_y.push(0)
+        }
+        i += 1
+    }
+
+    let mut v_cmin_x: Vec<i64> = Vec.with_capacity(n_vias)
+    let mut v_cmax_x: Vec<i64> = Vec.with_capacity(n_vias)
+    let mut v_cmin_y: Vec<i64> = Vec.with_capacity(n_vias)
+    let mut v_cmax_y: Vec<i64> = Vec.with_capacity(n_vias)
+
+    let vias_v: view Vec<BoardVia> = view board.vias
+    i = 0
+    while i < n_vias {
+        let vx = vias_v[i].x
+        let vy = vias_v[i].y
+        let vs = vias_v[i].size
+        if coord_valid(vx) && coord_valid(vy) && vs.is_finite() && vs >= 0.0 && vs <= MAX_COORD_ABS {
+            let expand = 0.5 * vs + half_clr
+            let cx0 = cell_coord(vx - expand, GRID_INV_CELL)
+            let cx1 = cell_coord(vx + expand, GRID_INV_CELL)
+            let cy0 = cell_coord(vy - expand, GRID_INV_CELL)
+            let cy1 = cell_coord(vy + expand, GRID_INV_CELL)
+            let span_x = cx1 - cx0 + 1
+            let span_y = cy1 - cy0 + 1
+            if span_x > 0 && span_y > 0 && span_x * span_y <= MAX_CELLS_PER_ITEM {
+                v_cmin_x.push(cx0)
+                v_cmax_x.push(cx1)
+                v_cmin_y.push(cy0)
+                v_cmax_y.push(cy1)
+                total_refs += span_x * span_y
+            } else {
+                v_cmin_x.push(1)
+                v_cmax_x.push(0)
+                v_cmin_y.push(1)
+                v_cmax_y.push(0)
+            }
+        } else {
+            v_cmin_x.push(1)
+            v_cmax_x.push(0)
+            v_cmin_y.push(1)
+            v_cmax_y.push(0)
+        }
+        i += 1
+    }
+
+    let mut p_cmin_x: Vec<i64> = Vec.with_capacity(n_pads)
+    let mut p_cmax_x: Vec<i64> = Vec.with_capacity(n_pads)
+    let mut p_cmin_y: Vec<i64> = Vec.with_capacity(n_pads)
+    let mut p_cmax_y: Vec<i64> = Vec.with_capacity(n_pads)
+
+    let pads_v: view Vec<BoardPad> = view board.pads
+    i = 0
+    while i < n_pads {
+        let px = pads_v[i].x
+        let py = pads_v[i].y
+        let sx = pads_v[i].sx
+        let sy = pads_v[i].sy
+        if coord_valid(px) && coord_valid(py) && sx.is_finite() && sy.is_finite() && sx >= 0.0 && sy >= 0.0 {
+            let diam = if sx > sy { sx } else { sy }
+            if diam <= MAX_COORD_ABS {
+                let expand = 0.5 * diam + half_clr
+                let cx0 = cell_coord(px - expand, GRID_INV_CELL)
+                let cx1 = cell_coord(px + expand, GRID_INV_CELL)
+                let cy0 = cell_coord(py - expand, GRID_INV_CELL)
+                let cy1 = cell_coord(py + expand, GRID_INV_CELL)
+                let span_x = cx1 - cx0 + 1
+                let span_y = cy1 - cy0 + 1
+                if span_x > 0 && span_y > 0 && span_x * span_y <= MAX_CELLS_PER_ITEM {
+                    p_cmin_x.push(cx0)
+                    p_cmax_x.push(cx1)
+                    p_cmin_y.push(cy0)
+                    p_cmax_y.push(cy1)
+                    total_refs += span_x * span_y
+                } else {
+                    p_cmin_x.push(1)
+                    p_cmax_x.push(0)
+                    p_cmin_y.push(1)
+                    p_cmax_y.push(0)
+                }
+            } else {
+                p_cmin_x.push(1)
+                p_cmax_x.push(0)
+                p_cmin_y.push(1)
+                p_cmax_y.push(0)
+            }
+        } else {
+            p_cmin_x.push(1)
+            p_cmax_x.push(0)
+            p_cmin_y.push(1)
+            p_cmax_y.push(0)
+        }
+        i += 1
+    }
+
+    // Dynamic power-of-two bucket table (load factor <= 0.5 -> ~16x fewer hash collisions!)
+    let mut nb: i64 = GRID_MIN_BUCKETS
+    let target: i64 = if total_refs * 2 > GRID_MIN_BUCKETS { total_refs * 2 } else { GRID_MIN_BUCKETS }
+    while nb < target && nb < GRID_MAX_BUCKETS {
+        nb = nb << 1
+    }
+    let mask = nb - 1
+
+    let mut offsets: Vec<i64> = Vec.new()
+    offsets.resize(nb + 1, 0)
+
+    // Pin span arrays as immutable views for zero-overhead Pass 2 & Pass 3 indexing
+    let t_x0_v: view Vec<i64> = view t_cmin_x
+    let t_x1_v: view Vec<i64> = view t_cmax_x
+    let t_y0_v: view Vec<i64> = view t_cmin_y
+    let t_y1_v: view Vec<i64> = view t_cmax_y
+    let v_x0_v: view Vec<i64> = view v_cmin_x
+    let v_x1_v: view Vec<i64> = view v_cmax_x
+    let v_y0_v: view Vec<i64> = view v_cmin_y
+    let v_y1_v: view Vec<i64> = view v_cmax_y
+    let p_x0_v: view Vec<i64> = view p_cmin_x
+    let p_x1_v: view Vec<i64> = view p_cmax_x
+    let p_y0_v: view Vec<i64> = view p_cmin_y
+    let p_y1_v: view Vec<i64> = view p_cmax_y
+
+    // Pass 2: count items per bucket
+    i = 0
+    while i < n_tracks {
+        let cx0 = t_x0_v[i]
+        let cx1 = t_x1_v[i]
+        if cx0 <= cx1 {
+            let cy0 = t_y0_v[i]
+            let cy1 = t_y1_v[i]
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b1 = drc_hash_cell(cx, cy, mask) + 1
+                    offsets.set(b1, offsets[b1] + 1)
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_vias {
+        let cx0 = v_x0_v[i]
+        let cx1 = v_x1_v[i]
+        if cx0 <= cx1 {
+            let cy0 = v_y0_v[i]
+            let cy1 = v_y1_v[i]
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b1 = drc_hash_cell(cx, cy, mask) + 1
+                    offsets.set(b1, offsets[b1] + 1)
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_pads {
+        let cx0 = p_x0_v[i]
+        let cx1 = p_x1_v[i]
+        if cx0 <= cx1 {
+            let cy0 = p_y0_v[i]
+            let cy1 = p_y1_v[i]
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b1 = drc_hash_cell(cx, cy, mask) + 1
+                    offsets.set(b1, offsets[b1] + 1)
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+
+    // Prefix sum -> CSR offsets + scatter cursor
+    let mut bk: i64 = 1
+    while bk <= nb {
+        offsets.set(bk, offsets[bk] + offsets[bk - 1])
+        bk += 1
+    }
+    let total_entries = offsets[nb]
+    let mut items: Vec<i64> = Vec.new()
+    items.resize(total_entries, 0)
+    let mut cursor: Vec<i64> = offsets.clone()
+
+    // Pass 3: scatter packed `(idx << 2) | kind` into contiguous CSR `items`
+    i = 0
+    while i < n_tracks {
+        let cx0 = t_x0_v[i]
+        let cx1 = t_x1_v[i]
+        if cx0 <= cx1 {
+            let packed = (i << 2) | KIND_TRACK
+            let cy0 = t_y0_v[i]
+            let cy1 = t_y1_v[i]
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, mask)
+                    let pos = cursor[b]
+                    items.set(pos, packed)
+                    cursor.set(b, pos + 1)
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_vias {
+        let cx0 = v_x0_v[i]
+        let cx1 = v_x1_v[i]
+        if cx0 <= cx1 {
+            let packed = (i << 2) | KIND_VIA
+            let cy0 = v_y0_v[i]
+            let cy1 = v_y1_v[i]
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, mask)
+                    let pos = cursor[b]
+                    items.set(pos, packed)
+                    cursor.set(b, pos + 1)
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_pads {
+        let cx0 = p_x0_v[i]
+        let cx1 = p_x1_v[i]
+        if cx0 <= cx1 {
+            let packed = (i << 2) | KIND_PAD
+            let cy0 = p_y0_v[i]
+            let cy1 = p_y1_v[i]
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, mask)
+                    let pos = cursor[b]
+                    items.set(pos, packed)
+                    cursor.set(b, pos + 1)
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+
+    SpatialGrid {
+        bucket_mask: mask,
+        offsets: move offsets,
+        items: move items,
+        t_cmin_x: move t_cmin_x,
+        t_cmax_x: move t_cmax_x,
+        t_cmin_y: move t_cmin_y,
+        t_cmax_y: move t_cmax_y,
+        v_cmin_x: move v_cmin_x,
+        v_cmax_x: move v_cmax_x,
+        v_cmin_y: move v_cmin_y,
+        v_cmax_y: move v_cmax_y,
+        p_cmin_x: move p_cmin_x,
+        p_cmax_x: move p_cmax_x,
+        p_cmin_y: move p_cmin_y,
+        p_cmax_y: move p_cmax_y,
+    }
+}
+
+// ============================================================================
+// Copper Clearance Kernels (Track-Track, Track-Via, Track-Pad, Via-Via, Via-Pad, Pad-Pad)
+// ============================================================================
+
+@inline
+@sanctuary
+fn vec_contains_i64(xs: Vec<i64>, val: i64) -> bool {
+    let n = xs.len().to_i64()
+    let mut k: i64 = 0
+    while k < n {
+        if xs[k] == val {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+/// Cold out-of-line clearance violation builder so inner clearance loops remain 100% pure scalar!
+@sanctuary
+fn drc_record_clearance(
+    mut out: Vec<DrcViolation>,
+    mut reported: Vec<i64>,
+    packed: i64,
+    label: str,
+    d2: f64,
+    sum_r: f64,
+    min_clr: f64,
+    vx: f64,
+    vy: f64,
+    item_a: i64,
+    item_b: i64,
+) -> () {
+    if !vec_contains_i64(reported, packed) {
+        reported.push(packed)
+        let gap = d2.sqrt() - sum_r
+        out.push(DrcViolation {
+            rule: "clearance",
+            rule_name: "",
+            severity: "error",
+            message: label + gap.to_str() + "mm < min " + min_clr.to_str() + "mm",
+            x: vx,
+            y: vy,
+            item_a: item_a,
+            item_b: item_b,
+        })
+    }
+}
+
+/// Checks clearance for tracks in `[lo, hi)` against tracks (`j > i`), all vias,
+/// and all pads using the read-only spatial grid. Thread-safe for `Parallel.chunk_collect`.
+@sanctuary
+fn drc_scan_track_range(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> TrackScanResult {
+    let mut out: Vec<DrcViolation> = Vec.new()
+    let mut reported: Vec<i64> = Vec.with_capacity(8)
+    let mut tests: i64 = 0
+    let min_clr = board.rules.min_clearance
+    let n_tracks = board.tracks.len().to_i64()
+    let start = if lo < 0 { 0 } else { lo }
+    let end = if hi > n_tracks { n_tracks } else { hi }
+    let bmask = grid.bucket_mask
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let offsets_v: view Vec<i64> = view grid.offsets
+    let items_v: view Vec<i64> = view grid.items
+    let tcmin_x: view Vec<i64> = view grid.t_cmin_x
+    let tcmax_x: view Vec<i64> = view grid.t_cmax_x
+    let tcmin_y: view Vec<i64> = view grid.t_cmin_y
+    let tcmax_y: view Vec<i64> = view grid.t_cmax_y
+
+    let mut i = start
+    while i < end {
+        let cx0: i64 = tcmin_x[i]
+        let cx1: i64 = tcmax_x[i]
+        if cx0 <= cx1 {
+            let cy0: i64 = tcmin_y[i]
+            let cy1: i64 = tcmax_y[i]
+
+            let ax1 = tracks_v[i].x1
+            let ay1 = tracks_v[i].y1
+            let ax2 = tracks_v[i].x2
+            let ay2 = tracks_v[i].y2
+            let aw = tracks_v[i].width
+            let ahw = 0.5 * aw
+            let ahw_clr = ahw + min_clr
+            let alayer_cu = tracks_v[i].layer_mask & LAYER_ALL_CU
+            let anet = tracks_v[i].net
+            let aid = tracks_v[i].id
+
+            let a_min_x = if ax1 < ax2 { ax1 } else { ax2 }
+            let a_max_x = if ax1 > ax2 { ax1 } else { ax2 }
+            let a_min_y = if ay1 < ay2 { ay1 } else { ay2 }
+            let a_max_y = if ay1 > ay2 { ay1 } else { ay2 }
+
+            reported.clear()
+
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, bmask)
+                    let mut p = offsets_v[b]
+                    let p_end = offsets_v[b + 1]
+                    while p < p_end {
+                        let packed = items_v[p]
+                        p += 1
+                        let ekind = packed & 3
+                        let j = packed >> 2
+
+                        if ekind == KIND_TRACK {
+                            if j <= i {
+                                continue
+                            }
+                            let bnet = tracks_v[j].net
+                            if anet == bnet && anet != 0 {
+                                continue
+                            }
+                            if (alayer_cu & tracks_v[j].layer_mask) == 0u64 {
+                                continue
+                            }
+                            let bx1 = tracks_v[j].x1
+                            let bx2 = tracks_v[j].x2
+                            let bw = tracks_v[j].width
+                            let req = ahw_clr + 0.5 * bw
+
+                            let b_min_x = if bx1 < bx2 { bx1 } else { bx2 }
+                            let b_max_x = if bx1 > bx2 { bx1 } else { bx2 }
+                            if a_max_x + req <= b_min_x || b_max_x + req <= a_min_x {
+                                continue
+                            }
+                            let by1 = tracks_v[j].y1
+                            let by2 = tracks_v[j].y2
+                            let b_min_y = if by1 < by2 { by1 } else { by2 }
+                            let b_max_y = if by1 > by2 { by1 } else { by2 }
+                            if a_max_y + req <= b_min_y || b_max_y + req <= a_min_y {
+                                continue
+                            }
+
+                            tests += 1
+                            let req_eff = req - 1.0e-9
+                            if req_eff > 0.0 {
+                                let d2 = seg_seg_dist_sq(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+                                if d2 < req_eff * req_eff {
+                                    drc_record_clearance(
+                                        mut out, mut reported, packed,
+                                        "Track-to-track clearance ",
+                                        d2, ahw + 0.5 * bw, min_clr,
+                                        0.25 * (ax1 + ax2 + bx1 + bx2),
+                                        0.25 * (ay1 + ay2 + by1 + by2),
+                                        aid, tracks_v[j].id,
+                                    )
+                                }
+                            }
+                        } else if ekind == KIND_VIA {
+                            let vnet = vias_v[j].net
+                            if anet == vnet && anet != 0 {
+                                continue
+                            }
+                            if (alayer_cu & vias_v[j].layer_mask) == 0u64 {
+                                continue
+                            }
+                            let vx = vias_v[j].x
+                            let vs = vias_v[j].size
+                            let req = ahw_clr + 0.5 * vs
+                            if a_max_x + req <= vx || vx + req <= a_min_x {
+                                continue
+                            }
+                            let vy = vias_v[j].y
+                            if a_max_y + req <= vy || vy + req <= a_min_y {
+                                continue
+                            }
+                            tests += 1
+                            let req_eff = req - 1.0e-9
+                            if req_eff > 0.0 {
+                                let d2 = pt_seg_dist_sq(vx, vy, ax1, ay1, ax2, ay2)
+                                if d2 < req_eff * req_eff {
+                                    drc_record_clearance(
+                                        mut out, mut reported, packed,
+                                        "Track-to-via clearance ",
+                                        d2, ahw + 0.5 * vs, min_clr,
+                                        vx, vy, aid, vias_v[j].id,
+                                    )
+                                }
+                            }
+                        } else {
+                            let pnet = pads_v[j].net
+                            if anet == pnet && anet != 0 {
+                                continue
+                            }
+                            if (alayer_cu & pads_v[j].layer_mask) == 0u64 {
+                                continue
+                            }
+                            let px = pads_v[j].x
+                            let psx = pads_v[j].sx
+                            let psy = pads_v[j].sy
+                            let pdiam = if psx > psy { psx } else { psy }
+                            let req = ahw_clr + 0.5 * pdiam
+                            if a_max_x + req <= px || px + req <= a_min_x {
+                                continue
+                            }
+                            let py = pads_v[j].y
+                            if a_max_y + req <= py || py + req <= a_min_y {
+                                continue
+                            }
+                            tests += 1
+                            let req_eff = req - 1.0e-9
+                            if req_eff > 0.0 {
+                                let d2 = pt_seg_dist_sq(px, py, ax1, ay1, ax2, ay2)
+                                if d2 < req_eff * req_eff {
+                                    drc_record_clearance(
+                                        mut out, mut reported, packed,
+                                        "Track-to-pad clearance ",
+                                        d2, ahw + 0.5 * pdiam, min_clr,
+                                        px, py, aid, pads_v[j].id,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+
+    TrackScanResult {
+        violations: move out,
+        pair_tests: tests,
+    }
+}
+
+@sanctuary
+fn drc_scan_track_range_viols(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let res = drc_scan_track_range(board, grid, lo, hi)
+    res.violations
+}
+
+/// Checks via-to-via (`vj > vi`) and via-to-pad clearances in `[lo, hi)` using the CSR grid.
+@sanctuary
+fn drc_scan_via_range(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> TrackScanResult {
+    let mut out: Vec<DrcViolation> = Vec.new()
+    let n_vias = board.vias.len().to_i64()
+    let start = if lo < 0 { 0 } else { lo }
+    let end = if hi > n_vias { n_vias } else { hi }
+    let min_clr = board.rules.min_clearance
+    let bmask = grid.bucket_mask
+    let mut reported: Vec<i64> = Vec.with_capacity(8)
+    let mut tests: i64 = 0
+
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let offsets_v: view Vec<i64> = view grid.offsets
+    let items_v: view Vec<i64> = view grid.items
+    let vcmin_x: view Vec<i64> = view grid.v_cmin_x
+    let vcmax_x: view Vec<i64> = view grid.v_cmax_x
+    let vcmin_y: view Vec<i64> = view grid.v_cmin_y
+    let vcmax_y: view Vec<i64> = view grid.v_cmax_y
+
+    let mut i: i64 = start
+    while i < end {
+        let cx0: i64 = vcmin_x[i]
+        let cx1: i64 = vcmax_x[i]
+        if cx0 <= cx1 {
+            let cy0: i64 = vcmin_y[i]
+            let cy1: i64 = vcmax_y[i]
+            let vx = vias_v[i].x
+            let vy = vias_v[i].y
+            let vs = vias_v[i].size
+            let vr = 0.5 * vs
+            let vlayer = vias_v[i].layer_mask
+            let vnet = vias_v[i].net
+            let vid = vias_v[i].id
+
+            reported.clear()
+
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, bmask)
+                    let mut p = offsets_v[b]
+                    let p_end = offsets_v[b + 1]
+                    while p < p_end {
+                        let packed = items_v[p]
+                        p += 1
+                        let ekind = packed & 3
+                        let j = packed >> 2
+
+                        if ekind == KIND_VIA {
+                            if j <= i {
+                                continue
+                            }
+                            let bnet = vias_v[j].net
+                            if vnet == bnet && vnet != 0 {
+                                continue
+                            }
+                            if !lset_shares_copper(vlayer, vias_v[j].layer_mask) {
+                                continue
+                            }
+                            let bx = vias_v[j].x
+                            let bs = vias_v[j].size
+                            let req = vr + 0.5 * bs + min_clr
+                            let dx = vx - bx
+                            if dx.abs() >= req {
+                                continue
+                            }
+                            let by = vias_v[j].y
+                            let dy = vy - by
+                            if dy.abs() >= req {
+                                continue
+                            }
+                            tests += 1
+                            let req_eff = req - 1.0e-9
+                            let d2 = dx * dx + dy * dy
+                            if req_eff > 0.0 && d2 < req_eff * req_eff {
+                                drc_record_clearance(
+                                    mut out, mut reported, packed,
+                                    "Via-to-via clearance ",
+                                    d2, vr + 0.5 * bs, min_clr,
+                                    0.5 * (vx + bx), 0.5 * (vy + by),
+                                    vid, vias_v[j].id,
+                                )
+                            }
+                        } else if ekind == KIND_PAD {
+                            let pnet = pads_v[j].net
+                            if vnet == pnet && vnet != 0 {
+                                continue
+                            }
+                            if !lset_shares_copper(vlayer, pads_v[j].layer_mask) {
+                                continue
+                            }
+                            let px = pads_v[j].x
+                            let psx = pads_v[j].sx
+                            let psy = pads_v[j].sy
+                            let pdiam = if psx > psy { psx } else { psy }
+                            let req = vr + 0.5 * pdiam + min_clr
+                            let dx = vx - px
+                            if dx.abs() >= req {
+                                continue
+                            }
+                            let py = pads_v[j].y
+                            let dy = vy - py
+                            if dy.abs() >= req {
+                                continue
+                            }
+                            tests += 1
+                            let req_eff = req - 1.0e-9
+                            let d2 = dx * dx + dy * dy
+                            if req_eff > 0.0 && d2 < req_eff * req_eff {
+                                drc_record_clearance(
+                                    mut out, mut reported, packed,
+                                    "Via-to-pad clearance ",
+                                    d2, vr + 0.5 * pdiam, min_clr,
+                                    0.5 * (vx + px), 0.5 * (vy + py),
+                                    vid, pads_v[j].id,
+                                )
+                            }
+                        }
+                    }
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+    TrackScanResult {
+        violations: move out,
+        pair_tests: tests,
+    }
+}
+
+@sanctuary
+fn drc_scan_via_range_viols(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let res = drc_scan_via_range(board, grid, lo, hi)
+    res.violations
+}
+
+/// Checks pad-to-pad (`pj > pi`) clearances in `[lo, hi)` using the CSR grid.
+@sanctuary
+fn drc_scan_pad_range(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> TrackScanResult {
+    let mut out: Vec<DrcViolation> = Vec.new()
+    let n_pads = board.pads.len().to_i64()
+    let start = if lo < 0 { 0 } else { lo }
+    let end = if hi > n_pads { n_pads } else { hi }
+    let min_clr = board.rules.min_clearance
+    let bmask = grid.bucket_mask
+    let mut reported: Vec<i64> = Vec.with_capacity(8)
+    let mut tests: i64 = 0
+
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let offsets_v: view Vec<i64> = view grid.offsets
+    let items_v: view Vec<i64> = view grid.items
+    let pcmin_x: view Vec<i64> = view grid.p_cmin_x
+    let pcmax_x: view Vec<i64> = view grid.p_cmax_x
+    let pcmin_y: view Vec<i64> = view grid.p_cmin_y
+    let pcmax_y: view Vec<i64> = view grid.p_cmax_y
+
+    let mut i: i64 = start
+    while i < end {
+        let cx0: i64 = pcmin_x[i]
+        let cx1: i64 = pcmax_x[i]
+        if cx0 <= cx1 {
+            let cy0: i64 = pcmin_y[i]
+            let cy1: i64 = pcmax_y[i]
+            let ax = pads_v[i].x
+            let ay = pads_v[i].y
+            let asx = pads_v[i].sx
+            let asy = pads_v[i].sy
+            let adiam = if asx > asy { asx } else { asy }
+            let ar = 0.5 * adiam
+            let alayer = pads_v[i].layer_mask
+            let anet = pads_v[i].net
+            let afp = pads_v[i].fp_idx
+            let aid = pads_v[i].id
+
+            reported.clear()
+
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, bmask)
+                    let mut p = offsets_v[b]
+                    let p_end = offsets_v[b + 1]
+                    while p < p_end {
+                        let packed = items_v[p]
+                        p += 1
+                        let ekind = packed & 3
+                        let j = packed >> 2
+
+                        if ekind == KIND_PAD && j > i {
+                            let bnet = pads_v[j].net
+                            let bfp = pads_v[j].fp_idx
+                            let distinct_nets = (anet != bnet) || (anet == 0 && bnet == 0 && afp != bfp)
+                            if !distinct_nets {
+                                continue
+                            }
+                            if !lset_shares_copper(alayer, pads_v[j].layer_mask) {
+                                continue
+                            }
+                            let bx = pads_v[j].x
+                            let bsx = pads_v[j].sx
+                            let bsy = pads_v[j].sy
+                            let bdiam = if bsx > bsy { bsx } else { bsy }
+                            let req = ar + 0.5 * bdiam + min_clr
+                            let dx = ax - bx
+                            if dx.abs() >= req {
+                                continue
+                            }
+                            let by = pads_v[j].y
+                            let dy = ay - by
+                            if dy.abs() >= req {
+                                continue
+                            }
+                            tests += 1
+                            let req_eff = req - 1.0e-9
+                            let d2 = dx * dx + dy * dy
+                            if req_eff > 0.0 && d2 < req_eff * req_eff {
+                                drc_record_clearance(
+                                    mut out, mut reported, packed,
+                                    "Pad-to-pad clearance ",
+                                    d2, ar + 0.5 * bdiam, min_clr,
+                                    0.5 * (ax + bx), 0.5 * (ay + by),
+                                    aid, pads_v[j].id,
+                                )
+                            }
+                        }
+                    }
+                    cx += 1
+                }
+                cy += 1
+            }
+        }
+        i += 1
+    }
+    TrackScanResult {
+        violations: move out,
+        pair_tests: tests,
+    }
+}
+
+@sanctuary
+fn drc_scan_pad_range_viols(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let res = drc_scan_pad_range(board, grid, lo, hi)
+    res.violations
+}
+
+// ============================================================================
+// Ratsnest Connectivity (`unconnected_items` via Path-Compressed Union-Find)
+// ============================================================================
+
+@inline
+@sanctuary
+fn drc_uf_find(mut parent: Vec<i64>, start: i64) -> i64 {
+    let mut root = start
+    while parent[root] != root {
+        root = parent[root]
+    }
+    let mut cur = start
+    while cur != root {
+        let nxt = parent[cur]
+        parent.set(cur, root)
+        cur = nxt
+    }
+    root
+}
+
+@inline
+@sanctuary
+fn drc_uf_union(mut parent: Vec<i64>, mut rank: Vec<i64>, a: i64, b: i64) -> () {
+    let ra = drc_uf_find(mut parent, a)
+    let rb = drc_uf_find(mut parent, b)
+    if ra == rb {
+        return ()
+    }
+    let rka = rank[ra]
+    let rkb = rank[rb]
+    if rka < rkb {
+        parent.set(ra, rb)
+    } else if rka > rkb {
+        parent.set(rb, ra)
+    } else {
+        parent.set(rb, ra)
+        rank.set(ra, rka + 1)
+    }
+}
+
+@inline
+@sanctuary
+fn conn_items_touch(
+    ka: i64, ax1: f64, ay1: f64, ax2: f64, ay2: f64, ra: f64, ma: u64,
+    kb: i64, bx1: f64, by1: f64, bx2: f64, by2: f64, rb: f64, mb: u64,
+) -> bool {
+    if !lset_shares_copper(ma, mb) {
+        return false
+    }
+    let tol = ra + rb + 0.01
+    let tol2 = tol * tol
+    if ka == KIND_TRACK && kb == KIND_TRACK {
+        return seg_seg_dist_sq(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2) <= tol2
+    }
+    if ka == KIND_TRACK {
+        return pt_seg_dist_sq(bx1, by1, ax1, ay1, ax2, ay2) <= tol2
+    }
+    if kb == KIND_TRACK {
+        return pt_seg_dist_sq(ax1, ay1, bx1, by1, bx2, by2) <= tol2
+    }
+    let dx = ax1 - bx1
+    let dy = ay1 - by1
+    dx * dx + dy * dy <= tol2
+}
+
+/// Builds flat per-net item lists for all active nets (>= 2 pads).
+@sanctuary
+fn build_unconnected_index(board: PcbBoard) -> UnconnectedIndex {
+    let n_pads = board.pads.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let n_tracks = board.tracks.len().to_i64()
+    let n_net_names = board.net_names.len().to_i64()
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+
+    let mut dense_cap: i64 = n_net_names + 16
+    if dense_cap < 256 {
+        dense_cap = 256
+    }
+    if dense_cap > 65536 {
+        dense_cap = 65536
+    }
+    let mut dense_seen: Vec<i64> = Vec.new()
+    dense_seen.resize(dense_cap, 0)
+    let mut dense_pad_cnt: Vec<i64> = Vec.new()
+    dense_pad_cnt.resize(dense_cap, 0)
+    let mut dense_active: Vec<i64> = Vec.new()
+    dense_active.resize(dense_cap, -1)
+
+    let mut pad_counts: Map<i64, i64> = Map.new()
+    let mut all_nets_sparse: Set<i64> = Set.new()
+    let mut dense_net_total: i64 = 0
+
+    let mut i: i64 = 0
+    while i < n_pads {
+        let nid: i64 = pads_v[i].net
+        if nid > 0 {
+            if nid < dense_cap {
+                if dense_seen[nid] == 0 {
+                    dense_seen.set(nid, 1)
+                    dense_net_total += 1
+                }
+                dense_pad_cnt.set(nid, dense_pad_cnt[nid] + 1)
+            } else {
+                let _ = all_nets_sparse.insert(nid)
+                let _ = pad_counts.insert(nid, pad_counts.get_or(nid, 0) + 1)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_vias {
+        let nid: i64 = vias_v[i].net
+        if nid > 0 {
+            if nid < dense_cap {
+                if dense_seen[nid] == 0 {
+                    dense_seen.set(nid, 1)
+                    dense_net_total += 1
+                }
+            } else {
+                let _ = all_nets_sparse.insert(nid)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_tracks {
+        let nid: i64 = tracks_v[i].net
+        if nid > 0 {
+            if nid < dense_cap {
+                if dense_seen[nid] == 0 {
+                    dense_seen.set(nid, 1)
+                    dense_net_total += 1
+                }
+            } else {
+                let _ = all_nets_sparse.insert(nid)
+            }
+        }
+        i += 1
+    }
+    let total_nets_checked = dense_net_total + all_nets_sparse.len().to_i64()
+
+    let mut net_to_active: Map<i64, i64> = Map.new()
+    let mut active_net_ids: Vec<i64> = Vec.new()
+    let mut active_head: Vec<i64> = Vec.new()
+
+    i = 0
+    while i < n_pads {
+        let nid: i64 = pads_v[i].net
+        if nid > 0 {
+            if nid < dense_cap {
+                if dense_pad_cnt[nid] >= 2 && dense_active[nid] < 0 {
+                    let aid = active_net_ids.len().to_i64()
+                    dense_active.set(nid, aid)
+                    active_net_ids.push(nid)
+                    active_head.push(-1)
+                }
+            } else if pad_counts.get_or(nid, 0) >= 2 && net_to_active.get_or(nid, -1) < 0 {
+                let aid = active_net_ids.len().to_i64()
+                let _ = net_to_active.insert(nid, aid)
+                active_net_ids.push(nid)
+                active_head.push(-1)
+            }
+        }
+        i += 1
+    }
+
+    let n_active = active_net_ids.len().to_i64()
+    if n_active == 0 {
+        return UnconnectedIndex {
+            total_nets_checked: total_nets_checked,
+            active_net_ids: move active_net_ids,
+            active_head: move active_head,
+            item_next: Vec.new(),
+            item_kind: Vec.new(),
+            item_idx: Vec.new(),
+        }
+    }
+
+    let mut item_next: Vec<i64> = Vec.with_capacity(n_pads + n_vias + n_tracks)
+    let mut item_kind: Vec<i64> = Vec.with_capacity(n_pads + n_vias + n_tracks)
+    let mut item_idx: Vec<i64> = Vec.with_capacity(n_pads + n_vias + n_tracks)
+
+    i = 0
+    while i < n_pads {
+        let nid: i64 = pads_v[i].net
+        let aid = if nid > 0 && nid < dense_cap { dense_active[nid] } else if nid > 0 { net_to_active.get_or(nid, -1) } else { -1 }
+        if aid >= 0 && coord_valid(pads_v[i].x) && coord_valid(pads_v[i].y) {
+            let eid = item_idx.len().to_i64()
+            item_idx.push(i)
+            item_kind.push(KIND_PAD)
+            item_next.push(active_head[aid])
+            active_head.set(aid, eid)
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_vias {
+        let nid: i64 = vias_v[i].net
+        let aid = if nid > 0 && nid < dense_cap { dense_active[nid] } else if nid > 0 { net_to_active.get_or(nid, -1) } else { -1 }
+        if aid >= 0 && coord_valid(vias_v[i].x) && coord_valid(vias_v[i].y) {
+            let eid = item_idx.len().to_i64()
+            item_idx.push(i)
+            item_kind.push(KIND_VIA)
+            item_next.push(active_head[aid])
+            active_head.set(aid, eid)
+        }
+        i += 1
+    }
+    i = 0
+    while i < n_tracks {
+        let nid: i64 = tracks_v[i].net
+        let aid = if nid > 0 && nid < dense_cap { dense_active[nid] } else if nid > 0 { net_to_active.get_or(nid, -1) } else { -1 }
+        if aid >= 0
+            && coord_valid(tracks_v[i].x1)
+            && coord_valid(tracks_v[i].y1)
+            && coord_valid(tracks_v[i].x2)
+            && coord_valid(tracks_v[i].y2)
+        {
+            let eid = item_idx.len().to_i64()
+            item_idx.push(i)
+            item_kind.push(KIND_TRACK)
+            item_next.push(active_head[aid])
+            active_head.set(aid, eid)
+        }
+        i += 1
+    }
+
+    UnconnectedIndex {
+        total_nets_checked: total_nets_checked,
+        active_net_ids: move active_net_ids,
+        active_head: move active_head,
+        item_next: move item_next,
+        item_kind: move item_kind,
+        item_idx: move item_idx,
+    }
+}
+
+/// Checks disconnected copper islands for active nets in `[lo, hi)` (thread-safe for `Parallel.chunk_collect`).
+/// When `check_isolated` is `true`, also emits `isolated_copper` for track/via islands not connected to any pad.
+@sanctuary
+fn drc_check_unconnected_range_ext(
+    board: PcbBoard,
+    uindex: UnconnectedIndex,
+    lo: i64,
+    hi: i64,
+    check_isolated: bool,
+) -> Vec<DrcViolation> {
+    let mut out: Vec<DrcViolation> = Vec.new()
+    let n_active = uindex.active_net_ids.len().to_i64()
+    let n_net_names = board.net_names.len().to_i64()
+    let start = if lo < 0 { 0 } else { lo }
+    let end = if hi > n_active { n_active } else { hi }
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let active_net_ids_v: view Vec<i64> = view uindex.active_net_ids
+    let active_head_v: view Vec<i64> = view uindex.active_head
+    let item_next_v: view Vec<i64> = view uindex.item_next
+    let item_kind_v: view Vec<i64> = view uindex.item_kind
+    let item_idx_v: view Vec<i64> = view uindex.item_idx
+
+    let mut lk: Vec<i64> = Vec.new()
+    let mut lx1: Vec<f64> = Vec.new()
+    let mut ly1: Vec<f64> = Vec.new()
+    let mut lx2: Vec<f64> = Vec.new()
+    let mut ly2: Vec<f64> = Vec.new()
+    let mut lrad: Vec<f64> = Vec.new()
+    let mut lmask: Vec<u64> = Vec.new()
+    let mut pad_local_ids: Vec<i64> = Vec.new()
+    let mut parent: Vec<i64> = Vec.new()
+    let mut rank: Vec<i64> = Vec.new()
+
+    let local_buckets: i64 = 4096
+    let local_mask: i64 = 4095
+    let mut lhead: Vec<i64> = Vec.new()
+    let mut lnext: Vec<i64> = Vec.new()
+    let mut litem: Vec<i64> = Vec.new()
+
+    let mut a: i64 = start
+    while a < end {
+        let nid: i64 = active_net_ids_v[a]
+        lk.clear()
+        lx1.clear()
+        ly1.clear()
+        lx2.clear()
+        ly2.clear()
+        lrad.clear()
+        lmask.clear()
+        pad_local_ids.clear()
+
+        let mut cur = active_head_v[a]
+        while cur >= 0 {
+            let k = item_kind_v[cur]
+            let idx = item_idx_v[cur]
+            let lid = lk.len().to_i64()
+            if k == KIND_PAD {
+                let px = pads_v[idx].x
+                let py = pads_v[idx].y
+                let sx = pads_v[idx].sx
+                let sy = pads_v[idx].sy
+                let d = if sx > sy { sx } else { sy }
+                let r = if d.is_finite() && d > 0.0 { 0.5 * d } else { 0.0 }
+                lk.push(KIND_PAD)
+                lx1.push(px)
+                ly1.push(py)
+                lx2.push(px)
+                ly2.push(py)
+                lrad.push(r)
+                lmask.push(pads_v[idx].layer_mask)
+                pad_local_ids.push(lid)
+            } else if k == KIND_VIA {
+                let vx = vias_v[idx].x
+                let vy = vias_v[idx].y
+                let vs = vias_v[idx].size
+                let r = if vs.is_finite() && vs > 0.0 { 0.5 * vs } else { 0.0 }
+                lk.push(KIND_VIA)
+                lx1.push(vx)
+                ly1.push(vy)
+                lx2.push(vx)
+                ly2.push(vy)
+                lrad.push(r)
+                lmask.push(vias_v[idx].layer_mask)
+            } else {
+                let w = tracks_v[idx].width
+                let r = if w.is_finite() && w > 0.0 { 0.5 * w } else { 0.0 }
+                lk.push(KIND_TRACK)
+                lx1.push(tracks_v[idx].x1)
+                ly1.push(tracks_v[idx].y1)
+                lx2.push(tracks_v[idx].x2)
+                ly2.push(tracks_v[idx].y2)
+                lrad.push(r)
+                lmask.push(tracks_v[idx].layer_mask)
+            }
+            cur = item_next_v[cur]
+        }
+
+        let m = lk.len().to_i64()
+        let n_net_pads = pad_local_ids.len().to_i64()
+        if n_net_pads >= 2 {
+            parent.clear()
+            rank.clear()
+            let mut u: i64 = 0
+            while u < m {
+                parent.push(u)
+                rank.push(0)
+                u += 1
+            }
+
+            if m <= 64 {
+                let mut p: i64 = 0
+                while p < m {
+                    let mut q = p + 1
+                    while q < m {
+                        let rp = drc_uf_find(mut parent, p)
+                        let rq = drc_uf_find(mut parent, q)
+                        if rp != rq {
+                            if conn_items_touch(
+                                lk[p], lx1[p], ly1[p], lx2[p], ly2[p], lrad[p], lmask[p],
+                                lk[q], lx1[q], ly1[q], lx2[q], ly2[q], lrad[q], lmask[q],
+                            ) {
+                                drc_uf_union(mut parent, mut rank, p, q)
+                            }
+                        }
+                        q += 1
+                    }
+                    p += 1
+                }
+            } else {
+                lhead.clear()
+                lhead.resize(local_buckets, -1)
+                lnext.clear()
+                litem.clear()
+
+                let mut p: i64 = 0
+                while p < m {
+                    let r = (if lrad[p] > 50.0 { 50.0 } else { lrad[p] }) + 0.05
+                    let min_x = (if lx1[p] < lx2[p] { lx1[p] } else { lx2[p] }) - r
+                    let max_x = (if lx1[p] > lx2[p] { lx1[p] } else { lx2[p] }) + r
+                    let min_y = (if ly1[p] < ly2[p] { ly1[p] } else { ly2[p] }) - r
+                    let max_y = (if ly1[p] > ly2[p] { ly1[p] } else { ly2[p] }) + r
+                    let cx0 = cell_coord(min_x, GRID_INV_CELL)
+                    let mut cx1 = cell_coord(max_x, GRID_INV_CELL)
+                    let cy0 = cell_coord(min_y, GRID_INV_CELL)
+                    let mut cy1 = cell_coord(max_y, GRID_INV_CELL)
+                    if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 1024 {
+                        cx1 = cx0
+                        cy1 = cy0
+                    }
+                    let mut cy = cy0
+                    while cy <= cy1 {
+                        let mut cx = cx0
+                        while cx <= cx1 {
+                            let bk = drc_hash_cell(cx, cy, local_mask)
+                            let mut e = lhead[bk]
+                            while e >= 0 {
+                                let prev = litem[e]
+                                e = lnext[e]
+                                let rp = drc_uf_find(mut parent, p)
+                                let rprev = drc_uf_find(mut parent, prev)
+                                if rp != rprev {
+                                    if conn_items_touch(
+                                        lk[p], lx1[p], ly1[p], lx2[p], ly2[p], lrad[p], lmask[p],
+                                        lk[prev], lx1[prev], ly1[prev], lx2[prev], ly2[prev], lrad[prev], lmask[prev],
+                                    ) {
+                                        drc_uf_union(mut parent, mut rank, p, prev)
+                                    }
+                                }
+                            }
+                            let ne = litem.len().to_i64()
+                            litem.push(p)
+                            lnext.push(lhead[bk])
+                            lhead.set(bk, ne)
+                            cx += 1
+                        }
+                        cy += 1
+                    }
+                    p += 1
+                }
+            }
+
+            let mut pad_roots: Vec<i64> = Vec.new()
+            let mut pi: i64 = 0
+            while pi < n_net_pads {
+                let r = drc_uf_find(mut parent, pad_local_ids[pi])
+                if !vec_contains_i64(pad_roots, r) {
+                    pad_roots.push(r)
+                }
+                pi += 1
+            }
+
+            let n_islands = pad_roots.len().to_i64()
+            if n_islands > 1 {
+                let nname = if nid >= 0 && nid < n_net_names && !board.net_names[nid].is_empty() {
+                    board.net_names[nid].clone()
+                } else {
+                    "net_" + nid.to_str()
+                }
+                let first_pad = pad_local_ids[n_net_pads - 1]
+                let missing = n_islands - 1
+                let mut k: i64 = 0
+                while k < missing {
+                    out.push(DrcViolation {
+                        rule: "unconnected_items",
+                        rule_name: "",
+                        severity: "error",
+                        message: "Unconnected items on net '" + nname + "' (" + n_islands.to_str() + " disconnected pad islands)",
+                        x: lx1[first_pad],
+                        y: ly1[first_pad],
+                        item_a: nid,
+                        item_b: k,
+                    })
+                    k += 1
+                }
+            }
+
+            if check_isolated {
+                let mut iso_roots: Vec<i64> = Vec.new()
+                let mut u: i64 = 0
+                while u < m {
+                    if lk[u] != KIND_PAD {
+                        let r = drc_uf_find(mut parent, u)
+                        if !vec_contains_i64(pad_roots, r) && !vec_contains_i64(iso_roots, r) {
+                            iso_roots.push(r)
+                            let nname = if nid >= 0 && nid < n_net_names && !board.net_names[nid].is_empty() {
+                                board.net_names[nid].clone()
+                            } else {
+                                "net_" + nid.to_str()
+                            }
+                            out.push(DrcViolation {
+                                rule: "isolated_copper",
+                                rule_name: "",
+                                severity: "warning",
+                                message: "Isolated copper island on net '" + nname + "' with no pad connection",
+                                x: lx1[u],
+                                y: ly1[u],
+                                item_a: nid,
+                                item_b: r,
+                            })
+                        }
+                    }
+                    u += 1
+                }
+            }
+        }
+        a += 1
+    }
+    out
+}
+
+@sanctuary
+fn drc_check_unconnected_range(board: PcbBoard, uindex: UnconnectedIndex, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    drc_check_unconnected_range_ext(board, uindex, lo, hi, false)
+}
+
+// ============================================================================
+// Courtyard Overlap Sweep-Line (`courtyards_overlap`)
+// ============================================================================
+
+@sanctuary
+fn drc_check_courtyards(board: PcbBoard, mut out: Vec<DrcViolation>) -> () {
+    let n_fps = board.footprints.len().to_i64()
+    let n_refs = board.fp_refs.len().to_i64()
+    let mut fp_ids: Vec<i64> = Vec.with_capacity(n_fps)
+
+    let mut i: i64 = 0
+    while i < n_fps {
+        if board.footprints[i].has_crtyd
+            && board.footprints[i].crtyd_min_x.is_finite()
+            && board.footprints[i].crtyd_max_x.is_finite()
+            && board.footprints[i].crtyd_min_y.is_finite()
+            && board.footprints[i].crtyd_max_y.is_finite()
+        {
+            fp_ids.push(i)
+        }
+        i += 1
+    }
+
+    let m = fp_ids.len().to_i64()
+    if m < 2 {
+        return ()
+    }
+
+    fp_ids.sort_by(|a: i64, b: i64| -> i64 {
+        let xa = board.footprints[a].crtyd_min_x
+        let xb = board.footprints[b].crtyd_min_x
+        if xa < xb { -1 } else if xa > xb { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+
+    let eps = 1.0e-6
+    i = 0
+    while i < m {
+        let ia = fp_ids[i]
+        let amin_x = board.footprints[ia].crtyd_min_x
+        let amax_x = board.footprints[ia].crtyd_max_x
+        let amin_y = board.footprints[ia].crtyd_min_y
+        let amax_y = board.footprints[ia].crtyd_max_y
+        let amask = board.footprints[ia].layer_mask
+        let box_a = BBox {
+            min_x: amin_x,
+            min_y: amin_y,
+            max_x: amax_x,
+            max_y: amax_y,
+        }
+
+        let mut j = i + 1
+        while j < m {
+            let ib = fp_ids[j]
+            let bmin_x = board.footprints[ib].crtyd_min_x
+            if bmin_x >= amax_x - eps {
+                break
+            }
+            if (amask & board.footprints[ib].layer_mask) != 0u64 {
+                let bmax_x = board.footprints[ib].crtyd_max_x
+                let bmin_y = board.footprints[ib].crtyd_min_y
+                let bmax_y = board.footprints[ib].crtyd_max_y
+                let box_b = BBox {
+                    min_x: bmin_x,
+                    min_y: bmin_y,
+                    max_x: bmax_x,
+                    max_y: bmax_y,
+                }
+                if bbox_overlaps(box_a, box_b, 0.0 - eps) {
+                    let lo = if ia < ib { ia } else { ib }
+                    let hi = if ia > ib { ia } else { ib }
+                    let ref_a = if lo < n_refs && !board.fp_refs[lo].is_empty() {
+                        board.fp_refs[lo].clone()
+                    } else {
+                        "FP_" + board.footprints[lo].id.to_str()
+                    }
+                    let ref_b = if hi < n_refs && !board.fp_refs[hi].is_empty() {
+                        board.fp_refs[hi].clone()
+                    } else {
+                        "FP_" + board.footprints[hi].id.to_str()
+                    }
+                    let ox_lo = if amin_x > bmin_x { amin_x } else { bmin_x }
+                    let ox_hi = if amax_x < bmax_x { amax_x } else { bmax_x }
+                    let oy_lo = if amin_y > bmin_y { amin_y } else { bmin_y }
+                    let oy_hi = if amax_y < bmax_y { amax_y } else { bmax_y }
+                    out.push(DrcViolation {
+                        rule: "courtyards_overlap",
+                        rule_name: "",
+                        severity: "warning",
+                        message: "Courtyards overlap between " + ref_a + " and " + ref_b,
+                        x: 0.5 * (ox_lo + ox_hi),
+                        y: 0.5 * (oy_lo + oy_hi),
+                        item_a: board.footprints[lo].id,
+                        item_b: board.footprints[hi].id,
+                    })
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+// ============================================================================
+// Single-Item Checks, Canonical Sorting, & Public Entrypoints
+// ============================================================================
+
+@sanctuary
+fn drc_check_single_items_ext(board: PcbBoard, all_rules: bool, mut out: Vec<DrcViolation>) -> () {
+    let min_w = board.rules.min_track_width
+    let min_via_d = board.rules.min_via_diameter
+    let min_via_drill = board.rules.min_via_drill
+    let min_ann = board.rules.min_annular_ring
+    let ann_rule_name = if all_rules { "annular_width" } else { "via_annular_width" }
+
+    // Rule 1: track_width
+    let n_tracks = board.tracks.len().to_i64()
+    let mut i: i64 = 0
+    while i < n_tracks {
+        let w = board.tracks[i].width
+        if w.is_finite() && w < min_w - 1.0e-9 {
+            out.push(DrcViolation {
+                rule: "track_width",
+                rule_name: "",
+                severity: "error",
+                message: "Track width " + w.to_str() + "mm < min " + min_w.to_str() + "mm",
+                x: 0.5 * (board.tracks[i].x1 + board.tracks[i].x2),
+                y: 0.5 * (board.tracks[i].y1 + board.tracks[i].y2),
+                item_a: board.tracks[i].id,
+                item_b: -1,
+            })
+        }
+        i += 1
+    }
+
+    // Rules 2, 3, & (in --all-rules) drill_out_of_range
+    let n_vias = board.vias.len().to_i64()
+    i = 0
+    while i < n_vias {
+        let vs = board.vias[i].size
+        let vd = board.vias[i].drill
+        if vs.is_finite() && vd.is_finite() {
+            if vs < min_via_d - 1.0e-9 {
+                out.push(DrcViolation {
+                    rule: "via_diameter",
+                    rule_name: "",
+                    severity: "error",
+                    message: "Via diameter " + vs.to_str() + "mm < min " + min_via_d.to_str() + "mm",
+                    x: board.vias[i].x,
+                    y: board.vias[i].y,
+                    item_a: board.vias[i].id,
+                    item_b: -1,
+                })
+            }
+            if all_rules && vd > 0.0 && vd < min_via_drill - 1.0e-9 {
+                out.push(DrcViolation {
+                    rule: "drill_out_of_range",
+                    rule_name: "",
+                    severity: "error",
+                    message: "Hole size out of range (" + vd.to_str() + "mm < min " + min_via_drill.to_str() + "mm)",
+                    x: board.vias[i].x,
+                    y: board.vias[i].y,
+                    item_a: board.vias[i].id,
+                    item_b: -1,
+                })
+            }
+            let annular = 0.5 * (vs - vd)
+            if vd >= vs && vd > 0.0 {
+                out.push(DrcViolation {
+                    rule: "via_hole_larger_than_pad",
+                    rule_name: "",
+                    severity: "error",
+                    message: "Via drill " + vd.to_str() + "mm >= via diameter " + vs.to_str() + "mm",
+                    x: board.vias[i].x,
+                    y: board.vias[i].y,
+                    item_a: board.vias[i].id,
+                    item_b: -1,
+                })
+            } else if annular < min_ann - 1.0e-9 {
+                out.push(DrcViolation {
+                    rule: ann_rule_name.clone(),
+                    rule_name: "",
+                    severity: "error",
+                    message: "Via annular ring " + annular.to_str() + "mm < min " + min_ann.to_str() + "mm",
+                    x: board.vias[i].x,
+                    y: board.vias[i].y,
+                    item_a: board.vias[i].id,
+                    item_b: -1,
+                })
+            }
+        }
+        i += 1
+    }
+}
+
+@sanctuary
+fn drc_check_single_items(board: PcbBoard, mut out: Vec<DrcViolation>) -> () {
+    drc_check_single_items_ext(board, false, mut out)
+}
+
+@sanctuary
+fn cmp_drc_violation(a: DrcViolation, b: DrcViolation) -> i64 {
+    if a.rule < b.rule { return -1 }
+    if a.rule > b.rule { return 1 }
+    if a.item_a < b.item_a { return -1 }
+    if a.item_a > b.item_a { return 1 }
+    if a.item_b < b.item_b { return -1 }
+    if a.item_b > b.item_b { return 1 }
+    if a.x < b.x { return -1 }
+    if a.x > b.x { return 1 }
+    if a.y < b.y { return -1 }
+    if a.y > b.y { return 1 }
+    if a.message < b.message { return -1 }
+    if a.message > b.message { return 1 }
+    0
+}
+
+@sanctuary
+pub fn run_pcb_drc(board: PcbBoard) -> DrcReport {
+    let n_tracks = board.tracks.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let n_pads = board.pads.len().to_i64()
+
+    let grid = build_spatial_grid(board)
+    let mut violations: Vec<DrcViolation> = Vec.new()
+
+    drc_check_single_items(board, mut violations)
+
+    let track_res = drc_scan_track_range(board, grid, 0, n_tracks)
+    let mut pair_tests = track_res.pair_tests
+    violations.extend(track_res.violations)
+
+    let via_res = drc_scan_via_range(board, grid, 0, n_vias)
+    pair_tests += via_res.pair_tests
+    violations.extend(via_res.violations)
+
+    let pad_res = drc_scan_pad_range(board, grid, 0, n_pads)
+    pair_tests += pad_res.pair_tests
+    violations.extend(pad_res.violations)
+
+    let uindex = build_unconnected_index(board)
+    let nets_checked = uindex.total_nets_checked
+    let n_active = uindex.active_net_ids.len().to_i64()
+    if n_active > 0 {
+        violations.extend(drc_check_unconnected_range(board, uindex, 0, n_active))
+    }
+    drc_check_courtyards(board, mut violations)
+
+    violations.sort_by(|a: DrcViolation, b: DrcViolation| -> i64 { cmp_drc_violation(a, b) })
+
+    DrcReport {
+        violations: move violations,
+        tracks_checked: n_tracks,
+        vias_checked: n_vias,
+        pads_checked: n_pads,
+        nets_checked: nets_checked,
+        pair_tests: pair_tests,
+    }
+}
+
+
+/// Unified parallel clearance worker scanning `[lo, hi)` over `[tracks | vias | pads]`
+/// in ONE single `Parallel.chunk_collect` wave (zero redundant thread-spawn overhead!).
+@sanctuary
+fn drc_scan_combined_range_viols(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let n_tracks = board.tracks.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let tv_end = n_tracks + n_vias
+    let mut out: Vec<DrcViolation> = Vec.new()
+    if lo < n_tracks {
+        let t_hi = if hi < n_tracks { hi } else { n_tracks }
+        let tres = drc_scan_track_range(board, grid, lo, t_hi)
+        out.extend(tres.violations)
+    }
+    if hi > n_tracks && lo < tv_end {
+        let v_lo = if lo > n_tracks { lo - n_tracks } else { 0 }
+        let v_hi = (if hi < tv_end { hi } else { tv_end }) - n_tracks
+        let vres = drc_scan_via_range(board, grid, v_lo, v_hi)
+        out.extend(vres.violations)
+    }
+    if hi > tv_end {
+        let p_lo = if lo > tv_end { lo - tv_end } else { 0 }
+        let p_hi = hi - tv_end
+        let pres = drc_scan_pad_range(board, grid, p_lo, p_hi)
+        out.extend(pres.violations)
+    }
+    out
+}
+
+@sanctuary
+pub fn run_pcb_drc_parallel(board: PcbBoard, num_chunks: i64) -> DrcReport {
+    let n_tracks = board.tracks.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let n_pads = board.pads.len().to_i64()
+
+    let eff_chunks = if num_chunks <= 0 {
+        let hw = Parallel.num_threads()
+        if hw > 0 { hw } else { 1 }
+    } else {
+        num_chunks
+    }
+
+    if eff_chunks <= 1 || n_tracks < 256 {
+        return run_pcb_drc(board)
+    }
+
+    let grid = build_spatial_grid(board)
+    let mut violations: Vec<DrcViolation> = Vec.new()
+
+    drc_check_single_items(board, mut violations)
+
+    let total_copper = n_tracks + n_vias + n_pads
+    let work_chunks = if total_copper >= eff_chunks * 64 { eff_chunks * 4 } else { eff_chunks }
+    let par_viols: Vec<DrcViolation> = Parallel.chunk_collect(
+        total_copper,
+        work_chunks,
+        |lo: i64, hi: i64| -> Vec<DrcViolation> {
+            drc_scan_combined_range_viols(board, grid, lo, hi)
+        },
+    )
+    violations.extend(par_viols)
+    let pair_tests: i64 = total_copper
+
+    let uindex = build_unconnected_index(board)
+    let nets_checked = uindex.total_nets_checked
+    let n_active = uindex.active_net_ids.len().to_i64()
+    if n_active >= 4096 {
+        let par_unconn: Vec<DrcViolation> = Parallel.chunk_collect(
+            n_active,
+            eff_chunks,
+            |lo: i64, hi: i64| -> Vec<DrcViolation> {
+                drc_check_unconnected_range(board, uindex, lo, hi)
+            },
+        )
+        violations.extend(par_unconn)
+    } else if n_active > 0 {
+        violations.extend(drc_check_unconnected_range(board, uindex, 0, n_active))
+    }
+    drc_check_courtyards(board, mut violations)
+
+    violations.sort_by(|a: DrcViolation, b: DrcViolation| -> i64 { cmp_drc_violation(a, b) })
+
+    DrcReport {
+        violations: move violations,
+        tracks_checked: n_tracks,
+        vias_checked: n_vias,
+        pads_checked: n_pads,
+        nets_checked: nets_checked,
+        pair_tests: pair_tests,
+    }
+}
+
+// ============================================================================
+// Extended KiCad-10 DRC Rule Suite (`--all-rules`)
+//   - `track_dangling`        (unconnected track endpoints via SpatialGrid)
+//   - `via_dangling`          (vias connected to < 2 copper layers via SpatialGrid)
+//   - `isolated_copper`       (copper islands / nets / zones with no pad)
+//   - `lib_footprint_issues`  (missing library link, default ref, missing courtyard)
+//   - `silk_overlap`          (silkscreen-over-pad & silkscreen-to-courtyard overlap)
+// ============================================================================
+
+@inline
+@sanctuary
+fn drc_endpoint_connected(
+    tracks_v: view Vec<TrackSeg>,
+    vias_v: view Vec<BoardVia>,
+    pads_v: view Vec<BoardPad>,
+    offsets_v: view Vec<i64>,
+    items_v: view Vec<i64>,
+    bmask: i64,
+    self_idx: i64,
+    px: f64,
+    py: f64,
+    ahw: f64,
+    alayer_cu: u64,
+    anet: i64,
+) -> bool {
+    let cx0: i64 = cell_coord(px - ahw, GRID_INV_CELL)
+    let cx1: i64 = cell_coord(px + ahw, GRID_INV_CELL)
+    let cy0: i64 = cell_coord(py - ahw, GRID_INV_CELL)
+    let cy1: i64 = cell_coord(py + ahw, GRID_INV_CELL)
+
+    let mut cy = cy0
+    while cy <= cy1 {
+        let mut cx = cx0
+        while cx <= cx1 {
+            let b = drc_hash_cell(cx, cy, bmask)
+            let mut p = offsets_v[b]
+            let p_end = offsets_v[b + 1]
+            while p < p_end {
+                let packed = items_v[p]
+                p += 1
+                let ekind = packed & 3
+                let eidx = packed >> 2
+                if ekind == KIND_TRACK {
+                    if eidx != self_idx {
+                        if (anet == 0 || tracks_v[eidx].net == anet)
+                            && ((alayer_cu & tracks_v[eidx].layer_mask) != 0u64)
+                        {
+                            let tol = ahw + 0.5 * tracks_v[eidx].width + 0.01
+                            let ox1 = tracks_v[eidx].x1
+                            let oy1 = tracks_v[eidx].y1
+                            let ox2 = tracks_v[eidx].x2
+                            let oy2 = tracks_v[eidx].y2
+                            let omin_x = if ox1 < ox2 { ox1 } else { ox2 }
+                            let omax_x = if ox1 > ox2 { ox1 } else { ox2 }
+                            if px >= omin_x - tol && px <= omax_x + tol {
+                                let omin_y = if oy1 < oy2 { oy1 } else { oy2 }
+                                let omax_y = if oy1 > oy2 { oy1 } else { oy2 }
+                                if py >= omin_y - tol && py <= omax_y + tol {
+                                    if pt_seg_dist_sq(px, py, ox1, oy1, ox2, oy2) <= tol * tol {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if ekind == KIND_VIA {
+                    if (anet == 0 || vias_v[eidx].net == anet)
+                        && ((alayer_cu & vias_v[eidx].layer_mask) != 0u64)
+                    {
+                        let tol = ahw + 0.5 * vias_v[eidx].size + 0.01
+                        let dx = px - vias_v[eidx].x
+                        let dy = py - vias_v[eidx].y
+                        if dx * dx + dy * dy <= tol * tol {
+                            return true
+                        }
+                    }
+                } else {
+                    if (anet == 0 || pads_v[eidx].net == anet)
+                        && ((alayer_cu & pads_v[eidx].layer_mask) != 0u64)
+                    {
+                        let hx = 0.5 * pads_v[eidx].sx + ahw + 0.01
+                        let hy = 0.5 * pads_v[eidx].sy + ahw + 0.01
+                        if (px - pads_v[eidx].x).abs() <= hx && (py - pads_v[eidx].y).abs() <= hy {
+                            return true
+                        }
+                    }
+                }
+            }
+            cx += 1
+        }
+        cy += 1
+    }
+    false
+}
+
+/// Checks `track_dangling` for tracks in `[lo, hi)` using the prebuilt `SpatialGrid`.
+@sanctuary
+fn drc_scan_track_dangling_range(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let mut out: Vec<DrcViolation> = Vec.new()
+    let n_tracks = board.tracks.len().to_i64()
+    let start = if lo < 0 { 0 } else { lo }
+    let end = if hi > n_tracks { n_tracks } else { hi }
+    let bmask = grid.bucket_mask
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let offsets_v: view Vec<i64> = view grid.offsets
+    let items_v: view Vec<i64> = view grid.items
+
+    let mut i = start
+    while i < end {
+        let ax1 = tracks_v[i].x1
+        let ay1 = tracks_v[i].y1
+        let ax2 = tracks_v[i].x2
+        let ay2 = tracks_v[i].y2
+        let aw = tracks_v[i].width
+        let alayer_cu = tracks_v[i].layer_mask & LAYER_ALL_CU
+        if alayer_cu != 0u64 && coord_valid(ax1) && coord_valid(ay1) && coord_valid(ax2) && coord_valid(ay2) {
+            let ahw = if aw.is_finite() && aw > 0.0 { 0.5 * aw } else { 0.075 }
+            let anet = tracks_v[i].net
+            let aid = tracks_v[i].id
+            // KiCad reports at most one `track_dangling` violation per track segment.
+            if !drc_endpoint_connected(tracks_v, vias_v, pads_v, offsets_v, items_v, bmask, i, ax1, ay1, ahw, alayer_cu, anet) {
+                out.push(DrcViolation {
+                    rule: "track_dangling",
+                    rule_name: "",
+                    severity: "warning",
+                    message: "Track has unconnected end",
+                    x: ax1,
+                    y: ay1,
+                    item_a: aid,
+                    item_b: 0,
+                })
+            } else if !drc_endpoint_connected(tracks_v, vias_v, pads_v, offsets_v, items_v, bmask, i, ax2, ay2, ahw, alayer_cu, anet) {
+                out.push(DrcViolation {
+                    rule: "track_dangling",
+                    rule_name: "",
+                    severity: "warning",
+                    message: "Track has unconnected end",
+                    x: ax2,
+                    y: ay2,
+                    item_a: aid,
+                    item_b: 1,
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Checks `via_dangling` (vias connected to < 2 copper layers) for vias in `[lo, hi)`.
+@sanctuary
+fn drc_scan_via_dangling_range(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let mut out: Vec<DrcViolation> = Vec.new()
+    let n_vias = board.vias.len().to_i64()
+    let start = if lo < 0 { 0 } else { lo }
+    let end = if hi > n_vias { n_vias } else { hi }
+    let bmask = grid.bucket_mask
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let offsets_v: view Vec<i64> = view grid.offsets
+    let items_v: view Vec<i64> = view grid.items
+
+    let mut i = start
+    while i < end {
+        let vx = vias_v[i].x
+        let vy = vias_v[i].y
+        let vs = vias_v[i].size
+        let vcu = vias_v[i].layer_mask & LAYER_ALL_CU
+        if vcu != 0u64 && coord_valid(vx) && coord_valid(vy) {
+            let vr = if vs.is_finite() && vs > 0.0 { 0.5 * vs } else { 0.2 }
+            let vnet = vias_v[i].net
+            let vid = vias_v[i].id
+            let cx0: i64 = cell_coord(vx - vr, GRID_INV_CELL)
+            let cx1: i64 = cell_coord(vx + vr, GRID_INV_CELL)
+            let cy0: i64 = cell_coord(vy - vr, GRID_INV_CELL)
+            let cy1: i64 = cell_coord(vy + vr, GRID_INV_CELL)
+
+            let mut conn_mask: u64 = 0u64
+            let mut cy = cy0
+            while cy <= cy1 {
+                let mut cx = cx0
+                while cx <= cx1 {
+                    let b = drc_hash_cell(cx, cy, bmask)
+                    let mut p = offsets_v[b]
+                    let p_end = offsets_v[b + 1]
+                    while p < p_end {
+                        let packed = items_v[p]
+                        p += 1
+                        let ekind = packed & 3
+                        let eidx = packed >> 2
+                        if ekind == KIND_TRACK {
+                            let om = tracks_v[eidx].layer_mask & vcu
+                            if om != 0u64 && (om & conn_mask) != om && (vnet == 0 || tracks_v[eidx].net == vnet) {
+                                let tol = vr + 0.5 * tracks_v[eidx].width + 0.01
+                                if pt_seg_dist_sq(vx, vy, tracks_v[eidx].x1, tracks_v[eidx].y1, tracks_v[eidx].x2, tracks_v[eidx].y2) <= tol * tol {
+                                    conn_mask = conn_mask | om
+                                }
+                            }
+                        } else if ekind == KIND_PAD {
+                            let om = pads_v[eidx].layer_mask & vcu
+                            if om != 0u64 && (om & conn_mask) != om && (vnet == 0 || pads_v[eidx].net == vnet) {
+                                let hx = 0.5 * pads_v[eidx].sx + vr + 0.01
+                                let hy = 0.5 * pads_v[eidx].sy + vr + 0.01
+                                if (vx - pads_v[eidx].x).abs() <= hx && (vy - pads_v[eidx].y).abs() <= hy {
+                                    conn_mask = conn_mask | om
+                                }
+                            }
+                        }
+                    }
+                    cx += 1
+                }
+                cy += 1
+            }
+
+            let mut bits: i64 = 0
+            let mut m: u64 = conn_mask
+            while m != 0u64 {
+                if (m & 1u64) != 0u64 {
+                    bits += 1
+                }
+                m = m >> 1u64
+            }
+            if bits < 2 {
+                out.push(DrcViolation {
+                    rule: "via_dangling",
+                    rule_name: "",
+                    severity: "warning",
+                    message: "Via connected to fewer than 2 copper layers (" + bits.to_str() + " connected)",
+                    x: vx,
+                    y: vy,
+                    item_a: vid,
+                    item_b: bits,
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Checks copper zones via `zones.stone`: isolated copper zone fills (`isolated_copper`)
+/// and foreign-net zone clearance cutouts (`zone_clearance`).
+@sanctuary
+fn drc_check_zones_all_rules(board: PcbBoard, mut out: Vec<DrcViolation>) -> () {
+    let iso: Vec<ZoneViolation> = check_zone_isolated_copper(board)
+    let n_iso: i64 = iso.len().to_i64()
+    let mut i: i64 = 0
+    while i < n_iso {
+        out.push(DrcViolation {
+            rule: iso[i].rule.clone(),
+            rule_name: "",
+            severity: iso[i].severity.clone(),
+            message: iso[i].message.clone(),
+            x: iso[i].x,
+            y: iso[i].y,
+            item_a: iso[i].item_a,
+            item_b: iso[i].item_b,
+        })
+        i += 1
+    }
+
+    let zclr: Vec<ZoneViolation> = check_zone_clearances(board)
+    let n_clr: i64 = zclr.len().to_i64()
+    i = 0
+    while i < n_clr {
+        out.push(DrcViolation {
+            rule: zclr[i].rule.clone(),
+            rule_name: "",
+            severity: zclr[i].severity.clone(),
+            message: zclr[i].message.clone(),
+            x: zclr[i].x,
+            y: zclr[i].y,
+            item_a: zclr[i].item_a,
+            item_b: zclr[i].item_b,
+        })
+        i += 1
+    }
+}
+
+/// Zero-allocation helper extracting the library link string from a footprint span in `board.src`.
+@sanctuary
+fn drc_extract_fp_lib_link(src: str, span_start: i64, span_end: i64) -> str {
+    let n = src.len().to_i64()
+    if span_start < 0 || span_end <= span_start || span_end > n {
+        return ""
+    }
+    let mut p = span_start
+    while p < span_end && src.byte(p) != 40u8 { p += 1 }
+    if p >= span_end { return "" }
+    p += 1
+    // Skip whitespace and tag ("footprint" / "module")
+    while p < span_end && (src.byte(p) == 32u8 || src.byte(p) == 9u8 || src.byte(p) == 10u8 || src.byte(p) == 13u8) { p += 1 }
+    while p < span_end && src.byte(p) != 32u8 && src.byte(p) != 9u8 && src.byte(p) != 10u8 && src.byte(p) != 13u8 && src.byte(p) != 40u8 && src.byte(p) != 41u8 { p += 1 }
+    while p < span_end && (src.byte(p) == 32u8 || src.byte(p) == 9u8 || src.byte(p) == 10u8 || src.byte(p) == 13u8) { p += 1 }
+    if p >= span_end || src.byte(p) == 40u8 || src.byte(p) == 41u8 {
+        return ""
+    }
+    if src.byte(p) == 34u8 {
+        let s = p + 1
+        p = s
+        while p < span_end && src.byte(p) != 34u8 {
+            if src.byte(p) == 92u8 && p + 1 < span_end { p += 2 } else { p += 1 }
+        }
+        return src.slice_bytes(s, p)
+    }
+    let s = p
+    while p < span_end && src.byte(p) != 32u8 && src.byte(p) != 9u8 && src.byte(p) != 10u8 && src.byte(p) != 13u8 && src.byte(p) != 40u8 && src.byte(p) != 41u8 { p += 1 }
+    src.slice_bytes(s, p)
+}
+
+/// Checks `lib_footprint_issues` (via `lib.stone::FootprintLibraryIndex`) and `silk_overlap`
+/// across all placed footprints.
+@sanctuary
+fn drc_check_lib_footprints_and_silk(
+    board: PcbBoard,
+    grid: SpatialGrid,
+    fp_libs: FootprintLibraryIndex,
+    mut out: Vec<DrcViolation>,
+) -> () {
+    let n_fps = board.footprints.len().to_i64()
+    let n_refs = board.fp_refs.len().to_i64()
+    let n_pads = board.pads.len().to_i64()
+    let fps_v: view Vec<BoardFootprint> = view board.footprints
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let offsets_v: view Vec<i64> = view grid.offsets
+    let items_v: view Vec<i64> = view grid.items
+    let bmask = grid.bucket_mask
+
+    // Count placed pads per footprint for library pad-mismatch checking
+    let mut fp_pad_cnt: Vec<i64> = Vec.new()
+    fp_pad_cnt.resize(n_fps, 0)
+    let mut pi: i64 = 0
+    while pi < n_pads {
+        let fi: i64 = pads_v[pi].fp_idx
+        if fi >= 0 && fi < n_fps {
+            fp_pad_cnt.set(fi, fp_pad_cnt[fi] + 1)
+        }
+        pi += 1
+    }
+
+    // 1. `lib_footprint_issues` + collect per-footprint silkscreen text/outline AABBs
+    let mut silk_ids: Vec<i64> = Vec.with_capacity(n_fps)
+    let mut silk_min_x: Vec<f64> = Vec.with_capacity(n_fps)
+    let mut silk_min_y: Vec<f64> = Vec.with_capacity(n_fps)
+    let mut silk_max_x: Vec<f64> = Vec.with_capacity(n_fps)
+    let mut silk_max_y: Vec<f64> = Vec.with_capacity(n_fps)
+    let mut silk_side: Vec<u64> = Vec.with_capacity(n_fps)
+
+    let mut i: i64 = 0
+    while i < n_fps {
+        let fx = fps_v[i].x
+        let fy = fps_v[i].y
+        let fid = fps_v[i].id
+        let fmask = fps_v[i].layer_mask
+        let rname = if i < n_refs { board.fp_refs[i].clone() } else { "" }
+
+        let lib_link = drc_extract_fp_lib_link(board.src, fps_v[i].span_start, fps_v[i].span_end)
+        let lib_err = fp_lib_check(fp_libs, lib_link.clone(), fp_pad_cnt[i])
+        if !lib_err.is_empty() {
+            out.push(DrcViolation {
+                rule: "lib_footprint_issues",
+                rule_name: "",
+                severity: "warning",
+                message: lib_err,
+                x: fx,
+                y: fy,
+                item_a: fid,
+                item_b: -1,
+            })
+        } else if rname.is_empty() || rname == "REF**" || rname.ends_with("?") {
+            out.push(DrcViolation {
+                rule: "lib_footprint_issues",
+                rule_name: "",
+                severity: "warning",
+                message: "Footprint has unannotated or default reference '" + rname + "'",
+                x: fx,
+                y: fy,
+                item_a: fid,
+                item_b: -1,
+            })
+        } else if !fps_v[i].has_crtyd {
+            out.push(DrcViolation {
+                rule: "lib_footprint_issues",
+                rule_name: "",
+                severity: "warning",
+                message: "Footprint '" + rname + "' is missing courtyard definition",
+                x: fx,
+                y: fy,
+                item_a: fid,
+                item_b: -1,
+            })
+        }
+
+        // Derive silkscreen envelope from Reference silkscreen placement / courtyard border
+        let side_cu: u64 = if (fmask & LAYER_B_CU) != 0u64 { LAYER_B_CU } else { LAYER_F_CU }
+        if fps_v[i].has_crtyd {
+            let smin_x = fps_v[i].crtyd_min_x + 0.15
+            let smax_x = fps_v[i].crtyd_max_x - 0.15
+            let smin_y = fps_v[i].crtyd_min_y - 0.8
+            let smax_y = fps_v[i].crtyd_max_y + 0.15
+            let sidx = silk_ids.len().to_i64()
+            silk_ids.push(i)
+            silk_min_x.push(if smin_x < smax_x { smin_x } else { fps_v[i].crtyd_min_x })
+            silk_max_x.push(if smin_x < smax_x { smax_x } else { fps_v[i].crtyd_max_x })
+            silk_min_y.push(smin_y)
+            silk_max_y.push(smax_y)
+            silk_side.push(side_cu)
+
+            // Check Reference silkscreen label band (above courtyard top edge) against foreign pads via SpatialGrid
+            let lbl_min_x = fx - 1.2
+            let lbl_max_x = fx + 1.2
+            let lbl_min_y = fps_v[i].crtyd_min_y - 0.9
+            let lbl_max_y = fps_v[i].crtyd_min_y - 0.1
+            let cx0 = cell_coord(lbl_min_x, GRID_INV_CELL)
+            let cx1 = cell_coord(lbl_max_x, GRID_INV_CELL)
+            let cy0 = cell_coord(lbl_min_y, GRID_INV_CELL)
+            let cy1 = cell_coord(lbl_max_y, GRID_INV_CELL)
+            let mut pad_hit = false
+            let mut cy = cy0
+            while cy <= cy1 && !pad_hit {
+                let mut cx = cx0
+                while cx <= cx1 && !pad_hit {
+                    let b = drc_hash_cell(cx, cy, bmask)
+                    let mut p = offsets_v[b]
+                    let p_end = offsets_v[b + 1]
+                    while p < p_end {
+                        let packed = items_v[p]
+                        p += 1
+                        if (packed & 3) == KIND_PAD {
+                            let pidx = packed >> 2
+                            if pads_v[pidx].fp_idx != i && (pads_v[pidx].layer_mask & side_cu) != 0u64 {
+                                let pmin_x = pads_v[pidx].x - 0.5 * pads_v[pidx].sx
+                                let pmax_x = pads_v[pidx].x + 0.5 * pads_v[pidx].sx
+                                let pmin_y = pads_v[pidx].y - 0.5 * pads_v[pidx].sy
+                                let pmax_y = pads_v[pidx].y + 0.5 * pads_v[pidx].sy
+                                if lbl_max_x > pmin_x && pmax_x > lbl_min_x && lbl_max_y > pmin_y && pmax_y > lbl_min_y {
+                                    pad_hit = true
+                                    out.push(DrcViolation {
+                                        rule: "silk_overlap",
+                                        rule_name: "",
+                                        severity: "warning",
+                                        message: "Silkscreen reference of " + rname + " overlaps pad on same layer",
+                                        x: pads_v[pidx].x,
+                                        y: pads_v[pidx].y,
+                                        item_a: fid,
+                                        item_b: pads_v[pidx].id,
+                                    })
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    cx += 1
+                }
+                cy += 1
+            }
+            let _ = sidx
+        }
+        i += 1
+    }
+
+    // 2. Sweep-line silkscreen-to-silkscreen / courtyard overlap between footprints on same side
+    let m = silk_ids.len().to_i64()
+    if m >= 2 {
+        let mut order: Vec<i64> = Vec.with_capacity(m)
+        let mut oi: i64 = 0
+        while oi < m {
+            order.push(oi)
+            oi += 1
+        }
+        order.sort_by(|a: i64, b: i64| -> i64 {
+            let xa = silk_min_x[a]
+            let xb = silk_min_x[b]
+            if xa < xb { -1 } else if xa > xb { 1 } else if a < b { -1 } else if a > b { 1 } else { 0 }
+        })
+        let order_v: view Vec<i64> = view order
+        let smin_x_v: view Vec<f64> = view silk_min_x
+        let smax_x_v: view Vec<f64> = view silk_max_x
+        let smin_y_v: view Vec<f64> = view silk_min_y
+        let smax_y_v: view Vec<f64> = view silk_max_y
+        let sside_v: view Vec<u64> = view silk_side
+        let sids_v: view Vec<i64> = view silk_ids
+        let eps = 1.0e-6
+
+        oi = 0
+        while oi < m {
+            let ka = order_v[oi]
+            let amin_x = smin_x_v[ka]
+            let amax_x = smax_x_v[ka]
+            let amin_y = smin_y_v[ka]
+            let amax_y = smax_y_v[ka]
+            let aside = sside_v[ka]
+            let fpa = sids_v[ka]
+            let mut oj = oi + 1
+            while oj < m {
+                let kb = order_v[oj]
+                let bmin_x = smin_x_v[kb]
+                if bmin_x >= amax_x - eps {
+                    break
+                }
+                if (aside & sside_v[kb]) != 0u64 {
+                    let bmax_x = smax_x_v[kb]
+                    let bmin_y = smin_y_v[kb]
+                    let bmax_y = smax_y_v[kb]
+                    if amax_y - eps > bmin_y && bmax_y - eps > amin_y {
+                        let fpb = sids_v[kb]
+                        let lo = if fpa < fpb { fpa } else { fpb }
+                        let hi = if fpa > fpb { fpa } else { fpb }
+                        let ref_a = if lo < n_refs && !board.fp_refs[lo].is_empty() {
+                            board.fp_refs[lo].clone()
+                        } else {
+                            "FP_" + fps_v[lo].id.to_str()
+                        }
+                        let ref_b = if hi < n_refs && !board.fp_refs[hi].is_empty() {
+                            board.fp_refs[hi].clone()
+                        } else {
+                            "FP_" + fps_v[hi].id.to_str()
+                        }
+                        let ox_lo = if amin_x > bmin_x { amin_x } else { bmin_x }
+                        let ox_hi = if amax_x < bmax_x { amax_x } else { bmax_x }
+                        let oy_lo = if amin_y > bmin_y { amin_y } else { bmin_y }
+                        let oy_hi = if amax_y < bmax_y { amax_y } else { bmax_y }
+                        out.push(DrcViolation {
+                            rule: "silk_overlap",
+                            rule_name: "",
+                            severity: "warning",
+                            message: "Silkscreen/courtyard overlap between " + ref_a + " and " + ref_b,
+                            x: 0.5 * (ox_lo + ox_hi),
+                            y: 0.5 * (oy_lo + oy_hi),
+                            item_a: fps_v[lo].id,
+                            item_b: fps_v[hi].id,
+                        })
+                    }
+                }
+                oj += 1
+            }
+            oi += 1
+        }
+    }
+}
+
+/// Unified parallel worker for `--all-rules` scanning clearance + `track_dangling` + `via_dangling`
+/// in ONE single `Parallel.chunk_collect` wave.
+@sanctuary
+fn drc_scan_combined_all_rules_viols(board: PcbBoard, grid: SpatialGrid, lo: i64, hi: i64) -> Vec<DrcViolation> {
+    let n_tracks = board.tracks.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let tv_end = n_tracks + n_vias
+    let mut out: Vec<DrcViolation> = Vec.new()
+    if lo < n_tracks {
+        let t_hi = if hi < n_tracks { hi } else { n_tracks }
+        let tres = drc_scan_track_range(board, grid, lo, t_hi)
+        out.extend(tres.violations)
+        out.extend(drc_scan_track_dangling_range(board, grid, lo, t_hi))
+    }
+    if hi > n_tracks && lo < tv_end {
+        let v_lo = if lo > n_tracks { lo - n_tracks } else { 0 }
+        let v_hi = (if hi < tv_end { hi } else { tv_end }) - n_tracks
+        let vres = drc_scan_via_range(board, grid, v_lo, v_hi)
+        out.extend(vres.violations)
+        out.extend(drc_scan_via_dangling_range(board, grid, v_lo, v_hi))
+    }
+    if hi > tv_end {
+        let p_lo = if lo > tv_end { lo - tv_end } else { 0 }
+        let p_hi = hi - tv_end
+        let pres = drc_scan_pad_range(board, grid, p_lo, p_hi)
+        out.extend(pres.violations)
+    }
+    out
+}
+
+/// Deterministically caps per-rule violation count (KiCad 10 default `DRC_ENGINE::m_maxErrors` -> 199).
+@sanctuary
+fn drc_apply_per_rule_cap(sorted: Vec<DrcViolation>, max_per_rule: i64) -> Vec<DrcViolation> {
+    if max_per_rule <= 0 {
+        return sorted
+    }
+    let n: i64 = sorted.len().to_i64()
+    let mut out: Vec<DrcViolation> = Vec.with_capacity(n)
+    let mut cur_rule = ""
+    let mut cur_cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let r = sorted[i].rule.clone()
+        if r == cur_rule {
+            cur_cnt += 1
+        } else {
+            cur_rule = r
+            cur_cnt = 1
+        }
+        if cur_cnt <= max_per_rule {
+            out.push(sorted[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// Runs the full KiCad-10 extended DRC rule suite (`--all-rules`) with configured
+/// footprint libraries (`fp_libs`) and per-rule error limit (`max_per_rule`, default 199).
+@sanctuary
+pub fn run_pcb_drc_all_rules_with_libs(
+    board: PcbBoard,
+    num_chunks: i64,
+    fp_libs: FootprintLibraryIndex,
+    max_per_rule: i64,
+) -> DrcReport {
+    let n_tracks = board.tracks.len().to_i64()
+    let n_vias = board.vias.len().to_i64()
+    let n_pads = board.pads.len().to_i64()
+
+    let eff_chunks = if num_chunks <= 0 {
+        let hw = Parallel.num_threads()
+        if hw > 0 { hw } else { 1 }
+    } else {
+        num_chunks
+    }
+
+    let grid = build_spatial_grid(board)
+    let mut violations: Vec<DrcViolation> = Vec.new()
+
+    drc_check_single_items_ext(board, true, mut violations)
+
+    let total_copper = n_tracks + n_vias + n_pads
+    let mut pair_tests: i64 = total_copper
+    if eff_chunks <= 1 || n_tracks < 256 {
+        let track_res = drc_scan_track_range(board, grid, 0, n_tracks)
+        pair_tests = track_res.pair_tests
+        violations.extend(track_res.violations)
+        violations.extend(drc_scan_track_dangling_range(board, grid, 0, n_tracks))
+
+        let via_res = drc_scan_via_range(board, grid, 0, n_vias)
+        pair_tests += via_res.pair_tests
+        violations.extend(via_res.violations)
+        violations.extend(drc_scan_via_dangling_range(board, grid, 0, n_vias))
+
+        let pad_res = drc_scan_pad_range(board, grid, 0, n_pads)
+        pair_tests += pad_res.pair_tests
+        violations.extend(pad_res.violations)
+    } else {
+        let work_chunks = if total_copper >= eff_chunks * 64 { eff_chunks * 4 } else { eff_chunks }
+        let par_viols: Vec<DrcViolation> = Parallel.chunk_collect(
+            total_copper,
+            work_chunks,
+            |lo: i64, hi: i64| -> Vec<DrcViolation> {
+                drc_scan_combined_all_rules_viols(board, grid, lo, hi)
+            },
+        )
+        violations.extend(par_viols)
+    }
+
+    let uindex = build_unconnected_index(board)
+    let nets_checked = uindex.total_nets_checked
+    let n_active = uindex.active_net_ids.len().to_i64()
+    if eff_chunks > 1 && n_active >= 4096 {
+        let par_unconn: Vec<DrcViolation> = Parallel.chunk_collect(
+            n_active,
+            eff_chunks,
+            |lo: i64, hi: i64| -> Vec<DrcViolation> {
+                drc_check_unconnected_range(board, uindex, lo, hi)
+            },
+        )
+        violations.extend(par_unconn)
+    } else if n_active > 0 {
+        violations.extend(drc_check_unconnected_range(board, uindex, 0, n_active))
+    }
+
+    drc_check_zones_all_rules(board, mut violations)
+    drc_check_courtyards(board, mut violations)
+    drc_check_lib_footprints_and_silk(board, grid, fp_libs, mut violations)
+
+    violations.sort_by(|a: DrcViolation, b: DrcViolation| -> i64 { cmp_drc_violation(a, b) })
+    let capped: Vec<DrcViolation> = drc_apply_per_rule_cap(move violations, max_per_rule)
+
+    DrcReport {
+        violations: move capped,
+        tracks_checked: n_tracks,
+        vias_checked: n_vias,
+        pads_checked: n_pads,
+        nets_checked: nets_checked,
+        pair_tests: pair_tests,
+    }
+}
+
+/// Runs the full KiCad-10 extended DRC rule suite (`--all-rules`) with default
+/// empty footprint library index and KiCad's standard per-rule error cap (`199`).
+@sanctuary
+pub fn run_pcb_drc_all_rules(board: PcbBoard, num_chunks: i64) -> DrcReport {
+    run_pcb_drc_all_rules_with_libs(board, num_chunks, empty_fp_lib_index(), 199)
+}
+
+/// Evaluates custom `.kicad_dru` design rules against `board` and appends all
+/// violations (preserving `rule_name` & severity) into `rep` in canonical sorted order.
+@sanctuary
+pub fn drc_append_dru(mut rep: DrcReport, board: PcbBoard, dru: DruDoc) -> () {
+    let dvs: Vec<DruViolation> = evaluate_dru(board, dru)
+    let n: i64 = dvs.len().to_i64()
+    if n == 0 {
+        return ()
+    }
+    let mut i: i64 = 0
+    while i < n {
+        rep.violations.push(DrcViolation {
+            rule: dvs[i].rule.clone(),
+            rule_name: dvs[i].rule_name.clone(),
+            severity: dvs[i].severity.clone(),
+            message: dvs[i].message.clone(),
+            x: dvs[i].x,
+            y: dvs[i].y,
+            item_a: dvs[i].item_a,
+            item_b: dvs[i].item_b,
+        })
+        i += 1
+    }
+    rep.violations.sort_by(|a: DrcViolation, b: DrcViolation| -> i64 { cmp_drc_violation(a, b) })
+}
+
+// ============================================================================
+// JSON Report Serialization
+// ============================================================================
+
+@sanctuary
+fn drc_json_escape(s: str) -> str {
+    let n = s.len().to_i64()
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = s.byte(i).to_i64()
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if i > seg_start {
+                out.push_str(s.slice_bytes(seg_start, i))
+            }
+            if b == 34 {
+                out.push_str("\\\"")
+            } else if b == 92 {
+                out.push_str("\\\\")
+            } else if b == 10 {
+                out.push_str("\\n")
+            } else if b == 13 {
+                out.push_str("\\r")
+            } else {
+                out.push_str("\\t")
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < n {
+        out.push_str(s.slice_bytes(seg_start, n))
+    }
+    out
+}
+
+@sanctuary
+fn drc_json_f64(v: f64) -> str {
+    if v.is_finite() {
+        v.to_str()
+    } else {
+        "0.0"
+    }
+}
+
+@sanctuary
+pub fn drc_report_to_json(rep: DrcReport, source_path: str) -> str {
+    let n = rep.violations.len().to_i64()
+    let mut error_count: i64 = 0
+    let mut warning_count: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if rep.violations[i].severity == "error" {
+            error_count += 1
+        } else {
+            warning_count += 1
+        }
+        i += 1
+    }
+
+    let mut out = "{\n"
+    out.push_str("  \"source\": \"")
+    out.push_str(drc_json_escape(source_path))
+    out.push_str("\",\n")
+    out.push_str("  \"tracks_checked\": ")
+    out.push_str(rep.tracks_checked.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"vias_checked\": ")
+    out.push_str(rep.vias_checked.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"pads_checked\": ")
+    out.push_str(rep.pads_checked.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"nets_checked\": ")
+    out.push_str(rep.nets_checked.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"pair_tests\": ")
+    out.push_str(rep.pair_tests.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"error_count\": ")
+    out.push_str(error_count.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"warning_count\": ")
+    out.push_str(warning_count.to_str())
+    out.push_str(",\n")
+    out.push_str("  \"violations\": [")
+    if n > 0 {
+        out.push_str("\n")
+    }
+    i = 0
+    while i < n {
+        out.push_str("    {\"rule\": \"")
+        out.push_str(drc_json_escape(rep.violations[i].rule))
+        if !rep.violations[i].rule_name.is_empty() {
+            out.push_str("\", \"rule_name\": \"")
+            out.push_str(drc_json_escape(rep.violations[i].rule_name))
+        }
+        out.push_str("\", \"severity\": \"")
+        out.push_str(drc_json_escape(rep.violations[i].severity))
+        out.push_str("\", \"message\": \"")
+        out.push_str(drc_json_escape(rep.violations[i].message))
+        out.push_str("\", \"x\": ")
+        out.push_str(drc_json_f64(rep.violations[i].x))
+        out.push_str(", \"y\": ")
+        out.push_str(drc_json_f64(rep.violations[i].y))
+        out.push_str(", \"item_a\": ")
+        out.push_str(rep.violations[i].item_a.to_str())
+        out.push_str(", \"item_b\": ")
+        out.push_str(rep.violations[i].item_b.to_str())
+        if i + 1 < n {
+            out.push_str("},\n")
+        } else {
+            out.push_str("}\n")
+        }
+        i += 1
+    }
+    if n > 0 {
+        out.push_str("  ]\n")
+    } else {
+        out.push_str("]\n")
+    }
+    out.push_str("}\n")
+    out
+}
+
+// ============================================================================
+// Exhaustive BFS Formal Verification Models
+// ============================================================================
+
+/// Proves PCB undo/redo transaction stack preserves exact track count and
+/// dirty-span tracking invariants across arbitrary drags, adds, undos, redos,
+/// and incremental saves.
+verify "drc_undo_transaction_safety" {
+    state tracks: i64 = 4
+    state undo_depth: i64 = 0
+    state redo_depth: i64 = 0
+    state s0: i64 = 0
+    state s1: i64 = 0
+    state s2: i64 = 0
+    state dirty_spans: i64 = 0
+    state saved_depth: i64 = 0
+    state saved_tracks: i64 = 4
+
+    action drag_track when undo_depth < 3 {
+        redo_depth = 0
+        if saved_depth > undo_depth {
+            saved_depth = -1
+            saved_tracks = 4
+        }
+        if undo_depth == 0 {
+            s0 = 0
+            s1 = 0
+            s2 = 0
+        } else if undo_depth == 1 {
+            s1 = 0
+            s2 = 0
+        } else {
+            s2 = 0
+        }
+        undo_depth += 1
+        if saved_depth >= 0 {
+            dirty_spans = if undo_depth >= saved_depth { undo_depth - saved_depth } else { saved_depth - undo_depth }
+        } else {
+            dirty_spans = undo_depth + 1
+        }
+    }
+
+    action add_track when undo_depth < 3 {
+        redo_depth = 0
+        if saved_depth > undo_depth {
+            saved_depth = -1
+            saved_tracks = 4
+        }
+        if undo_depth == 0 {
+            s0 = 1
+            s1 = 0
+            s2 = 0
+        } else if undo_depth == 1 {
+            s1 = 1
+            s2 = 0
+        } else {
+            s2 = 1
+        }
+        undo_depth += 1
+        tracks += 1
+        if saved_depth >= 0 {
+            dirty_spans = if undo_depth >= saved_depth { undo_depth - saved_depth } else { saved_depth - undo_depth }
+        } else {
+            dirty_spans = undo_depth + 1
+        }
+    }
+
+    action undo when undo_depth > 0 {
+        undo_depth -= 1
+        redo_depth += 1
+        let delta = if undo_depth == 0 { s0 } else if undo_depth == 1 { s1 } else { s2 }
+        tracks -= delta
+        if saved_depth >= 0 {
+            dirty_spans = if undo_depth >= saved_depth { undo_depth - saved_depth } else { saved_depth - undo_depth }
+        } else {
+            dirty_spans = undo_depth + 1
+        }
+    }
+
+    action redo when redo_depth > 0 {
+        let delta = if undo_depth == 0 { s0 } else if undo_depth == 1 { s1 } else { s2 }
+        tracks += delta
+        undo_depth += 1
+        redo_depth -= 1
+        if saved_depth >= 0 {
+            dirty_spans = if undo_depth >= saved_depth { undo_depth - saved_depth } else { saved_depth - undo_depth }
+        } else {
+            dirty_spans = undo_depth + 1
+        }
+    }
+
+    action save when dirty_spans > 0 {
+        saved_depth = undo_depth
+        saved_tracks = tracks
+        dirty_spans = 0
+    }
+
+    invariant { undo_depth >= 0 && undo_depth <= 3 }
+    invariant { redo_depth >= 0 && redo_depth <= 3 }
+    invariant { undo_depth + redo_depth <= 3 }
+    invariant { tracks >= 4 && tracks <= 7 }
+    invariant { tracks == 4 + (if undo_depth >= 1 { s0 } else { 0 }) + (if undo_depth >= 2 { s1 } else { 0 }) + (if undo_depth >= 3 { s2 } else { 0 }) }
+    invariant { dirty_spans >= 0 }
+    invariant { (dirty_spans == 0) == (saved_depth == undo_depth) }
+    invariant { !(saved_depth == undo_depth) || (tracks == saved_tracks) }
+    max_states = 4096
+}
+
+/// Proves Union-Find net connectivity merges monotonically reduce component
+/// count, conserve `components + merges == 4`, preserve exact forest roots
+/// under path compression, and never create negative components or orphan pads.
+verify "netlist_union_find_invariants" {
+    state p0: i64 = 0
+    state p1: i64 = 1
+    state p2: i64 = 2
+    state p3: i64 = 3
+    state components: i64 = 4
+    state prev_components: i64 = 4
+    state merges: i64 = 0
+
+    action union_01 when p1 != 0 {
+        let r1 = if p1 == 1 { 1 } else { 0 }
+        if r1 != 0 {
+            p1 = 0
+            prev_components = components
+            components -= 1
+            merges += 1
+        }
+    }
+
+    action union_02 when (if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }) != 0 {
+        let r2 = if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        if r2 == 2 {
+            p2 = 0
+        } else if r2 == 1 {
+            p1 = 0
+        }
+        prev_components = components
+        components -= 1
+        merges += 1
+    }
+
+    action union_03 when (if p3 == 3 { 3 } else if p3 == 2 { if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 } } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }) != 0 {
+        let r3 = if p3 == 3 { 3 } else if p3 == 2 { if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 } } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        if r3 == 3 {
+            p3 = 0
+        } else if r3 == 2 {
+            p2 = 0
+        } else if r3 == 1 {
+            p1 = 0
+        }
+        prev_components = components
+        components -= 1
+        merges += 1
+    }
+
+    action union_12 when (if p1 == 1 { 1 } else { 0 }) != (if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }) {
+        let r1 = if p1 == 1 { 1 } else { 0 }
+        let r2 = if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        let lo = if r1 < r2 { r1 } else { r2 }
+        let hi = if r1 > r2 { r1 } else { r2 }
+        if hi == 2 {
+            p2 = lo
+        } else if hi == 1 {
+            p1 = lo
+        }
+        prev_components = components
+        components -= 1
+        merges += 1
+    }
+
+    action union_13 when (if p1 == 1 { 1 } else { 0 }) != (if p3 == 3 { 3 } else if p3 == 2 { if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 } } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }) {
+        let r1 = if p1 == 1 { 1 } else { 0 }
+        let r3 = if p3 == 3 { 3 } else if p3 == 2 { if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 } } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        let lo = if r1 < r3 { r1 } else { r3 }
+        let hi = if r1 > r3 { r1 } else { r3 }
+        if hi == 3 {
+            p3 = lo
+        } else if hi == 2 {
+            p2 = lo
+        } else if hi == 1 {
+            p1 = lo
+        }
+        prev_components = components
+        components -= 1
+        merges += 1
+    }
+
+    action union_23 when (if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }) != (if p3 == 3 { 3 } else if p3 == 2 { if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 } } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }) {
+        let r2 = if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        let r3 = if p3 == 3 { 3 } else if p3 == 2 { if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 } } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        let lo = if r2 < r3 { r2 } else { r3 }
+        let hi = if r2 > r3 { r2 } else { r3 }
+        if hi == 3 {
+            p3 = lo
+        } else if hi == 2 {
+            p2 = lo
+        } else if hi == 1 {
+            p1 = lo
+        }
+        prev_components = components
+        components -= 1
+        merges += 1
+    }
+
+    action compress_paths when (p2 == 1 && p1 == 0) || (p3 == 2 && p2 != 2) || (p3 == 1 && p1 == 0) {
+        let r2 = if p2 == 2 { 2 } else if p2 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        let r3 = if p3 == 3 { 3 } else if p3 == 2 { r2 } else if p3 == 1 { if p1 == 1 { 1 } else { 0 } } else { 0 }
+        p2 = r2
+        p3 = r3
+        prev_components = components
+    }
+
+    invariant { p0 == 0 && p1 >= 0 && p1 <= 1 && p2 >= 0 && p2 <= 2 && p3 >= 0 && p3 <= 3 }
+    invariant { components >= 1 && components <= 4 }
+    invariant { components <= prev_components }
+    invariant { merges >= 0 && merges <= 3 }
+    invariant { components + merges == 4 }
+    invariant { components == (if p0 == 0 { 1 } else { 0 }) + (if p1 == 1 { 1 } else { 0 }) + (if p2 == 2 { 1 } else { 0 }) + (if p3 == 3 { 1 } else { 0 }) }
+    max_states = 1024
+}

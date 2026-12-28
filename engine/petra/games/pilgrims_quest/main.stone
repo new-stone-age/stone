@@ -1,0 +1,1814 @@
+/// Petra Game Engine — Pilgrim's Quest (`engine/petra/games/pilgrims_quest/main.stone`)
+///
+/// Real-time 2.5D DDA Raycasted Cloister & Pilgrimage Game written in Stone.
+///
+/// Features:
+///   - 16x16 Stone Abbey & Cloister floorplan with 4 architectural materials:
+///       1: Carved limestone masonry walls (procedural ashlar brick & mortar)
+///       2: Gothic lancet arch colonnade walls
+///       3: Golden Sanctuary Altar walls (warm glowing gold sheen & crimson frontal)
+///       4: Stained-glass mosaic windows (sapphire, ruby, gold rose & lancet panes)
+///   - Exact fisheye-free 2.5D DDA raycaster (`320x200` RGB) with:
+///       * Vaulted nocturnal indigo cathedral ceiling gradient
+///       * Perspective-correct checkered cloister stone floor
+///       * Warm lantern distance fog + Golden Sanctuary ambient glow
+///       * Top-left 16x16 minimap overlay with Pilgrim position, heading & relics
+///       * Bottom sanctuary lantern & relic HUD strip
+///   - PPM (P6) 320x200 screenshot export via `Fs.write_ppm`
+///   - Procedural Gregorian-style triumphal fifth/octave organum fanfare WAV via `Fs.write_wav`
+///   - Compact 2.5D ASCII viewport preview to stdout
+///   - Deterministic 60-frame pilgrimage walkthrough & real native `-O3` FPS benchmark
+///   - Demonstratio static contracts (`--prove`), unit tests (`stone test`),
+///     and BFS finite-state model checking (`stone verify`).
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const SCREEN_W: i64 = 320
+pub const SCREEN_H: i64 = 200
+pub const FB_LEN: i64 = 192000
+
+pub const MAP_W: i64 = 16
+pub const MAP_H: i64 = 16
+pub const MAP_LEN: i64 = 256
+pub const TEX_SIZE: i64 = 64
+
+pub const MAT_EMPTY: i64 = 0
+pub const MAT_LIMESTONE: i64 = 1
+pub const MAT_GOTHIC_ARCH: i64 = 2
+pub const MAT_SANCTUARY_ALTAR: i64 = 3
+pub const MAT_STAINED_GLASS: i64 = 4
+
+pub const TOTAL_RELICS: i64 = 3
+pub const MAX_LANTERN_OIL: i64 = 100
+pub const MAX_HEALTH: i64 = 100
+pub const WALKTHROUGH_FRAMES: i64 = 60
+pub const HERO_CAPTURE_FRAME: i64 = 50
+
+pub const SANCTUARY_CENTER_X: f64 = 13.5
+pub const SANCTUARY_CENTER_Y: f64 = 7.5
+
+pub const RELIC0_X: f64 = 5.5
+pub const RELIC0_Y: f64 = 1.5
+pub const RELIC1_X: f64 = 9.5
+pub const RELIC1_Y: f64 = 12.5
+pub const RELIC2_X: f64 = 5.5
+pub const RELIC2_Y: f64 = 12.5
+
+pub const FOV_SCALE: f64 = 0.66
+pub const PLAYER_RADIUS: f64 = 0.24
+pub const RELIC_PICKUP_RADIUS: f64 = 0.72
+pub const TAU: f64 = 6.28318530717958647692
+pub const PI: f64 = 3.14159265358979323846
+pub const AUDIO_SAMPLE_RATE: i64 = 22050
+
+pub const PPM_OUTPUT_PATH: str = "engine/petra/games/pilgrims_quest/pilgrims_quest_frame.ppm"
+pub const WAV_OUTPUT_PATH: str = "engine/petra/games/pilgrims_quest/pilgrims_fanfare.wav"
+
+// ============================================================================
+// Verified @sanctuary Arithmetic & Bounds Contracts (Demonstratio Proven)
+// ============================================================================
+
+@sanctuary
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures { r => r >= lo && r <= hi }
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn clamp_byte_i64(v: i64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn clamp_u8(v: i64) -> u8 {
+    clamp_byte_i64(v).to_u8()
+}
+
+@sanctuary
+pub fn clamp_screen_y(y: i64) -> i64
+    ensures { r => r >= 0 && r <= 199 }
+{
+    if y < 0 {
+        0
+    } else if y > 199 {
+        199
+    } else {
+        y
+    }
+}
+
+@sanctuary
+pub fn map_index(mx: i64, my: i64) -> i64
+    requires { mx >= 0, mx < 16, my >= 0, my < 16 }
+    ensures { r => r >= 0 && r < 256 }
+{
+    my * 16 + mx
+}
+
+@sanctuary
+pub fn pixel_offset(px: i64, py: i64) -> i64
+    requires { px >= 0, px < 320, py >= 0, py < 200 }
+    ensures { r => r >= 0 && r <= 191997 }
+{
+    (py * 320 + px) * 3
+}
+
+@sanctuary
+pub fn consume_oil(oil: i64, cost: i64) -> i64
+    requires { oil >= 0, cost >= 0 }
+    ensures { r => r >= 0 }
+{
+    if oil <= cost {
+        0
+    } else {
+        oil - cost
+    }
+}
+
+@sanctuary
+pub fn refill_oil(oil: i64, amount: i64) -> i64
+    requires { oil >= 0, amount >= 0 }
+    ensures { r => r >= 0 && r <= 100 }
+{
+    let next = oil + amount
+    if next > 100 {
+        100
+    } else {
+        next
+    }
+}
+
+@sanctuary
+pub fn increment_relics(count: i64) -> i64
+    requires { count >= 0, count <= 3 }
+    ensures { r => r >= 0 && r <= 3 }
+{
+    if count < 3 {
+        count + 1
+    } else {
+        3
+    }
+}
+
+@sanctuary
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn material_name(mat: i64) -> str {
+    if mat == MAT_LIMESTONE {
+        "Carved Limestone Masonry"
+    } else if mat == MAT_GOTHIC_ARCH {
+        "Gothic Lancet Arch Colonnade"
+    } else if mat == MAT_SANCTUARY_ALTAR {
+        "Golden Sanctuary Altar"
+    } else if mat == MAT_STAINED_GLASS {
+        "Stained-Glass Mosaic Window"
+    } else {
+        "Cloister Stone Floor"
+    }
+}
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum PilgrimagePhase {
+    Exploring,
+    RelicsGathered,
+    SanctuaryReached,
+}
+
+@sanctuary
+pub fn phase_name(p: PilgrimagePhase) -> str {
+    match p {
+        PilgrimagePhase.Exploring => "Exploring",
+        PilgrimagePhase.RelicsGathered => "RelicsGathered",
+        PilgrimagePhase.SanctuaryReached => "SanctuaryReached",
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct RayHit {
+    pub hit: bool,
+    pub map_x: i64,
+    pub map_y: i64,
+    pub material: i64,
+    pub side: i64,
+    pub perp_dist: f64,
+    pub wall_x: f64,
+    pub steps: i64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct PilgrimState {
+    pub x: f64,
+    pub y: f64,
+    pub angle: f64,
+    pub dir_x: f64,
+    pub dir_y: f64,
+    pub plane_x: f64,
+    pub plane_y: f64,
+    pub lantern_oil: i64,
+    pub health: i64,
+    pub relics_collected: i64,
+    pub relic0_taken: bool,
+    pub relic1_taken: bool,
+    pub relic2_taken: bool,
+    pub phase: PilgrimagePhase,
+    pub frame: i64,
+    pub distance_walked: f64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct MoveResult {
+    pub x: f64,
+    pub y: f64,
+    pub clamped_x: bool,
+    pub clamped_y: bool,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct FrameMetrics {
+    pub mat1_cols: i64,
+    pub mat2_cols: i64,
+    pub mat3_cols: i64,
+    pub mat4_cols: i64,
+    pub checksum: i64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct WalkthroughSummary {
+    pub frames: i64,
+    pub final_x: f64,
+    pub final_y: f64,
+    pub final_angle: f64,
+    pub relics_collected: i64,
+    pub lantern_oil: i64,
+    pub health: i64,
+    pub phase: PilgrimagePhase,
+    pub distance_walked: f64,
+    pub hero_mat1_cols: i64,
+    pub hero_mat2_cols: i64,
+    pub hero_mat3_cols: i64,
+    pub hero_mat4_cols: i64,
+    pub final_checksum: i64,
+}
+
+// ============================================================================
+// 16x16 Stone Abbey & Cloister Map
+// ============================================================================
+
+/// Builds the 16x16 cruciform Stone Abbey & Cloister map.
+///
+/// Architectural materials:
+///   0 = Open cloister floor
+///   1 = Carved limestone masonry walls
+///   2 = Gothic lancet arch colonnade walls
+///   3 = Golden Sanctuary Altar walls (eastern apse at x=13..14, y=7..8)
+///   4 = Stained-glass mosaic windows (outer ambulatory & sanctuary transepts)
+@sanctuary
+pub fn build_abbey_map() -> Vec<i64> {
+    let mut m: Vec<i64> = Vec.new()
+    // Row 0: North outer wall with stained-glass lancet bays
+    m.push(1); m.push(1); m.push(1); m.push(4); m.push(1); m.push(1); m.push(4); m.push(1)
+    m.push(1); m.push(4); m.push(1); m.push(1); m.push(4); m.push(1); m.push(1); m.push(1)
+    // Row 1: North cloister ambulatory walk (Relic 1 at 5.5, 1.5)
+    m.push(1); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(1)
+    // Row 2: North cloister Gothic arcade colonnade
+    m.push(1); m.push(0); m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(2)
+    m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(0); m.push(0); m.push(4)
+    // Row 3: North cloister inner garth aisle
+    m.push(4); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(1)
+    // Row 4: Chapter-house limestone walls, transept opening & north chancel stained glass
+    m.push(1); m.push(0); m.push(1); m.push(1); m.push(0); m.push(0); m.push(1); m.push(1)
+    m.push(1); m.push(0); m.push(0); m.push(2); m.push(0); m.push(1); m.push(4); m.push(1)
+    // Row 5: North nave side aisle, limestone apse wall & eastern stained glass
+    m.push(1); m.push(0); m.push(1); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(1); m.push(0); m.push(4)
+    // Row 6: Grand Nave north Gothic lancet colonnade & apse stained-glass rose window
+    m.push(4); m.push(0); m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(2)
+    m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(0); m.push(0); m.push(4)
+    // Row 7: Grand Central Nave leading directly to the Golden Sanctuary Altar (3)
+    m.push(1); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(3); m.push(3); m.push(1)
+    // Row 8: Grand Central Nave leading directly to the Golden Sanctuary Altar (3)
+    m.push(1); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(3); m.push(3); m.push(1)
+    // Row 9: Grand Nave south Gothic lancet colonnade & apse stained-glass rose window
+    m.push(4); m.push(0); m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(2)
+    m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(0); m.push(0); m.push(4)
+    // Row 10: South nave side aisle, limestone apse wall & eastern stained glass
+    m.push(1); m.push(0); m.push(1); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(1); m.push(0); m.push(4)
+    // Row 11: South transept limestone divider & chancel stained glass
+    m.push(1); m.push(0); m.push(1); m.push(1); m.push(0); m.push(0); m.push(1); m.push(1)
+    m.push(1); m.push(0); m.push(0); m.push(2); m.push(0); m.push(1); m.push(4); m.push(1)
+    // Row 12: South cloister inner aisle (Relics 2 & 3 at 9.5,12.5 and 5.5,12.5)
+    m.push(4); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(1)
+    // Row 13: South cloister Gothic arcade colonnade
+    m.push(1); m.push(0); m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(2)
+    m.push(0); m.push(0); m.push(2); m.push(0); m.push(0); m.push(0); m.push(0); m.push(4)
+    // Row 14: South cloister ambulatory walk
+    m.push(1); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0)
+    m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(0); m.push(1)
+    // Row 15: South outer wall with stained-glass lancet bays
+    m.push(1); m.push(1); m.push(1); m.push(4); m.push(1); m.push(1); m.push(4); m.push(1)
+    m.push(1); m.push(4); m.push(1); m.push(1); m.push(4); m.push(1); m.push(1); m.push(1)
+    m
+}
+
+@sanctuary
+pub fn tile_at(map: Vec<i64>, mx: i64, my: i64) -> i64 {
+    if mx < 0 || mx >= MAP_W || my < 0 || my >= MAP_H {
+        MAT_LIMESTONE
+    } else {
+        let idx = map_index(mx, my)
+        if idx < map.len().to_i64() {
+            map[idx]
+        } else {
+            MAT_LIMESTONE
+        }
+    }
+}
+
+@sanctuary
+pub fn is_walkable_point(map: Vec<i64>, px: f64, py: f64, radius: f64) -> bool {
+    let x0 = (px - radius).floor().to_i64()
+    let x1 = (px + radius).floor().to_i64()
+    let y0 = (py - radius).floor().to_i64()
+    let y1 = (py + radius).floor().to_i64()
+    tile_at(map, x0, y0) == MAT_EMPTY
+        && tile_at(map, x1, y0) == MAT_EMPTY
+        && tile_at(map, x0, y1) == MAT_EMPTY
+        && tile_at(map, x1, y1) == MAT_EMPTY
+}
+
+/// Moves a Pilgrim by `(dx, dy)` with axis-separated wall collision clamping
+/// so the player slides cleanly along abbey walls and never enters a solid tile.
+@sanctuary
+pub fn move_with_collision(map: Vec<i64>, x: f64, y: f64, dx: f64, dy: f64, radius: f64) -> MoveResult {
+    let mut nx = x
+    let mut ny = y
+    let mut clamped_x = false
+    let mut clamped_y = false
+
+    let cand_x = clamp_f64(x + dx, 1.0 + radius, 15.0 - radius)
+    if is_walkable_point(map, cand_x, y, radius) {
+        nx = cand_x
+        if (cand_x - (x + dx)).abs() > 1.0e-9 {
+            clamped_x = true
+        }
+    } else {
+        clamped_x = true
+    }
+
+    let cand_y = clamp_f64(y + dy, 1.0 + radius, 15.0 - radius)
+    if is_walkable_point(map, nx, cand_y, radius) {
+        ny = cand_y
+        if (cand_y - (y + dy)).abs() > 1.0e-9 {
+            clamped_y = true
+        }
+    } else {
+        clamped_y = true
+    }
+
+    MoveResult {
+        x: nx,
+        y: ny,
+        clamped_x: clamped_x,
+        clamped_y: clamped_y,
+    }
+}
+
+// ============================================================================
+// Exact 2.5D DDA Raycaster
+// ============================================================================
+
+/// Performs exact Digital Differential Analyzer (DDA) traversal on the 16x16
+/// abbey grid, returning perpendicular wall distance (eliminating fisheye),
+/// hit material, N/S vs E/W side flag, and fractional `wall_x` in `[0, 1)`.
+@sanctuary
+pub fn cast_ray_dda(
+    map: Vec<i64>,
+    pos_x: f64,
+    pos_y: f64,
+    ray_dir_x: f64,
+    ray_dir_y: f64,
+) -> RayHit {
+    let mut map_x = pos_x.floor().to_i64()
+    let mut map_y = pos_y.floor().to_i64()
+
+    let delta_dist_x = if ray_dir_x.abs() < 1.0e-12 {
+        1.0e30
+    } else {
+        (1.0 / ray_dir_x).abs()
+    }
+    let delta_dist_y = if ray_dir_y.abs() < 1.0e-12 {
+        1.0e30
+    } else {
+        (1.0 / ray_dir_y).abs()
+    }
+
+    let mut step_x: i64 = 1
+    let mut side_dist_x: f64 = 0.0
+    if ray_dir_x < 0.0 {
+        step_x = -1
+        side_dist_x = (pos_x - map_x.to_f64()) * delta_dist_x
+    } else {
+        step_x = 1
+        side_dist_x = ((map_x + 1).to_f64() - pos_x) * delta_dist_x
+    }
+
+    let mut step_y: i64 = 1
+    let mut side_dist_y: f64 = 0.0
+    if ray_dir_y < 0.0 {
+        step_y = -1
+        side_dist_y = (pos_y - map_y.to_f64()) * delta_dist_y
+    } else {
+        step_y = 1
+        side_dist_y = ((map_y + 1).to_f64() - pos_y) * delta_dist_y
+    }
+
+    let mut hit = false
+    let mut side: i64 = 0
+    let mut mat: i64 = MAT_LIMESTONE
+    let mut steps: i64 = 0
+
+    while !hit && steps < 64 invariant { steps >= 0 && steps <= 64 } {
+        if side_dist_x < side_dist_y {
+            side_dist_x += delta_dist_x
+            map_x += step_x
+            side = 0
+        } else {
+            side_dist_y += delta_dist_y
+            map_y += step_y
+            side = 1
+        }
+        steps += 1
+        let t = tile_at(map, map_x, map_y)
+        if t > MAT_EMPTY {
+            hit = true
+            mat = t
+        }
+    }
+
+    let raw_perp = if side == 0 {
+        side_dist_x - delta_dist_x
+    } else {
+        side_dist_y - delta_dist_y
+    }
+    let perp_dist = if raw_perp < 0.05 { 0.05 } else { raw_perp }
+
+    let raw_wall_x = if side == 0 {
+        pos_y + perp_dist * ray_dir_y
+    } else {
+        pos_x + perp_dist * ray_dir_x
+    }
+    let wall_x = raw_wall_x - raw_wall_x.floor()
+
+    RayHit {
+        hit: hit,
+        map_x: map_x,
+        map_y: map_y,
+        material: mat,
+        side: side,
+        perp_dist: perp_dist,
+        wall_x: wall_x,
+        steps: steps,
+    }
+}
+
+// ============================================================================
+// Pilgrim State Initialization & Deterministic Walkthrough Controller
+// ============================================================================
+
+@sanctuary
+pub fn make_pilgrim(x: f64, y: f64, angle: f64) -> PilgrimState {
+    let dx: f64 = angle.cos()
+    let dy: f64 = angle.sin()
+    PilgrimState {
+        x: x,
+        y: y,
+        angle: angle,
+        dir_x: dx,
+        dir_y: dy,
+        plane_x: -dy * FOV_SCALE,
+        plane_y: dx * FOV_SCALE,
+        lantern_oil: MAX_LANTERN_OIL,
+        health: MAX_HEALTH,
+        relics_collected: 0,
+        relic0_taken: false,
+        relic1_taken: false,
+        relic2_taken: false,
+        phase: PilgrimagePhase.Exploring,
+        frame: 0,
+        distance_walked: 0.0,
+    }
+}
+
+@sanctuary
+pub fn update_camera_basis(st: PilgrimState, new_angle: f64) -> PilgrimState {
+    let dx: f64 = new_angle.cos()
+    let dy: f64 = new_angle.sin()
+    PilgrimState {
+        x: st.x,
+        y: st.y,
+        angle: new_angle,
+        dir_x: dx,
+        dir_y: dy,
+        plane_x: -dy * FOV_SCALE,
+        plane_y: dx * FOV_SCALE,
+        lantern_oil: st.lantern_oil,
+        health: st.health,
+        relics_collected: st.relics_collected,
+        relic0_taken: st.relic0_taken,
+        relic1_taken: st.relic1_taken,
+        relic2_taken: st.relic2_taken,
+        phase: st.phase,
+        frame: st.frame,
+        distance_walked: st.distance_walked,
+    }
+}
+
+@sanctuary
+pub fn dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Evaluates relic pickups and pilgrimage phase transitions (`Exploring -> RelicsGathered -> SanctuaryReached`).
+@sanctuary
+pub fn update_relics_and_phase(st: PilgrimState) -> PilgrimState {
+    let mut r0 = st.relic0_taken
+    let mut r1 = st.relic1_taken
+    let mut r2 = st.relic2_taken
+    let mut count = clamp_i64(st.relics_collected, 0, TOTAL_RELICS)
+    let mut oil = clamp_i64(st.lantern_oil, 0, MAX_LANTERN_OIL)
+
+    if !r0 && dist2d(st.x, st.y, RELIC0_X, RELIC0_Y) <= RELIC_PICKUP_RADIUS {
+        r0 = true
+        count = increment_relics(count)
+        oil = refill_oil(oil, 18)
+    }
+    if !r1 && dist2d(st.x, st.y, RELIC1_X, RELIC1_Y) <= RELIC_PICKUP_RADIUS {
+        r1 = true
+        count = increment_relics(count)
+        oil = refill_oil(oil, 18)
+    }
+    if !r2 && dist2d(st.x, st.y, RELIC2_X, RELIC2_Y) <= RELIC_PICKUP_RADIUS {
+        r2 = true
+        count = increment_relics(count)
+        oil = refill_oil(oil, 18)
+    }
+
+    let mut phase = st.phase
+    if count >= TOTAL_RELICS {
+        if st.x >= 11.75 && st.y >= 6.8 && st.y <= 9.2 {
+            phase = PilgrimagePhase.SanctuaryReached
+        } else {
+            match phase {
+                PilgrimagePhase.SanctuaryReached => {
+                    phase = PilgrimagePhase.SanctuaryReached
+                }
+                _ => {
+                    phase = PilgrimagePhase.RelicsGathered
+                }
+            }
+        }
+    }
+
+    PilgrimState {
+        x: st.x,
+        y: st.y,
+        angle: st.angle,
+        dir_x: st.dir_x,
+        dir_y: st.dir_y,
+        plane_x: st.plane_x,
+        plane_y: st.plane_y,
+        lantern_oil: oil,
+        health: st.health,
+        relics_collected: count,
+        relic0_taken: r0,
+        relic1_taken: r1,
+        relic2_taken: r2,
+        phase: phase,
+        frame: st.frame,
+        distance_walked: st.distance_walked,
+    }
+}
+
+/// Computes the deterministic waypoint target `(tx, ty)` and desired heading
+/// for each frame `0..59` of the 60-frame abbey pilgrimage walkthrough.
+@sanctuary
+pub fn step_pilgrimage_frame(map: Vec<i64>, st: PilgrimState, frame_idx: i64) -> PilgrimState {
+    // 5-leg pilgrimage circuit through all 4 abbey wings to the Grand Nave & Sanctuary Altar:
+    //   Leg 0 (frames  0..11): North Cloister  (1.5, 1.5) -> (9.5, 1.5)  [Relic 1 at 5.5, 1.5]
+    //   Leg 1 (frames 12..27): East Transept   (9.5, 1.5) -> (9.5, 12.5) [Relic 2 at 9.5, 12.5]
+    //   Leg 2 (frames 28..35): South Cloister  (9.5, 12.5)-> (5.5, 12.5) [Relic 3 at 5.5, 12.5]
+    //   Leg 3 (frames 36..43): West Crossing   (5.5, 12.5)-> (5.5, 8.0)
+    //   Leg 4 (frames 44..59): Grand Nave      (5.5, 8.0) -> (12.2, 8.0) [Sanctuary Altar!]
+    let mut target_x = st.x
+    let mut target_y = st.y
+    let mut target_angle = st.angle
+
+    if frame_idx < 12 {
+        let t = (frame_idx + 1).to_f64() / 12.0
+        target_x = 1.5 + 8.0 * t
+        target_y = 1.5
+        target_angle = 0.0
+    } else if frame_idx < 28 {
+        let t = (frame_idx - 11).to_f64() / 16.0
+        target_x = 9.5
+        target_y = 1.5 + 11.0 * t
+        target_angle = PI * 0.5
+    } else if frame_idx < 36 {
+        let t = (frame_idx - 27).to_f64() / 8.0
+        target_x = 9.5 - 4.0 * t
+        target_y = 12.5
+        target_angle = PI
+    } else if frame_idx < 44 {
+        let t = (frame_idx - 35).to_f64() / 8.0
+        target_x = 5.5
+        target_y = 12.5 - 4.5 * t
+        target_angle = -PI * 0.5
+    } else {
+        let t = (frame_idx - 43).to_f64() / 16.0
+        let tc = clamp_f64(t, 0.0, 1.0)
+        target_x = 5.5 + 6.7 * tc
+        target_y = 8.0
+        target_angle = 0.0
+    }
+
+    let mv = move_with_collision(map, st.x, st.y, target_x - st.x, target_y - st.y, PLAYER_RADIUS)
+    let step_dist = dist2d(st.x, st.y, mv.x, mv.y)
+    let next_oil = if frame_idx % 2 == 0 {
+        consume_oil(clamp_i64(st.lantern_oil, 0, MAX_LANTERN_OIL), 1)
+    } else {
+        clamp_i64(st.lantern_oil, 0, MAX_LANTERN_OIL)
+    }
+
+    let dx: f64 = target_angle.cos()
+    let dy: f64 = target_angle.sin()
+    let moved = PilgrimState {
+        x: mv.x,
+        y: mv.y,
+        angle: target_angle,
+        dir_x: dx,
+        dir_y: dy,
+        plane_x: -dy * FOV_SCALE,
+        plane_y: dx * FOV_SCALE,
+        lantern_oil: next_oil,
+        health: st.health,
+        relics_collected: st.relics_collected,
+        relic0_taken: st.relic0_taken,
+        relic1_taken: st.relic1_taken,
+        relic2_taken: st.relic2_taken,
+        phase: st.phase,
+        frame: frame_idx + 1,
+        distance_walked: st.distance_walked + step_dist,
+    }
+    update_relics_and_phase(moved)
+}
+
+// ============================================================================
+// 320x200 2.5D RGB Raycast Renderer (Procedural Textures, Lighting, Minimap)
+// ============================================================================
+
+pub fn set_pixel(mut fb: Bytes, px: i64, py: i64, r: i64, g: i64, b: i64) {
+    if px >= 0 && px < SCREEN_W && py >= 0 && py < SCREEN_H {
+        let off = pixel_offset(px, py)
+        fb[off] = clamp_u8(r)
+        fb[off + 1] = clamp_u8(g)
+        fb[off + 2] = clamp_u8(b)
+    }
+}
+
+/// Renders a complete 320x200 RGB frame into `fb` (`192_000` bytes) with:
+///   - Vaulted nocturnal indigo cathedral ceiling gradient
+///   - Procedural 64x64 wall textures for all 4 abbey materials
+///   - Exact perspective checkered cloister stone floor
+///   - Warm lantern distance fog & Golden Sanctuary glow
+///   - Top-left 16x16 minimap overlay + bottom status strip
+pub fn render_frame_rgb(map: Vec<i64>, st: PilgrimState, mut fb: Bytes) -> FrameMetrics {
+    let mut mat1_cols: i64 = 0
+    let mut mat2_cols: i64 = 0
+    let mut mat3_cols: i64 = 0
+    let mut mat4_cols: i64 = 0
+
+    let half_h = 100.0
+    // Subtle deterministic lantern breath (zero randomness, 100% reproducible)
+    let lantern_pulse = 1.0 + 0.03 * ((st.frame.to_f64() * 0.45).sin())
+
+    // Sanctuary proximity warmth for the current viewer position
+    let player_sanc_dist = dist2d(st.x, st.y, SANCTUARY_CENTER_X, SANCTUARY_CENTER_Y)
+    let ambient_gold = clamp_f64(1.0 / (1.0 + player_sanc_dist * player_sanc_dist * 0.045), 0.0, 0.55)
+
+    let mut x: i64 = 0
+    while x < SCREEN_W invariant { x >= 0 && x <= 320 } {
+        let camera_x = (2.0 * x.to_f64()) / 320.0 - 1.0
+        let ray_dir_x = st.dir_x + st.plane_x * camera_x
+        let ray_dir_y = st.dir_y + st.plane_y * camera_x
+
+        let hit = cast_ray_dda(map, st.x, st.y, ray_dir_x, ray_dir_y)
+        if hit.material == MAT_LIMESTONE {
+            mat1_cols += 1
+        } else if hit.material == MAT_GOTHIC_ARCH {
+            mat2_cols += 1
+        } else if hit.material == MAT_SANCTUARY_ALTAR {
+            mat3_cols += 1
+        } else if hit.material == MAT_STAINED_GLASS {
+            mat4_cols += 1
+        }
+
+        let line_h_f = 200.0 / hit.perp_dist
+        let line_h = if line_h_f > 2000.0 { 2000 } else { line_h_f.to_i64() }
+        let raw_start = 100 - line_h / 2
+        let raw_end = 100 + line_h / 2
+        let draw_start = clamp_screen_y(raw_start)
+        let draw_end = clamp_screen_y(raw_end)
+
+        let mut tex_x = (hit.wall_x * 64.0).floor().to_i64()
+        tex_x = clamp_i64(tex_x, 0, 63)
+
+        // Exact world hit position for Sanctuary golden bounce light
+        let hit_wx = st.x + ray_dir_x * hit.perp_dist
+        let hit_wy = st.y + ray_dir_y * hit.perp_dist
+        let hit_sanc_d2 = (hit_wx - SANCTUARY_CENTER_X) * (hit_wx - SANCTUARY_CENTER_X)
+            + (hit_wy - SANCTUARY_CENTER_Y) * (hit_wy - SANCTUARY_CENTER_Y)
+        let wall_sanc_glow = 0.55 / (1.0 + hit_sanc_d2 * 0.09)
+
+        // Distance lighting with warm lantern falloff
+        let dist_fog = (1.0 / (1.0 + hit.perp_dist * hit.perp_dist * 0.055)) * lantern_pulse
+        let side_shade = if hit.side == 1 {
+            if hit.material == MAT_SANCTUARY_ALTAR || hit.material == MAT_STAINED_GLASS {
+                0.90
+            } else {
+                0.76
+            }
+        } else {
+            1.0
+        }
+
+        // ---- 1. Vaulted Dark Indigo Ceiling Gradient (y = 0 .. draw_start - 1) ----
+        let vault_rib = if (x % 32) == 0 || (x % 32) == 31 { 0.86 } else { 1.0 }
+        let mut y: i64 = 0
+        while y < draw_start invariant { y >= 0 && y <= 200 } {
+            let t = y.to_f64() / 100.0
+            let band = 1.0 + 0.08 * ((y.to_f64() * 0.22 + camera_x * 3.0).cos())
+            let cr = ((10.0 + 20.0 * t + 28.0 * ambient_gold * t) * vault_rib * band).to_i64()
+            let cg = ((12.0 + 18.0 * t + 18.0 * ambient_gold * t) * vault_rib * band).to_i64()
+            let cb = ((28.0 + 26.0 * t) * vault_rib * band).to_i64()
+            let off = pixel_offset(x, y)
+            fb[off] = clamp_u8(cr)
+            fb[off + 1] = clamp_u8(cg)
+            fb[off + 2] = clamp_u8(cb)
+            y += 1
+        }
+
+        // ---- 2. Textured Architectural Wall Column (y = draw_start .. draw_end) ----
+        let tex_step = 64.0 / (if line_h > 0 { line_h.to_f64() } else { 1.0 })
+        let mut tex_pos = (draw_start - raw_start).to_f64() * tex_step
+
+        let mut wy: i64 = draw_start
+        while wy <= draw_end invariant { wy >= 0 && wy <= 200 } {
+            let tex_y = clamp_i64(tex_pos.floor().to_i64(), 0, 63)
+            tex_pos += tex_step
+
+            let mut tr: f64 = 160.0
+            let mut tg: f64 = 152.0
+            let mut tb: f64 = 138.0
+            let mut emissive: f64 = 0.0
+
+            if hit.material == MAT_LIMESTONE {
+                // Carved Ashlar Limestone Masonry with running-bond mortar joints
+                let row = tex_y / 8
+                let shifted_x = (tex_x + (row % 2) * 8) % 64
+                let col = shifted_x / 16
+                let in_row = tex_y % 8
+                let in_col = shifted_x % 16
+
+                if in_row == 0 || in_col == 0 {
+                    // Recessed dark lime mortar seam
+                    tr = 74.0
+                    tg = 70.0
+                    tb = 64.0
+                } else {
+                    // Dressed limestone block with deterministic stone grain & bevel
+                    let grain = ((row * 17 + col * 31 + (tex_x % 4) * 3) % 11).to_f64() - 5.0
+                    let bevel = if in_row == 1 || in_col == 1 {
+                        14.0
+                    } else if in_row == 7 || in_col == 15 {
+                        -12.0
+                    } else {
+                        0.0
+                    }
+                    tr = 188.0 + grain * 1.8 + bevel
+                    tg = 178.0 + grain * 1.6 + bevel
+                    tb = 158.0 + grain * 1.4 + bevel
+                }
+            } else if hit.material == MAT_GOTHIC_ARCH {
+                // Gothic Lancet Arch Colonnade: fluted stone piers + pointed ogive arch recess
+                let dx_c = if tex_x < 32 { 32 - tex_x } else { tex_x - 32 }
+                let in_pier = tex_x < 10 || tex_x >= 54
+                let in_base_or_cap = tex_y < 6 || tex_y >= 57 || (tex_y >= 18 && tex_y <= 21)
+
+                // Pointed lancet arch profile in the center span
+                let arch_half_w = if tex_y < 10 {
+                    0
+                } else if tex_y < 26 {
+                    // Pointed Gothic ogive apex curve
+                    ((tex_y - 10) * 18) / 16
+                } else {
+                    18
+                }
+                let in_niche = !in_pier && tex_y >= 10 && tex_y < 57 && dx_c < arch_half_w
+
+                if in_niche {
+                    // Deep vaulted lancet recess with inner stone tracery rib
+                    let depth = 0.32 + 0.16 * (dx_c.to_f64() / 18.0)
+                    let rib = if dx_c == 0 || (tex_y == 32 && dx_c < 14) { 1.35 } else { 1.0 }
+                    tr = 46.0 * depth * rib + 22.0
+                    tg = 52.0 * depth * rib + 24.0
+                    tb = 72.0 * depth * rib + 30.0
+                } else if in_base_or_cap {
+                    // Carved Gothic cornice & plinth molding
+                    let trim = if tex_y == 18 || tex_y == 57 { 22.0 } else { -6.0 }
+                    tr = 154.0 + trim
+                    tg = 152.0 + trim
+                    tb = 158.0 + trim
+                } else {
+                    // Fluted slate-limestone colonnade pier & spandrel
+                    let flute = if (tex_x % 3) == 0 { -14.0 } else { 10.0 }
+                    let arch_rim = if dx_c >= arch_half_w && dx_c <= arch_half_w + 2 && tex_y >= 9 && tex_y < 57 {
+                        28.0
+                    } else {
+                        0.0
+                    }
+                    tr = 136.0 + flute + arch_rim
+                    tg = 140.0 + flute + arch_rim
+                    tb = 154.0 + flute + arch_rim
+                }
+            } else if hit.material == MAT_SANCTUARY_ALTAR {
+                // Golden Sanctuary Altar: radiant gold leaf, crimson porphyry frontal & glowing Latin Cross
+                let in_border = tex_x < 5 || tex_x >= 59 || tex_y < 5 || tex_y >= 59
+                let on_cross_v = tex_x >= 29 && tex_x <= 34 && tex_y >= 10 && tex_y <= 53
+                let on_cross_h = tex_x >= 18 && tex_x <= 45 && tex_y >= 20 && tex_y <= 25
+                let in_crimson = tex_x >= 10 && tex_x < 54 && tex_y >= 10 && tex_y < 54
+
+                if on_cross_v || on_cross_h {
+                    // Gleaming radiant sanctuary cross
+                    tr = 255.0
+                    tg = 244.0
+                    tb = 172.0
+                    emissive = 0.88
+                } else if in_border {
+                    // Beaten gold-leaf molding frame
+                    let sheen = 18.0 * (((tex_x + tex_y).to_f64() * 0.3).sin())
+                    tr = 236.0 + sheen
+                    tg = 186.0 + sheen
+                    tb = 56.0
+                    emissive = 0.55
+                } else if in_crimson {
+                    // Imperial crimson altar frontal with golden radial aura around the cross
+                    let dcx = (tex_x - 32).to_f64()
+                    let dcy = (tex_y - 24).to_f64()
+                    let aura = clamp_f64(1.0 - (dcx * dcx + dcy * dcy).sqrt() / 22.0, 0.0, 1.0)
+                    tr = 138.0 + 115.0 * aura
+                    tg = 26.0 + 178.0 * aura
+                    tb = 34.0 + 54.0 * aura
+                    emissive = 0.42 + 0.35 * aura
+                } else {
+                    // Burnished Byzantine gold leaf surround
+                    let shimmer = 14.0 * ((tex_y.to_f64() * 0.25).cos())
+                    tr = 242.0 + shimmer
+                    tg = 196.0 + shimmer
+                    tb = 68.0
+                    emissive = 0.62
+                }
+            } else {
+                // MAT_STAINED_GLASS: Gothic Rose Medallion & Leaded Sapphire/Ruby/Gold Mosaic
+                let in_stone_frame = tex_x < 5 || tex_x >= 59 || tex_y < 5 || tex_y >= 59
+                let rx = (tex_x - 32).to_f64()
+                let ry = (tex_y - 22).to_f64()
+                let r_dist = (rx * rx + ry * ry).sqrt()
+                let on_lead = (tex_x % 16) == 0 || (tex_y % 16) == 0
+                    || ((tex_x + tex_y) % 16) == 0
+                    || ((tex_x - tex_y + 64) % 16) == 0
+
+                if in_stone_frame {
+                    // Dark limestone window jamb
+                    tr = 94.0
+                    tg = 92.0
+                    tb = 98.0
+                    emissive = 0.0
+                } else if r_dist <= 15.0 {
+                    // Upper Chartres Rose Window Medallion
+                    if (r_dist - 14.2).abs() < 1.0 || (r_dist - 6.5).abs() < 0.9 || (rx.abs() < 1.0 && r_dist > 3.0) || (ry.abs() < 1.0 && r_dist > 3.0) {
+                        // Dark wrought-iron rose tracery
+                        tr = 26.0
+                        tg = 24.0
+                        tb = 30.0
+                        emissive = 0.05
+                    } else if r_dist < 6.0 {
+                        // Luminous golden rose center
+                        tr = 255.0
+                        tg = 216.0
+                        tb = 66.0
+                        emissive = 0.82
+                    } else {
+                        // Alternating ruby & sapphire 8-petal Chartres rose
+                        let ax = rx.abs()
+                        let ay = ry.abs()
+                        let diag_pos = (rx * ry) >= 0.0
+                        let steep = ax > ay
+                        let is_ruby = (diag_pos && steep) || (!diag_pos && !steep)
+                        if is_ruby {
+                            tr = 228.0
+                            tg = 34.0
+                            tb = 68.0
+                        } else {
+                            tr = 38.0
+                            tg = 112.0
+                            tb = 245.0
+                        }
+                        emissive = 0.72
+                    }
+                } else if on_lead {
+                    // Dark lead came lattice
+                    tr = 28.0
+                    tg = 26.0
+                    tb = 34.0
+                    emissive = 0.06
+                } else {
+                    // Lower mosaic diamond panes: Chartres sapphire, ruby crimson, and amber gold
+                    let cell = ((tex_x / 8) + (tex_y / 8) * 3) % 5
+                    if cell == 0 || cell == 3 {
+                        // Deep sapphire jewel
+                        tr = 36.0
+                        tg = 104.0
+                        tb = 242.0
+                    } else if cell == 1 {
+                        // Glowing ruby crimson
+                        tr = 224.0
+                        tg = 34.0
+                        tb = 66.0
+                    } else {
+                        // Sunlit cathedral gold
+                        tr = 252.0
+                        tg = 204.0
+                        tb = 56.0
+                    }
+                    emissive = 0.68
+                }
+            }
+
+            // Combine warm lantern lighting, side shading, sanctuary glow & self-emission
+            let lit = clamp_f64(emissive + (1.0 - emissive) * dist_fog, 0.08, 1.0)
+            let warm_r = 1.06 + wall_sanc_glow * 0.45
+            let warm_g = 0.98 + wall_sanc_glow * 0.30
+            let warm_b = 0.88
+
+            let fog_mix = clamp_f64(1.0 - lit, 0.0, 0.90)
+            let fr = (tr * lit * side_shade * warm_r + 14.0 * fog_mix).to_i64()
+            let fg = (tg * lit * side_shade * warm_g + 15.0 * fog_mix).to_i64()
+            let fb_c = (tb * lit * side_shade * warm_b + 28.0 * fog_mix).to_i64()
+
+            let off = pixel_offset(x, wy)
+            fb[off] = clamp_u8(fr)
+            fb[off + 1] = clamp_u8(fg)
+            fb[off + 2] = clamp_u8(fb_c)
+            wy += 1
+        }
+
+        // ---- 3. Perspective-Correct Checkered Cloister Stone Floor (y = draw_end + 1 .. 199) ----
+        let mut fy_px: i64 = draw_end + 1
+        while fy_px < SCREEN_H invariant { fy_px >= 0 && fy_px <= 200 } {
+            let p_row = fy_px.to_f64() - half_h
+            let row_dist = if p_row > 0.5 { half_h / p_row } else { 200.0 }
+
+            let wx = st.x + ray_dir_x * row_dist
+            let wy_w = st.y + ray_dir_y * row_dist
+
+            let tx2 = (wx * 2.0).floor().to_i64()
+            let ty2 = (wy_w * 2.0).floor().to_i64()
+            let checker = ((tx2 + ty2) % 2 + 2) % 2
+
+            // Subtle stone mortar line along tile boundaries
+            let fx_frac = (wx * 2.0) - (wx * 2.0).floor()
+            let fy_frac = (wy_w * 2.0) - (wy_w * 2.0).floor()
+            let is_grout = fx_frac < 0.06 || fy_frac < 0.06
+
+            let mut base_r: f64 = if checker == 0 { 134.0 } else { 62.0 }
+            let mut base_g: f64 = if checker == 0 { 126.0 } else { 64.0 }
+            let mut base_b: f64 = if checker == 0 { 112.0 } else { 78.0 }
+            if is_grout {
+                base_r = base_r * 0.55
+                base_g = base_g * 0.55
+                base_b = base_b * 0.55
+            }
+
+            // Golden floor radiance near Sanctuary Altar & around uncollected relics
+            let fs_d2 = (wx - SANCTUARY_CENTER_X) * (wx - SANCTUARY_CENTER_X)
+                + (wy_w - SANCTUARY_CENTER_Y) * (wy_w - SANCTUARY_CENTER_Y)
+            let mut gold_pool = 0.65 / (1.0 + fs_d2 * 0.22)
+            if !st.relic0_taken {
+                let rd2 = (wx - RELIC0_X) * (wx - RELIC0_X) + (wy_w - RELIC0_Y) * (wy_w - RELIC0_Y)
+                if rd2 < 0.64 {
+                    gold_pool += 0.90 * (1.0 - rd2 / 0.64)
+                }
+            }
+            if !st.relic1_taken {
+                let rd2 = (wx - RELIC1_X) * (wx - RELIC1_X) + (wy_w - RELIC1_Y) * (wy_w - RELIC1_Y)
+                if rd2 < 0.64 {
+                    gold_pool += 0.90 * (1.0 - rd2 / 0.64)
+                }
+            }
+            if !st.relic2_taken {
+                let rd2 = (wx - RELIC2_X) * (wx - RELIC2_X) + (wy_w - RELIC2_Y) * (wy_w - RELIC2_Y)
+                if rd2 < 0.64 {
+                    gold_pool += 0.90 * (1.0 - rd2 / 0.64)
+                }
+            }
+
+            let fl_light = clamp_f64((1.0 / (1.0 + row_dist * row_dist * 0.075)) * lantern_pulse + gold_pool * 0.5, 0.06, 1.15)
+            let fl_fog = clamp_f64(1.0 - fl_light, 0.0, 0.92)
+            let rr = (base_r * fl_light * 1.05 + 150.0 * gold_pool + 12.0 * fl_fog).to_i64()
+            let gg = (base_g * fl_light * 0.97 + 112.0 * gold_pool + 14.0 * fl_fog).to_i64()
+            let bb = (base_b * fl_light * 0.88 + 24.0 * gold_pool + 26.0 * fl_fog).to_i64()
+
+            let off = pixel_offset(x, fy_px)
+            fb[off] = clamp_u8(rr)
+            fb[off + 1] = clamp_u8(gg)
+            fb[off + 2] = clamp_u8(bb)
+            fy_px += 1
+        }
+
+        x += 1
+    }
+
+    // ---- 4. Crisp Top-Left Minimap Overlay (64x64 px at offset 6, 6; 4px per tile) ----
+    draw_minimap_overlay(map, st, mut fb)
+
+    // ---- 5. Dignified Bottom Lantern & Relic HUD Bar ----
+    draw_hud_bar(st, mut fb)
+
+    // Lightweight deterministic framebuffer checksum sampling across rows & columns
+    let mut checksum: i64 = 0
+    let mut sy: i64 = 0
+    while sy < SCREEN_H invariant { sy >= 0 && sy <= 200 } {
+        let mut sx: i64 = 0
+        while sx < SCREEN_W invariant { sx >= 0 && sx <= 320 } {
+            let off = pixel_offset(sx, sy)
+            checksum = (checksum * 31 + fb[off].to_i64() + fb[off + 1].to_i64() * 3 + fb[off + 2].to_i64() * 7) % 1000000007
+            sx += 16
+        }
+        sy += 10
+    }
+
+    FrameMetrics {
+        mat1_cols: mat1_cols,
+        mat2_cols: mat2_cols,
+        mat3_cols: mat3_cols,
+        mat4_cols: mat4_cols,
+        checksum: checksum,
+    }
+}
+
+pub fn draw_minimap_overlay(map: Vec<i64>, st: PilgrimState, mut fb: Bytes) {
+    let origin_x: i64 = 6
+    let origin_y: i64 = 6
+    let cell_px: i64 = 4
+    let map_px: i64 = MAP_W * cell_px
+
+    // Gold-trimmed dark obsidian frame
+    let mut fy: i64 = origin_y - 2
+    while fy < origin_y + map_px + 2 invariant { fy >= 4 && fy <= 72 } {
+        let mut fx: i64 = origin_x - 2
+        while fx < origin_x + map_px + 2 invariant { fx >= 4 && fx <= 72 } {
+            let is_border = fx == origin_x - 2 || fx == origin_x + map_px + 1
+                || fy == origin_y - 2 || fy == origin_y + map_px + 1
+            if is_border {
+                set_pixel(mut fb, fx, fy, 206, 168, 76)
+            } else {
+                set_pixel(mut fb, fx, fy, 16, 18, 28)
+            }
+            fx += 1
+        }
+        fy += 1
+    }
+
+    // 16x16 map tiles
+    let mut my: i64 = 0
+    while my < MAP_H invariant { my >= 0 && my <= 16 } {
+        let mut mx: i64 = 0
+        while mx < MAP_W invariant { mx >= 0 && mx <= 16 } {
+            let t = tile_at(map, mx, my)
+            let mut r: i64 = 24
+            let mut g: i64 = 26
+            let mut b: i64 = 38
+            if t == MAT_LIMESTONE {
+                r = 162; g = 154; b = 138
+            } else if t == MAT_GOTHIC_ARCH {
+                r = 104; g = 114; b = 136
+            } else if t == MAT_SANCTUARY_ALTAR {
+                r = 252; g = 208; b = 62
+            } else if t == MAT_STAINED_GLASS {
+                r = 72; g = 134; b = 244
+            }
+
+            let base_x = origin_x + mx * cell_px
+            let base_y = origin_y + my * cell_px
+            let mut dy: i64 = 0
+            while dy < cell_px invariant { dy >= 0 && dy <= 4 } {
+                let mut dx: i64 = 0
+                while dx < cell_px invariant { dx >= 0 && dx <= 4 } {
+                    // Subtle grid edge for architectural crispness
+                    let shade = if dx == 3 || dy == 3 { 85 } else { 100 }
+                    set_pixel(mut fb, base_x + dx, base_y + dy, (r * shade) / 100, (g * shade) / 100, (b * shade) / 100)
+                    dx += 1
+                }
+                dy += 1
+            }
+            mx += 1
+        }
+        my += 1
+    }
+
+    // Uncollected Golden Relics on minimap
+    if !st.relic0_taken {
+        let rx = origin_x + (RELIC0_X * 4.0).to_i64()
+        let ry = origin_y + (RELIC0_Y * 4.0).to_i64()
+        set_pixel(mut fb, rx, ry, 255, 224, 72)
+        set_pixel(mut fb, rx + 1, ry, 255, 224, 72)
+        set_pixel(mut fb, rx, ry + 1, 255, 224, 72)
+        set_pixel(mut fb, rx + 1, ry + 1, 255, 224, 72)
+    }
+    if !st.relic1_taken {
+        let rx = origin_x + (RELIC1_X * 4.0).to_i64()
+        let ry = origin_y + (RELIC1_Y * 4.0).to_i64()
+        set_pixel(mut fb, rx, ry, 255, 224, 72)
+        set_pixel(mut fb, rx + 1, ry, 255, 224, 72)
+        set_pixel(mut fb, rx, ry + 1, 255, 224, 72)
+        set_pixel(mut fb, rx + 1, ry + 1, 255, 224, 72)
+    }
+    if !st.relic2_taken {
+        let rx = origin_x + (RELIC2_X * 4.0).to_i64()
+        let ry = origin_y + (RELIC2_Y * 4.0).to_i64()
+        set_pixel(mut fb, rx, ry, 255, 224, 72)
+        set_pixel(mut fb, rx + 1, ry, 255, 224, 72)
+        set_pixel(mut fb, rx, ry + 1, 255, 224, 72)
+        set_pixel(mut fb, rx + 1, ry + 1, 255, 224, 72)
+    }
+
+    // Pilgrim heading ray (8 pixels forward in dir_x, dir_y)
+    let p_cx = origin_x.to_f64() + st.x * 4.0
+    let p_cy = origin_y.to_f64() + st.y * 4.0
+    let mut step: i64 = 1
+    while step <= 8 invariant { step >= 1 && step <= 9 } {
+        let hx = (p_cx + st.dir_x * step.to_f64()).to_i64()
+        let hy = (p_cy + st.dir_y * step.to_f64()).to_i64()
+        set_pixel(mut fb, hx, hy, 255, 246, 178)
+        step += 1
+    }
+
+    // Pilgrim position marker (bright emerald-white cross)
+    let px = p_cx.to_i64()
+    let py = p_cy.to_i64()
+    set_pixel(mut fb, px, py, 255, 255, 255)
+    set_pixel(mut fb, px - 1, py, 72, 242, 168)
+    set_pixel(mut fb, px + 1, py, 72, 242, 168)
+    set_pixel(mut fb, px, py - 1, 72, 242, 168)
+    set_pixel(mut fb, px, py + 1, 72, 242, 168)
+}
+
+pub fn draw_hud_bar(st: PilgrimState, mut fb: Bytes) {
+    let oil_fill = clamp_i64(st.lantern_oil, 0, MAX_LANTERN_OIL)
+    let mut y: i64 = 192
+    while y < SCREEN_H invariant { y >= 192 && y <= 200 } {
+        let mut x: i64 = 0
+        while x < SCREEN_W invariant { x >= 0 && x <= 320 } {
+            if y == 192 {
+                // Thin burnished gold divider rule
+                set_pixel(mut fb, x, y, 164, 132, 62)
+            } else {
+                set_pixel(mut fb, x, y, 14, 15, 24)
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    // Lantern oil bar (x = 8 .. 108, y = 195 .. 197)
+    let mut oy: i64 = 195
+    while oy <= 197 invariant { oy >= 195 && oy <= 198 } {
+        let mut ox: i64 = 0
+        while ox < 100 invariant { ox >= 0 && ox <= 100 } {
+            if ox < oil_fill {
+                set_pixel(mut fb, 8 + ox, oy, 244, 182, 66)
+            } else {
+                set_pixel(mut fb, 8 + ox, oy, 46, 42, 36)
+            }
+            ox += 1
+        }
+        oy += 1
+    }
+
+    // 3 Golden Relic pips on the right side
+    let mut r_idx: i64 = 0
+    while r_idx < TOTAL_RELICS invariant { r_idx >= 0 && r_idx <= 3 } {
+        let taken = (r_idx == 0 && st.relic0_taken)
+            || (r_idx == 1 && st.relic1_taken)
+            || (r_idx == 2 && st.relic2_taken)
+        let bx = 274 + r_idx * 14
+        let mut py: i64 = 194
+        while py <= 198 invariant { py >= 194 && py <= 199 } {
+            let mut px: i64 = 0
+            while px < 8 invariant { px >= 0 && px <= 8 } {
+                if taken {
+                    set_pixel(mut fb, bx + px, py, 255, 220, 76)
+                } else {
+                    set_pixel(mut fb, bx + px, py, 64, 56, 42)
+                }
+                px += 1
+            }
+            py += 1
+        }
+        r_idx += 1
+    }
+}
+
+// ============================================================================
+// Compact ASCII 2.5D Viewport Preview
+// ============================================================================
+
+@sanctuary
+pub fn render_ascii_viewport(map: Vec<i64>, st: PilgrimState) -> str {
+    let cols: i64 = 64
+    let rows: i64 = 20
+
+    let mut hit_start: Vec<i64> = Vec.new()
+    let mut hit_end: Vec<i64> = Vec.new()
+    let mut hit_mat: Vec<i64> = Vec.new()
+    let mut hit_dist: Vec<f64> = Vec.new()
+
+    let mut c: i64 = 0
+    while c < cols invariant { c >= 0 && c <= 64 } {
+        let camera_x = (2.0 * c.to_f64()) / 64.0 - 1.0
+        let rdx = st.dir_x + st.plane_x * camera_x
+        let rdy = st.dir_y + st.plane_y * camera_x
+        let h = cast_ray_dda(map, st.x, st.y, rdx, rdy)
+        let lh = (rows.to_f64() / h.perp_dist).to_i64()
+        let ds = clamp_i64(rows / 2 - lh / 2, 0, rows - 1)
+        let de = clamp_i64(rows / 2 + lh / 2, 0, rows - 1)
+        hit_start.push(ds)
+        hit_end.push(de)
+        hit_mat.push(h.material)
+        hit_dist.push(h.perp_dist)
+        c += 1
+    }
+
+    let mut out = "+----------------------------------------------------------------+\n"
+    let mut r: i64 = 0
+    while r < rows invariant { r >= 0 && r <= 20 } {
+        out.push_str("|")
+        let mut x: i64 = 0
+        while x < cols invariant { x >= 0 && x <= 64 } {
+            let ds = hit_start[x]
+            let de = hit_end[x]
+            if r < ds {
+                if r < 4 {
+                    out.push_str(" ")
+                } else {
+                    out.push_str(".")
+                }
+            } else if r > de {
+                if ((r + x) % 2) == 0 {
+                    out.push_str(",")
+                } else {
+                    out.push_str("-")
+                }
+            } else {
+                let m = hit_mat[x]
+                let d = hit_dist[x]
+                if m == MAT_SANCTUARY_ALTAR {
+                    if d < 5.0 { out.push_str("$") } else { out.push_str("*") }
+                } else if m == MAT_STAINED_GLASS {
+                    if d < 6.0 { out.push_str("%") } else { out.push_str("&") }
+                } else if m == MAT_GOTHIC_ARCH {
+                    if d < 4.5 { out.push_str("H") } else { out.push_str("|") }
+                } else {
+                    if d < 3.5 {
+                        out.push_str("#")
+                    } else if d < 6.5 {
+                        out.push_str("=")
+                    } else {
+                        out.push_str(":")
+                    }
+                }
+            }
+            x += 1
+        }
+        out.push_str("|\n")
+        r += 1
+    }
+    out.push_str("+----------------------------------------------------------------+\n")
+    out.push_str("Legend: #/= Limestone  H/| Gothic Arch  $/* Golden Altar  %/& Stained Glass\n")
+    out
+}
+
+// ============================================================================
+// Procedural Gregorian-Style Triumphal Fifth/Octave Fanfare Synthesizer (WAV)
+// ============================================================================
+
+/// Synthesizes `total_samples` frames (at 22050 Hz) of a Gregorian-style Dorian
+/// organum fanfare built on pure fifths and octaves (D3/A3/D4/A4/D5) with cathedral reverb.
+@sanctuary
+pub fn synthesize_gregorian_fanfare_samples(total_samples: i64) -> Vec<f64>
+    requires { total_samples > 0, total_samples <= 70560 }
+{
+    let sr = AUDIO_SAMPLE_RATE.to_f64()
+    let mut dry: Vec<f64> = Vec.new()
+
+    // Pure Dorian modal fifth/octave triumphal progression:
+    //   0.00-0.40s: D4 (293.66) + A3 (220.00) + D3 (146.83)
+    //   0.40-0.80s: A4 (440.00) + D4 (293.66) + D3 (146.83)
+    //   0.80-1.15s: G4 (392.00) + D4 (293.66) + G3 (196.00)
+    //   1.15-1.55s: A4 (440.00) + E4 (329.63) + A3 (220.00)
+    //   1.55-1.95s: C5 (523.25) + G4 (392.00) + C4 (261.63)
+    //   1.95-3.20s: Final Cathedral Organum Chord D3 + A3 + D4 + A4 + D5
+    let mut i: i64 = 0
+    while i < total_samples invariant { i >= 0 && i <= total_samples } {
+        let t = i.to_f64() / sr
+
+        let mut f_mel = 293.66
+        let mut f_fifth = 220.00
+        let mut f_bass = 146.83
+        let mut f_oct = 587.33
+        let mut local_t = t
+        let mut note_dur = 0.40
+        let mut finale = false
+
+        if t < 0.40 {
+            f_mel = 293.66; f_fifth = 220.00; f_bass = 146.83; f_oct = 587.33
+            local_t = t; note_dur = 0.40
+        } else if t < 0.80 {
+            f_mel = 440.00; f_fifth = 293.66; f_bass = 146.83; f_oct = 880.00
+            local_t = t - 0.40; note_dur = 0.40
+        } else if t < 1.15 {
+            f_mel = 392.00; f_fifth = 293.66; f_bass = 196.00; f_oct = 783.99
+            local_t = t - 0.80; note_dur = 0.35
+        } else if t < 1.55 {
+            f_mel = 440.00; f_fifth = 329.63; f_bass = 220.00; f_oct = 880.00
+            local_t = t - 1.15; note_dur = 0.40
+        } else if t < 1.95 {
+            f_mel = 523.25; f_fifth = 392.00; f_bass = 261.63; f_oct = 1046.50
+            local_t = t - 1.55; note_dur = 0.40
+        } else {
+            f_mel = 587.33; f_fifth = 440.00; f_bass = 146.83; f_oct = 293.66
+            local_t = t - 1.95; note_dur = 1.25
+            finale = true
+        }
+
+        // Smooth liturgical organ envelope (gentle attack, sustained nave bloom, graceful release)
+        let attack = clamp_f64(local_t / 0.035, 0.0, 1.0)
+        let remain = note_dur - local_t
+        let release_len = if finale { 0.45 } else { 0.07 }
+        let release = clamp_f64(remain / release_len, 0.0, 1.0)
+        let env = attack * release
+
+        // Warm cathedral organ pipe + choral brass overtone stack
+        let w_mel = (TAU * f_mel * t).sin() + 0.32 * (TAU * f_mel * 2.0 * t).sin() + 0.14 * (TAU * f_mel * 3.0 * t).sin()
+        let w_fifth = (TAU * f_fifth * t).sin() + 0.25 * (TAU * f_fifth * 2.0 * t).sin()
+        let w_bass = (TAU * f_bass * t).sin() + 0.30 * (TAU * f_bass * 2.0 * t).sin()
+        let w_oct = (TAU * f_oct * t).sin()
+
+        let mut sample = (0.34 * w_mel + 0.26 * w_fifth + 0.24 * w_bass + 0.12 * w_oct) * env
+        if finale {
+            // Subtle abbey sanctuary bell shimmer on the final triumphant D-A-D organum chord
+            let bell_env = clamp_f64(1.0 - local_t / 1.15, 0.0, 1.0)
+            let bell = (TAU * 1174.66 * t).sin() * 0.12 * bell_env * bell_env
+            sample += bell
+        }
+        dry.push(clamp_f64(sample * 0.62, -0.95, 0.95))
+        i += 1
+    }
+
+    // Two-tap stone-vault reverb tail for authentic abbey acoustics
+    let tap1: i64 = 1840
+    let tap2: i64 = 4120
+    let mut wet: Vec<f64> = Vec.new()
+    let mut k: i64 = 0
+    while k < total_samples invariant { k >= 0 && k <= total_samples } {
+        let mut s = dry[k]
+        if k >= tap1 {
+            s += dry[k - tap1] * 0.28
+        }
+        if k >= tap2 {
+            s += dry[k - tap2] * 0.16
+        }
+        wet.push(clamp_f64(s, -0.98, 0.98))
+        k += 1
+    }
+    wet
+}
+
+/// Synthesizes the full 3.2-second (70,560-sample @ 22050 Hz) Gregorian fanfare.
+@sanctuary
+pub fn synthesize_gregorian_fanfare() -> Vec<f64> {
+    synthesize_gregorian_fanfare_samples(70560)
+}
+
+// ============================================================================
+// Deterministic 60-Frame Pilgrimage Walkthrough Runner
+// ============================================================================
+
+/// Runs the deterministic 60-frame pilgrimage walkthrough, rendering every
+/// frame at `320x200` RGB into `fb` and capturing the Hero Nave Vista at
+/// `HERO_CAPTURE_FRAME` into `hero_fb`.
+pub fn run_walkthrough(
+    map: Vec<i64>,
+    mut fb: Bytes,
+    mut hero_fb: Bytes,
+) -> WalkthroughSummary {
+    let mut st = make_pilgrim(1.5, 1.5, 0.0)
+    let mut hero_metrics = FrameMetrics {
+        mat1_cols: 0,
+        mat2_cols: 0,
+        mat3_cols: 0,
+        mat4_cols: 0,
+        checksum: 0,
+    }
+    let mut last_metrics = hero_metrics
+
+    let mut f: i64 = 0
+    while f < WALKTHROUGH_FRAMES invariant { f >= 0 && f <= 60 } {
+        st = step_pilgrimage_frame(map, st, f)
+        if f == HERO_CAPTURE_FRAME {
+            hero_metrics = render_frame_rgb(map, st, mut hero_fb)
+            last_metrics = hero_metrics
+        } else {
+            last_metrics = render_frame_rgb(map, st, mut fb)
+        }
+        f += 1
+    }
+
+    WalkthroughSummary {
+        frames: WALKTHROUGH_FRAMES,
+        final_x: st.x,
+        final_y: st.y,
+        final_angle: st.angle,
+        relics_collected: st.relics_collected,
+        lantern_oil: st.lantern_oil,
+        health: st.health,
+        phase: st.phase,
+        distance_walked: st.distance_walked,
+        hero_mat1_cols: hero_metrics.mat1_cols,
+        hero_mat2_cols: hero_metrics.mat2_cols,
+        hero_mat3_cols: hero_metrics.mat3_cols,
+        hero_mat4_cols: hero_metrics.mat4_cols,
+        final_checksum: last_metrics.checksum,
+    }
+}
+
+/// Computes the Pilgrim state at a specific frame (useful for ASCII preview & tests).
+@sanctuary
+pub fn state_at_frame(map: Vec<i64>, target_frame: i64) -> PilgrimState
+    requires { target_frame >= 0, target_frame <= 60 }
+{
+    let mut st = make_pilgrim(1.5, 1.5, 0.0)
+    let mut f: i64 = 0
+    while f <= target_frame invariant { f >= 0 && f <= 61 } {
+        st = step_pilgrimage_frame(map, st, f)
+        f += 1
+    }
+    st
+}
+
+// ============================================================================
+// Main Entry Point (Native -O3 Benchmark, PPM & WAV Export, ASCII Preview)
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { Host } {
+        let map = build_abbey_map()
+        let mut fb = Bytes.zeros(FB_LEN)
+        let mut hero_fb = Bytes.zeros(FB_LEN)
+
+        Stdio.println("==================================================================")
+        Stdio.println("  PETRA ENGINE — PILGRIM'S QUEST (2.5D DDA Cloister Raycaster)")
+        Stdio.println("  16x16 Stone Abbey | 320x200 RGB | 60-Frame Deterministic Run")
+        Stdio.println("==================================================================")
+
+        // Measure real native -O3 60-frame 320x200 raycasted walkthrough with Clock.now_ms()
+        let t0_ms = Clock.now_ms()
+        let t0_ns = Clock.now_ns()
+        let summary = run_walkthrough(map, mut fb, mut hero_fb)
+        let t1_ms = Clock.now_ms()
+        let t1_ns = Clock.now_ns()
+
+        let elapsed_ms = t1_ms - t0_ms
+        let elapsed_ns = t1_ns - t0_ns
+        let fps = if elapsed_ms > 0 {
+            (summary.frames.to_f64() * 1000.0) / elapsed_ms.to_f64()
+        } else if elapsed_ns > 0 {
+            (summary.frames.to_f64() * 1000000000.0) / elapsed_ns.to_f64()
+        } else {
+            0.0
+        }
+
+        // Export 320x200 RGB PPM screenshot of the Hero Sanctuary Nave Vista
+        Fs.write_ppm(PPM_OUTPUT_PATH, SCREEN_W, SCREEN_H, hero_fb)
+
+        // Synthesize and export Gregorian-style triumphal fifth/octave fanfare WAV
+        let wav_samples = synthesize_gregorian_fanfare()
+        Fs.write_wav(WAV_OUTPUT_PATH, AUDIO_SAMPLE_RATE, wav_samples)
+
+        // Render compact 64x20 ASCII 2.5D viewport preview from the Hero Nave Vista
+        let hero_state = state_at_frame(map, HERO_CAPTURE_FRAME)
+        Stdio.println("\n--- 2.5D Abbey Nave Perspective Preview (Frame ${HERO_CAPTURE_FRAME}, Grand Nave) ---")
+        Stdio.print(render_ascii_viewport(map, hero_state))
+
+        Stdio.println("\n--- Pilgrimage Walkthrough Summary ---")
+        Stdio.println("Phase             : ${phase_name(summary.phase)}")
+        Stdio.println("Final Position    : (${summary.final_x}, ${summary.final_y})")
+        Stdio.println("Relics Collected  : ${summary.relics_collected}/${TOTAL_RELICS}")
+        Stdio.println("Lantern Oil       : ${summary.lantern_oil}/${MAX_LANTERN_OIL}")
+        Stdio.println("Pilgrim Health    : ${summary.health}/${MAX_HEALTH}")
+        Stdio.println("Hero Frame Hits   : Limestone=${summary.hero_mat1_cols} Arch=${summary.hero_mat2_cols} Altar=${summary.hero_mat3_cols} Glass=${summary.hero_mat4_cols}")
+        Stdio.println("Framebuffer Hash  : ${summary.final_checksum}")
+        Stdio.println("Benchmark (60f)   : ${elapsed_ms} ms (${elapsed_ns} ns) -> ${fps} FPS @ 320x200 RGB")
+        Stdio.println("PPM Screenshot    : ${PPM_OUTPUT_PATH} (${FB_LEN} RGB bytes)")
+        Stdio.println("Fanfare WAV       : ${WAV_OUTPUT_PATH} (${wav_samples.len()} samples @ ${AUDIO_SAMPLE_RATE} Hz)")
+    }
+    0
+}
+
+// ============================================================================
+// Unit Tests (`stone test`)
+// ============================================================================
+
+test "dda ray hits all four abbey materials accurately without fisheye" {
+    let map = build_abbey_map()
+
+    // 1. Due East down the Grand Central Nave from (6.5, 7.5) hits Golden Sanctuary Altar (3) at (13, 7)
+    let altar_hit = cast_ray_dda(map, 6.5, 7.5, 1.0, 0.0)
+    assert altar_hit.hit
+    assert altar_hit.material == MAT_SANCTUARY_ALTAR
+    assert altar_hit.map_x == 13
+    assert altar_hit.map_y == 7
+    assert altar_hit.side == 0
+    assert (altar_hit.perp_dist - 6.5).abs() < 1.0e-6
+
+    // 2. Fisheye-free check: angled camera-plane ray hitting the same vertical wall x=13
+    //    must report the EXACT same perpendicular distance 6.5!
+    let angled_hit = cast_ray_dda(map, 6.5, 7.5, 1.0, 0.15)
+    assert angled_hit.hit
+    assert angled_hit.material == MAT_SANCTUARY_ALTAR
+    assert angled_hit.map_x == 13
+    assert (angled_hit.perp_dist - 6.5).abs() < 1.0e-6
+
+    // 3. Looking North from (7.5, 7.5) hits Gothic Lancet Arch Colonnade (2) at (7, 6)
+    let arch_hit = cast_ray_dda(map, 7.5, 7.5, 0.0, -1.0)
+    assert arch_hit.hit
+    assert arch_hit.material == MAT_GOTHIC_ARCH
+    assert arch_hit.map_x == 7
+    assert arch_hit.map_y == 6
+    assert arch_hit.side == 1
+    assert (arch_hit.perp_dist - 0.5).abs() < 1.0e-6
+
+    // 4. Looking West from (1.5, 1.5) hits Carved Limestone Masonry (1) at (0, 1)
+    let stone_hit = cast_ray_dda(map, 1.5, 1.5, -1.0, 0.0)
+    assert stone_hit.hit
+    assert stone_hit.material == MAT_LIMESTONE
+    assert stone_hit.map_x == 0
+    assert stone_hit.map_y == 1
+    assert (stone_hit.perp_dist - 0.5).abs() < 1.0e-6
+
+    // 5. Looking North from (3.5, 1.5) hits Stained-Glass Mosaic Window (4) at (3, 0)
+    let glass_hit = cast_ray_dda(map, 3.5, 1.5, 0.0, -1.0)
+    assert glass_hit.hit
+    assert glass_hit.material == MAT_STAINED_GLASS
+    assert glass_hit.map_x == 3
+    assert glass_hit.map_y == 0
+    assert (glass_hit.perp_dist - 0.5).abs() < 1.0e-6
+}
+
+test "wall collision clamping prevents entering solid masonry and preserves axis sliding" {
+    let map = build_abbey_map()
+
+    // Try walking straight West into outer limestone wall x=0 from (1.4, 1.5)
+    let west_try = move_with_collision(map, 1.4, 1.5, -0.8, 0.0, PLAYER_RADIUS)
+    assert west_try.clamped_x
+    assert west_try.x >= 1.0 + PLAYER_RADIUS
+    assert is_walkable_point(map, west_try.x, west_try.y, PLAYER_RADIUS)
+
+    // Try walking diagonally into North wall (y=0) while sliding East along corridor
+    let slide_try = move_with_collision(map, 2.0, 1.35, 0.4, -0.6, PLAYER_RADIUS)
+    assert slide_try.clamped_y
+    assert !slide_try.clamped_x
+    assert (slide_try.x - 2.4).abs() < 1.0e-6
+    assert is_walkable_point(map, slide_try.x, slide_try.y, PLAYER_RADIUS)
+
+    // Try charging directly into Golden Sanctuary Altar at (13, 7) from (12.6, 7.5)
+    let altar_bump = move_with_collision(map, 12.6, 7.5, 0.8, 0.0, PLAYER_RADIUS)
+    assert altar_bump.clamped_x
+    assert altar_bump.x < 13.0
+    assert is_walkable_point(map, altar_bump.x, altar_bump.y, PLAYER_RADIUS)
+}
+
+test "relic collection and pilgrimage phase transitions" {
+    let mut st = make_pilgrim(1.5, 1.5, 0.0)
+    assert st.relics_collected == 0
+    assert st.phase == PilgrimagePhase.Exploring
+
+    // Visit Relic 1
+    st.x = RELIC0_X
+    st.y = RELIC0_Y
+    st = update_relics_and_phase(st)
+    assert st.relic0_taken
+    assert st.relics_collected == 1
+    assert st.phase == PilgrimagePhase.Exploring
+
+    // Re-evaluating at Relic 1 must not double-count
+    st = update_relics_and_phase(st)
+    assert st.relics_collected == 1
+
+    // Visit Relic 2 and Relic 3 -> RelicsGathered
+    st.x = RELIC1_X
+    st.y = RELIC1_Y
+    st = update_relics_and_phase(st)
+    assert st.relics_collected == 2
+
+    st.x = RELIC2_X
+    st.y = RELIC2_Y
+    st = update_relics_and_phase(st)
+    assert st.relics_collected == 3
+    assert st.phase == PilgrimagePhase.RelicsGathered
+
+    // Approach Sanctuary Altar steps -> SanctuaryReached
+    st.x = 12.0
+    st.y = 8.0
+    st = update_relics_and_phase(st)
+    assert st.phase == PilgrimagePhase.SanctuaryReached
+}
+
+test "deterministic 60-frame walkthrough replay and hero vista visibility" {
+    let map = build_abbey_map()
+
+    // Run 60-frame state progression twice to verify bit-exact determinism
+    let s1 = state_at_frame(map, 59)
+    let s2 = state_at_frame(map, 59)
+    assert s1.phase == PilgrimagePhase.SanctuaryReached
+    assert s1.relics_collected == TOTAL_RELICS
+    assert s1.lantern_oil > 0
+    assert s1.health == MAX_HEALTH
+    assert (s1.x - s2.x).abs() < 1.0e-12
+    assert (s1.y - s2.y).abs() < 1.0e-12
+    assert (s1.distance_walked - s2.distance_walked).abs() < 1.0e-12
+
+    // Verify Hero Nave Vista (Frame 48) sees ALL 4 architectural materials simultaneously
+    let hero = state_at_frame(map, HERO_CAPTURE_FRAME)
+    let mut m1: i64 = 0
+    let mut m2: i64 = 0
+    let mut m3: i64 = 0
+    let mut m4: i64 = 0
+    let mut col: i64 = 0
+    while col < SCREEN_W invariant { col >= 0 && col <= 320 } {
+        let cx = (2.0 * col.to_f64()) / 320.0 - 1.0
+        let h = cast_ray_dda(map, hero.x, hero.y, hero.dir_x + hero.plane_x * cx, hero.dir_y + hero.plane_y * cx)
+        if h.material == MAT_LIMESTONE { m1 += 1 }
+        else if h.material == MAT_GOTHIC_ARCH { m2 += 1 }
+        else if h.material == MAT_SANCTUARY_ALTAR { m3 += 1 }
+        else if h.material == MAT_STAINED_GLASS { m4 += 1 }
+        col += 1
+    }
+    assert m1 > 0
+    assert m2 > 0
+    assert m3 > 0
+    assert m4 > 0
+}
+
+test "gregorian fanfare synthesizer produces bounded audible waveform" {
+    let samples = synthesize_gregorian_fanfare_samples(2400)
+    assert samples.len() == 2400
+    let mut peak: f64 = 0.0
+    let mut i: i64 = 0
+    while i < 600 invariant { i >= 0 && i <= 600 } {
+        let a = samples[i * 4].abs()
+        assert a <= 1.0
+        if a > peak {
+            peak = a
+        }
+        i += 1
+    }
+    assert peak > 0.25
+}
+
+test "ascii 2.5d viewport preview is deterministic and depicts abbey nave" {
+    let map = build_abbey_map()
+    let hero = state_at_frame(map, HERO_CAPTURE_FRAME)
+    let v1 = render_ascii_viewport(map, hero)
+    let v2 = render_ascii_viewport(map, hero)
+    assert v1 == v2
+    assert v1.contains("Legend:")
+    assert v1.contains("*") || v1.contains("$")
+    assert v1.contains("H") || v1.contains("|")
+}
+
+// ============================================================================
+// BFS Finite-State Model Check (`stone verify`)
+// ============================================================================
+
+/// Proves that the Pilgrim's pilgrimage state machine
+/// (`Exploring (0) -> RelicsGathered (1) -> SanctuaryReached (2)`):
+///   1. Cannot deadlock (at least one action guard is enabled in every reachable state)
+///   2. Strictly preserves non-negative lantern oil (`0 <= oil <= 6`) and positive health (`1 <= health <= 6`)
+///   3. Enforces relic conservation & phase consistency (`SanctuaryReached` requires all 3 relics)
+verify "pilgrims_quest_state_machine" {
+    // phase: 0 = Exploring, 1 = RelicsGathered, 2 = SanctuaryReached
+    state phase: i64 = 0
+    state relics: i64 = 0
+    state oil: i64 = 6
+    state health: i64 = 6
+
+    action explore_cloister when phase == 0 && oil >= 1 && health >= 2 {
+        oil -= 1
+        health -= 1
+    }
+
+    action collect_relic when phase == 0 && relics < 3 && oil >= 1 && health >= 1 {
+        oil -= 1
+        relics += 1
+        if relics == 3 {
+            phase = 1
+        }
+    }
+
+    action refill_lantern when phase < 2 && oil < 6 {
+        oil = 6
+    }
+
+    action rest_at_chapel when phase < 2 && health < 6 {
+        health = 6
+    }
+
+    action approach_sanctuary when phase == 1 && relics == 3 && oil >= 1 && health >= 1 {
+        oil -= 1
+        phase = 2
+    }
+
+    action keep_sanctuary_vigil when phase == 2 {
+        oil = 6
+        health = 6
+    }
+
+    // Safety: non-negative lantern oil and bounded health
+    invariant { oil >= 0 && oil <= 6 }
+    invariant { health >= 1 && health <= 6 }
+    // Relic and phase consistency
+    invariant { relics >= 0 && relics <= 3 }
+    invariant { phase >= 0 && phase <= 2 }
+    invariant { (phase == 0 && relics < 3) || (phase == 1 && relics == 3) || (phase == 2 && relics == 3) }
+    // Deadlock-freedom: in every reachable state, at least one action guard is enabled
+    invariant {
+        (phase == 0 && oil >= 1 && health >= 2)
+        || (phase == 0 && relics < 3 && oil >= 1 && health >= 1)
+        || (phase < 2 && oil < 6)
+        || (phase < 2 && health < 6)
+        || (phase == 1 && relics == 3 && oil >= 1 && health >= 1)
+        || (phase == 2)
+    }
+
+    max_states = 4096
+}

@@ -1,0 +1,668 @@
+/// Stone First-Party Package — Line-Based LCS Diff & Unified Patch Engine (`pkg.diff`)
+///
+/// Pure `@sanctuary` Longest Common Subsequence (LCS) line diff engine producing
+/// `Equal` / `Delete` / `Insert` operations, context-grouped hunks, standard
+/// Unified Diff (`--- a / +++ b / @@ -l,s +l,s @@`) rendering, and patch
+/// application with verified roundtrip conservation.
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum DiffOp {
+    Equal,
+    Delete,
+    Insert,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DiffLine {
+    pub op: DiffOp,
+    pub old_line: i64,
+    pub new_line: i64,
+    pub text: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DiffHunk {
+    pub old_start: i64,
+    pub old_count: i64,
+    pub new_start: i64,
+    pub new_count: i64,
+    pub lines: Vec<DiffLine>,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct DiffStats {
+    pub equal: i64,
+    pub deleted: i64,
+    pub inserted: i64,
+}
+
+// ============================================================================
+// Line & Integer Utilities (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn max_i64(a: i64, b: i64) -> i64
+    ensures { r => r >= a && r >= b }
+{
+    if a >= b { a } else { b }
+}
+
+@sanctuary
+pub fn min_i64(a: i64, b: i64) -> i64
+    ensures { r => r <= a && r <= b }
+{
+    if a <= b { a } else { b }
+}
+
+@sanctuary
+pub fn split_lines(text: str) -> Vec<str> {
+    let mut out: Vec<str> = Vec.new()
+    if text.is_empty() {
+        return out
+    }
+    let chars = text.chars()
+    let n = chars.len().to_i64()
+    let mut cur = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '\n' {
+            out.push(cur)
+            cur = ""
+        } else if ch != '\r' {
+            cur.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    if !cur.is_empty() || (n > 0 && chars[n - 1] != '\n') {
+        out.push(cur)
+    }
+    out
+}
+
+@sanctuary
+pub fn join_lines(lines: Vec<str>) -> str {
+    let n = lines.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i > 0 {
+            out.push_str("\n")
+        }
+        out.push_str(lines[i])
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn parse_nonneg_int(s: str) -> i64
+    ensures { r => r >= 0 }
+{
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut acc = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && acc >= 0 } {
+        let code = chars[i].to_i64()
+        if code >= 48 && code <= 57 {
+            acc = acc * 10 + (code - 48)
+        } else {
+            break
+        }
+        i += 1
+    }
+    acc
+}
+
+@sanctuary
+pub fn substr_chars(chars: Vec<char>, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let n = chars.len().to_i64()
+    let lim = if end > n { n } else { end }
+    let mut out = ""
+    let mut i = start
+    while i < lim invariant { i >= start && i <= lim } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Core LCS Diff Engine
+// ============================================================================
+
+/// Computes the exact Longest Common Subsequence length between two line slices.
+@sanctuary
+pub fn lcs_length(old_lines: Vec<str>, new_lines: Vec<str>) -> i64
+    ensures { r => r >= 0 }
+{
+    let n = old_lines.len().to_i64()
+    let m = new_lines.len().to_i64()
+    let stride = m + 1
+    let total = (n + 1) * stride
+    let mut dp: Vec<i64> = Vec.new()
+    let mut k = 0
+    while k < total invariant { k >= 0 && k <= total } {
+        dp.push(0)
+        k += 1
+    }
+
+    let mut i = n - 1
+    while i >= 0 invariant { i >= -1 } {
+        let mut j = m - 1
+        while j >= 0 invariant { j >= -1 } {
+            let idx = i * stride + j
+            if old_lines[i] == new_lines[j] {
+                let diag = dp[(i + 1) * stride + (j + 1)]
+                dp.set(idx, diag + 1)
+            } else {
+                let down = dp[(i + 1) * stride + j]
+                let right = dp[i * stride + (j + 1)]
+                dp.set(idx, max_i64(down, right))
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+    let ans = dp[0]
+    if ans < 0 { 0 } else { ans }
+}
+
+/// Produces the minimal edit script (`Equal`, `Delete`, `Insert`) transforming
+/// `old_lines` into `new_lines`.
+@sanctuary
+pub fn diff_lines(old_lines: Vec<str>, new_lines: Vec<str>) -> Vec<DiffLine> {
+    let n = old_lines.len().to_i64()
+    let m = new_lines.len().to_i64()
+    let stride = m + 1
+    let total = (n + 1) * stride
+
+    let mut dp: Vec<i64> = Vec.new()
+    let mut k = 0
+    while k < total invariant { k >= 0 && k <= total } {
+        dp.push(0)
+        k += 1
+    }
+
+    let mut i = n - 1
+    while i >= 0 invariant { i >= -1 } {
+        let mut j = m - 1
+        while j >= 0 invariant { j >= -1 } {
+            let idx = i * stride + j
+            if old_lines[i] == new_lines[j] {
+                dp.set(idx, dp[(i + 1) * stride + (j + 1)] + 1)
+            } else {
+                let down = dp[(i + 1) * stride + j]
+                let right = dp[i * stride + (j + 1)]
+                dp.set(idx, max_i64(down, right))
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+
+    // Backtrack from (0, 0) -> (n, m), emitting Delete before Insert on ties
+    let mut ops: Vec<DiffLine> = Vec.new()
+    let mut oi = 0
+    let mut ni = 0
+    while oi < n || ni < m invariant { oi >= 0 && ni >= 0 } {
+        if oi < n && ni < m && old_lines[oi] == new_lines[ni] {
+            ops.push(DiffLine {
+                op: DiffOp.Equal,
+                old_line: oi + 1,
+                new_line: ni + 1,
+                text: old_lines[oi],
+            })
+            oi += 1
+            ni += 1
+        } else if oi < n && (ni == m || dp[(oi + 1) * stride + ni] >= dp[oi * stride + (ni + 1)]) {
+            ops.push(DiffLine {
+                op: DiffOp.Delete,
+                old_line: oi + 1,
+                new_line: 0,
+                text: old_lines[oi],
+            })
+            oi += 1
+        } else {
+            ops.push(DiffLine {
+                op: DiffOp.Insert,
+                old_line: 0,
+                new_line: ni + 1,
+                text: new_lines[ni],
+            })
+            ni += 1
+        }
+    }
+    ops
+}
+
+@sanctuary
+pub fn diff_text(old_text: str, new_text: str) -> Vec<DiffLine> {
+    diff_lines(split_lines(old_text), split_lines(new_text))
+}
+
+@sanctuary
+pub fn diff_stats(ops: Vec<DiffLine>) -> DiffStats {
+    let n = ops.len().to_i64()
+    let mut eq = 0
+    let mut del = 0
+    let mut ins = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && eq >= 0 && del >= 0 && ins >= 0 } {
+        match ops[i].op {
+            DiffOp.Equal => { eq += 1 },
+            DiffOp.Delete => { del += 1 },
+            DiffOp.Insert => { ins += 1 },
+        }
+        i += 1
+    }
+    DiffStats { equal: eq, deleted: del, inserted: ins }
+}
+
+// ============================================================================
+// Hunk Grouping & Unified Diff Rendering
+// ============================================================================
+
+/// Groups a diff edit script into unified diff hunks with `context` surrounding equal lines.
+@sanctuary
+pub fn build_hunks(ops: Vec<DiffLine>, context: i64) -> Vec<DiffHunk>
+    requires { context >= 0 }
+{
+    let n = ops.len().to_i64()
+    let mut hunks: Vec<DiffHunk> = Vec.new()
+
+    // Collect indices of changed operations
+    let mut change_idx: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if ops[i].op != DiffOp.Equal {
+            change_idx.push(i)
+        }
+        i += 1
+    }
+    let c_len = change_idx.len().to_i64()
+    if c_len == 0 {
+        return hunks
+    }
+
+    // Merge overlapping context windows into contiguous [win_start, win_end] ranges
+    let mut c = 0
+    while c < c_len invariant { c >= 0 && c <= c_len } {
+        let first_chg = change_idx[c]
+        let win_start = max_i64(0, first_chg - context)
+        let mut win_end = min_i64(n - 1, first_chg + context)
+        c += 1
+        while c < c_len invariant { c >= 0 && c <= c_len } {
+            let next_chg = change_idx[c]
+            let next_start = max_i64(0, next_chg - context)
+            if next_start <= win_end + 1 {
+                win_end = min_i64(n - 1, next_chg + context)
+                c += 1
+            } else {
+                break
+            }
+        }
+
+        // Compute exact 1-based starting line numbers before `win_start`
+        let mut old_before = 0
+        let mut new_before = 0
+        let mut k = 0
+        while k < win_start invariant { k >= 0 && k <= win_start } {
+            match ops[k].op {
+                DiffOp.Equal => {
+                    old_before += 1
+                    new_before += 1
+                },
+                DiffOp.Delete => {
+                    old_before += 1
+                },
+                DiffOp.Insert => {
+                    new_before += 1
+                },
+            }
+            k += 1
+        }
+
+        let mut hunk_lines: Vec<DiffLine> = Vec.new()
+        let mut old_count = 0
+        let mut new_count = 0
+        let mut idx = win_start
+        while idx <= win_end invariant { idx >= win_start && old_count >= 0 && new_count >= 0 } {
+            let dl = ops[idx]
+            match dl.op {
+                DiffOp.Equal => {
+                    old_count += 1
+                    new_count += 1
+                },
+                DiffOp.Delete => {
+                    old_count += 1
+                },
+                DiffOp.Insert => {
+                    new_count += 1
+                },
+            }
+            hunk_lines.push(dl)
+            idx += 1
+        }
+
+        let old_start = if old_count == 0 { old_before } else { old_before + 1 }
+        let new_start = if new_count == 0 { new_before } else { new_before + 1 }
+        hunks.push(DiffHunk {
+            old_start: old_start,
+            old_count: old_count,
+            new_start: new_start,
+            new_count: new_count,
+            lines: hunk_lines,
+        })
+    }
+    hunks
+}
+
+/// Renders a standard Unified Diff string (`--- old_label`, `+++ new_label`, `@@ ... @@`).
+@sanctuary
+pub fn unified_diff(
+    old_label: str,
+    new_label: str,
+    old_text: str,
+    new_text: str,
+    context: i64,
+) -> str
+    requires { context >= 0 }
+{
+    let ops = diff_text(old_text, new_text)
+    let hunks = build_hunks(ops, context)
+    let h_len = hunks.len().to_i64()
+    if h_len == 0 {
+        return ""
+    }
+    let mut out = "--- ${old_label}\n+++ ${new_label}\n"
+    let mut hi = 0
+    while hi < h_len invariant { hi >= 0 && hi <= h_len } {
+        let h = hunks[hi]
+        out.push_str("@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@\n")
+        let l_len = h.lines.len().to_i64()
+        let mut li = 0
+        while li < l_len invariant { li >= 0 && li <= l_len } {
+            let dl = h.lines[li]
+            match dl.op {
+                DiffOp.Equal => {
+                    out.push_str(" ${dl.text}\n")
+                },
+                DiffOp.Delete => {
+                    out.push_str("-${dl.text}\n")
+                },
+                DiffOp.Insert => {
+                    out.push_str("+${dl.text}\n")
+                },
+            }
+            li += 1
+        }
+        hi += 1
+    }
+    out
+}
+
+// ============================================================================
+// Patch Application & Roundtrip Reconstruction
+// ============================================================================
+
+/// Reconstructs the target line sequence directly from a `DiffLine` edit script.
+@sanctuary
+pub fn apply_ops(ops: Vec<DiffLine>) -> Vec<str> {
+    let mut out: Vec<str> = Vec.new()
+    let n = ops.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let dl = ops[i]
+        match dl.op {
+            DiffOp.Equal => { out.push(dl.text) },
+            DiffOp.Insert => { out.push(dl.text) },
+            DiffOp.Delete => {},
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reverses a diff edit script to reconstruct the original line sequence.
+@sanctuary
+pub fn revert_ops(ops: Vec<DiffLine>) -> Vec<str> {
+    let mut out: Vec<str> = Vec.new()
+    let n = ops.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let dl = ops[i]
+        match dl.op {
+            DiffOp.Equal => { out.push(dl.text) },
+            DiffOp.Delete => { out.push(dl.text) },
+            DiffOp.Insert => {},
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parses a `@@ -old_start,old_count +new_start,new_count @@` header and returns `(old_start, old_count)`.
+@sanctuary
+pub fn parse_hunk_old_range(header: str) -> Vec<i64> {
+    let chars = header.chars()
+    let n = chars.len().to_i64()
+    let mut res: Vec<i64> = Vec.new()
+    // Find '-'
+    let mut i = 0
+    while i < n && chars[i] != '-' invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    if i >= n {
+        res.push(0)
+        res.push(0)
+        return res
+    }
+    i += 1 // skip '-'
+    let start_pos = i
+    while i < n && chars[i] != ',' && chars[i] != ' ' invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    let old_start = parse_nonneg_int(substr_chars(chars, start_pos, i))
+    let mut old_count = 1
+    if i < n && chars[i] == ',' {
+        i += 1
+        let cnt_pos = i
+        while i < n && chars[i] != ' ' invariant { i >= 0 && i <= n } {
+            i += 1
+        }
+        old_count = parse_nonneg_int(substr_chars(chars, cnt_pos, i))
+    }
+    res.push(old_start)
+    res.push(old_count)
+    res
+}
+
+/// Applies a Unified Diff patch string to `old_text`, returning the patched text.
+@sanctuary
+pub fn apply_unified(old_text: str, patch: str) -> str {
+    if patch.is_empty() {
+        return old_text.clone()
+    }
+    let old_lines = split_lines(old_text)
+    let old_len = old_lines.len().to_i64()
+    let p_lines = split_lines(patch)
+    let p_len = p_lines.len().to_i64()
+
+    let mut out: Vec<str> = Vec.new()
+    let mut old_cursor = 0
+    let mut pi = 0
+
+    while pi < p_len invariant { pi >= 0 && pi <= p_len && old_cursor >= 0 } {
+        let line = p_lines[pi]
+        if line.starts_with("@@ ") {
+            let rng = parse_hunk_old_range(line)
+            let old_start = rng[0]
+            let old_count = rng[1]
+            let target_idx = if old_count == 0 { old_start } else { max_i64(0, old_start - 1) }
+
+            // Copy untouched lines before this hunk
+            while old_cursor < target_idx && old_cursor < old_len invariant { old_cursor >= 0 } {
+                out.push(old_lines[old_cursor])
+                old_cursor += 1
+            }
+
+            pi += 1
+            while pi < p_len invariant { pi >= 0 && pi <= p_len } {
+                let hl = p_lines[pi]
+                if hl.starts_with("@@ ") || hl.starts_with("--- ") || hl.starts_with("+++ ") {
+                    break
+                }
+                let hchars = hl.chars()
+                let hlen = hchars.len().to_i64()
+                if hlen > 0 {
+                    let prefix = hchars[0]
+                    let body = substr_chars(hchars, 1, hlen)
+                    if prefix == ' ' {
+                        out.push(body)
+                        old_cursor += 1
+                    } else if prefix == '-' {
+                        old_cursor += 1
+                    } else if prefix == '+' {
+                        out.push(body)
+                    }
+                }
+                pi += 1
+            }
+        } else {
+            pi += 1
+        }
+    }
+
+    // Copy remaining untouched lines after last hunk
+    while old_cursor < old_len invariant { old_cursor >= 0 } {
+        out.push(old_lines[old_cursor])
+        old_cursor += 1
+    }
+
+    join_lines(out)
+}
+
+// ============================================================================
+// Finite-State Verification Model (`verify`)
+// ============================================================================
+
+verify "diff_edit_script_conservation" {
+    // Models an edit script transforming a 4-line source file into a target file.
+    // Proves exact conservation: target_len == equal + inserted, source_consumed == equal + deleted.
+    state old_pos: i64 = 0
+    state old_total: i64 = 4
+    state equal: i64 = 0
+    state deleted: i64 = 0
+    state inserted: i64 = 0
+    state new_len: i64 = 0
+
+    action emit_equal when old_pos < old_total {
+        old_pos += 1
+        equal += 1
+        new_len += 1
+    }
+
+    action emit_delete when old_pos < old_total {
+        old_pos += 1
+        deleted += 1
+    }
+
+    action emit_insert when inserted < 4 {
+        inserted += 1
+        new_len += 1
+    }
+
+    invariant { old_pos >= 0 && old_pos <= old_total }
+    invariant { equal + deleted == old_pos }
+    invariant { equal + inserted == new_len }
+    invariant { new_len == old_pos - deleted + inserted }
+    max_states = 512
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "identical and empty inputs produce empty unified diff" {
+    let text = "Kyrie eleison\nChriste eleison\nKyrie eleison"
+    let ops = diff_text(text, text)
+    let st = diff_stats(ops)
+    assert st.equal == 3
+    assert st.deleted == 0
+    assert st.inserted == 0
+    assert unified_diff("a/lit.txt", "b/lit.txt", text, text, 3) == ""
+    assert unified_diff("a/e.txt", "b/e.txt", "", "", 3) == ""
+}
+
+test "lcs diff operations and stats" {
+    let old_doc = "alpha\nbeta\ngamma\ndelta"
+    let new_doc = "alpha\nbeta_v2\ngamma\nepsilon\ndelta"
+    let ops = diff_text(old_doc, new_doc)
+    let st = diff_stats(ops)
+    assert st.equal == 3
+    assert st.deleted == 1
+    assert st.inserted == 2
+    assert lcs_length(split_lines(old_doc), split_lines(new_doc)) == 3
+    assert join_lines(apply_ops(ops)) == new_doc
+    assert join_lines(revert_ops(ops)) == old_doc
+}
+
+test "unified diff format and multi-hunk patch roundtrip" {
+    let a = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10"
+    let b = "line1\nLINE_TWO\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nLINE_TEN\nline11"
+
+    let patch = unified_diff("a/doc.stone", "b/doc.stone", a, b, 1)
+    assert patch.contains("--- a/doc.stone\n+++ b/doc.stone\n")
+    assert patch.contains("@@ -1,3 +1,3 @@")
+    assert patch.contains("-line2\n+LINE_TWO\n")
+    assert patch.contains("-line10\n+LINE_TEN\n+line11\n")
+
+    let reconstructed = apply_unified(a, patch)
+    assert reconstructed == b
+}
+
+test "pure insertion and pure deletion roundtrips" {
+    let empty_to_full = unified_diff("a/f", "b/f", "", "one\ntwo\nthree", 2)
+    assert empty_to_full.contains("@@ -0,0 +1,3 @@")
+    assert apply_unified("", empty_to_full) == "one\ntwo\nthree"
+
+    let full_to_empty = unified_diff("a/f", "b/f", "one\ntwo", "", 2)
+    assert full_to_empty.contains("@@ -1,2 +0,0 @@")
+    assert apply_unified("one\ntwo", full_to_empty) == ""
+}
+
+test "prop: diff and unified patch roundtrip preserves target text" (seed: u64, mut rng: Tape) {
+    let n1 = rng.range(0, 10)
+    let n2 = rng.range(0, 10)
+    let mut a_lines: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < n1 invariant { i >= 0 && i <= n1 } {
+        let tok = rng.range(0, 5)
+        a_lines.push("line_${tok}")
+        i += 1
+    }
+    let mut b_lines: Vec<str> = Vec.new()
+    let mut j = 0
+    while j < n2 invariant { j >= 0 && j <= n2 } {
+        let tok = rng.range(0, 5)
+        b_lines.push("line_${tok}")
+        j += 1
+    }
+
+    let a_text = join_lines(a_lines)
+    let b_text = join_lines(b_lines)
+    let ops = diff_lines(a_lines, b_lines)
+    assert join_lines(apply_ops(ops)) == b_text
+    assert join_lines(revert_ops(ops)) == a_text
+
+    let patch = unified_diff("a/rand", "b/rand", a_text, b_text, 2)
+    assert apply_unified(a_text, patch) == b_text
+}

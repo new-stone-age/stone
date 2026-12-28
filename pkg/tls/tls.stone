@@ -1,0 +1,1587 @@
+/// Stone First-Party Package — PQ-TLS 1.3 Wire Codec, SAN Validator & Handshake Model (`pkg.tls`)
+///
+/// Pure `@sanctuary` RFC 8446 + Post-Quantum TLS 1.3 protocol layer & policy validator:
+/// - **TLS 1.3 Record Layer** (RFC 8446 §5.1): `ContentType` (`20` ChangeCipherSpec,
+///   `21` Alert, `22` Handshake, `23` ApplicationData), legacy version `0x0303`,
+///   and 16 KiB plaintext fragment bounds
+/// - **Handshake Wire Framing**: `ClientHello (1)` & `ServerHello (2)` with
+///   exact SNI extension (`0x0000`) and Supported Versions extension (`0x002b` -> `0x0304`)
+/// - **Post-Quantum KeyShare Codec (`0x0033`)**: `ML_KEM_768 (0x0200)`,
+///   `ML_KEM_1024 (0x0201)`, and hybrid `X25519_MLKEM768 (0x11EC)` `KeyShareEntry`
+///   framing, length validation, and `require_post_quantum` cipher/group policy enforcement
+/// - **TLS 1.3 Cipher Suite Registry**: `TLS_AES_128_GCM_SHA256 (0x1301)`,
+///   `TLS_AES_256_GCM_SHA384 (0x1302)`, `TLS_CHACHA20_POLY1305_SHA256 (0x1303)`
+/// - **RFC 6125 / 9525 SAN Wildcard & Policy Validator**: strict single-label
+///   leftmost wildcard matching, validity window, and TLS 1.3 / PQ downgrade rejection
+/// - **BFS Finite-State Model Checks (`verify`)**: exhaustively proves application
+///   data can NEVER be sent before `Finished` and PQ-only handshakes can NEVER
+///   downgrade to classical-only key exchange or unverified ML-KEM key shares.
+
+// ============================================================================
+// RFC 8446 Constants
+// ============================================================================
+
+// Record ContentType
+pub const CT_CHANGE_CIPHER_SPEC: i64 = 20
+pub const CT_ALERT: i64 = 21
+pub const CT_HANDSHAKE: i64 = 22
+pub const CT_APPLICATION_DATA: i64 = 23
+
+// Protocol Versions
+pub const TLS_VERSION_1_0: i64 = 769  // 0x0301
+pub const TLS_VERSION_1_2: i64 = 771  // 0x0303 (legacy record/hello version)
+pub const TLS_VERSION_1_3: i64 = 772  // 0x0304
+
+// Handshake Message Types
+pub const HS_CLIENT_HELLO: i64 = 1
+pub const HS_SERVER_HELLO: i64 = 2
+pub const HS_ENCRYPTED_EXTENSIONS: i64 = 8
+pub const HS_FINISHED: i64 = 20
+
+// Extension Types
+pub const EXT_SERVER_NAME: i64 = 0          // 0x0000
+pub const EXT_SUPPORTED_GROUPS: i64 = 10    // 0x000a
+pub const EXT_SUPPORTED_VERSIONS: i64 = 43  // 0x002b
+pub const EXT_KEY_SHARE: i64 = 51           // 0x0033
+
+// NamedGroup Constants (RFC 8446 + Post-Quantum ML-KEM / Hybrid)
+pub const GROUP_SECP256R1: i64 = 23         // 0x0017
+pub const GROUP_X25519: i64 = 29            // 0x001d
+pub const ML_KEM_768: i64 = 512             // 0x0200 (NIST FIPS 203 ML-KEM-768)
+pub const ML_KEM_1024: i64 = 513            // 0x0201 (NIST FIPS 203 ML-KEM-1024)
+pub const X25519_MLKEM768: i64 = 4588       // 0x11EC (Hybrid X25519 + ML-KEM-768)
+
+// KeyShare Wire Payload Lengths (bytes)
+pub const KEYSHARE_X25519_LEN: i64 = 32
+pub const KEYSHARE_SECP256R1_LEN: i64 = 65
+pub const KEYSHARE_MLKEM768_CLIENT_LEN: i64 = 1184          // ML-KEM-768 ek
+pub const KEYSHARE_MLKEM768_SERVER_LEN: i64 = 1088          // ML-KEM-768 ct
+pub const KEYSHARE_MLKEM1024_CLIENT_LEN: i64 = 1568         // ML-KEM-1024 ek
+pub const KEYSHARE_MLKEM1024_SERVER_LEN: i64 = 1568         // ML-KEM-1024 ct
+pub const KEYSHARE_X25519_MLKEM768_CLIENT_LEN: i64 = 1216   // 1184 (ML-KEM-768 ek) + 32 (X25519 pk)
+pub const KEYSHARE_X25519_MLKEM768_SERVER_LEN: i64 = 1120   // 1088 (ML-KEM-768 ct) + 32 (X25519 pk)
+
+// TLS 1.3 Cipher Suites (RFC 8446 Appendix B.4)
+pub const TLS_AES_128_GCM_SHA256: i64 = 4865       // 0x1301
+pub const TLS_AES_256_GCM_SHA384: i64 = 4866       // 0x1302
+pub const TLS_CHACHA20_POLY1305_SHA256: i64 = 4867 // 0x1303
+
+pub const MAX_RECORD_PLAINTEXT: i64 = 16384
+pub const MAX_RECORD_CIPHERTEXT: i64 = 16640
+
+// ============================================================================
+// Pure @sanctuary Cipher Suite Registry & Negotiation
+// ============================================================================
+
+@sanctuary
+pub fn is_valid_content_type(ct: i64) -> bool {
+    ct >= CT_CHANGE_CIPHER_SPEC && ct <= CT_APPLICATION_DATA
+}
+
+@sanctuary
+pub fn is_tls13_cipher_suite(id: i64) -> bool {
+    id == TLS_AES_128_GCM_SHA256
+        || id == TLS_AES_256_GCM_SHA384
+        || id == TLS_CHACHA20_POLY1305_SHA256
+}
+
+@sanctuary
+pub fn cipher_suite_name(id: i64) -> Option<str> {
+    if id == TLS_AES_128_GCM_SHA256 {
+        .Some("TLS_AES_128_GCM_SHA256")
+    } else if id == TLS_AES_256_GCM_SHA384 {
+        .Some("TLS_AES_256_GCM_SHA384")
+    } else if id == TLS_CHACHA20_POLY1305_SHA256 {
+        .Some("TLS_CHACHA20_POLY1305_SHA256")
+    } else {
+        .None
+    }
+}
+
+/// Negotiates the highest-preference mutually supported TLS 1.3 cipher suite.
+@sanctuary
+pub fn select_cipher_suite(client_suites: Vec<i64>, server_prefs: Vec<i64>) -> Option<i64> {
+    let ns = server_prefs.len().to_i64()
+    let nc = client_suites.len().to_i64()
+    let mut i = 0
+    while i < ns invariant { i >= 0 && i <= ns } {
+        let cand = server_prefs[i]
+        if is_tls13_cipher_suite(cand) {
+            let mut j = 0
+            while j < nc invariant { j >= 0 && j <= nc } {
+                if client_suites[j] == cand {
+                    return .Some(cand)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ============================================================================
+// Pure @sanctuary Binary Helpers
+// ============================================================================
+
+@sanctuary
+fn read_u16_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    if pos + 2 > data.len().to_i64() {
+        return .Err("tls: truncated u16")
+    }
+    .Ok(data[pos].to_i64() * 256 + data[pos + 1].to_i64())
+}
+
+@sanctuary
+fn read_u24_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    if pos + 3 > data.len().to_i64() {
+        return .Err("tls: truncated u24")
+    }
+    let b0 = data[pos].to_i64()
+    let b1 = data[pos + 1].to_i64()
+    let b2 = data[pos + 2].to_i64()
+    .Ok((b0 * 256 + b1) * 256 + b2)
+}
+
+@sanctuary
+fn slice_bytes(data: Bytes, start: i64, len: i64) -> Result<Bytes, str>
+    requires { start >= 0, len >= 0 }
+{
+    if start + len > data.len().to_i64() {
+        return .Err("tls: truncated byte slice")
+    }
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        out.push(data[start + i])
+        i += 1
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn decode_ascii(data: Bytes, start: i64, len: i64) -> Result<str, str>
+    requires { start >= 0, len >= 0 }
+{
+    if start + len > data.len().to_i64() {
+        return .Err("tls: truncated ASCII string")
+    }
+    let mut out = ""
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        let b = data[start + i].to_i64()
+        if b < 32 || b > 126 {
+            return .Err("tls: non-printable ASCII in SNI hostname")
+        }
+        out.push_str(b.to_char().to_str())
+        i += 1
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Pure @sanctuary TLS 1.3 Record Layer Codec
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct TlsRecord {
+    pub content_type: i64,
+    pub legacy_version: i64,
+    pub fragment: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DecodedRecord {
+    pub record: TlsRecord,
+    pub next_pos: i64,
+}
+
+/// Encodes a TLS 1.3 record (`[1B content_type][2B 0x0303][2B length][fragment]`).
+@sanctuary
+pub fn encode_record(rec: TlsRecord) -> Result<Bytes, str> {
+    if !is_valid_content_type(rec.content_type) {
+        return .Err("tls: invalid record ContentType")
+    }
+    let flen = rec.fragment.len().to_i64()
+    let max_len = if rec.content_type == CT_APPLICATION_DATA { MAX_RECORD_CIPHERTEXT } else { MAX_RECORD_PLAINTEXT }
+    if flen < 0 || flen > max_len {
+        return .Err("tls: record fragment exceeds RFC 8446 limit")
+    }
+    let mut out = Bytes.new()
+    out.push((rec.content_type % 256).to_u8())
+    out.push(((rec.legacy_version / 256) % 256).to_u8())
+    out.push((rec.legacy_version % 256).to_u8())
+    out.push(((flen / 256) % 256).to_u8())
+    out.push((flen % 256).to_u8())
+    let mut i = 0
+    while i < flen invariant { i >= 0 && i <= flen } {
+        out.push(rec.fragment[i])
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Decodes a single TLS 1.3 record starting at `pos`.
+@sanctuary
+pub fn decode_record_at(data: Bytes, pos: i64) -> Result<DecodedRecord, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 5 > total {
+        return .Err("tls: truncated 5-byte record header")
+    }
+    let ct = data[pos].to_i64()
+    if !is_valid_content_type(ct) {
+        return .Err("tls: unsupported record ContentType ${ct}")
+    }
+    let ver = match read_u16_be(data, pos + 1) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if ver != TLS_VERSION_1_2 && ver != TLS_VERSION_1_0 {
+        return .Err("tls: invalid legacy record version ${ver}")
+    }
+    let flen = match read_u16_be(data, pos + 3) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    let max_len = if ct == CT_APPLICATION_DATA { MAX_RECORD_CIPHERTEXT } else { MAX_RECORD_PLAINTEXT }
+    if flen < 0 || flen > max_len {
+        return .Err("tls: record length exceeds RFC 8446 limit")
+    }
+    let frag = match slice_bytes(data, pos + 5, flen) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(DecodedRecord {
+        record: TlsRecord { content_type: ct, legacy_version: ver, fragment: frag },
+        next_pos: pos + 5 + flen,
+    })
+}
+
+// ============================================================================
+// Pure @sanctuary ClientHello & ServerHello Wire Codec (SNI + Supported Versions)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct ClientHello {
+    pub random: Bytes,              // exactly 32 bytes
+    pub session_id: Bytes,          // 0..32 bytes
+    pub cipher_suites: Vec<i64>,
+    pub sni_hostname: str,          // Extension 0x0000
+    pub supported_versions: Vec<i64>, // Extension 0x002b (must include 0x0304)
+}
+
+@derive(Clone, Eq, Show)
+pub struct ServerHello {
+    pub random: Bytes,              // exactly 32 bytes
+    pub session_id: Bytes,          // 0..32 bytes
+    pub cipher_suite: i64,
+    pub selected_version: i64,      // Extension 0x002b -> 0x0304
+}
+
+/// Encodes a TLS 1.3 `ClientHello` handshake message with SNI (`0x0000`) and
+/// `supported_versions` (`0x002b`) extensions.
+@sanctuary
+pub fn encode_client_hello(ch: ClientHello) -> Result<Bytes, str> {
+    if ch.random.len().to_i64() != 32 {
+        return .Err("tls: ClientHello random must be 32 bytes")
+    }
+    let sid_len = ch.session_id.len().to_i64()
+    if sid_len > 32 {
+        return .Err("tls: ClientHello session_id exceeds 32 bytes")
+    }
+    let ncs = ch.cipher_suites.len().to_i64()
+    if ncs <= 0 {
+        return .Err("tls: ClientHello requires at least one cipher suite")
+    }
+
+    // Build extensions buffer
+    let mut exts = Bytes.new()
+
+    // 1. SNI extension (0x0000) if hostname non-empty
+    if !ch.sni_hostname.is_empty() {
+        let host_bytes = Bytes.from_str(ch.sni_hostname)
+        let hlen = host_bytes.len().to_i64()
+        let list_len = 3 + hlen
+        let ext_len = 2 + list_len
+        // ext type 0x0000
+        exts.push((0).to_u8())
+        exts.push((0).to_u8())
+        // ext len
+        exts.push(((ext_len / 256) % 256).to_u8())
+        exts.push((ext_len % 256).to_u8())
+        // server_name_list len
+        exts.push(((list_len / 256) % 256).to_u8())
+        exts.push((list_len % 256).to_u8())
+        // name_type = 0 (host_name)
+        exts.push((0).to_u8())
+        // host_name len
+        exts.push(((hlen / 256) % 256).to_u8())
+        exts.push((hlen % 256).to_u8())
+        let mut hi = 0
+        while hi < hlen invariant { hi >= 0 && hi <= hlen } {
+            exts.push(host_bytes[hi])
+            hi += 1
+        }
+    }
+
+    // 2. supported_versions extension (0x002b)
+    let nv = ch.supported_versions.len().to_i64()
+    if nv > 0 {
+        let vbytes_len = nv * 2
+        let ext_len = 1 + vbytes_len
+        exts.push((0).to_u8())
+        exts.push((43).to_u8()) // 0x002b
+        exts.push(((ext_len / 256) % 256).to_u8())
+        exts.push((ext_len % 256).to_u8())
+        exts.push((vbytes_len % 256).to_u8())
+        let mut vi = 0
+        while vi < nv invariant { vi >= 0 && vi <= nv } {
+            let ver = ch.supported_versions[vi]
+            exts.push(((ver / 256) % 256).to_u8())
+            exts.push((ver % 256).to_u8())
+            vi += 1
+        }
+    }
+
+    // Build ClientHello body
+    let mut body = Bytes.new()
+    // legacy_version = 0x0303
+    body.push((3).to_u8())
+    body.push((3).to_u8())
+    // 32-byte random
+    let mut ri = 0
+    while ri < 32 invariant { ri >= 0 && ri <= 32 } {
+        body.push(ch.random[ri])
+        ri += 1
+    }
+    // legacy_session_id
+    body.push((sid_len % 256).to_u8())
+    let mut si = 0
+    while si < sid_len invariant { si >= 0 && si <= sid_len } {
+        body.push(ch.session_id[si])
+        si += 1
+    }
+    // cipher_suites
+    let cs_bytes = ncs * 2
+    body.push(((cs_bytes / 256) % 256).to_u8())
+    body.push((cs_bytes % 256).to_u8())
+    let mut ci = 0
+    while ci < ncs invariant { ci >= 0 && ci <= ncs } {
+        let cs = ch.cipher_suites[ci]
+        body.push(((cs / 256) % 256).to_u8())
+        body.push((cs % 256).to_u8())
+        ci += 1
+    }
+    // legacy_compression_methods: len=1, null=0x00
+    body.push((1).to_u8())
+    body.push((0).to_u8())
+    // extensions
+    let elen = exts.len().to_i64()
+    body.push(((elen / 256) % 256).to_u8())
+    body.push((elen % 256).to_u8())
+    let mut ei = 0
+    while ei < elen invariant { ei >= 0 && ei <= elen } {
+        body.push(exts[ei])
+        ei += 1
+    }
+
+    // Wrap with 4-byte Handshake header
+    let blen = body.len().to_i64()
+    let mut out = Bytes.new()
+    out.push((HS_CLIENT_HELLO).to_u8())
+    out.push(((blen / 65536) % 256).to_u8())
+    out.push(((blen / 256) % 256).to_u8())
+    out.push((blen % 256).to_u8())
+    let mut bi = 0
+    while bi < blen invariant { bi >= 0 && bi <= blen } {
+        out.push(body[bi])
+        bi += 1
+    }
+    .Ok(out)
+}
+
+/// Decodes a TLS 1.3 `ClientHello` handshake message, parsing SNI & Supported Versions.
+@sanctuary
+pub fn decode_client_hello(data: Bytes) -> Result<ClientHello, str> {
+    let total = data.len().to_i64()
+    if total < 42 {
+        return .Err("tls: truncated ClientHello")
+    }
+    if data[0].to_i64() != HS_CLIENT_HELLO {
+        return .Err("tls: expected ClientHello handshake type (1)")
+    }
+    let body_len = match read_u24_be(data, 1) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    if 4 + body_len != total {
+        return .Err("tls: ClientHello length mismatch or trailing bytes")
+    }
+    let end = 4 + body_len
+    let legacy_ver = match read_u16_be(data, 4) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if legacy_ver != TLS_VERSION_1_2 {
+        return .Err("tls: ClientHello legacy_version must be 0x0303")
+    }
+    let random = match slice_bytes(data, 6, 32) { .Ok(b) => b, .Err(e) => { return .Err(e) } }
+    let sid_len = data[38].to_i64()
+    let mut cur = 39
+    if sid_len < 0 || sid_len > 32 || cur + sid_len + 2 > end {
+        return .Err("tls: invalid ClientHello session_id")
+    }
+    let session_id = match slice_bytes(data, cur, sid_len) { .Ok(b) => b, .Err(e) => { return .Err(e) } }
+    cur += sid_len
+
+    let cs_len = match read_u16_be(data, cur) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    cur += 2
+    if cs_len <= 0 || (cs_len % 2) != 0 || cur + cs_len > end {
+        return .Err("tls: invalid ClientHello cipher_suites length")
+    }
+    let mut suites: Vec<i64> = Vec.new()
+    let mut ci = 0
+    while ci < cs_len invariant { ci >= 0 && ci <= cs_len } {
+        let cs = match read_u16_be(data, cur + ci) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        suites.push(cs)
+        ci += 2
+    }
+    cur += cs_len
+
+    if cur + 1 > end {
+        return .Err("tls: truncated ClientHello compression methods")
+    }
+    let comp_len = data[cur].to_i64()
+    cur += 1 + comp_len
+    if cur + 2 > end {
+        return .Err("tls: missing ClientHello extensions")
+    }
+    let exts_len = match read_u16_be(data, cur) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    cur += 2
+    if cur + exts_len != end {
+        return .Err("tls: ClientHello extensions length mismatch or trailing bytes")
+    }
+    let exts_end = cur + exts_len
+    let mut sni = ""
+    let mut versions: Vec<i64> = Vec.new()
+    while cur < exts_end invariant { cur >= 0 } {
+        if cur + 4 > exts_end {
+            return .Err("tls: truncated ClientHello extension header")
+        }
+        let etype = match read_u16_be(data, cur) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        let elen = match read_u16_be(data, cur + 2) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        cur += 4
+        if cur + elen > exts_end {
+            return .Err("tls: truncated ClientHello extension payload")
+        }
+        if etype == EXT_SERVER_NAME && elen >= 5 {
+            let ntype = data[cur + 2].to_i64()
+            let hlen = match read_u16_be(data, cur + 3) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+            if ntype == 0 && hlen >= 0 && 5 + hlen <= elen {
+                sni = match decode_ascii(data, cur + 5, hlen) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+            }
+        } else if etype == EXT_SUPPORTED_VERSIONS && elen >= 3 {
+            let vlen = data[cur].to_i64()
+            let mut vi = 1
+            while vi + 1 <= vlen && cur + vi + 1 < cur + elen invariant { vi >= 1 } {
+                let ver = match read_u16_be(data, cur + vi) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+                versions.push(ver)
+                vi += 2
+            }
+        }
+        cur += elen
+    }
+
+    .Ok(ClientHello {
+        random: random,
+        session_id: session_id,
+        cipher_suites: suites,
+        sni_hostname: sni,
+        supported_versions: versions,
+    })
+}
+
+/// Encodes a TLS 1.3 `ServerHello` handshake message with `supported_versions` (`0x002b`).
+@sanctuary
+pub fn encode_server_hello(sh: ServerHello) -> Result<Bytes, str> {
+    if sh.random.len().to_i64() != 32 {
+        return .Err("tls: ServerHello random must be 32 bytes")
+    }
+    let sid_len = sh.session_id.len().to_i64()
+    if sid_len > 32 {
+        return .Err("tls: ServerHello session_id exceeds 32 bytes")
+    }
+    let mut body = Bytes.new()
+    // legacy_version = 0x0303
+    body.push((3).to_u8())
+    body.push((3).to_u8())
+    let mut ri = 0
+    while ri < 32 invariant { ri >= 0 && ri <= 32 } {
+        body.push(sh.random[ri])
+        ri += 1
+    }
+    body.push((sid_len % 256).to_u8())
+    let mut si = 0
+    while si < sid_len invariant { si >= 0 && si <= sid_len } {
+        body.push(sh.session_id[si])
+        si += 1
+    }
+    // chosen cipher suite
+    body.push(((sh.cipher_suite / 256) % 256).to_u8())
+    body.push((sh.cipher_suite % 256).to_u8())
+    // legacy_compression_method = 0
+    body.push((0).to_u8())
+    // extensions: total len = 6 (type 0x002b, len 2, version 0x0304)
+    body.push((0).to_u8())
+    body.push((6).to_u8())
+    body.push((0).to_u8())
+    body.push((43).to_u8())
+    body.push((0).to_u8())
+    body.push((2).to_u8())
+    body.push(((sh.selected_version / 256) % 256).to_u8())
+    body.push((sh.selected_version % 256).to_u8())
+
+    let blen = body.len().to_i64()
+    let mut out = Bytes.new()
+    out.push((HS_SERVER_HELLO).to_u8())
+    out.push(((blen / 65536) % 256).to_u8())
+    out.push(((blen / 256) % 256).to_u8())
+    out.push((blen % 256).to_u8())
+    let mut bi = 0
+    while bi < blen invariant { bi >= 0 && bi <= blen } {
+        out.push(body[bi])
+        bi += 1
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn has_rfc8446_downgrade_sentinel(random: Bytes) -> bool {
+    if random.len().to_i64() != 32 {
+        return false
+    }
+    // RFC 8446 §4.1.3: last 8 bytes == "DOWNGRD\x01" (TLS 1.2) or "DOWNGRD\x00" (TLS <= 1.1)
+    let is_prefix = random[24].to_i64() == 0x44
+        && random[25].to_i64() == 0x4F
+        && random[26].to_i64() == 0x57
+        && random[27].to_i64() == 0x4E
+        && random[28].to_i64() == 0x47
+        && random[29].to_i64() == 0x52
+        && random[30].to_i64() == 0x44
+    let tail = random[31].to_i64()
+    is_prefix && (tail == 0x01 || tail == 0x00)
+}
+
+/// Decodes a TLS 1.3 `ServerHello` handshake message.
+/// Enforces RFC 8446 §4.1.3 (`legacy_version == 0x0303`, `compression == 0`,
+/// exact wire lengths with no trailing garbage, and downgrade sentinel rejection).
+@sanctuary
+pub fn decode_server_hello(data: Bytes) -> Result<ServerHello, str> {
+    let total = data.len().to_i64()
+    if total < 44 {
+        return .Err("tls: truncated ServerHello")
+    }
+    if data[0].to_i64() != HS_SERVER_HELLO {
+        return .Err("tls: expected ServerHello handshake type (2)")
+    }
+    let body_len = match read_u24_be(data, 1) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    if 4 + body_len != total {
+        return .Err("tls: ServerHello length mismatch or trailing bytes")
+    }
+    let end = 4 + body_len
+    let legacy_ver = match read_u16_be(data, 4) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if legacy_ver != TLS_VERSION_1_2 {
+        return .Err("tls: ServerHello legacy_version must be 0x0303")
+    }
+    let random = match slice_bytes(data, 6, 32) { .Ok(b) => b, .Err(e) => { return .Err(e) } }
+    if has_rfc8446_downgrade_sentinel(random.clone()) {
+        return .Err("tls: RFC 8446 §4.1.3 downgrade sentinel detected in ServerHello.random")
+    }
+    let sid_len = data[38].to_i64()
+    let mut cur = 39
+    if sid_len < 0 || sid_len > 32 || cur + sid_len + 5 > end {
+        return .Err("tls: invalid ServerHello session_id")
+    }
+    let session_id = match slice_bytes(data, cur, sid_len) { .Ok(b) => b, .Err(e) => { return .Err(e) } }
+    cur += sid_len
+
+    let cipher = match read_u16_be(data, cur) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let compression = data[cur + 2].to_i64()
+    if compression != 0 {
+        return .Err("tls: ServerHello legacy_compression_method must be 0")
+    }
+    cur += 3
+    let exts_len = match read_u16_be(data, cur) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    cur += 2
+    if cur + exts_len != end {
+        return .Err("tls: ServerHello extensions length mismatch or trailing bytes")
+    }
+    let exts_end = cur + exts_len
+    let mut sel_ver = 0
+    while cur < exts_end invariant { cur >= 0 } {
+        if cur + 4 > exts_end {
+            return .Err("tls: truncated ServerHello extension header")
+        }
+        let etype = match read_u16_be(data, cur) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        let elen = match read_u16_be(data, cur + 2) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        cur += 4
+        if cur + elen > exts_end {
+            return .Err("tls: truncated ServerHello extension")
+        }
+        if etype == EXT_SUPPORTED_VERSIONS {
+            if elen != 2 {
+                return .Err("tls: ServerHello supported_versions extension must be 2 bytes")
+            }
+            sel_ver = match read_u16_be(data, cur) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+        }
+        cur += elen
+    }
+
+    .Ok(ServerHello {
+        random: random,
+        session_id: session_id,
+        cipher_suite: cipher,
+        selected_version: sel_ver,
+    })
+}
+
+// ============================================================================
+// Pure @sanctuary SAN Hostname Wildcard Matcher & Certificate/SNI Policy
+// ============================================================================
+
+@sanctuary
+fn has_whitespace_or_ctl(s: str) -> bool {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64()
+        if b <= 32 || b >= 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+fn is_ip_literal(host: str) -> bool {
+    if host.contains(":") {
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len().to_i64() != 4 {
+        return false
+    }
+    let mut i = 0
+    while i < 4 invariant { i >= 0 && i <= 4 } {
+        let seg = parts[i]
+        let raw = seg.as_bytes()
+        let sn = raw.len().to_i64()
+        if sn == 0 || sn > 3 {
+            return false
+        }
+        let mut val = 0
+        let mut j = 0
+        while j < sn invariant { j >= 0 && j <= sn } {
+            let b = raw[j].to_i64()
+            if b < 48 || b > 57 {
+                return false
+            }
+            val = val * 10 + (b - 48)
+            j += 1
+        }
+        if val > 255 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// RFC 6125 / RFC 9525 strict hostname SAN matching:
+/// - Exact case-insensitive match (`api.stone.dev` == `API.STONE.DEV`, no whitespace trimming)
+/// - Single-label leftmost wildcard only (`*.stone.dev` matches `api.stone.dev`,
+///   NEVER `stone.dev`, NEVER `a.b.stone.dev`, NEVER IP literals; rejects `*.com` and `a*.stone.dev`)
+@sanctuary
+pub fn match_san_hostname(pattern: str, hostname: str) -> bool {
+    if pattern.is_empty() || hostname.is_empty() {
+        return false
+    }
+    if has_whitespace_or_ctl(pattern) || has_whitespace_or_ctl(hostname) {
+        return false
+    }
+    let p = pattern.to_lower()
+    let h = hostname.to_lower()
+    if !p.contains("*") {
+        return p == h
+    }
+    // Wildcards MUST NEVER match IPv4/IPv6 literals (RFC 6125 / CA/B Forum)
+    if is_ip_literal(h) {
+        return false
+    }
+    // Wildcard MUST be leftmost complete label "*."
+    if !p.starts_with("*.") {
+        return false
+    }
+    let p_labels = p.split(".")
+    let h_labels = h.split(".")
+    let np = p_labels.len().to_i64()
+    let nh = h_labels.len().to_i64()
+    // Require at least 3 labels (*.example.com) and exact same label count
+    if np < 3 || np != nh {
+        return false
+    }
+    // Leftmost host label must be non-empty
+    if h_labels[0].is_empty() {
+        return false
+    }
+    // Every remaining label must match exactly and contain no additional wildcards
+    let mut i = 1
+    while i < np invariant { i >= 1 && i <= np } {
+        if p_labels[i].contains("*") || p_labels[i] != h_labels[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Validates a TLS 1.3 peer certificate & handshake policy (version == 0x0304,
+/// approved TLS 1.3 cipher suite, validity window, and SNI matching at least one SAN).
+@sanctuary
+pub fn validate_tls13_policy(
+    sni: str,
+    cert_sans: Vec<str>,
+    negotiated_version: i64,
+    cipher_suite: i64,
+    now_sec: i64,
+    not_before: i64,
+    not_after: i64,
+) -> Result<(), str> {
+    if negotiated_version != TLS_VERSION_1_3 {
+        return .Err("tls policy: downgrade rejected (requires TLS 1.3 / 0x0304)")
+    }
+    if !is_tls13_cipher_suite(cipher_suite) {
+        return .Err("tls policy: unapproved cipher suite")
+    }
+    if now_sec < not_before {
+        return .Err("tls policy: certificate not yet valid")
+    }
+    if now_sec > not_after {
+        return .Err("tls policy: certificate expired")
+    }
+    let n = cert_sans.len().to_i64()
+    let mut matched = false
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if match_san_hostname(cert_sans[i], sni) {
+            matched = true
+            break
+        }
+        i += 1
+    }
+    if !matched {
+        return .Err("tls policy: SNI hostname does not match any certificate SAN")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Pure @sanctuary Post-Quantum TLS 1.3 NamedGroups, KeyShare Codec & PQ Policy
+// ============================================================================
+
+@sanctuary
+pub fn is_supported_named_group(group: i64) -> bool {
+    group == GROUP_SECP256R1
+        || group == GROUP_X25519
+        || group == ML_KEM_768
+        || group == ML_KEM_1024
+        || group == X25519_MLKEM768
+}
+
+@sanctuary
+pub fn is_post_quantum_group(group: i64) -> bool {
+    group == ML_KEM_768 || group == ML_KEM_1024 || group == X25519_MLKEM768
+}
+
+/// Post-Quantum approved TLS 1.3 AEAD cipher suites (256-bit symmetric strength).
+@sanctuary
+pub fn is_pq_approved_cipher_suite(id: i64) -> bool {
+    id == TLS_AES_256_GCM_SHA384 || id == TLS_CHACHA20_POLY1305_SHA256
+}
+
+@sanctuary
+pub fn named_group_name(group: i64) -> Option<str> {
+    if group == GROUP_SECP256R1 {
+        .Some("secp256r1")
+    } else if group == GROUP_X25519 {
+        .Some("x25519")
+    } else if group == ML_KEM_768 {
+        .Some("ML-KEM-768")
+    } else if group == ML_KEM_1024 {
+        .Some("ML-KEM-1024")
+    } else if group == X25519_MLKEM768 {
+        .Some("X25519MLKEM768")
+    } else {
+        .None
+    }
+}
+
+/// Expected `KeyShareEntry.key_exchange` length in bytes for ClientHello (`is_server=false`)
+/// or ServerHello (`is_server=true`).
+@sanctuary
+pub fn expected_key_share_len(group: i64, is_server: bool) -> Option<i64> {
+    if group == GROUP_X25519 {
+        .Some(KEYSHARE_X25519_LEN)
+    } else if group == GROUP_SECP256R1 {
+        .Some(KEYSHARE_SECP256R1_LEN)
+    } else if group == ML_KEM_768 {
+        if is_server { .Some(KEYSHARE_MLKEM768_SERVER_LEN) } else { .Some(KEYSHARE_MLKEM768_CLIENT_LEN) }
+    } else if group == ML_KEM_1024 {
+        if is_server { .Some(KEYSHARE_MLKEM1024_SERVER_LEN) } else { .Some(KEYSHARE_MLKEM1024_CLIENT_LEN) }
+    } else if group == X25519_MLKEM768 {
+        if is_server { .Some(KEYSHARE_X25519_MLKEM768_SERVER_LEN) } else { .Some(KEYSHARE_X25519_MLKEM768_CLIENT_LEN) }
+    } else {
+        .None
+    }
+}
+
+/// Negotiates the highest-preference mutually supported NamedGroup, enforcing
+/// post-quantum-only selection when `require_post_quantum == true`.
+@sanctuary
+pub fn select_named_group(
+    client_groups: Vec<i64>,
+    server_prefs: Vec<i64>,
+    require_post_quantum: bool,
+) -> Option<i64> {
+    let ns = server_prefs.len().to_i64()
+    let nc = client_groups.len().to_i64()
+    let mut i = 0
+    while i < ns invariant { i >= 0 && i <= ns } {
+        let cand = server_prefs[i]
+        let ok_group = if require_post_quantum {
+            is_post_quantum_group(cand)
+        } else {
+            is_supported_named_group(cand)
+        }
+        if ok_group {
+            let mut j = 0
+            while j < nc invariant { j >= 0 && j <= nc } {
+                if client_groups[j] == cand {
+                    return .Some(cand)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Negotiates a TLS 1.3 cipher suite, enforcing 256-bit PQ-approved suites when
+/// `require_post_quantum == true`.
+@sanctuary
+pub fn select_pq_cipher_suite(
+    client_suites: Vec<i64>,
+    server_prefs: Vec<i64>,
+    require_post_quantum: bool,
+) -> Option<i64> {
+    let ns = server_prefs.len().to_i64()
+    let nc = client_suites.len().to_i64()
+    let mut i = 0
+    while i < ns invariant { i >= 0 && i <= ns } {
+        let cand = server_prefs[i]
+        let ok_cipher = if require_post_quantum {
+            is_pq_approved_cipher_suite(cand)
+        } else {
+            is_tls13_cipher_suite(cand)
+        }
+        if ok_cipher {
+            let mut j = 0
+            while j < nc invariant { j >= 0 && j <= nc } {
+                if client_suites[j] == cand {
+                    return .Some(cand)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Clone, Eq, Show)
+pub struct KeyShareEntry {
+    pub group: i64,
+    pub key_exchange: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct DecodedKeyShareEntry {
+    pub entry: KeyShareEntry,
+    pub next_pos: i64,
+}
+
+/// Validates a `KeyShareEntry` group, PQ policy compliance, and exact wire payload length.
+@sanctuary
+pub fn validate_key_share_entry(
+    entry: KeyShareEntry,
+    is_server: bool,
+    require_post_quantum: bool,
+) -> Result<(), str> {
+    if !is_supported_named_group(entry.group) {
+        return .Err("tls pq: unsupported NamedGroup")
+    }
+    if require_post_quantum && !is_post_quantum_group(entry.group) {
+        return .Err("tls pq: classical-only NamedGroup rejected by require_post_quantum policy")
+    }
+    let expected = match expected_key_share_len(entry.group, is_server) {
+        .Some(n) => n,
+        .None => { return .Err("tls pq: unknown NamedGroup length") }
+    }
+    if entry.key_exchange.len().to_i64() != expected {
+        return .Err("tls pq: KeyShareEntry key_exchange length mismatch")
+    }
+    .Ok(())
+}
+
+/// Encodes an RFC 8446 §4.2.8 `KeyShareEntry` (`[2B group][2B length][key_exchange]`).
+@sanctuary
+pub fn encode_key_share_entry(entry: KeyShareEntry) -> Result<Bytes, str> {
+    let klen = entry.key_exchange.len().to_i64()
+    if entry.group < 0 || entry.group > 65535 {
+        return .Err("tls pq: NamedGroup out of u16 range")
+    }
+    if klen <= 0 || klen > 65535 {
+        return .Err("tls pq: KeyShareEntry length out of range")
+    }
+    let mut out = Bytes.new()
+    out.push(((entry.group / 256) % 256).to_u8())
+    out.push((entry.group % 256).to_u8())
+    out.push(((klen / 256) % 256).to_u8())
+    out.push((klen % 256).to_u8())
+    let mut i = 0
+    while i < klen invariant { i >= 0 && i <= klen } {
+        out.push(entry.key_exchange[i])
+        i += 1
+    }
+    .Ok(out)
+}
+
+/// Decodes an RFC 8446 §4.2.8 `KeyShareEntry` starting at byte offset `pos`.
+@sanctuary
+pub fn decode_key_share_entry_at(data: Bytes, pos: i64) -> Result<DecodedKeyShareEntry, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 4 > total {
+        return .Err("tls pq: truncated KeyShareEntry header")
+    }
+    let group = match read_u16_be(data.clone(), pos) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let klen = match read_u16_be(data.clone(), pos + 2) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if klen <= 0 || pos + 4 + klen > total {
+        return .Err("tls pq: truncated KeyShareEntry payload")
+    }
+    let payload = match slice_bytes(data, pos + 4, klen) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(DecodedKeyShareEntry {
+        entry: KeyShareEntry { group: group, key_exchange: payload },
+        next_pos: pos + 4 + klen,
+    })
+}
+
+/// Encodes a ClientHello `key_share` extension (`0x0033`):
+/// `[2B ext_type=0x0033][2B ext_len][2B client_shares_len][KeyShareEntry...]`.
+@sanctuary
+pub fn encode_client_key_share_ext(entries: Vec<KeyShareEntry>) -> Result<Bytes, str> {
+    let n = entries.len().to_i64()
+    if n <= 0 {
+        return .Err("tls pq: client key_share extension requires at least one entry")
+    }
+    let mut shares = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let enc = match encode_key_share_entry(entries[i].clone()) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        shares.extend(enc)
+        i += 1
+    }
+    let slen = shares.len().to_i64()
+    let ext_len = 2 + slen
+    if ext_len > 65535 {
+        return .Err("tls pq: client key_share extension exceeds u16 length")
+    }
+    let mut out = Bytes.new()
+    out.push(((EXT_KEY_SHARE / 256) % 256).to_u8())
+    out.push((EXT_KEY_SHARE % 256).to_u8())
+    out.push(((ext_len / 256) % 256).to_u8())
+    out.push((ext_len % 256).to_u8())
+    out.push(((slen / 256) % 256).to_u8())
+    out.push((slen % 256).to_u8())
+    out.extend(shares)
+    .Ok(out)
+}
+
+/// Decodes a ClientHello `key_share` extension (`0x0033`).
+@sanctuary
+pub fn decode_client_key_share_ext(data: Bytes) -> Result<Vec<KeyShareEntry>, str> {
+    let total = data.len().to_i64()
+    if total < 6 {
+        return .Err("tls pq: truncated client key_share extension")
+    }
+    let etype = match read_u16_be(data.clone(), 0) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if etype != EXT_KEY_SHARE {
+        return .Err("tls pq: expected key_share extension type 0x0033")
+    }
+    let ext_len = match read_u16_be(data.clone(), 2) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    let shares_len = match read_u16_be(data.clone(), 4) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if 4 + ext_len > total || shares_len + 2 != ext_len {
+        return .Err("tls pq: inconsistent client key_share extension length")
+    }
+    let end = 6 + shares_len
+    let mut entries: Vec<KeyShareEntry> = Vec.new()
+    let mut cur = 6
+    while cur < end invariant { cur >= 6 } {
+        let dec = match decode_key_share_entry_at(data.clone(), cur) {
+            .Ok(d) => d,
+            .Err(e) => { return .Err(e) }
+        }
+        entries.push(dec.entry)
+        cur = dec.next_pos
+    }
+    if cur != end {
+        return .Err("tls pq: trailing bytes in client key_share extension")
+    }
+    .Ok(entries)
+}
+
+/// Encodes a ServerHello `key_share` extension (`0x0033`):
+/// `[2B ext_type=0x0033][2B ext_len][KeyShareEntry]`.
+@sanctuary
+pub fn encode_server_key_share_ext(entry: KeyShareEntry) -> Result<Bytes, str> {
+    let enc = match encode_key_share_entry(entry) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let ext_len = enc.len().to_i64()
+    if ext_len > 65535 {
+        return .Err("tls pq: server key_share extension exceeds u16 length")
+    }
+    let mut out = Bytes.new()
+    out.push(((EXT_KEY_SHARE / 256) % 256).to_u8())
+    out.push((EXT_KEY_SHARE % 256).to_u8())
+    out.push(((ext_len / 256) % 256).to_u8())
+    out.push((ext_len % 256).to_u8())
+    out.extend(enc)
+    .Ok(out)
+}
+
+/// Decodes a ServerHello `key_share` extension (`0x0033`).
+@sanctuary
+pub fn decode_server_key_share_ext(data: Bytes) -> Result<KeyShareEntry, str> {
+    let total = data.len().to_i64()
+    if total < 8 {
+        return .Err("tls pq: truncated server key_share extension")
+    }
+    let etype = match read_u16_be(data.clone(), 0) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if etype != EXT_KEY_SHARE {
+        return .Err("tls pq: expected key_share extension type 0x0033")
+    }
+    let ext_len = match read_u16_be(data.clone(), 2) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
+    if 4 + ext_len > total {
+        return .Err("tls pq: truncated server key_share payload")
+    }
+    let dec = match decode_key_share_entry_at(data, 4) {
+        .Ok(d) => d,
+        .Err(e) => { return .Err(e) }
+    }
+    if dec.next_pos != 4 + ext_len {
+        return .Err("tls pq: unexpected trailing bytes in server key_share extension")
+    }
+    .Ok(dec.entry)
+}
+
+/// Validates a Post-Quantum TLS 1.3 handshake & certificate policy:
+/// - Enforces all base TLS 1.3 rules (`validate_tls13_policy`)
+/// - Validates `negotiated_group`
+/// - When `require_post_quantum == true`, rejects classical-only groups (`X25519`, `secp256r1`)
+///   and 128-bit cipher suites (`TLS_AES_128_GCM_SHA256`), requiring `ML_KEM_768` /
+///   `ML_KEM_1024` / `X25519_MLKEM768` and 256-bit AEAD (`AES-256-GCM` or `ChaCha20-Poly1305`).
+@sanctuary
+pub fn validate_pq_tls13_policy(
+    sni: str,
+    cert_sans: Vec<str>,
+    negotiated_version: i64,
+    cipher_suite: i64,
+    negotiated_group: i64,
+    require_post_quantum: bool,
+    now_sec: i64,
+    not_before: i64,
+    not_after: i64,
+) -> Result<(), str> {
+    match validate_tls13_policy(
+        sni,
+        cert_sans,
+        negotiated_version,
+        cipher_suite,
+        now_sec,
+        not_before,
+        not_after,
+    ) {
+        .Ok(_) => {}
+        .Err(e) => { return .Err(e) }
+    }
+    if !is_supported_named_group(negotiated_group) {
+        return .Err("tls pq policy: unsupported NamedGroup")
+    }
+    if require_post_quantum {
+        if !is_post_quantum_group(negotiated_group) {
+            return .Err("tls pq policy: classical NamedGroup rejected (require_post_quantum=true)")
+        }
+        if !is_pq_approved_cipher_suite(cipher_suite) {
+            return .Err("tls pq policy: 128-bit cipher suite rejected (requires 256-bit PQ cipher)")
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// BFS Finite-State Model Check (`verify`): TLS 1.3 Handshake State Machine
+// ============================================================================
+
+/// Exhaustively verifies the TLS 1.3 handshake state machine:
+/// `0: Start -> 1: ClientHello -> 2: ServerHello -> 3: EncryptedExtensions -> 4: Finished -> 5: Connected`
+/// (with `6: AlertClosed` reachable on any error/close).
+/// Proves across ALL reachable interleavings:
+/// - Application data can NEVER be sent before `Finished` (`app_data_before_finished == 0`)
+/// - Whenever `app_data_sent > 0`, `finished_verified == 1`
+/// - Handshake never skips required stages (`finished_verified == 1` implies `sh_seen == 1 && ee_seen == 1`)
+/// - No application data is sent after fatal Alert close (`app_data_after_close == 0`)
+verify "tls13_handshake_state_machine" {
+    // 0=Start, 1=ClientHello, 2=ServerHello, 3=EncryptedExtensions, 4=Finished, 5=Connected, 6=AlertClosed
+    state phase: i64 = 0
+    state ch_sent: i64 = 0
+    state sh_seen: i64 = 0
+    state ee_seen: i64 = 0
+    state finished_verified: i64 = 0
+    state app_data_sent: i64 = 0
+    state app_data_before_finished: i64 = 0
+    state app_data_after_close: i64 = 0
+
+    // Start -> ClientHello
+    action send_client_hello when phase == 0 {
+        phase = 1
+        ch_sent = 1
+    }
+
+    // ClientHello -> ServerHello
+    action recv_server_hello when phase == 1 {
+        phase = 2
+        sh_seen = 1
+    }
+
+    // ServerHello -> EncryptedExtensions
+    action recv_encrypted_extensions when phase == 2 {
+        phase = 3
+        ee_seen = 1
+    }
+
+    // EncryptedExtensions -> Finished
+    action verify_finished when phase == 3 {
+        phase = 4
+        finished_verified = 1
+    }
+
+    // Finished -> Connected
+    action complete_handshake when phase == 4 && finished_verified == 1 {
+        phase = 5
+    }
+
+    // Application Data: ONLY guarded when phase == 5 (Connected after Finished)
+    action send_app_data when phase == 5 && app_data_sent < 3 {
+        if finished_verified == 0 {
+            app_data_before_finished += 1
+        }
+        if phase == 6 {
+            app_data_after_close += 1
+        }
+        app_data_sent += 1
+    }
+
+    // Fatal Alert / Close from any active state
+    action send_fatal_alert when phase >= 1 && phase <= 5 {
+        phase = 6
+    }
+
+    invariant { phase >= 0 && phase <= 6 }
+    invariant { app_data_before_finished == 0 }
+    invariant { app_data_after_close == 0 }
+    invariant { app_data_sent == 0 || finished_verified == 1 }
+    invariant { finished_verified == 0 || (ch_sent == 1 && sh_seen == 1 && ee_seen == 1) }
+    max_states = 4096
+}
+
+/// Exhaustively verifies Post-Quantum TLS 1.3 handshake policy enforcement
+/// (`require_post_quantum == 1`) with ML-KEM-768 / X25519MLKEM768 key shares:
+/// - A classical-only group (`group_is_pq == 0`) or 128-bit cipher (`cipher_is_pq == 0`)
+///   triggers an immediate fatal alert and can NEVER reach `Connected` (`pq_downgrade_violation == 0`).
+/// - Application data can NEVER be sent unless ML-KEM decapsulation succeeded
+///   (`mlkem_decaps_ok == 1`), PQ certificate verification passed (`pq_cert_ok == 1`),
+///   and TLS 1.3 Finished verification passed (`finished_ok == 1`).
+verify "pq_tls13_handshake_verification" {
+    // 0=Start, 1=ClientHelloSent, 2=ServerHelloChecked, 3=MlKemDecapsulated, 4=CertAndFinished, 5=Connected, 6=AlertClosed
+    state phase: i64 = 0
+    state require_pq: i64 = 1
+    state group_is_pq: i64 = 0
+    state cipher_is_pq: i64 = 0
+    state mlkem_decaps_ok: i64 = 0
+    state pq_cert_ok: i64 = 0
+    state finished_ok: i64 = 0
+    state app_data_sent: i64 = 0
+    state pq_downgrade_violation: i64 = 0
+
+    action send_pq_client_hello when phase == 0 {
+        phase = 1
+    }
+
+    // Server selects approved PQ group (0x0200 / 0x11EC) and 256-bit cipher
+    action recv_pq_server_hello when phase == 1 {
+        group_is_pq = 1
+        cipher_is_pq = 1
+        phase = 2
+    }
+
+    // Attacker attempts downgrade to classical X25519 or 128-bit cipher -> immediate Alert
+    action recv_classical_downgrade_hello when phase == 1 && require_pq == 1 {
+        group_is_pq = 0
+        cipher_is_pq = 0
+        phase = 6
+    }
+
+    // Client/Server completes ML-KEM-768 decapsulation cleanly
+    action mlkem_decaps_succeed when phase == 2 && group_is_pq == 1 && cipher_is_pq == 1 {
+        mlkem_decaps_ok = 1
+        phase = 3
+    }
+
+    // ML-KEM implicit rejection causes handshake transcript mismatch -> Alert
+    action mlkem_implicit_reject_abort when phase == 2 {
+        mlkem_decaps_ok = 0
+        phase = 6
+    }
+
+    // PQ CertificateVerify + Finished verified
+    action verify_pq_cert_and_finished when phase == 3 && mlkem_decaps_ok == 1 {
+        pq_cert_ok = 1
+        finished_ok = 1
+        phase = 4
+    }
+
+    // Complete PQ-TLS 1.3 handshake
+    action complete_pq_handshake when phase == 4 && group_is_pq == 1 && cipher_is_pq == 1 && mlkem_decaps_ok == 1 && pq_cert_ok == 1 && finished_ok == 1 {
+        phase = 5
+    }
+
+    // Send PQ-protected application data
+    action send_pq_app_data when phase == 5 && app_data_sent < 2 {
+        if require_pq == 1 && (group_is_pq == 0 || cipher_is_pq == 0) {
+            pq_downgrade_violation += 1
+        }
+        app_data_sent += 1
+    }
+
+    action close_with_alert when phase >= 1 && phase <= 5 {
+        phase = 6
+    }
+
+    invariant { phase >= 0 && phase <= 6 }
+    invariant { pq_downgrade_violation == 0 }
+    invariant { phase != 5 || (group_is_pq == 1 && cipher_is_pq == 1 && mlkem_decaps_ok == 1 && pq_cert_ok == 1 && finished_ok == 1) }
+    invariant { app_data_sent == 0 || (group_is_pq == 1 && mlkem_decaps_ok == 1 && pq_cert_ok == 1 && finished_ok == 1) }
+    max_states = 4096
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+@sanctuary
+fn make_random_32(seed: i64) -> Bytes {
+    let mut b = Bytes.new()
+    let mut i = 0
+    while i < 32 invariant { i >= 0 && i <= 32 } {
+        b.push(((seed + i * 17) % 256).to_u8())
+        i += 1
+    }
+    b
+}
+
+test "TLS 1.3 Record Layer, ClientHello (SNI + 0x0304), and ServerHello exact roundtrip" {
+    let ch = ClientHello {
+        random: make_random_32(7),
+        session_id: Bytes.from_str("sess1234"),
+        cipher_suites: [TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256].to_vec(),
+        sni_hostname: "api.stone.dev",
+        supported_versions: [TLS_VERSION_1_3].to_vec(),
+    }
+    let ch_wire = encode_client_hello(ch.clone()).unwrap()
+    assert ch_wire[0].to_i64() == HS_CLIENT_HELLO
+    assert decode_client_hello(ch_wire.clone()).unwrap() == ch
+
+    // Wrap ClientHello inside a TLS 1.3 Handshake Record (ContentType=22, version=0x0303)
+    let rec = TlsRecord {
+        content_type: CT_HANDSHAKE,
+        legacy_version: TLS_VERSION_1_2,
+        fragment: ch_wire,
+    }
+    let rec_wire = encode_record(rec.clone()).unwrap()
+    assert rec_wire[0].to_i64() == 22 && rec_wire[1].to_i64() == 3 && rec_wire[2].to_i64() == 3
+    let dec_rec = decode_record_at(rec_wire, 0).unwrap()
+    assert dec_rec.record == rec
+    assert decode_client_hello(dec_rec.record.fragment).unwrap().sni_hostname == "api.stone.dev"
+
+    // Negotiate cipher suite and encode ServerHello
+    let server_prefs = [TLS_CHACHA20_POLY1305_SHA256, TLS_AES_256_GCM_SHA384].to_vec()
+    let chosen = select_cipher_suite(ch.cipher_suites, server_prefs).unwrap()
+    assert chosen == TLS_CHACHA20_POLY1305_SHA256
+    assert cipher_suite_name(chosen) == .Some("TLS_CHACHA20_POLY1305_SHA256")
+
+    let sh = ServerHello {
+        random: make_random_32(99),
+        session_id: Bytes.from_str("sess1234"),
+        cipher_suite: chosen,
+        selected_version: TLS_VERSION_1_3,
+    }
+    let sh_wire = encode_server_hello(sh.clone()).unwrap()
+    assert sh_wire[0].to_i64() == HS_SERVER_HELLO
+    assert decode_server_hello(sh_wire).unwrap() == sh
+}
+
+test "TLS 1.3 SAN wildcard matching and certificate policy validation" {
+    // Exact & case-insensitive
+    assert match_san_hostname("api.stone.dev", "API.STONE.DEV")
+    assert !match_san_hostname("api.stone.dev", "web.stone.dev")
+
+    // RFC 6125 / 9525 single-label leftmost wildcard rules
+    assert match_san_hostname("*.stone.dev", "api.stone.dev")
+    assert match_san_hostname("*.stone.dev", "edge.stone.dev")
+    assert !match_san_hostname("*.stone.dev", "stone.dev")
+    assert !match_san_hostname("*.stone.dev", "a.b.stone.dev")
+    assert !match_san_hostname("a*.stone.dev", "api.stone.dev")
+    assert !match_san_hostname("*.dev", "stone.dev")
+    assert !match_san_hostname("*.*.stone.dev", "a.b.stone.dev")
+
+    let sans = ["*.stone.dev", "stone.dev"].to_vec()
+    assert validate_tls13_policy("api.stone.dev", sans.clone(), TLS_VERSION_1_3, TLS_AES_256_GCM_SHA384, 1700000000, 1600000000, 1800000000).is_ok()
+    // Downgrade to TLS 1.2 rejected
+    assert validate_tls13_policy("api.stone.dev", sans.clone(), TLS_VERSION_1_2, TLS_AES_256_GCM_SHA384, 1700000000, 1600000000, 1800000000).is_err()
+    // Expired cert rejected
+    assert validate_tls13_policy("api.stone.dev", sans.clone(), TLS_VERSION_1_3, TLS_AES_256_GCM_SHA384, 1900000000, 1600000000, 1800000000).is_err()
+    // Mismatched SNI rejected
+    assert validate_tls13_policy("evil.org", sans, TLS_VERSION_1_3, TLS_AES_256_GCM_SHA384, 1700000000, 1600000000, 1800000000).is_err()
+}
+
+test "prop: TLS 1.3 record framing roundtrips arbitrary ContentTypes and payloads" (seed: u64, mut rng: Tape) {
+    let ct = rng.range(20, 24)
+    let payload = rng.next_bytes(32)
+    let rec = TlsRecord {
+        content_type: ct,
+        legacy_version: TLS_VERSION_1_2,
+        fragment: payload,
+    }
+    let wire = encode_record(rec.clone()).unwrap()
+    let dec = decode_record_at(wire, 0).unwrap()
+    assert dec.record == rec
+    assert dec.next_pos == 5 + rec.fragment.len().to_i64()
+}
+
+@sanctuary
+fn make_bytes_len(len: i64, seed: i64) -> Bytes
+    requires { len >= 0 }
+{
+    let mut b = Bytes.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        b.push(((seed + i * 29) % 256).to_u8())
+        i += 1
+    }
+    b
+}
+
+test "PQ-TLS 1.3 ML-KEM-768 (0x0200), ML-KEM-1024 (0x0201) & X25519MLKEM768 (0x11EC) KeyShare codec" {
+    assert ML_KEM_768 == 0x0200
+    assert ML_KEM_1024 == 0x0201
+    assert X25519_MLKEM768 == 0x11EC
+    assert is_post_quantum_group(ML_KEM_768)
+    assert is_post_quantum_group(ML_KEM_1024)
+    assert is_post_quantum_group(X25519_MLKEM768)
+    assert !is_post_quantum_group(GROUP_X25519)
+    assert named_group_name(ML_KEM_768) == .Some("ML-KEM-768")
+    assert named_group_name(X25519_MLKEM768) == .Some("X25519MLKEM768")
+
+    // ClientHello key_share extension carrying hybrid X25519MLKEM768 (1216B) + pure ML-KEM-768 (1184B)
+    let client_hybrid = KeyShareEntry {
+        group: X25519_MLKEM768,
+        key_exchange: make_bytes_len(KEYSHARE_X25519_MLKEM768_CLIENT_LEN, 11),
+    }
+    let client_mlkem = KeyShareEntry {
+        group: ML_KEM_768,
+        key_exchange: make_bytes_len(KEYSHARE_MLKEM768_CLIENT_LEN, 22),
+    }
+    assert validate_key_share_entry(client_hybrid.clone(), false, true).is_ok()
+    assert validate_key_share_entry(client_mlkem.clone(), false, true).is_ok()
+
+    // Classical X25519 rejected when require_post_quantum=true, allowed when false
+    let client_x25519 = KeyShareEntry {
+        group: GROUP_X25519,
+        key_exchange: make_bytes_len(32, 33),
+    }
+    assert validate_key_share_entry(client_x25519.clone(), false, true).is_err()
+    assert validate_key_share_entry(client_x25519, false, false).is_ok()
+
+    // Truncated ML-KEM-768 share rejected
+    let bad_mlkem = KeyShareEntry {
+        group: ML_KEM_768,
+        key_exchange: make_bytes_len(64, 44),
+    }
+    assert validate_key_share_entry(bad_mlkem, false, true).is_err()
+
+    let mut client_entries: Vec<KeyShareEntry> = Vec.new()
+    client_entries.push(client_hybrid.clone())
+    client_entries.push(client_mlkem.clone())
+    let ch_ks_wire = encode_client_key_share_ext(client_entries.clone()).unwrap()
+    assert ch_ks_wire[0].to_i64() == 0 && ch_ks_wire[1].to_i64() == 51 // 0x0033
+    assert decode_client_key_share_ext(ch_ks_wire).unwrap() == client_entries
+
+    // ServerHello key_share extension carrying X25519MLKEM768 ciphertext+pk (1120B)
+    let server_hybrid = KeyShareEntry {
+        group: X25519_MLKEM768,
+        key_exchange: make_bytes_len(KEYSHARE_X25519_MLKEM768_SERVER_LEN, 55),
+    }
+    assert validate_key_share_entry(server_hybrid.clone(), true, true).is_ok()
+    let sh_ks_wire = encode_server_key_share_ext(server_hybrid.clone()).unwrap()
+    assert sh_ks_wire[0].to_i64() == 0 && sh_ks_wire[1].to_i64() == 51
+    assert decode_server_key_share_ext(sh_ks_wire).unwrap() == server_hybrid
+}
+
+test "PQ-TLS 1.3 require_post_quantum group & cipher suite policy enforcement" {
+    let client_groups = [GROUP_X25519, X25519_MLKEM768, ML_KEM_768].to_vec()
+    let server_prefs_pq = [X25519_MLKEM768, ML_KEM_768, GROUP_X25519].to_vec()
+    assert select_named_group(client_groups.clone(), server_prefs_pq.clone(), true) == .Some(X25519_MLKEM768)
+
+    // Classical-only client rejected under require_post_quantum=true
+    let classical_only = [GROUP_X25519, GROUP_SECP256R1].to_vec()
+    assert select_named_group(classical_only.clone(), server_prefs_pq.clone(), true) == .None
+    assert select_named_group(classical_only, server_prefs_pq, false) == .Some(GROUP_X25519)
+
+    // Cipher suite selection under require_post_quantum=true rejects 128-bit AES-GCM
+    let suites_128_only = [TLS_AES_128_GCM_SHA256].to_vec()
+    let server_ciphers = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256].to_vec()
+    assert select_pq_cipher_suite(suites_128_only.clone(), server_ciphers.clone(), true) == .None
+    assert select_pq_cipher_suite(suites_128_only, server_ciphers.clone(), false) == .Some(TLS_AES_128_GCM_SHA256)
+    let mixed_suites = [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384].to_vec()
+    assert select_pq_cipher_suite(mixed_suites, server_ciphers, true) == .Some(TLS_AES_256_GCM_SHA384)
+
+    // End-to-end PQ-TLS 1.3 policy validation
+    let sans = ["*.stone.dev"].to_vec()
+    assert validate_pq_tls13_policy("pq.stone.dev", sans.clone(), TLS_VERSION_1_3, TLS_AES_256_GCM_SHA384, X25519_MLKEM768, true, 1700000000, 1600000000, 1800000000).is_ok()
+    assert validate_pq_tls13_policy("pq.stone.dev", sans.clone(), TLS_VERSION_1_3, TLS_CHACHA20_POLY1305_SHA256, ML_KEM_768, true, 1700000000, 1600000000, 1800000000).is_ok()
+    // Classical X25519 rejected when require_post_quantum=true
+    assert validate_pq_tls13_policy("pq.stone.dev", sans.clone(), TLS_VERSION_1_3, TLS_AES_256_GCM_SHA384, GROUP_X25519, true, 1700000000, 1600000000, 1800000000).is_err()
+    // 128-bit cipher rejected when require_post_quantum=true
+    assert validate_pq_tls13_policy("pq.stone.dev", sans.clone(), TLS_VERSION_1_3, TLS_AES_128_GCM_SHA256, ML_KEM_768, true, 1700000000, 1600000000, 1800000000).is_err()
+    // Classical group + 128-bit cipher allowed when require_post_quantum=false
+    assert validate_pq_tls13_policy("pq.stone.dev", sans, TLS_VERSION_1_3, TLS_AES_128_GCM_SHA256, GROUP_X25519, false, 1700000000, 1600000000, 1800000000).is_ok()
+}
+
+test "prop: PQ KeyShareEntry framing roundtrips ML-KEM-768, ML-KEM-1024 & X25519MLKEM768" (seed: u64, mut rng: Tape) {
+    let pick = rng.range(0, 3)
+    let group = if pick == 0 { ML_KEM_768 } else if pick == 1 { ML_KEM_1024 } else { X25519_MLKEM768 }
+    let payload = rng.next_bytes(32)
+    let entry = KeyShareEntry { group: group, key_exchange: payload }
+    let wire = encode_server_key_share_ext(entry.clone()).unwrap()
+    let dec = decode_server_key_share_ext(wire).unwrap()
+    assert dec == entry
+    assert is_post_quantum_group(dec.group)
+}
+
+test "SEC-P1-10 hardening: ServerHello strict validation, 16640B ciphertext, SAN IP/ws, KeyShare u16 cap" {
+    // 1. Valid ServerHello baseline
+    let sh = ServerHello {
+        random: make_random_32(77),
+        session_id: Bytes.from_str("sid"),
+        cipher_suite: TLS_AES_256_GCM_SHA384,
+        selected_version: TLS_VERSION_1_3,
+    }
+    let sh_wire = encode_server_hello(sh.clone()).unwrap()
+    assert decode_server_hello(sh_wire.clone()).is_ok()
+
+    // Bad legacy_version (0x0101) rejected
+    let mut bad_ver = sh_wire.clone()
+    let mut bv_bytes = Bytes.new()
+    let mut i = 0
+    while i < bad_ver.len().to_i64() invariant { i >= 0 } {
+        if i == 4 || i == 5 { bv_bytes.push(1u8) } else { bv_bytes.push(bad_ver[i]) }
+        i += 1
+    }
+    assert decode_server_hello(bv_bytes).is_err()
+
+    // Non-zero compression_method rejected (offset 39 + sid_len(3) + 2 = 44)
+    let mut bad_comp = Bytes.new()
+    i = 0
+    while i < sh_wire.len().to_i64() invariant { i >= 0 } {
+        if i == 44 { bad_comp.push(0x99u8) } else { bad_comp.push(sh_wire[i]) }
+        i += 1
+    }
+    assert decode_server_hello(bad_comp).is_err()
+
+    // Trailing garbage rejected
+    let mut trailing = sh_wire.clone()
+    trailing.push(0xAAu8)
+    assert decode_server_hello(trailing).is_err()
+
+    // RFC 8446 §4.1.3 downgrade sentinel ("DOWNGRD\x01") in ServerHello.random rejected
+    let mut dg_rand = make_random_32(5)
+    let mut dg_bytes = Bytes.new()
+    i = 0
+    while i < 24 invariant { i >= 0 && i <= 24 } {
+        dg_bytes.push(dg_rand[i])
+        i += 1
+    }
+    dg_bytes.extend(Bytes.from_str("DOWNGRD"))
+    dg_bytes.push(1u8)
+    let sh_dg = ServerHello {
+        random: dg_bytes,
+        session_id: Bytes.new(),
+        cipher_suite: TLS_AES_256_GCM_SHA384,
+        selected_version: TLS_VERSION_1_3,
+    }
+    let sh_dg_wire = encode_server_hello(sh_dg).unwrap()
+    assert decode_server_hello(sh_dg_wire).is_err()
+
+    // 2. TLS 1.3 max TLSCiphertext (16401B <= 16640B) accepted for CT_APPLICATION_DATA, rejected for CT_HANDSHAKE
+    let ct_rec = TlsRecord {
+        content_type: CT_APPLICATION_DATA,
+        legacy_version: TLS_VERSION_1_2,
+        fragment: make_bytes_len(16401, 3),
+    }
+    let ct_wire = encode_record(ct_rec.clone()).unwrap()
+    assert decode_record_at(ct_wire, 0).unwrap().record == ct_rec
+    let bad_hs_rec = TlsRecord {
+        content_type: CT_HANDSHAKE,
+        legacy_version: TLS_VERSION_1_2,
+        fragment: make_bytes_len(16401, 3),
+    }
+    assert encode_record(bad_hs_rec).is_err()
+
+    // 3. SAN hostname rejects whitespace & IP wildcard matching
+    assert !match_san_hostname("*.2.3.4", "1.2.3.4")
+    assert !match_san_hostname("api.stone.dev", " api.stone.dev\n")
+    assert !match_san_hostname(" api.stone.dev ", "api.stone.dev")
+
+    // 4. encode_server_key_share_ext rejects ext_len > 65535 (no u16 wrap)
+    let huge_entry = KeyShareEntry {
+        group: ML_KEM_768,
+        key_exchange: make_bytes_len(65535, 1),
+    }
+    assert encode_server_key_share_ext(huge_entry).is_err()
+}

@@ -1,0 +1,548 @@
+/// Stone First-Party Package — OpenTelemetry W3C TraceContext & Span Exporter (`pkg.otel`)
+///
+/// Pure-Stone distributed tracing & OTLP observability package built over
+/// Stone's `Clock` office (tested deterministically with `FixedClock`):
+/// - **W3C TraceContext (`traceparent`)**: strict `00-<32hex>-<16hex>-<2hex>`
+///   parser & formatter enforcing lowercase hex, non-zero `trace_id`/`span_id`,
+///   and version validation (`00`, rejecting `ff`)
+/// - **Span Lifecycle & Parent-Child Propagation**: `Tracer`, `Span`, `SpanKind`,
+///   `SpanStatus`, attributes, timed `SpanEvent`s, and `Clock`-backed nanosecond
+///   timestamps
+/// - **OTLP/JSON Exporter**: spec-compliant `resourceSpans` -> `scopeSpans` ->
+///   `spans` JSON serializer with RFC 8259 string escaping.
+
+// ============================================================================
+// Constants & Enums
+// ============================================================================
+
+pub const SPAN_KIND_INTERNAL: i64 = 1
+pub const SPAN_KIND_SERVER: i64 = 2
+pub const SPAN_KIND_CLIENT: i64 = 3
+pub const SPAN_KIND_PRODUCER: i64 = 4
+pub const SPAN_KIND_CONSUMER: i64 = 5
+
+pub const STATUS_UNSET: i64 = 0
+pub const STATUS_OK: i64 = 1
+pub const STATUS_ERROR: i64 = 2
+
+pub const FLAG_SAMPLED: i64 = 1
+
+// ============================================================================
+// Pure @sanctuary Hex & JSON Escaping Helpers
+// ============================================================================
+
+@sanctuary
+fn lower_hex_val(c: char) -> i64 {
+    let code = c.to_i64()
+    if code >= 48 && code <= 57 { code - 48 }
+    else if code >= 97 && code <= 102 { code - 87 }
+    else { -1 }
+}
+
+@sanctuary
+fn is_valid_lower_hex(s: str, expected_len: i64) -> bool
+    requires { expected_len > 0 }
+{
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    if n != expected_len {
+        return false
+    }
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if lower_hex_val(chars[i]) < 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn is_all_zeros(s: str) -> bool {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if chars[i] != '0' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn hex_nibble(v: i64) -> str
+    requires { v >= 0, v < 16 }
+{
+    if v < 10 { (48 + v).to_char().to_str() }
+    else { (87 + v).to_char().to_str() }
+}
+
+@sanctuary
+pub fn format_hex_byte(v: i64) -> str
+    requires { v >= 0, v <= 255 }
+{
+    hex_nibble(v / 16) + hex_nibble(v % 16)
+}
+
+@sanctuary
+pub fn format_hex_u64(v: i64, width: i64) -> str
+    requires { v >= 0, width >= 1, width <= 16 }
+{
+    let mut digits: Vec<str> = Vec.new()
+    let mut cur = v
+    let mut i = 0
+    while i < width invariant { i >= 0 && i <= width && cur >= 0 } {
+        digits.push(hex_nibble(cur % 16))
+        cur = cur / 16
+        i += 1
+    }
+    let mut out = ""
+    let mut k = width - 1
+    while k >= 0 invariant { k >= -1 && k < width } {
+        out.push_str(digits[k])
+        k -= 1
+    }
+    out
+}
+
+@sanctuary
+pub fn json_escape(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// W3C TraceContext (`traceparent`: `00-<32hex>-<16hex>-<2hex>`)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct TraceContext {
+    pub version: i64,
+    pub trace_id: str,    // 32 lowercase hex chars, non-zero
+    pub parent_id: str,   // 16 lowercase hex chars, non-zero
+    pub trace_flags: i64, // 0..=255 (bit 0 = sampled)
+}
+
+impl TraceContext {
+    @sanctuary
+    pub fn is_sampled(self) -> bool {
+        (self.trace_flags % 2) == 1
+    }
+
+    @sanctuary
+    pub fn to_traceparent(self) -> str {
+        let ver = if self.version < 0 || self.version > 255 { 0 } else { self.version }
+        let fl = if self.trace_flags < 0 || self.trace_flags > 255 { 0 } else { self.trace_flags }
+        format_hex_byte(ver) + "-" + self.trace_id + "-" + self.parent_id + "-" + format_hex_byte(fl)
+    }
+
+    @sanctuary
+    pub fn child(self, new_span_id: str) -> Result<TraceContext, str> {
+        if !is_valid_lower_hex(new_span_id, 16) || is_all_zeros(new_span_id) {
+            return .Err("otel: invalid child span_id")
+        }
+        .Ok(TraceContext {
+            version: self.version,
+            trace_id: self.trace_id.clone(),
+            parent_id: new_span_id.clone(),
+            trace_flags: self.trace_flags,
+        })
+    }
+}
+
+/// Strictly parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+@sanctuary
+pub fn parse_traceparent(header: str) -> Result<TraceContext, str> {
+    let trimmed = header.trim()
+    let parts = trimmed.split("-")
+    if parts.len().to_i64() != 4 {
+        return .Err("otel: traceparent must have 4 dash-separated fields")
+    }
+    let ver_s = parts[0].clone()
+    let tid = parts[1].clone()
+    let pid = parts[2].clone()
+    let flags_s = parts[3].clone()
+
+    if !is_valid_lower_hex(ver_s.clone(), 2) {
+        return .Err("otel: invalid traceparent version hex")
+    }
+    if ver_s == "ff" {
+        return .Err("otel: traceparent version 'ff' is forbidden by W3C spec")
+    }
+    if ver_s != "00" {
+        return .Err("otel: unsupported traceparent version")
+    }
+    if !is_valid_lower_hex(tid.clone(), 32) || is_all_zeros(tid.clone()) {
+        return .Err("otel: trace_id must be 32 non-zero lowercase hex chars")
+    }
+    if !is_valid_lower_hex(pid.clone(), 16) || is_all_zeros(pid.clone()) {
+        return .Err("otel: parent_id must be 16 non-zero lowercase hex chars")
+    }
+    if !is_valid_lower_hex(flags_s.clone(), 2) {
+        return .Err("otel: trace_flags must be 2 lowercase hex chars")
+    }
+    let fchars = flags_s.chars()
+    let hi = lower_hex_val(fchars[0])
+    let lo = lower_hex_val(fchars[1])
+    let flags = hi * 16 + lo
+
+    .Ok(TraceContext {
+        version: 0,
+        trace_id: tid,
+        parent_id: pid,
+        trace_flags: flags + 0,
+    })
+}
+
+/// Formats a `TraceContext` into canonical W3C `traceparent` form.
+@sanctuary
+pub fn format_traceparent(ctx: TraceContext) -> str {
+    ctx.to_traceparent()
+}
+
+// ============================================================================
+// Span Model, Attributes, Events & Clock-Backed Lifecycle
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct SpanAttr {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct SpanEvent {
+    pub name: str,
+    pub time_unix_nano: i64,
+    pub attributes: Vec<SpanAttr>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Span {
+    pub trace_id: str,
+    pub span_id: str,
+    pub parent_span_id: str, // "" for root spans
+    pub name: str,
+    pub kind: i64,
+    pub start_time_unix_nano: i64,
+    pub end_time_unix_nano: i64,
+    pub status_code: i64,
+    pub status_message: str,
+    pub trace_flags: i64,
+    pub attributes: Vec<SpanAttr>,
+    pub events: Vec<SpanEvent>,
+    pub ended: bool,
+}
+
+impl Span {
+    /// Starts a new root span using the active `Clock` office.
+    pub fn start_root(
+        name: str,
+        trace_id: str,
+        span_id: str,
+        kind: i64,
+        sampled: bool,
+    ) -> Span needs { Clock } {
+        let now_ms = Clock.now_ms()
+        let start_ns = if now_ms < 0 { 0 } else { now_ms * 1000000 }
+        Span {
+            trace_id: trace_id.clone(),
+            span_id: span_id.clone(),
+            parent_span_id: "",
+            name: name.clone(),
+            kind: kind,
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: 0,
+            status_code: STATUS_UNSET,
+            status_message: "",
+            trace_flags: if sampled { FLAG_SAMPLED } else { 0 },
+            attributes: Vec.new(),
+            events: Vec.new(),
+            ended: false,
+        }
+    }
+
+    /// Starts a child span propagating `parent.trace_id` and `parent.parent_id` as `parent_span_id`.
+    pub fn start_child(
+        name: str,
+        parent: TraceContext,
+        span_id: str,
+        kind: i64,
+    ) -> Span needs { Clock } {
+        let now_ms = Clock.now_ms()
+        let start_ns = if now_ms < 0 { 0 } else { now_ms * 1000000 }
+        Span {
+            trace_id: parent.trace_id.clone(),
+            span_id: span_id.clone(),
+            parent_span_id: parent.parent_id.clone(),
+            name: name.clone(),
+            kind: kind,
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: 0,
+            status_code: STATUS_UNSET,
+            status_message: "",
+            trace_flags: parent.trace_flags,
+            attributes: Vec.new(),
+            events: Vec.new(),
+            ended: false,
+        }
+    }
+
+    /// Returns this span's outbound W3C `TraceContext` for downstream propagation.
+    @sanctuary
+    pub fn context(self) -> TraceContext {
+        TraceContext {
+            version: 0,
+            trace_id: self.trace_id.clone(),
+            parent_id: self.span_id.clone(),
+            trace_flags: self.trace_flags,
+        }
+    }
+
+    pub fn set_attr(mut self, key: str, value: str) {
+        self.attributes.push(SpanAttr { key: key.clone(), value: value.clone() })
+    }
+
+    pub fn add_event(mut self, name: str, attrs: Vec<SpanAttr>) needs { Clock } {
+        let now_ms = Clock.now_ms()
+        let ts_ns = if now_ms < 0 { 0 } else { now_ms * 1000000 }
+        self.events.push(SpanEvent {
+            name: name.clone(),
+            time_unix_nano: ts_ns,
+            attributes: attrs.clone(),
+        })
+    }
+
+    pub fn set_status(mut self, code: i64, message: str)
+        requires { code >= 0, code <= 2 }
+    {
+        self.status_code = code
+        self.status_message = message.clone()
+    }
+
+    /// Ends the span using the active `Clock` office (clamped >= `start_time_unix_nano`).
+    pub fn end(mut self) needs { Clock } {
+        if self.ended {
+            return
+        }
+        let now_ms = Clock.now_ms()
+        let end_ns = if now_ms < 0 { 0 } else { now_ms * 1000000 }
+        self.end_time_unix_nano = if end_ns < self.start_time_unix_nano {
+            self.start_time_unix_nano
+        } else {
+            end_ns
+        }
+        self.ended = true
+    }
+
+    @sanctuary
+    pub fn duration_ns(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        if !self.ended || self.end_time_unix_nano < self.start_time_unix_nano {
+            0
+        } else {
+            self.end_time_unix_nano - self.start_time_unix_nano
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic Span Collector & OTLP JSON Exporter
+// ============================================================================
+
+@sanctuary
+fn encode_attrs_json(attrs: Vec<SpanAttr>) -> str {
+    let n = attrs.len().to_i64()
+    let mut out = "["
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let a = attrs[i]
+        out.push_str("{\"key\":\"")
+        out.push_str(json_escape(a.key))
+        out.push_str("\",\"value\":{\"stringValue\":\"")
+        out.push_str(json_escape(a.value))
+        out.push_str("\"}}")
+        i += 1
+    }
+    out.push_str("]")
+    out
+}
+
+@sanctuary
+fn encode_events_json(events: Vec<SpanEvent>) -> str {
+    let n = events.len().to_i64()
+    let mut out = "["
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let ev = events[i]
+        out.push_str("{\"name\":\"")
+        out.push_str(json_escape(ev.name))
+        out.push_str("\",\"timeUnixNano\":\"")
+        out.push_str(ev.time_unix_nano.to_str())
+        out.push_str("\",\"attributes\":")
+        out.push_str(encode_attrs_json(ev.attributes))
+        out.push_str("}")
+        i += 1
+    }
+    out.push_str("]")
+    out
+}
+
+@sanctuary
+fn encode_span_json(s: Span) -> str {
+    let mut out = "{"
+    out.push_str("\"traceId\":\"" + json_escape(s.trace_id) + "\",")
+    out.push_str("\"spanId\":\"" + json_escape(s.span_id) + "\",")
+    if !s.parent_span_id.is_empty() {
+        out.push_str("\"parentSpanId\":\"" + json_escape(s.parent_span_id) + "\",")
+    }
+    out.push_str("\"name\":\"" + json_escape(s.name) + "\",")
+    out.push_str("\"kind\":" + s.kind.to_str() + ",")
+    out.push_str("\"startTimeUnixNano\":\"" + s.start_time_unix_nano.to_str() + "\",")
+    out.push_str("\"endTimeUnixNano\":\"" + s.end_time_unix_nano.to_str() + "\",")
+    out.push_str("\"attributes\":" + encode_attrs_json(s.attributes) + ",")
+    out.push_str("\"events\":" + encode_events_json(s.events) + ",")
+    out.push_str("\"status\":{\"code\":" + s.status_code.to_str() + ",\"message\":\"" + json_escape(s.status_message) + "\"}")
+    out.push_str("}")
+    out
+}
+
+/// Exports a batch of spans into OTLP/HTTP JSON (`resourceSpans` envelope).
+@sanctuary
+pub fn export_otlp_json(service_name: str, spans: Vec<Span>) -> str {
+    let mut out = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\""
+    out.push_str(json_escape(service_name))
+    out.push_str("\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"stone.otel\",\"version\":\"1.0.0\"},\"spans\":[")
+    let n = spans.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str(encode_span_json(spans[i]))
+        i += 1
+    }
+    out.push_str("]}]}]}")
+    out
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "W3C traceparent strict parsing, formatting, and invalid-vector rejection" {
+    let hdr = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let ctx = parse_traceparent(hdr).unwrap()
+    assert ctx.version == 0
+    assert ctx.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert ctx.parent_id == "00f067aa0ba902b7"
+    assert ctx.trace_flags == 1
+    assert ctx.is_sampled()
+    assert format_traceparent(ctx) == hdr
+
+    // Reject W3C forbidden version ff, uppercase hex, all-zero trace_id / parent_id, bad length
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").is_err()
+    assert parse_traceparent("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01").is_err()
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_err()
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01").is_err()
+    assert parse_traceparent("00-short-00f067aa0ba902b7-01").is_err()
+}
+
+test "Span Clock lifecycle, parent-child propagation, events, and OTLP JSON export" {
+    let tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+    let mut root_span = entrust { FixedClock(1000) } {
+        Span.start_root("HTTP GET /orders", tid, "00f067aa0ba902b7", SPAN_KIND_SERVER, true)
+    }
+    root_span.set_attr("http.method", "GET")
+    root_span.set_attr("http.route", "/orders")
+
+    // Propagate W3C traceparent to downstream DB span
+    let injected = format_traceparent(root_span.context())
+    let extracted = parse_traceparent(injected).unwrap()
+
+    let mut db_span = entrust { FixedClock(1015) } {
+        Span.start_child("pg.query", extracted, "b7ad6b7169203331", SPAN_KIND_CLIENT)
+    }
+    db_span.set_attr("db.system", "postgresql")
+    let mut ev_attrs: Vec<SpanAttr> = Vec.new()
+    ev_attrs.push(SpanAttr { key: "rows", value: "2" })
+    entrust { FixedClock(1040) } {
+        db_span.add_event("query.rows_fetched", ev_attrs)
+    }
+    db_span.set_status(STATUS_OK, "")
+    entrust { FixedClock(1055) } {
+        db_span.end()
+    }
+
+    root_span.set_status(STATUS_OK, "")
+    entrust { FixedClock(1080) } {
+        root_span.end()
+    }
+
+    assert db_span.parent_span_id == "00f067aa0ba902b7"
+    assert db_span.trace_id == tid
+    assert db_span.duration_ns() == 40000000
+    assert root_span.duration_ns() == 80000000
+
+    let mut batch: Vec<Span> = Vec.new()
+    batch.push(root_span)
+    batch.push(db_span)
+    let otlp = export_otlp_json("stone-api", batch)
+    assert otlp.contains("\"service.name\"")
+    assert otlp.contains("\"stone-api\"")
+    assert otlp.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\"")
+    assert otlp.contains("\"parentSpanId\":\"00f067aa0ba902b7\"")
+    assert otlp.contains("\"query.rows_fetched\"")
+    assert otlp.contains("\"startTimeUnixNano\":\"1000000000\"")
+    assert otlp.contains("\"endTimeUnixNano\":\"1080000000\"")
+}
+
+test "prop: W3C traceparent format/parse roundtrip across arbitrary IDs and flags" (seed: u64, mut rng: Tape) {
+    let hi = rng.range(1, 1000000000)
+    let lo = rng.range(1, 1000000000)
+    let sid = rng.range(1, 1000000000)
+    let flags = rng.range(0, 256)
+    let tid = format_hex_u64(hi, 16) + format_hex_u64(lo, 16)
+    let pid = format_hex_u64(sid, 16)
+    let ctx = TraceContext {
+        version: 0,
+        trace_id: tid,
+        parent_id: pid,
+        trace_flags: flags + 0,
+    }
+    let header = format_traceparent(ctx.clone())
+    let parsed = parse_traceparent(header.clone()).unwrap()
+    assert parsed == ctx
+    assert parsed.is_sampled() == ((flags % 2) == 1)
+    assert format_traceparent(parsed) == header
+}

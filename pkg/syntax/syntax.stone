@@ -1,0 +1,760 @@
+/// Stone First-Party Package — Multi-Language Syntax Highlighter (`pkg.syntax`)
+///
+/// Pure `@sanctuary` lexical tokenizer and syntax highlighter for 5 languages:
+/// **Stone**, **Rust**, **C**, **SQL**, and **JSON**.
+/// - Produces exact lossless `Vec<HighlightSpan>` (concatenating span texts == input)
+/// - Language-accurate lexing: nested `/* /* */ */` comments (Stone), `--` comments (SQL),
+///   `#include`/`#define` preprocessor directives (C), `#[...]`/`@sanctuary` attributes,
+///   JSON object `"key":` detection, case-insensitive SQL keywords, and function-call detection
+/// - Renders 24-bit TrueColor ANSI terminal output (`\x1b[38;2;R;G;Bm...\x1b[0m`)
+///   AND HTML5 `<span class="tok-...">...</span>` with strict entity escaping
+
+// ============================================================================
+// Core Types
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum Lang {
+    Stone,
+    Rust,
+    C,
+    Sql,
+    Json,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum TokenKind {
+    Keyword,
+    TypeName,
+    StringLit,
+    NumberLit,
+    Comment,
+    Operator,
+    Punctuation,
+    Function,
+    Identifier,
+    Attribute,
+    Key,
+    Whitespace,
+}
+
+@derive(Clone, Eq, Show)
+pub struct HighlightSpan {
+    pub kind: TokenKind,
+    pub text: str,
+    pub start: i64,
+    pub end: i64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+struct Rgb {
+    r: i64,
+    g: i64,
+    b: i64,
+}
+
+// ============================================================================
+// Character & String Helpers (@sanctuary)
+// ============================================================================
+
+@sanctuary
+fn is_ws(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+@sanctuary
+fn is_digit(c: char) -> bool {
+    let code = c.to_i64()
+    code >= 48 && code <= 57
+}
+
+@sanctuary
+fn is_hex_digit(c: char) -> bool {
+    let code = c.to_i64()
+    (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102)
+}
+
+@sanctuary
+fn is_ident_start(c: char) -> bool {
+    let code = c.to_i64()
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+}
+
+@sanctuary
+fn is_ident_cont(c: char) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+@sanctuary
+fn is_op_char(c: char) -> bool {
+    c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '='
+        || c == '!' || c == '<' || c == '>' || c == '&' || c == '|' || c == '^'
+        || c == '~' || c == '?'
+}
+
+@sanctuary
+fn chars_slice(chars: Vec<char>, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn to_ascii_upper(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let code = chars[i].to_i64()
+        if code >= 97 && code <= 122 {
+            out.push_str((code - 32).to_char().to_str())
+        } else {
+            out.push_str(chars[i].to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn escape_html(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Strips ANSI CSI sequences (`\x1b[...m`) from `s` for verifying lossless text preservation.
+@sanctuary
+pub fn strip_ansi(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if chars[i].to_i64() == 27 && i + 1 < n && chars[i + 1] == '[' {
+            i += 2
+            while i < n invariant { i >= 0 && i <= n } {
+                let code = chars[i].to_i64()
+                i += 1
+                if code >= 64 && code <= 126 {
+                    break
+                }
+            }
+        } else {
+            out.push_str(chars[i].to_str())
+            i += 1
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Language Keyword & Builtin Type Tables (@sanctuary)
+// ============================================================================
+
+@sanctuary
+fn is_stone_keyword(w: str) -> bool {
+    w == "fn" || w == "pub" || w == "priv" || w == "struct" || w == "enum"
+        || w == "linear" || w == "covenant" || w == "impl" || w == "office"
+        || w == "steward" || w == "bundle" || w == "type" || w == "const"
+        || w == "use" || w == "mod" || w == "test" || w == "verify" || w == "extern"
+        || w == "let" || w == "mut" || w == "move" || w == "view" || w == "if"
+        || w == "else" || w == "match" || w == "while" || w == "for" || w == "in"
+        || w == "loop" || w == "break" || w == "continue" || w == "return"
+        || w == "defer" || w == "errdefer" || w == "needs" || w == "fails"
+        || w == "fail" || w == "try" || w == "catch" || w == "entrust"
+        || w == "sanctuary" || w == "requires" || w == "ensures" || w == "invariant"
+        || w == "assert" || w == "state" || w == "action" || w == "when"
+        || w == "true" || w == "false" || w == "self" || w == "Self" || w == "as"
+}
+
+@sanctuary
+fn is_stone_type(w: str) -> bool {
+    w == "bool" || w == "i8" || w == "i16" || w == "i32" || w == "i64"
+        || w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "isize"
+        || w == "usize" || w == "f32" || w == "f64" || w == "char" || w == "str"
+        || w == "Bytes" || w == "Vec" || w == "Map" || w == "Set"
+        || w == "Option" || w == "Result" || w == "Box"
+}
+
+@sanctuary
+fn is_rust_keyword(w: str) -> bool {
+    w == "fn" || w == "let" || w == "mut" || w == "pub" || w == "struct"
+        || w == "enum" || w == "impl" || w == "trait" || w == "for" || w == "in"
+        || w == "while" || w == "loop" || w == "match" || w == "if" || w == "else"
+        || w == "return" || w == "break" || w == "continue" || w == "use"
+        || w == "mod" || w == "const" || w == "static" || w == "unsafe"
+        || w == "async" || w == "await" || w == "where" || w == "type"
+        || w == "as" || w == "ref" || w == "move" || w == "crate" || w == "super"
+        || w == "true" || w == "false" || w == "self" || w == "Self"
+}
+
+@sanctuary
+fn is_rust_type(w: str) -> bool {
+    w == "bool" || w == "i8" || w == "i16" || w == "i32" || w == "i64"
+        || w == "i128" || w == "u8" || w == "u16" || w == "u32" || w == "u64"
+        || w == "u128" || w == "isize" || w == "usize" || w == "f32" || w == "f64"
+        || w == "char" || w == "str" || w == "String" || w == "Vec"
+        || w == "Option" || w == "Result" || w == "Box" || w == "HashMap"
+}
+
+@sanctuary
+fn is_c_keyword(w: str) -> bool {
+    w == "auto" || w == "break" || w == "case" || w == "const" || w == "continue"
+        || w == "default" || w == "do" || w == "else" || w == "enum" || w == "extern"
+        || w == "for" || w == "goto" || w == "if" || w == "inline" || w == "register"
+        || w == "restrict" || w == "return" || w == "sizeof" || w == "static"
+        || w == "struct" || w == "switch" || w == "typedef" || w == "union"
+        || w == "volatile" || w == "while" || w == "NULL" || w == "true" || w == "false"
+}
+
+@sanctuary
+fn is_c_type(w: str) -> bool {
+    w == "void" || w == "char" || w == "short" || w == "int" || w == "long"
+        || w == "float" || w == "double" || w == "signed" || w == "unsigned"
+        || w == "bool" || w == "size_t" || w == "ssize_t" || w == "uint8_t"
+        || w == "uint16_t" || w == "uint32_t" || w == "uint64_t"
+        || w == "int8_t" || w == "int16_t" || w == "int32_t" || w == "int64_t"
+}
+
+@sanctuary
+fn is_sql_keyword(w: str) -> bool {
+    let u = to_ascii_upper(w)
+    u == "SELECT" || u == "FROM" || u == "WHERE" || u == "JOIN" || u == "LEFT"
+        || u == "RIGHT" || u == "INNER" || u == "OUTER" || u == "ON" || u == "GROUP"
+        || u == "ORDER" || u == "BY" || u == "HAVING" || u == "LIMIT" || u == "OFFSET"
+        || u == "INSERT" || u == "INTO" || u == "VALUES" || u == "UPDATE" || u == "SET"
+        || u == "DELETE" || u == "CREATE" || u == "TABLE" || u == "DROP" || u == "ALTER"
+        || u == "INDEX" || u == "PRIMARY" || u == "KEY" || u == "FOREIGN"
+        || u == "REFERENCES" || u == "NOT" || u == "NULL" || u == "AND" || u == "OR"
+        || u == "AS" || u == "DISTINCT" || u == "UNION" || u == "ALL" || u == "CASE"
+        || u == "WHEN" || u == "THEN" || u == "ELSE" || u == "END" || u == "ASC"
+        || u == "DESC" || u == "TRUE" || u == "FALSE" || u == "IS" || u == "IN"
+}
+
+@sanctuary
+fn is_sql_type(w: str) -> bool {
+    let u = to_ascii_upper(w)
+    u == "INT" || u == "INTEGER" || u == "BIGINT" || u == "SMALLINT" || u == "TEXT"
+        || u == "VARCHAR" || u == "CHAR" || u == "BOOLEAN" || u == "BOOL"
+        || u == "FLOAT" || u == "DOUBLE" || u == "DECIMAL" || u == "NUMERIC"
+        || u == "TIMESTAMP" || u == "DATE" || u == "UUID" || u == "JSONB" || u == "BLOB"
+}
+
+// ============================================================================
+// Multi-Language Lossless Tokenizer (@sanctuary)
+// ============================================================================
+
+@sanctuary
+fn scan_quoted(chars: Vec<char>, start: i64, quote: char) -> i64
+    requires { start >= 0 }
+    ensures { r => r > start }
+{
+    let n = chars.len().to_i64()
+    let mut i = start + 1
+    while i < n invariant { i > start && i <= n } {
+        let c = chars[i]
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == quote {
+            return i + 1
+        }
+        i += 1
+    }
+    if i <= start { start + 1 } else { i }
+}
+
+@sanctuary
+fn scan_number(chars: Vec<char>, start: i64) -> i64
+    requires { start >= 0 }
+    ensures { r => r > start }
+{
+    let n = chars.len().to_i64()
+    let mut i = start + 0
+    if i < n && chars[i] == '-' {
+        i += 1
+    }
+    if i + 1 < n && chars[i] == '0' && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+        i += 2
+        while i < n && (is_hex_digit(chars[i]) || chars[i] == '_') invariant { i >= start && i <= n } {
+            i += 1
+        }
+    } else if i + 1 < n && chars[i] == '0' && (chars[i + 1] == 'b' || chars[i + 1] == 'B' || chars[i + 1] == 'o' || chars[i + 1] == 'O') {
+        i += 2
+        while i < n && (is_digit(chars[i]) || chars[i] == '_') invariant { i >= start && i <= n } {
+            i += 1
+        }
+    } else {
+        while i < n && (is_digit(chars[i]) || chars[i] == '_') invariant { i >= start && i <= n } {
+            i += 1
+        }
+        if i + 1 < n && chars[i] == '.' && is_digit(chars[i + 1]) {
+            i += 1
+            while i < n && (is_digit(chars[i]) || chars[i] == '_') invariant { i >= start && i <= n } {
+                i += 1
+            }
+        }
+        if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+            i += 1
+            if i < n && (chars[i] == '+' || chars[i] == '-') {
+                i += 1
+            }
+            while i < n && is_digit(chars[i]) invariant { i >= start && i <= n } {
+                i += 1
+            }
+        }
+    }
+    // Optional numeric type suffix (e.g. u8, i64, f64, u32)
+    while i < n && is_ident_cont(chars[i]) invariant { i >= start && i <= n } {
+        i += 1
+    }
+    if i <= start { start + 1 } else { i }
+}
+
+/// Tokenizes `source` in `lang` into exact, contiguous, lossless `HighlightSpan`s.
+@sanctuary
+pub fn tokenize(lang: Lang, source: str) -> Vec<HighlightSpan> {
+    let chars = source.chars()
+    let n = chars.len().to_i64()
+    let mut spans: Vec<HighlightSpan> = Vec.new()
+    let mut i = 0
+
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+
+        // 1. Whitespace
+        if is_ws(c) {
+            let start = i + 0
+            while i < n && is_ws(chars[i]) invariant { i >= start && i <= n } {
+                i += 1
+            }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Whitespace,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+            continue
+        }
+
+        // 2. Line comments: `//` (Stone/Rust/C) or `--` (SQL)
+        let is_slash_comment = (lang == Lang.Stone || lang == Lang.Rust || lang == Lang.C)
+            && c == '/' && i + 1 < n && chars[i + 1] == '/'
+        let is_sql_comment = lang == Lang.Sql && c == '-' && i + 1 < n && chars[i + 1] == '-'
+        if is_slash_comment || is_sql_comment {
+            let start = i + 0
+            while i < n && chars[i] != '\n' invariant { i >= start && i <= n } {
+                i += 1
+            }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Comment,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+            continue
+        }
+
+        // 3. Block comments: `/* ... */` (nested in Stone!)
+        if lang != Lang.Json && c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let start = i + 0
+            i += 2
+            let mut depth = 1
+            while i < n && depth > 0 invariant { i >= start && i <= n } {
+                if lang == Lang.Stone && chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    depth += 1
+                    i += 2
+                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Comment,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+            continue
+        }
+
+        // 4. Attributes / Preprocessor Directives
+        // Stone `@sanctuary`, `@derive`
+        if lang == Lang.Stone && c == '@' && i + 1 < n && is_ident_start(chars[i + 1]) {
+            let start = i + 0
+            i += 1
+            while i < n && is_ident_cont(chars[i]) invariant { i >= start && i <= n } {
+                i += 1
+            }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Attribute,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+            continue
+        }
+        // Rust `#[...]`
+        if lang == Lang.Rust && c == '#' && i + 1 < n && chars[i + 1] == '[' {
+            let start = i + 0
+            i += 2
+            while i < n && chars[i] != ']' invariant { i >= start && i <= n } {
+                i += 1
+            }
+            if i < n { i += 1 }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Attribute,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+            continue
+        }
+        // C `#include`, `#define`, etc.
+        if lang == Lang.C && c == '#' {
+            let start = i + 0
+            i += 1
+            while i < n && is_ident_cont(chars[i]) invariant { i >= start && i <= n } {
+                i += 1
+            }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Attribute,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+            continue
+        }
+
+        // 5. Double-quoted Strings (and JSON `"key":` detection!)
+        if c == '"' {
+            let start = i + 0
+            let end_pos = scan_quoted(chars.clone(), start, '"')
+            let mut kind = TokenKind.StringLit
+            if lang == Lang.Json {
+                let mut k = end_pos + 0
+                while k < n && is_ws(chars[k]) invariant { k >= end_pos && k <= n } {
+                    k += 1
+                }
+                if k < n && chars[k] == ':' {
+                    kind = TokenKind.Key
+                }
+            }
+            spans.push(HighlightSpan {
+                kind: kind,
+                text: chars_slice(chars.clone(), start, end_pos),
+                start: start,
+                end: end_pos,
+            })
+            i = end_pos
+            continue
+        }
+
+        // 6. Single-quoted Strings / Chars / Rust Lifetimes
+        if c == '\'' {
+            let start = i + 0
+            if lang == Lang.Rust && i + 1 < n && is_ident_start(chars[i + 1]) && (i + 2 >= n || chars[i + 2] != '\'') {
+                // Rust lifetime `'a` / `'static`
+                i += 1
+                while i < n && is_ident_cont(chars[i]) invariant { i >= start && i <= n } {
+                    i += 1
+                }
+                spans.push(HighlightSpan {
+                    kind: TokenKind.Attribute,
+                    text: chars_slice(chars.clone(), start, i),
+                    start: start,
+                    end: i,
+                })
+                continue
+            } else {
+                let end_pos = scan_quoted(chars.clone(), start, '\'')
+                spans.push(HighlightSpan {
+                    kind: TokenKind.StringLit,
+                    text: chars_slice(chars.clone(), start, end_pos),
+                    start: start,
+                    end: end_pos,
+                })
+                i = end_pos
+                continue
+            }
+        }
+
+        // 7. Numbers (including negative numbers in JSON)
+        let is_neg_json_num = lang == Lang.Json && c == '-' && i + 1 < n && is_digit(chars[i + 1])
+        if is_digit(c) || is_neg_json_num {
+            let start = i + 0
+            let end_pos = scan_number(chars.clone(), start)
+            spans.push(HighlightSpan {
+                kind: TokenKind.NumberLit,
+                text: chars_slice(chars.clone(), start, end_pos),
+                start: start,
+                end: end_pos,
+            })
+            i = end_pos
+            continue
+        }
+
+        // 8. Identifiers, Keywords, Types, and Function Calls
+        if is_ident_start(c) {
+            let start = i + 0
+            while i < n && is_ident_cont(chars[i]) invariant { i >= start && i <= n } {
+                i += 1
+            }
+            let word = chars_slice(chars.clone(), start, i)
+            let next_is_paren = i < n && chars[i] == '('
+            let kind = match lang {
+                Lang.Stone => {
+                    if is_stone_keyword(word.clone()) { TokenKind.Keyword }
+                    else if is_stone_type(word.clone()) { TokenKind.TypeName }
+                    else if next_is_paren { TokenKind.Function }
+                    else { TokenKind.Identifier }
+                }
+                Lang.Rust => {
+                    if is_rust_keyword(word.clone()) { TokenKind.Keyword }
+                    else if is_rust_type(word.clone()) { TokenKind.TypeName }
+                    else if next_is_paren { TokenKind.Function }
+                    else { TokenKind.Identifier }
+                }
+                Lang.C => {
+                    if is_c_keyword(word.clone()) { TokenKind.Keyword }
+                    else if is_c_type(word.clone()) { TokenKind.TypeName }
+                    else if next_is_paren { TokenKind.Function }
+                    else { TokenKind.Identifier }
+                }
+                Lang.Sql => {
+                    if is_sql_keyword(word.clone()) { TokenKind.Keyword }
+                    else if is_sql_type(word.clone()) { TokenKind.TypeName }
+                    else if next_is_paren { TokenKind.Function }
+                    else { TokenKind.Identifier }
+                }
+                Lang.Json => {
+                    if word == "true" || word == "false" || word == "null" { TokenKind.Keyword }
+                    else { TokenKind.Identifier }
+                }
+            }
+            spans.push(HighlightSpan {
+                kind: kind,
+                text: word,
+                start: start,
+                end: i,
+            })
+            continue
+        }
+
+        // 9. Operators vs Punctuation
+        if is_op_char(c) {
+            let start = i + 0
+            i += 1
+            if i < n && (chars[i] == '=' || chars[i] == '>' || chars[i] == '&' || chars[i] == '|') {
+                i += 1
+            }
+            spans.push(HighlightSpan {
+                kind: TokenKind.Operator,
+                text: chars_slice(chars.clone(), start, i),
+                start: start,
+                end: i,
+            })
+        } else {
+            let start = i + 0
+            i += 1
+            spans.push(HighlightSpan {
+                kind: TokenKind.Punctuation,
+                text: c.to_str(),
+                start: start,
+                end: i,
+            })
+        }
+    }
+
+    spans
+}
+
+// ============================================================================
+// 24-Bit TrueColor ANSI & HTML5 Renderers (@sanctuary)
+// ============================================================================
+
+@sanctuary
+fn token_rgb(kind: TokenKind) -> Rgb {
+    match kind {
+        TokenKind.Keyword => Rgb { r: 203, g: 166, b: 247 },     // Mauve
+        TokenKind.TypeName => Rgb { r: 249, g: 226, b: 175 },    // Gold
+        TokenKind.StringLit => Rgb { r: 166, g: 227, b: 161 },   // Green
+        TokenKind.NumberLit => Rgb { r: 250, g: 179, b: 135 },   // Peach
+        TokenKind.Comment => Rgb { r: 108, g: 112, b: 134 },     // Slate
+        TokenKind.Operator => Rgb { r: 137, g: 220, b: 235 },    // Sky
+        TokenKind.Punctuation => Rgb { r: 147, g: 153, b: 178 }, // Overlay
+        TokenKind.Function => Rgb { r: 137, g: 180, b: 250 },    // Blue
+        TokenKind.Attribute => Rgb { r: 245, g: 194, b: 231 },   // Pink
+        TokenKind.Key => Rgb { r: 148, g: 226, b: 213 },         // Teal
+        TokenKind.Identifier => Rgb { r: 205, g: 214, b: 244 },  // Text
+        TokenKind.Whitespace => Rgb { r: 205, g: 214, b: 244 },
+    }
+}
+
+@sanctuary
+pub fn token_css_class(kind: TokenKind) -> str {
+    match kind {
+        TokenKind.Keyword => "tok-keyword",
+        TokenKind.TypeName => "tok-type",
+        TokenKind.StringLit => "tok-string",
+        TokenKind.NumberLit => "tok-number",
+        TokenKind.Comment => "tok-comment",
+        TokenKind.Operator => "tok-operator",
+        TokenKind.Punctuation => "tok-punctuation",
+        TokenKind.Function => "tok-function",
+        TokenKind.Attribute => "tok-attribute",
+        TokenKind.Key => "tok-key",
+        TokenKind.Identifier => "tok-ident",
+        TokenKind.Whitespace => "tok-ws",
+    }
+}
+
+/// Renders syntax-highlighted 24-bit TrueColor ANSI terminal output (`\x1b[38;2;R;G;Bm...\x1b[0m`).
+@sanctuary
+pub fn highlight_ansi(lang: Lang, source: str) -> str {
+    let spans = tokenize(lang, source)
+    let n = spans.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let sp = spans[i]
+        match sp.kind {
+            TokenKind.Whitespace => {
+                out.push_str(sp.text)
+            }
+            _ => {
+                let c = token_rgb(sp.kind)
+                out.push_str("\x1b[38;2;${c.r};${c.g};${c.b}m${sp.text}\x1b[0m")
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Renders syntax-highlighted HTML5 `<span class="tok-...">...</span>` with entity escaping.
+@sanctuary
+pub fn highlight_html(lang: Lang, source: str) -> str {
+    let spans = tokenize(lang, source)
+    let n = spans.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let sp = spans[i]
+        match sp.kind {
+            TokenKind.Whitespace => {
+                out.push_str(escape_html(sp.text))
+            }
+            _ => {
+                let cls = token_css_class(sp.kind)
+                let esc = escape_html(sp.text)
+                out.push_str("<span class=\"${cls}\">${esc}</span>")
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reconstructs raw source from highlight spans (invariant: always equals original input).
+@sanctuary
+pub fn concat_spans(spans: Vec<HighlightSpan>) -> str {
+    let n = spans.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push_str(spans[i].text)
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Unit Tests Across All 5 Languages (Stone, Rust, C, SQL, JSON)
+// ============================================================================
+
+test "syntax highlights Stone with nested comments attributes contracts and types" {
+    let src = "@sanctuary\npub fn add(a: i64, b: i64) -> i64 /* outer /* inner */ */ {\n    let x = helper(a + 42)\n    x\n}\n"
+    let spans = tokenize(Lang.Stone, src.clone())
+    assert concat_spans(spans) == src
+
+    let ansi = highlight_ansi(Lang.Stone, src.clone())
+    assert ansi.contains("\x1b[38;2;203;166;247mpub\x1b[0m")
+    assert ansi.contains("\x1b[38;2;245;194;231m@sanctuary\x1b[0m")
+    assert strip_ansi(ansi) == src
+
+    let html = highlight_html(Lang.Stone, src)
+    assert html.contains("<span class=\"tok-attribute\">@sanctuary</span>")
+    assert html.contains("<span class=\"tok-keyword\">fn</span>")
+    assert html.contains("<span class=\"tok-type\">i64</span>")
+    assert html.contains("<span class=\"tok-comment\">/* outer /* inner */ */</span>")
+    assert html.contains("<span class=\"tok-function\">helper</span>")
+    assert html.contains("<span class=\"tok-number\">42</span>")
+}
+
+test "syntax highlights Rust and C with attributes lifetimes and preprocessor directives" {
+    let rust_src = "#[inline]\npub fn len<'a>(s: &'a str) -> usize { s.len() }\n"
+    assert strip_ansi(highlight_ansi(Lang.Rust, rust_src.clone())) == rust_src
+    let r_html = highlight_html(Lang.Rust, rust_src)
+    assert r_html.contains("<span class=\"tok-attribute\">#[inline]</span>")
+    assert r_html.contains("<span class=\"tok-attribute\">&apos;a</span>") || r_html.contains("<span class=\"tok-attribute\">'a</span>")
+    assert r_html.contains("<span class=\"tok-type\">usize</span>")
+
+    let c_src = "#include <stdio.h>\nint main(void) { printf(\"hi\\n\"); return 0; }\n"
+    assert strip_ansi(highlight_ansi(Lang.C, c_src.clone())) == c_src
+    let c_html = highlight_html(Lang.C, c_src)
+    assert c_html.contains("<span class=\"tok-attribute\">#include</span>")
+    assert c_html.contains("<span class=\"tok-type\">int</span>")
+    assert c_html.contains("<span class=\"tok-function\">printf</span>")
+    assert c_html.contains("<span class=\"tok-keyword\">return</span>")
+    assert c_html.contains("&lt;") && c_html.contains("&gt;")
+}
+
+test "syntax highlights SQL and JSON with keys numbers booleans and comments" {
+    let sql_src = "-- fetch active users\nselect id, name from users where active = true and age >= 21;\n"
+    assert strip_ansi(highlight_ansi(Lang.Sql, sql_src.clone())) == sql_src
+    let s_html = highlight_html(Lang.Sql, sql_src)
+    assert s_html.contains("<span class=\"tok-comment\">-- fetch active users</span>")
+    assert s_html.contains("<span class=\"tok-keyword\">select</span>")
+    assert s_html.contains("<span class=\"tok-keyword\">from</span>")
+    assert s_html.contains("<span class=\"tok-keyword\">where</span>")
+    assert s_html.contains("<span class=\"tok-number\">21</span>")
+
+    let json_src = "{\"service\": \"stone\", \"port\": 8080, \"ratio\": -3.14e2, \"ok\": true, \"err\": null}"
+    assert strip_ansi(highlight_ansi(Lang.Json, json_src.clone())) == json_src
+    let j_html = highlight_html(Lang.Json, json_src)
+    assert j_html.contains("<span class=\"tok-key\">&quot;service&quot;</span>")
+    assert j_html.contains("<span class=\"tok-string\">&quot;stone&quot;</span>")
+    assert j_html.contains("<span class=\"tok-number\">8080</span>")
+    assert j_html.contains("<span class=\"tok-number\">-3.14e2</span>")
+    assert j_html.contains("<span class=\"tok-keyword\">true</span>")
+    assert j_html.contains("<span class=\"tok-keyword\">null</span>")
+}

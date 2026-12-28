@@ -1,0 +1,526 @@
+/// Stone First-Party Package — Optimal Subsequence Fuzzy Matcher & Scorer (`pkg.fuzzy`)
+///
+/// Pure `@sanctuary` dynamic-programming subsequence matcher (fzf/VSCode-style)
+/// with word-boundary, camelCase, consecutive-streak, exact-case, and start-of-string
+/// bonuses, matched position recovery, highlight formatting, and Top-K ranked filtering.
+
+// ============================================================================
+// Scoring Constants & Data Structures
+// ============================================================================
+
+pub const SCORE_MATCH: i64 = 16
+pub const BONUS_FIRST_CHAR: i64 = 16
+pub const BONUS_WORD_BOUNDARY: i64 = 14
+pub const BONUS_CAMEL_CASE: i64 = 12
+pub const BONUS_CONSECUTIVE: i64 = 10
+pub const BONUS_STREAK_STEP: i64 = 3
+pub const BONUS_EXACT_CASE: i64 = 2
+pub const PENALTY_GAP: i64 = 1
+pub const PENALTY_LEADING_CAP: i64 = 12
+pub const NEG_INF: i64 = -1000000000
+
+@derive(Clone, Eq, Show)
+pub struct FuzzyMatch {
+    pub candidate: str,
+    pub score: i64,
+    pub positions: Vec<i64>,
+}
+
+// ============================================================================
+// Character Classification Helpers (@sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn to_lower_code(code: i64) -> i64 {
+    if code >= 65 && code <= 90 {
+        code + 32
+    } else {
+        code
+    }
+}
+
+@sanctuary
+pub fn is_upper_code(code: i64) -> bool {
+    code >= 65 && code <= 90
+}
+
+@sanctuary
+pub fn is_lower_code(code: i64) -> bool {
+    code >= 97 && code <= 122
+}
+
+@sanctuary
+pub fn is_separator_code(code: i64) -> bool {
+    // ' ', '/', '\', '_', '-', '.', ':'
+    code == 32
+        || code == 47
+        || code == 92
+        || code == 95
+        || code == 45
+        || code == 46
+        || code == 58
+}
+
+@sanctuary
+pub fn char_boundary_bonus(cand_codes: Vec<i64>, idx: i64) -> i64
+    requires { idx >= 0 }
+    ensures { r => r >= 0 }
+{
+    let n = cand_codes.len().to_i64()
+    if idx >= n {
+        return 0
+    }
+    if idx == 0 {
+        return BONUS_FIRST_CHAR
+    }
+    let prev = cand_codes[idx - 1]
+    let cur = cand_codes[idx]
+    if is_separator_code(prev) {
+        BONUS_WORD_BOUNDARY
+    } else if is_lower_code(prev) && is_upper_code(cur) {
+        BONUS_CAMEL_CASE
+    } else {
+        0
+    }
+}
+
+@sanctuary
+pub fn str_to_codes(s: str) -> Vec<i64> {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push(chars[i].to_i64())
+        i += 1
+    }
+    out
+}
+
+/// Fast O(n) case-insensitive subsequence check.
+@sanctuary
+pub fn is_subsequence(query: str, candidate: str) -> bool {
+    let q = str_to_codes(query)
+    let c = str_to_codes(candidate)
+    let m = q.len().to_i64()
+    let n = c.len().to_i64()
+    if m == 0 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    let mut qi = 0
+    let mut ci = 0
+    while qi < m && ci < n invariant { qi >= 0 && qi <= m && ci >= 0 && ci <= n } {
+        if to_lower_code(q[qi]) == to_lower_code(c[ci]) {
+            qi += 1
+        }
+        ci += 1
+    }
+    qi == m
+}
+
+// ============================================================================
+// Optimal DP Fuzzy Scorer & Alignment Recovery
+// ============================================================================
+
+/// Scores `query` against `candidate` using global optimal DP alignment.
+/// Returns `Option.None` if `query` is not a case-insensitive subsequence of `candidate`.
+@sanctuary
+pub fn fuzzy_match(query: str, candidate: str) -> Option<FuzzyMatch> {
+    let q = str_to_codes(query)
+    let c = str_to_codes(candidate)
+    let m = q.len().to_i64()
+    let n = c.len().to_i64()
+
+    if m == 0 {
+        return Option.Some(FuzzyMatch {
+            candidate: candidate.clone(),
+            score: 0,
+            positions: Vec.new(),
+        })
+    }
+    if m > n || !is_subsequence(query, candidate) {
+        return Option.None
+    }
+
+    // Precompute boundary bonus per candidate position
+    let mut bonuses: Vec<i64> = Vec.new()
+    let mut bi = 0
+    while bi < n invariant { bi >= 0 && bi <= n } {
+        bonuses.push(char_boundary_bonus(c, bi))
+        bi += 1
+    }
+
+    // DP tables of size m * n:
+    //   mat[i*n + j]    = best score ending with q[i] matched at c[j]
+    //   best[i*n + j]   = best score for q[0..=i] within c[0..=j] (with gap penalty)
+    //   best_j[i*n + j] = column achieving best[i*n + j]
+    //   prev_j[i*n + j] = previous matched column for q[i-1] chosen by mat[i*n + j]
+    //   streak[i*n + j] = consecutive match run length ending at (i, j)
+    let total = m * n
+    let mut mat: Vec<i64> = Vec.new()
+    let mut best: Vec<i64> = Vec.new()
+    let mut best_j: Vec<i64> = Vec.new()
+    let mut prev_j: Vec<i64> = Vec.new()
+    let mut streak: Vec<i64> = Vec.new()
+    let mut k = 0
+    while k < total invariant { k >= 0 && k <= total } {
+        mat.push(NEG_INF)
+        best.push(NEG_INF)
+        best_j.push(-1)
+        prev_j.push(-1)
+        streak.push(0)
+        k += 1
+    }
+
+    let mut i = 0
+    while i < m invariant { i >= 0 && i <= m } {
+        let q_raw = q[i]
+        let q_low = to_lower_code(q_raw)
+        let row = i * n
+        let prev_row = (i - 1) * n
+
+        let mut j = 0
+        while j < n invariant { j >= 0 && j <= n } {
+            let idx = row + j
+            let c_raw = c[j]
+            if j >= i && to_lower_code(c_raw) == q_low {
+                let exact_bonus = if q_raw == c_raw { BONUS_EXACT_CASE } else { 0 }
+                let b_bonus = bonuses[j]
+                if i == 0 {
+                    let lead_pen = if j > PENALTY_LEADING_CAP { PENALTY_LEADING_CAP } else { j }
+                    let sc = SCORE_MATCH + b_bonus + exact_bonus - lead_pen
+                    mat.set(idx, sc)
+                    prev_j.set(idx, -1)
+                    streak.set(idx, 1)
+                } else {
+                    // Option A: consecutive match from (i - 1, j - 1)
+                    let diag_idx = prev_row + (j - 1)
+                    let diag_sc = mat[diag_idx]
+                    let mut chosen = NEG_INF
+                    let mut chosen_prev = -1
+                    let mut chosen_streak = 1
+
+                    if diag_sc > NEG_INF / 2 {
+                        let prev_st = streak[diag_idx]
+                        let consec_sc = diag_sc
+                            + SCORE_MATCH
+                            + exact_bonus
+                            + BONUS_CONSECUTIVE
+                            + prev_st * BONUS_STREAK_STEP
+                        chosen = consec_sc
+                        chosen_prev = j - 1
+                        chosen_streak = prev_st + 1
+                    }
+
+                    // Option B: non-consecutive jump from best[i - 1, j - 1]
+                    let prev_best_sc = best[diag_idx]
+                    if prev_best_sc > NEG_INF / 2 {
+                        let gap_sc = prev_best_sc + SCORE_MATCH + b_bonus + exact_bonus
+                        if gap_sc > chosen {
+                            chosen = gap_sc
+                            chosen_prev = best_j[diag_idx]
+                            chosen_streak = 1
+                        }
+                    }
+
+                    mat.set(idx, chosen)
+                    prev_j.set(idx, chosen_prev)
+                    streak.set(idx, chosen_streak)
+                }
+            }
+
+            // Update prefix-best `best[i, j]`
+            let cur_mat = mat[idx]
+            if j == 0 {
+                best.set(idx, cur_mat)
+                best_j.set(idx, if cur_mat > NEG_INF / 2 { 0 } else { -1 })
+            } else {
+                let left_best = best[idx - 1]
+                let decayed = if left_best > NEG_INF / 2 { left_best - PENALTY_GAP } else { NEG_INF }
+                if cur_mat >= decayed && cur_mat > NEG_INF / 2 {
+                    best.set(idx, cur_mat)
+                    best_j.set(idx, j)
+                } else {
+                    let prev_bj = best_j[idx - 1]
+                    best.set(idx, decayed)
+                    best_j.set(idx, prev_bj)
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Pick best ending column in final row
+    let last_row = (m - 1) * n
+    let mut final_score = NEG_INF
+    let mut end_col = -1
+    let mut col = m - 1
+    while col < n invariant { col >= 0 && col <= n } {
+        let sc = mat[last_row + col]
+        if sc > final_score {
+            final_score = sc
+            end_col = col
+        }
+        col += 1
+    }
+
+    if end_col < 0 {
+        return Option.None
+    }
+
+    // Backtrack matched positions (reversed, then flip to ascending order)
+    let mut rev_pos: Vec<i64> = Vec.new()
+    let mut cur_col = end_col
+    let mut ri = m - 1
+    while ri >= 0 invariant { ri >= -1 } {
+        rev_pos.push(cur_col)
+        if ri > 0 {
+            cur_col = prev_j[ri * n + cur_col]
+        }
+        ri -= 1
+    }
+
+    let mut positions: Vec<i64> = Vec.new()
+    let mut pi = m - 1
+    while pi >= 0 invariant { pi >= -1 } {
+        positions.push(rev_pos[pi])
+        pi -= 1
+    }
+
+    // Mild length tie-breaker: shorter tighter candidates win ties
+    let extra_chars = n - m
+    let adjusted_score = final_score - extra_chars
+
+    Option.Some(FuzzyMatch {
+        candidate: candidate.clone(),
+        score: adjusted_score,
+        positions: positions,
+    })
+}
+
+/// Convenience score-only helper returning `Option<i64>`.
+@sanctuary
+pub fn fuzzy_score(query: str, candidate: str) -> Option<i64> {
+    match fuzzy_match(query, candidate) {
+        Option.Some(m) => Option.Some(m.score + 0),
+        Option.None => Option.None,
+    }
+}
+
+// ============================================================================
+// Top-K Ranked Filtering & Highlight Rendering
+// ============================================================================
+
+/// Returns true if match `a` ranks strictly ahead of match `b`.
+@sanctuary
+pub fn match_ranks_higher(a: FuzzyMatch, b: FuzzyMatch) -> bool {
+    if a.score != b.score {
+        a.score > b.score
+    } else {
+        a.candidate.len().to_i64() < b.candidate.len().to_i64()
+    }
+}
+
+/// Filters `candidates` matching `query`, sorts descending by relevance score,
+/// and returns at most the top `k` results.
+@sanctuary
+pub fn filter_top_k(query: str, candidates: Vec<str>, k: i64) -> Vec<FuzzyMatch>
+    requires { k >= 0 }
+{
+    let mut matched: Vec<FuzzyMatch> = Vec.new()
+    if k == 0 {
+        return matched
+    }
+    let n = candidates.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        match fuzzy_match(query, candidates[i]) {
+            Option.Some(m) => { matched.push(m) },
+            Option.None => {},
+        }
+        i += 1
+    }
+
+    // Insertion sort descending by score (stable, fast for CLI/LSP candidate sets)
+    let m_len = matched.len().to_i64()
+    let mut si = 1
+    while si < m_len invariant { si >= 1 } {
+        let key = matched[si]
+        let mut sj = si
+        while sj > 0 && match_ranks_higher(key, matched[sj - 1]) invariant { sj >= 0 } {
+            let prev = matched[sj - 1]
+            matched.set(sj, prev)
+            sj -= 1
+        }
+        matched.set(sj, key)
+        si += 1
+    }
+
+    let limit = if m_len < k { m_len } else { k }
+    let mut out: Vec<FuzzyMatch> = Vec.new()
+    let mut oi = 0
+    while oi < limit invariant { oi >= 0 && oi <= limit } {
+        out.push(matched[oi])
+        oi += 1
+    }
+    out
+}
+
+/// Wraps matched characters in `open_tag` / `close_tag` (merging adjacent runs).
+@sanctuary
+pub fn highlight_match(m: FuzzyMatch, open_tag: str, close_tag: str) -> str {
+    let chars = m.candidate.chars()
+    let n = chars.len().to_i64()
+    let p_len = m.positions.len().to_i64()
+    let mut out = ""
+    let mut pi = 0
+    let mut in_hl = false
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && pi >= 0 } {
+        let is_hit = pi < p_len && m.positions[pi] == i
+        if is_hit {
+            if !in_hl {
+                out.push_str(open_tag)
+                in_hl = true
+            }
+            out.push_str(chars[i].to_str())
+            pi += 1
+        } else {
+            if in_hl {
+                out.push_str(close_tag)
+                in_hl = false
+            }
+            out.push_str(chars[i].to_str())
+        }
+        i += 1
+    }
+    if in_hl {
+        out.push_str(close_tag)
+    }
+    out
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "subsequence detection and non-matches" {
+    assert is_subsequence("", "anything")
+    assert is_subsequence("stn", "Stone")
+    assert is_subsequence("lsp", "language_server_protocol")
+    assert !is_subsequence("xyz", "stone")
+    assert !is_subsequence("longer", "short")
+    assert fuzzy_match("xyz", "stone") == Option.None
+}
+
+test "word boundary camelCase and consecutive bonuses rank accurately" {
+    // Word boundary match ("foo_bar") outranks scattered match ("fxxoxbxxar")
+    let s_bound = fuzzy_score("fb", "foo_bar").unwrap_or(NEG_INF)
+    let s_scatt = fuzzy_score("fb", "fxxoxbx").unwrap_or(NEG_INF)
+    assert s_bound > s_scatt
+
+    // camelCase boundary ("parseJsonToken") outranks mid-word match ("parjsontoken")
+    let s_camel = fuzzy_score("pjt", "parseJsonToken").unwrap_or(NEG_INF)
+    let s_mid = fuzzy_score("pjt", "pxaxrjxtxxxxxx").unwrap_or(NEG_INF)
+    assert s_camel > s_mid
+
+    // Consecutive match ("stone") outranks gapped match ("s_t_o_n_e")
+    let s_consec = fuzzy_score("stone", "stone_lang").unwrap_or(NEG_INF)
+    let s_gapped = fuzzy_score("stone", "s_t_o_n_e_lang").unwrap_or(NEG_INF)
+    assert s_consec > s_gapped
+
+    // Optimal DP chooses word-boundary 'b' in "foob_bar" instead of greedy first 'b'
+    let opt = fuzzy_match("fb", "foob_bar")
+    let mut opt_ok = false
+    match opt {
+        Option.Some(m) => {
+            opt_ok = true
+            assert m.positions.len().to_i64() == 2
+            assert m.positions[0] == 0
+            assert m.positions[1] == 5
+            assert highlight_match(m, "[", "]") == "[f]oob_[b]ar"
+        },
+        Option.None => {},
+    }
+    assert opt_ok
+}
+
+test "top-k ranked filtering for CLI and LSP symbol lookup" {
+    let mut syms: Vec<str> = Vec.new()
+    syms.push("src/compiler/typecheck/resolver.rs")
+    syms.push("pkg/regex/regex.stone")
+    syms.push("render_ascii_preview")
+    syms.push("Regex.compile")
+    syms.push("unrelated_symbol")
+    syms.push("reg_ex_helper")
+
+    let top2 = filter_top_k("regex", syms, 2)
+    assert top2.len().to_i64() == 2
+    assert top2[0].score >= top2[1].score
+    // "Regex.compile" or "pkg/regex/regex.stone" should outrank "reg_ex_helper"
+    assert top2[0].candidate == "Regex.compile" || top2[0].candidate == "pkg/regex/regex.stone"
+    assert top2[0].score > fuzzy_score("regex", "reg_ex_helper").unwrap_or(NEG_INF)
+
+    let zero = filter_top_k("regex", syms, 0)
+    assert zero.is_empty()
+}
+
+test "highlight_match merges contiguous matched runs" {
+    let opt = fuzzy_match("stone", "written_in_stone_lang")
+    let mut ok = false
+    match opt {
+        Option.Some(m) => {
+            ok = true
+            assert highlight_match(m, "<", ">") == "written_in_<stone>_lang"
+        },
+        Option.None => {},
+    }
+    assert ok
+}
+
+test "prop: matched positions are strictly increasing and match query case-insensitively" (seed: u64, mut rng: Tape) {
+    let cand_len = rng.range(4, 16)
+    let mut cand = ""
+    let mut i = 0
+    while i < cand_len invariant { i >= 0 && i <= cand_len } {
+        let code = 97 + rng.range(0, 6)
+        cand.push_str(code.to_char().to_str())
+        i += 1
+    }
+    let q_len = rng.range(1, 4)
+    let mut q = ""
+    let mut j = 0
+    while j < q_len invariant { j >= 0 && j <= q_len } {
+        let code = 97 + rng.range(0, 6)
+        q.push_str(code.to_char().to_str())
+        j += 1
+    }
+
+    let sub = is_subsequence(q, cand)
+    let res = fuzzy_match(q, cand)
+    match res {
+        Option.Some(m) => {
+            assert sub
+            assert m.positions.len().to_i64() == q_len
+            let c_codes = str_to_codes(cand)
+            let q_codes = str_to_codes(q)
+            let mut k = 0
+            while k < q_len invariant { k >= 0 && k <= q_len } {
+                let p = m.positions[k]
+                assert p >= 0 && p < cand_len
+                if k > 0 {
+                    assert m.positions[k - 1] < p
+                }
+                assert to_lower_code(c_codes[p]) == to_lower_code(q_codes[k])
+                k += 1
+            }
+        },
+        Option.None => {
+            assert !sub
+        },
+    }
+}

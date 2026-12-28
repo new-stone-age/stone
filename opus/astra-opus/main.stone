@@ -1,0 +1,425 @@
+/// FIRST LIGHT  /  Field camera and print room
+///
+/// Run from the Stone repository root. Rendering, scheduling and the archive
+/// all use the same scalar image and photometer code as the browser.
+use wasm_kernel
+use soundscape
+use archive
+
+office Darkroom {
+    fn expose(path: str, width: i64, height: i64, image: Bytes) -> bool
+}
+
+steward PlateWriter for Darkroom needs { Fs } {
+    fn expose(path: str, width: i64, height: i64, image: Bytes) -> bool {
+        let expected = image.len().to_i64()
+        Fs.write_ppm(path, width, height, image)
+        let header = "P6\n${width} ${height}\n255\n"
+        try {
+            let file = Fs.read_bytes(path)
+            file.len().to_i64() == expected + header.len().to_i64()
+        } catch { IoError { message } => false, }
+    }
+}
+
+/// A test exposure must never reach the host filesystem.
+steward ContactSheet for Darkroom {
+    fn expose(path: str, width: i64, height: i64, image: Bytes) -> bool {
+        width > 0 && height > 0 && image.len().to_i64() == 3 * width * height
+    }
+}
+
+@sanctuary
+pub fn plate_bytes(w: i64, h: i64) -> i64
+    requires { w >= 1 && w <= 4096 && h >= 1 && h <= 4096 }
+    ensures { n => n >= 3 && n <= 50331648 }
+{
+    w * h * 3
+}
+
+@sanctuary
+pub fn pixel(
+    u: f64, v: f64, dx: f64, t: f64, wind: f64, clouds: f64, snow: f64,
+    supersample: bool, skip_age: f64
+) -> i64
+    ensures { p => p >= 0 && p <= 16777215 }
+{
+    if skip_age >= 0.0 && skip_age < 4.88 {
+        let overlay = disturb(u, v, dx, t, wind, clouds, snow, -0.57, -0.814, skip_age)
+        if overlay >= 0 { return overlay }
+    }
+    if supersample {
+        develop(u, v, dx, t, wind, clouds, snow)
+    } else {
+        radiance(u, v, dx, t, wind, clouds, snow)
+    }
+}
+
+@sanctuary
+pub fn render(
+    w: i64, h: i64, t: f64, wind: f64, clouds: f64, snow: f64,
+    scale: f64, center_x: f64, center_y: f64, supersample: bool, skip_age: f64
+) -> Bytes
+    requires { w >= 1 && w <= 4096 && h >= 1 && h <= 4096 }
+{
+    let mut image = Bytes.new()
+    let dx = 2.0 * scale / h.to_f64()
+    let mut y: i64 = 0
+    while y < h {
+        let v = (0.5 * h.to_f64() - y.to_f64() - 0.5) * dx + center_y
+        let mut x: i64 = 0
+        while x < w {
+            let u = (x.to_f64() + 0.5 - 0.5 * w.to_f64()) * dx + center_x
+            let color = pixel(u, v, dx, t, wind, clouds, snow, supersample, skip_age)
+            image.push(red_byte(color).to_u8())
+            image.push(green_byte(color).to_u8())
+            image.push(blue_byte(color).to_u8())
+            x += 1
+        }
+        y += 1
+    }
+    assert image.len().to_i64() == plate_bytes(w, h)
+    image
+}
+
+pub fn print_plate(
+    path: str, w: i64, h: i64, t: f64, wind: f64, clouds: f64, snow: f64,
+    scale: f64, center_x: f64, center_y: f64, supersample: bool
+) -> bool needs { Darkroom, Stdio, Clock }
+    requires { w >= 1 && w <= 4096 && h >= 1 && h <= 4096 }
+{
+    let start = Clock.now()
+    let plate = render(w, h, t, wind, clouds, snow, scale, center_x, center_y, supersample, -1.0)
+    let ok = Darkroom.expose(path, w, h, plate)
+    let elapsed = Clock.now() - start
+    Stdio.println("${path}   ${w} x ${h}   ${elapsed} ms   written=${ok}")
+    ok
+}
+
+@sanctuary
+pub fn title(index: i64) -> str {
+    if index == 1 { "aurora" } else if index == 2 { "the-pass" }
+    else if index == 3 { "summit" } else { "daybreak" }
+}
+
+pub fn still(index: i64) -> bool needs { Darkroom, Stdio, Clock }
+    requires { index >= 0 && index <= 3 }
+{
+    let w: i64 = if index == 2 { 2160 } else if index == 3 { 3200 } else { 3840 }
+    let h: i64 = if index == 2 { 3840 } else if index == 3 { 1800 } else { 2160 }
+    let path = "/tmp/astra_opus_${title(index)}.ppm"
+    print_plate(
+        path, w, h, view_setting(index, 0) / 1440.0, view_setting(index, 1),
+        view_setting(index, 2), view_setting(index, 3), view_setting(index, 4),
+        view_setting(index, 5), view_setting(index, 6), true
+    )
+}
+
+pub fn gallery() -> bool needs { Darkroom, Stdio, Clock } {
+    let mut i: i64 = 0
+    while i < 4 {
+        if !still(i) { return false }
+        i += 1
+    }
+    true
+}
+
+// ── Time lapse ───────────────────────────────────────────────────────
+
+pub const FRAMES: i64 = 360
+pub const FPS: i64 = 24
+pub const FILM_W: i64 = 2560
+pub const FILM_H: i64 = 1440
+pub const THROW: f64 = 10.0
+
+@sanctuary
+pub fn frame_name(index: i64) -> str
+    requires { index >= 0 && index < 360 }
+{
+    let label = if index < 10 { "00${index}" } else if index < 100 { "0${index}" } else { "${index}" }
+    "/tmp/astra_opus_frames/frame-${label}.ppm"
+}
+
+@sanctuary
+pub fn film_progress(index: i64) -> f64
+    requires { index >= 0 && index < 360 }
+{
+    smooth(index.to_f64() / 359.0)
+}
+
+@sanctuary
+pub fn film_time(progress: f64) -> f64 {
+    (22.0 + 846.0 * progress) / 1440.0
+}
+
+/// Each frame is independent. Half-open intervals allow several native
+/// processes to develop disjoint parts of the reel without shared state.
+pub fn reel(start: i64, stop: i64) -> bool needs { Darkroom, Clock, Stdio }
+    requires { start >= 0 && start < stop && stop <= 360 }
+{
+    let began = Clock.now()
+    let mut index = start
+    while index < stop {
+        let p = film_progress(index)
+        let t = film_time(p)
+        let age = index.to_f64() / 24.0 - THROW
+        let image = render(
+            FILM_W, FILM_H, t, 0.107 + 0.102 * p, 0.116 + 0.318 * step(0.07, 0.46, t),
+            0.76, 1.039 - 0.073 * p, -0.019 * p, 0.015 * (1.0 - p), false, age
+        )
+        if !Darkroom.expose(frame_name(index), FILM_W, FILM_H, image) { return false }
+        index += 1
+        if index % 24 == 0 || index == stop {
+            let seconds = (Clock.now() - began).to_f64() / 1000.0
+            Stdio.println("Frames ${start}..${index}   ${seconds} s")
+        }
+    }
+    true
+}
+
+@sanctuary
+pub fn number(raw: str) -> i64 {
+    match raw.parse_i64() {
+        .Ok(v) => v,
+        .Err(_) => -1,
+    }
+}
+
+pub fn main() -> u8 {
+    let mut success = false
+    entrust { Host, PlateWriter, PqCrypto, StoneZstd } {
+        let began = Clock.now()
+        let args = Env.args()
+        let argc = args.len().to_i64()
+        let mode = if argc > 1 { args[1].clone() } else { "sample" }
+        if mode == "stills" {
+            if argc == 2 {
+                success = gallery()
+            } else {
+                let n = number(args[2])
+                if n >= 0 && n <= 3 { success = still(n) }
+            }
+        } else if mode == "film" {
+            if argc == 2 {
+                success = reel(0, 360)
+            } else if argc == 4 {
+                let start = number(args[2])
+                let stop = number(args[3])
+                if start >= 0 && start < stop && stop <= 360 { success = reel(start, stop) }
+            }
+        } else if mode == "sound" {
+            success = soundtrack()
+        } else if mode == "log" {
+            success = make_log()
+        } else if mode == "seal" {
+            success = publish()
+        } else if mode == "audit" {
+            let pin = if argc > 2 { args[2].clone() } else { "" }
+            success = audit(pin)
+        } else if mode == "sample" {
+            success = print_plate("/tmp/astra_opus_sample.ppm", 1344, 756, 772.0 / 1440.0, 0.175, 0.435, 0.63, 1.0, 0.0, 0.0, false)
+            if success {
+                let log = field_log()
+                let packet = make_packet(log)
+                success = inspect_packet(packet, log, "")
+                if success {
+                    let first = timestamp(first_light(1))
+                    let half = timestamp(first_light(5000))
+                    let full = timestamp(first_light(10000))
+                    Stdio.println("First Light    ${first} first   ${half} half   ${full} clear")
+                    Stdio.println("ML-KEM-768   AES-256-GCM   WOTS+   SHA3-256   Zstd   round trip verified")
+                    describe_packet(packet, log.len().to_i64())
+                }
+            }
+        } else {
+            Stdio.println("Usage  first-light [sample | stills [0..3] | film [start stop] | sound | log | seal | audit [key-id]]")
+        }
+        let elapsed = Clock.now() - began
+        if success {
+            Stdio.println("${mode} complete   ${elapsed} ms")
+        } else {
+            Stdio.eprintln("First Light could not complete ${mode}")
+        }
+    }
+    if success { 0 } else { 1 }
+}
+
+// ── Executable safety models ──────────────────────────────────────────
+
+/// Time is quantized to 10 ms. Replacement, cancellation and suspension
+/// can occur between any two ticks. The units 8, 4, 2, 1 are animation
+/// weights. Their sum is a finite budget for one throw.
+verify "Four contacts spend one finite impulse budget" {
+    state age: i64 = 0
+    state hits: i64 = 0
+    state spent: i64 = 0
+    state remaining: i64 = 15
+    state suspended: bool = false
+
+    action launch_or_replace when !suspended {
+        age = 0
+        hits = 1
+        spent = energy(0)
+        remaining = 15 - spent
+    }
+    action advance when !suspended && hits > 0 && age < 4870 {
+        age += 10
+        if hits < 4 && age == impact_ms(hits) {
+            spent += energy(hits)
+            remaining -= energy(hits)
+            hits += 1
+        }
+    }
+    action settle when age == 4870 {
+        age = 0
+        hits = 0
+        spent = 0
+        remaining = 15
+    }
+    action cancel when hits > 0 {
+        age = 0
+        hits = 0
+        spent = 0
+        remaining = 15
+    }
+    action suspend when !suspended { suspended = true }
+    action resume when suspended { suspended = false }
+
+    invariant { age >= 0 && age < 4880 }
+    invariant { hits >= 0 && hits <= 4 }
+    invariant { spent + remaining == 15 && remaining >= 0 && spent >= 0 }
+    invariant { hits != 0 || (age == 0 && spent == 0) }
+    invariant { hits != 1 || (age < 580 && remaining == 7) }
+    invariant { hits != 2 || (age >= 580 && age < 990 && remaining == 3) }
+    invariant { hits != 3 || (age >= 990 && age < 1280 && remaining == 1) }
+    invariant { hits != 4 || (age >= 1280 && remaining == 0) }
+}
+
+/// Abstract the worker pool to four independently returning strips and
+/// four successive changes to the requested photograph. While a revision
+/// is in flight, the old front buffer may remain visible. Only a complete
+/// frame for the latest revision may replace it.
+verify "Cancelled strip renders cannot replace the current plate" {
+    state requested: i64 = 0
+    state back: i64 = -1
+    state front: i64 = -1
+    state published_for: i64 = -1
+    state a: bool = false
+    state b: bool = false
+    state c: bool = false
+    state d: bool = false
+    state received: i64 = 0
+    state saved: bool = false
+
+    action edit when requested < 4 {
+        requested += 1
+        saved = false
+    }
+    action dispatch when back == -1 && front < requested {
+        back = requested
+        a = false
+        b = false
+        c = false
+        d = false
+        received = 0
+    }
+    action strip_a when back >= 0 && !a { a = true received += 1 }
+    action strip_b when back >= 0 && !b { b = true received += 1 }
+    action strip_c when back >= 0 && !c { c = true received += 1 }
+    action strip_d when back >= 0 && !d { d = true received += 1 }
+    action retire_stale when back >= 0 && back < requested {
+        back = -1
+        received = 0
+    }
+    action publish when back == requested && received == 4 {
+        front = back
+        published_for = requested
+        back = -1
+        received = 0
+    }
+    action export_when_ready when front == requested && back == -1 {
+        saved = true
+    }
+
+    invariant { front <= requested && back <= requested }
+    invariant { back == -1 || back > front }
+    invariant { received >= 0 && received <= 4 }
+    invariant { back != -1 || received == 0 }
+    invariant { received < 4 || (a && b && c && d) }
+    invariant { front == published_for }
+    invariant { !saved || (front == requested && back == -1) }
+}
+
+
+// ── Native and effect checks ──────────────────────────────────────────
+
+test "an exposure requires exactly three bytes per pixel and no filesystem during tests" {
+    entrust { ContactSheet } {
+        let tiny = render(5, 3, 0.47, 0.27, 0.46, 0.65, 1.0, 0.0, 0.0, false, -1.0)
+        assert tiny.len() == 45
+        assert Darkroom.expose("in memory", 5, 3, tiny)
+        let wrong = Bytes.new()
+        assert !Darkroom.expose("not exposed", 5, 3, wrong)
+    }
+}
+
+test "an ultra HD plate fits the byte budget in both orientations" {
+    assert plate_bytes(3840, 2160) == 24883200
+    assert plate_bytes(2160, 3840) == plate_bytes(3840, 2160)
+    assert plate_bytes(4096, 4096) == 50331648
+}
+
+test "the film never runs backwards and brackets sunrise" {
+    let mut j: i64 = 0
+    let mut prev = -1.0
+    while j < 360 {
+        let t = film_time(film_progress(j))
+        assert t >= 0.0 && t <= 1.0
+        assert t > prev
+        prev = t
+        j += 1
+    }
+    assert film_time(film_progress(0)) < 0.02
+    assert film_time(film_progress(359)) > 0.6
+    assert frame_name(7).ends_with("007.ppm")
+    assert frame_name(182).ends_with("182.ppm")
+}
+
+test "impact offsets match the 48 kHz film clock" {
+    assert tap(0) == 480000
+    assert tap(1) == 507840
+    assert tap(2) == 527520
+    assert tap(3) == 541440
+    assert audio_offset(15000) == 720000
+    assert splash(-0.001, 0.0, 0.2) == 0.0
+    assert splash(0.612, 0.7, 0.1) == 0.0
+    assert splash(0.026, 0.12, 0.5).abs() > 0.001
+    let preview = listen(64)
+    assert preview.len() == 64 && preview[0] == 0.0
+}
+
+test "the field log and the shutters use the same time base" {
+    assert timestamp(0) == "04:30:00"
+    assert timestamp(545) == "05:24:30"
+    assert timestamp(630) == "05:33:00"
+    assert timestamp(714) == "05:41:24"
+    assert timestamp(1440) == "06:54:00"
+    assert meter(544) == 0 && meter(545) > 0
+    assert meter(713) < 10000 && meter(714) == 10000
+}
+
+test "a fresh encrypted edition can be independently verified and pinned" {
+    entrust { PqCrypto, StoneZstd } {
+        let page = "First Light\ntick,time,visible_bp\n545,05:24:30,5\n"
+        let packet = make_packet(page)
+        assert packet.len() > 4000
+        let fields = packet.split("\n")
+        let pin = Crypto.sha3_256(fields[1])
+        assert inspect_packet(packet, page, pin)
+        assert !inspect_packet(packet, page, "unrelated key")
+        assert !inspect_packet(packet, "replaced catalogue", pin)
+        assert !inspect_packet("${packet}00", page, pin)
+        assert !inspect_packet("truncated", page, pin)
+    }
+}
+

@@ -1,0 +1,2801 @@
+/// Stone First-Party Package — WGSL-Subset Shader Compiler & Khronos SPIR-V 1.3 Emitter (`pkg.shader`)
+///
+/// Pure `@sanctuary` shader front-end, Khronos SPIR-V 1.3 binary emitter, binary validator,
+/// and software shader evaluator for CPU/GPU parity:
+/// - **WGSL-Subset Parser**: `@vertex` / `@fragment` / `@compute` entry points,
+///   `@group(G) @binding(B) var<uniform>`, `let` bindings, `vec2`/`vec3`/`vec4` math,
+///   swizzles (`.x`/`.y`/`.z`/`.w`/`.xyz`), and lighting builtins (`dot`, `cross`,
+///   `normalize`, `clamp`, `mix`, `length`, `max`, `min`, `reflect`, `abs`).
+/// - **Khronos SPIR-V 1.3 Binary Emitter**: emits exact little-endian 32-bit SPIR-V words
+///   into `Bytes` starting with magic `0x07230203`, version `0x00010300`, bound, schema `0`,
+///   `OpCapability Shader`, `OpExtInstImport "GLSL.std.450"`, `OpMemoryModel Logical GLSL450`,
+///   `OpEntryPoint`, `OpExecutionMode`, `OpDecorate`, `OpTypeVoid`/`OpTypeFloat`/`OpTypeVector`/
+///   `OpTypeFunction`, `OpConstant` (IEEE-754 f32), and SSA `OpFunction`..`OpFunctionEnd`.
+/// - **SPIR-V Binary Validator**: verifies header magic/version/bound/schema, instruction
+///   word-count boundaries, required capability/memory/entry-point ops, and balanced functions.
+/// - **Software Shader Evaluator**: executes parsed shaders directly for software rasterization.
+
+// ============================================================================
+// Khronos SPIR-V 1.3 Constants
+// ============================================================================
+
+pub const SPIRV_MAGIC: i64 = 0x07230203
+pub const SPIRV_VERSION_1_3: i64 = 0x00010300
+pub const SPIRV_GENERATOR_STONE: i64 = 0x53540001
+pub const SPIRV_SCHEMA: i64 = 0
+
+// SPIR-V Opcodes
+pub const OP_NAME: i64 = 5
+pub const OP_EXT_INST_IMPORT: i64 = 11
+pub const OP_EXT_INST: i64 = 12
+pub const OP_MEMORY_MODEL: i64 = 14
+pub const OP_ENTRY_POINT: i64 = 15
+pub const OP_EXECUTION_MODE: i64 = 16
+pub const OP_CAPABILITY: i64 = 17
+pub const OP_TYPE_VOID: i64 = 19
+pub const OP_TYPE_INT: i64 = 21
+pub const OP_TYPE_FLOAT: i64 = 22
+pub const OP_TYPE_VECTOR: i64 = 23
+pub const OP_TYPE_STRUCT: i64 = 30
+pub const OP_TYPE_POINTER: i64 = 32
+pub const OP_TYPE_FUNCTION: i64 = 33
+pub const OP_CONSTANT: i64 = 43
+pub const OP_CONSTANT_COMPOSITE: i64 = 44
+pub const OP_FUNCTION: i64 = 54
+pub const OP_FUNCTION_END: i64 = 56
+pub const OP_VARIABLE: i64 = 59
+pub const OP_LOAD: i64 = 61
+pub const OP_STORE: i64 = 62
+pub const OP_ACCESS_CHAIN: i64 = 65
+pub const OP_DECORATE: i64 = 71
+pub const OP_MEMBER_DECORATE: i64 = 72
+pub const OP_COMPOSITE_CONSTRUCT: i64 = 80
+pub const OP_COMPOSITE_EXTRACT: i64 = 81
+pub const OP_FNEGATE: i64 = 127
+pub const OP_FADD: i64 = 129
+pub const OP_FSUB: i64 = 131
+pub const OP_FMUL: i64 = 133
+pub const OP_FDIV: i64 = 136
+pub const OP_VECTOR_TIMES_SCALAR: i64 = 142
+pub const OP_DOT: i64 = 148
+pub const OP_LABEL: i64 = 248
+pub const OP_RETURN: i64 = 253
+
+// SPIR-V Enumerants
+pub const CAP_SHADER: i64 = 1
+pub const ADDR_MODEL_LOGICAL: i64 = 0
+pub const MEM_MODEL_GLSL450: i64 = 1
+pub const EXEC_MODEL_VERTEX: i64 = 0
+pub const EXEC_MODEL_FRAGMENT: i64 = 4
+pub const EXEC_MODEL_GLCOMPUTE: i64 = 5
+pub const EXEC_MODE_ORIGIN_UPPER_LEFT: i64 = 7
+pub const EXEC_MODE_LOCAL_SIZE: i64 = 17
+pub const STORAGE_UNIFORM_CONSTANT: i64 = 0
+pub const STORAGE_INPUT: i64 = 1
+pub const STORAGE_UNIFORM: i64 = 2
+pub const STORAGE_OUTPUT: i64 = 3
+pub const STORAGE_PRIVATE: i64 = 6
+pub const DECORATION_BLOCK: i64 = 2
+pub const DECORATION_LOCATION: i64 = 30
+pub const DECORATION_BINDING: i64 = 33
+pub const DECORATION_DESCRIPTOR_SET: i64 = 34
+pub const DECORATION_OFFSET: i64 = 35
+
+// GLSL.std.450 Extended Instruction Opcodes
+pub const GLSL450_FABS: i64 = 4
+pub const GLSL450_FMIN: i64 = 37
+pub const GLSL450_FMAX: i64 = 40
+pub const GLSL450_FCLAMP: i64 = 43
+pub const GLSL450_FMIX: i64 = 46
+pub const GLSL450_LENGTH: i64 = 66
+pub const GLSL450_CROSS: i64 = 68
+pub const GLSL450_NORMALIZE: i64 = 69
+pub const GLSL450_REFLECT: i64 = 71
+
+const MASK32: i64 = 0xFFFFFFFF
+
+// ============================================================================
+// Demonstratio-Verified Word & IEEE-754 Encoding Helpers
+// ============================================================================
+
+/// Encodes a SPIR-V instruction header word: `(word_count << 16) | opcode`.
+/// Demonstratio statically proves non-negative result within 32-bit bounds.
+@sanctuary
+pub fn spirv_inst_word(opcode: i64, word_count: i64) -> i64
+    requires { opcode >= 0, opcode <= 65535, word_count >= 1, word_count <= 65535 }
+    ensures { w => w >= 65536 }
+{
+    (word_count << 16) | opcode
+}
+
+/// Extracts the 16-bit opcode from a SPIR-V instruction header word.
+@sanctuary
+pub fn spirv_inst_opcode(word: i64) -> i64
+    requires { word >= 0 }
+    ensures { op => op >= 0 && op <= 65535 }
+{
+    word & 0xFFFF
+}
+
+/// Extracts the 16-bit word count from a SPIR-V instruction header word.
+@sanctuary
+pub fn spirv_inst_word_count(word: i64) -> i64
+    requires { word >= 0 }
+    ensures { wc => wc >= 0 && wc <= 65535 }
+{
+    (word >> 16) & 0xFFFF
+}
+
+/// Computes the exact number of 32-bit SPIR-V words required to store a
+/// null-terminated UTF-8 literal string (padded to a 4-byte boundary).
+@sanctuary
+pub fn spirv_string_word_count(byte_len: i64) -> i64
+    requires { byte_len >= 0 }
+    ensures { wc => wc >= 1 }
+{
+    (byte_len / 4) + 1
+}
+
+/// Appends a 32-bit SPIR-V word in little-endian byte order to `out`.
+pub fn push_u32_le(mut out: Bytes, word: i64) {
+    let w = word & MASK32
+    out.push((w & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 24) & 0xFF).to_u8())
+}
+
+/// Reads a 32-bit little-endian SPIR-V word from `data` at byte offset `pos`.
+@sanctuary
+pub fn read_u32_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & MASK32
+}
+
+/// Encodes an `f64` into an exact IEEE-754 single-precision (`f32`) 32-bit bit pattern,
+/// preserving `-0.0`, subnormals (`1e-40`, `2^-149`), `+/-Inf`, and `NaN`.
+@sanctuary
+pub fn f64_to_f32_bits(val: f64) -> i64 {
+    if val.is_nan() {
+        return 0x7FC00000
+    }
+    if val.is_infinite() {
+        let sign = if val < 0.0 { 1 } else { 0 }
+        return ((sign << 31) | (255 << 23)) & MASK32
+    }
+    if val == 0.0 {
+        if val.to_str().starts_with("-") {
+            return (1 << 31) & MASK32
+        }
+        return 0
+    }
+    let sign = if val < 0.0 { 1 } else { 0 }
+    let mut m = if val < 0.0 { 0.0 - val } else { val }
+    let mut exp: i64 = 127
+    while m >= 2.0 && exp < 254 {
+        m = m * 0.5
+        exp += 1
+    }
+    while m < 1.0 && exp > 1 {
+        m = m * 2.0
+        exp -= 1
+    }
+    if exp >= 254 && m >= 2.0 {
+        return ((sign << 31) | (255 << 23)) & MASK32
+    }
+    // Subnormal f32 range: |val| < 2^-126 (biased exponent == 0)
+    if m < 1.0 {
+        let mut sub_frac = (m * 8388608.0).round().to_i64()
+        if sub_frac < 0 {
+            sub_frac = 0
+        }
+        if sub_frac >= 8388608 {
+            return ((sign << 31) | (1 << 23)) & MASK32
+        }
+        return ((sign << 31) | (sub_frac & 0x7FFFFF)) & MASK32
+    }
+    let frac_f = (m - 1.0) * 8388608.0
+    let mut frac = frac_f.round().to_i64()
+    if frac >= 8388608 {
+        frac = 0
+        exp += 1
+    }
+    if frac < 0 {
+        frac = 0
+    }
+    if exp >= 255 {
+        return ((sign << 31) | (255 << 23)) & MASK32
+    }
+    ((sign << 31) | ((exp & 0xFF) << 23) | (frac & 0x7FFFFF)) & MASK32
+}
+
+/// Packs a UTF-8 string into null-terminated little-endian 32-bit SPIR-V words.
+@sanctuary
+pub fn encode_spirv_string(s: str) -> Vec<i64> {
+    let raw = Bytes.from_str(s)
+    let n = raw.len().to_i64()
+    let total_words = spirv_string_word_count(n)
+    let mut words: Vec<i64> = Vec.new()
+    let mut w = 0
+    while w < total_words invariant { w >= 0 && w <= total_words } {
+        let base = w * 4
+        let b0 = if base < n { raw[base].to_i64() & 0xFF } else { 0 }
+        let b1 = if base + 1 < n { raw[base + 1].to_i64() & 0xFF } else { 0 }
+        let b2 = if base + 2 < n { raw[base + 2].to_i64() & 0xFF } else { 0 }
+        let b3 = if base + 3 < n { raw[base + 3].to_i64() & 0xFF } else { 0 }
+        let packed = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & MASK32
+        words.push(packed)
+        w += 1
+    }
+    words
+}
+
+// ============================================================================
+// Shader IR Types & Arena AST
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum ShaderStage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum ShaderType {
+    Void,
+    Float,
+    Vec2,
+    Vec3,
+    Vec4,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum ExprKind {
+    FloatLit,
+    Var,
+    Neg,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Vec2Ctor,
+    Vec3Ctor,
+    Vec4Ctor,
+    Dot,
+    Cross,
+    Normalize,
+    Clamp,
+    Mix,
+    Length,
+    Max,
+    Min,
+    Reflect,
+    Abs,
+    Swizzle,
+}
+
+@derive(Clone, Eq, Show)
+pub struct UniformDecl {
+    pub name: str,
+    pub group: i64,
+    pub binding: i64,
+    pub ty: ShaderType,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ParamDecl {
+    pub name: str,
+    pub location: i64,
+    pub ty: ShaderType,
+}
+
+@derive(Clone, Show)
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub float_val: f64,
+    pub name: str,
+    pub args: Vec<i64>,
+    pub inferred_ty: ShaderType,
+}
+
+@derive(Clone, Eq, Show)
+pub struct LetStmt {
+    pub name: str,
+    pub expr_id: i64,
+}
+
+@derive(Clone, Show)
+pub struct ShaderModule {
+    pub stage: ShaderStage,
+    pub entry_name: str,
+    pub uniforms: Vec<UniformDecl>,
+    pub params: Vec<ParamDecl>,
+    pub return_ty: ShaderType,
+    pub stmts: Vec<LetStmt>,
+    pub return_expr: i64,
+    pub exprs: Vec<ExprNode>,
+    pub workgroup_x: i64,
+    pub workgroup_y: i64,
+    pub workgroup_z: i64,
+}
+
+impl ShaderModule {
+    pub fn add_expr(mut self, node: ExprNode) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.exprs.len().to_i64()
+        self.exprs.push(node)
+        if id < 0 { 0 } else { id }
+    }
+}
+
+// ============================================================================
+// WGSL-Subset Tokenizer
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+enum TokKind {
+    Ident,
+    Number,
+    At,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LAngle,
+    RAngle,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    Arrow,
+    Eq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Eof,
+}
+
+@derive(Clone, Show)
+struct Token {
+    kind: TokKind,
+    text: str,
+    num_val: f64,
+}
+
+@sanctuary
+fn is_alpha(b: i64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+@sanctuary
+fn is_digit(b: i64) -> bool {
+    b >= 48 && b <= 57
+}
+
+@sanctuary
+fn bytes_slice_str(raw: Bytes, start: i64, end_pos: i64) -> str
+    requires { start >= 0, end_pos >= start }
+{
+    let mut out = ""
+    let mut i = start
+    while i < end_pos invariant { i >= start && i <= end_pos } {
+        let code = raw[i].to_i64() & 0xFF
+        out.push_str(code.to_char().to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn parse_f64_digits(raw: Bytes, start: i64, end_pos: i64) -> f64
+    requires { start >= 0, end_pos >= start }
+{
+    let mut whole: f64 = 0.0
+    let mut frac: f64 = 0.0
+    let mut div: f64 = 1.0
+    let mut seen_dot = false
+    let mut i = start
+    while i < end_pos invariant { i >= start && i <= end_pos } {
+        let b = raw[i].to_i64() & 0xFF
+        if b == 46 {
+            seen_dot = true
+        } else if is_digit(b) {
+            let d = (b - 48).to_f64()
+            if !seen_dot {
+                whole = whole * 10.0 + d
+            } else {
+                div = div * 10.0
+                frac = frac + d / div
+            }
+        }
+        i += 1
+    }
+    whole + frac
+}
+
+@sanctuary
+fn tokenize_wgsl(source: str) -> Result<Vec<Token>, str> {
+    let raw = Bytes.from_str(source)
+    let n = raw.len().to_i64()
+    let mut toks: Vec<Token> = Vec.new()
+    let mut i = 0
+
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64() & 0xFF
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else if b == 47 && i + 1 < n && (raw[i + 1].to_i64() & 0xFF) == 47 {
+            // Line comment `// ...`
+            i += 2
+            while i < n && (raw[i].to_i64() & 0xFF) != 10 {
+                i += 1
+            }
+        } else if is_alpha(b) {
+            let start = i
+            while i < n && (is_alpha(raw[i].to_i64() & 0xFF) || is_digit(raw[i].to_i64() & 0xFF)) {
+                i += 1
+            }
+            let text = bytes_slice_str(raw.clone(), start, i)
+            toks.push(Token { kind: TokKind.Ident, text: text, num_val: 0.0 })
+        } else if is_digit(b) {
+            let start = i
+            let mut has_dot = false
+            while i < n {
+                let c = raw[i].to_i64() & 0xFF
+                if is_digit(c) {
+                    i += 1
+                } else if c == 46 && !has_dot {
+                    has_dot = true
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let text = bytes_slice_str(raw.clone(), start, i)
+            let v = parse_f64_digits(raw.clone(), start, i)
+            // Skip optional `f` / `u` / `i` suffix
+            if i < n {
+                let sf = raw[i].to_i64() & 0xFF
+                if sf == 102 || sf == 117 || sf == 105 {
+                    i += 1
+                }
+            }
+            toks.push(Token { kind: TokKind.Number, text: text, num_val: v })
+        } else if b == 64 {
+            toks.push(Token { kind: TokKind.At, text: "@", num_val: 0.0 })
+            i += 1
+        } else if b == 40 {
+            toks.push(Token { kind: TokKind.LParen, text: "(", num_val: 0.0 })
+            i += 1
+        } else if b == 41 {
+            toks.push(Token { kind: TokKind.RParen, text: ")", num_val: 0.0 })
+            i += 1
+        } else if b == 123 {
+            toks.push(Token { kind: TokKind.LBrace, text: "{", num_val: 0.0 })
+            i += 1
+        } else if b == 125 {
+            toks.push(Token { kind: TokKind.RBrace, text: "}", num_val: 0.0 })
+            i += 1
+        } else if b == 60 {
+            toks.push(Token { kind: TokKind.LAngle, text: "<", num_val: 0.0 })
+            i += 1
+        } else if b == 62 {
+            toks.push(Token { kind: TokKind.RAngle, text: ">", num_val: 0.0 })
+            i += 1
+        } else if b == 44 {
+            toks.push(Token { kind: TokKind.Comma, text: ",", num_val: 0.0 })
+            i += 1
+        } else if b == 58 {
+            toks.push(Token { kind: TokKind.Colon, text: ":", num_val: 0.0 })
+            i += 1
+        } else if b == 59 {
+            toks.push(Token { kind: TokKind.Semi, text: ";", num_val: 0.0 })
+            i += 1
+        } else if b == 46 {
+            toks.push(Token { kind: TokKind.Dot, text: ".", num_val: 0.0 })
+            i += 1
+        } else if b == 45 && i + 1 < n && (raw[i + 1].to_i64() & 0xFF) == 62 {
+            toks.push(Token { kind: TokKind.Arrow, text: "->", num_val: 0.0 })
+            i += 2
+        } else if b == 61 {
+            toks.push(Token { kind: TokKind.Eq, text: "=", num_val: 0.0 })
+            i += 1
+        } else if b == 43 {
+            toks.push(Token { kind: TokKind.Plus, text: "+", num_val: 0.0 })
+            i += 1
+        } else if b == 45 {
+            toks.push(Token { kind: TokKind.Minus, text: "-", num_val: 0.0 })
+            i += 1
+        } else if b == 42 {
+            toks.push(Token { kind: TokKind.Star, text: "*", num_val: 0.0 })
+            i += 1
+        } else if b == 47 {
+            toks.push(Token { kind: TokKind.Slash, text: "/", num_val: 0.0 })
+            i += 1
+        } else {
+            return .Err("wgsl: unexpected character in shader source")
+        }
+    }
+    toks.push(Token { kind: TokKind.Eof, text: "", num_val: 0.0 })
+    .Ok(toks)
+}
+
+// ============================================================================
+// WGSL-Subset Recursive-Descent Parser
+// ============================================================================
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: i64,
+    module: ShaderModule,
+}
+
+impl Parser {
+    fn peek(self) -> Token {
+        let n = self.toks.len().to_i64()
+        if self.pos < 0 || self.pos >= n {
+            Token { kind: TokKind.Eof, text: "", num_val: 0.0 }
+        } else {
+            self.toks[self.pos]
+        }
+    }
+
+    fn advance(mut self) -> Token {
+        let t = self.peek()
+        let n = self.toks.len().to_i64()
+        if self.pos < n - 1 {
+            self.pos += 1
+        }
+        t
+    }
+
+    fn expect_kind(mut self, expected: TokKind, msg: str) -> Result<Token, str> {
+        let t = self.peek()
+        if t.kind == expected {
+            self.advance()
+            .Ok(t)
+        } else {
+            .Err(msg.clone())
+        }
+    }
+
+    fn parse_type(mut self) -> Result<ShaderType, str> {
+        let t = self.expect_kind(TokKind.Ident, "wgsl: expected type name")?
+        if t.text == "f32" || t.text == "float" {
+            return .Ok(ShaderType.Float)
+        }
+        if t.text == "void" {
+            return .Ok(ShaderType.Void)
+        }
+        if t.text == "vec2f" {
+            return .Ok(ShaderType.Vec2)
+        }
+        if t.text == "vec3f" {
+            return .Ok(ShaderType.Vec3)
+        }
+        if t.text == "vec4f" {
+            return .Ok(ShaderType.Vec4)
+        }
+        if t.text == "vec2" || t.text == "vec3" || t.text == "vec4" {
+            if self.peek().kind == TokKind.LAngle {
+                self.advance()
+                let _elem = self.expect_kind(TokKind.Ident, "wgsl: expected element type in vec<...>")?
+                self.expect_kind(TokKind.RAngle, "wgsl: expected '>' after vec element type")?
+            }
+            if t.text == "vec2" {
+                return .Ok(ShaderType.Vec2)
+            } else if t.text == "vec3" {
+                return .Ok(ShaderType.Vec3)
+            } else {
+                return .Ok(ShaderType.Vec4)
+            }
+        }
+        .Err("wgsl: unsupported type '${t.text}'")
+    }
+
+    fn expr_ty(self, id: i64) -> ShaderType {
+        let e = self.module.exprs[id]
+        e.inferred_ty
+    }
+
+    fn lookup_var_type(self, name: str) -> ShaderType {
+        let un = self.module.uniforms.len().to_i64()
+        let mut i = 0
+        while i < un invariant { i >= 0 } {
+            let u = self.module.uniforms[i]
+            if u.name == name {
+                return u.ty
+            }
+            i += 1
+        }
+        let pn = self.module.params.len().to_i64()
+        let mut j = 0
+        while j < pn invariant { j >= 0 } {
+            let prm = self.module.params[j]
+            if prm.name == name {
+                return prm.ty
+            }
+            j += 1
+        }
+        let sn = self.module.stmts.len().to_i64()
+        let mut k = sn - 1
+        while k >= 0 {
+            let st = self.module.stmts[k]
+            if st.name == name {
+                let eid = st.expr_id
+                return self.expr_ty(eid)
+            }
+            k -= 1
+        }
+        ShaderType.Float
+    }
+
+    fn parse_expr(mut self) -> Result<i64, str> {
+        self.parse_additive()
+    }
+
+    fn parse_additive(mut self) -> Result<i64, str> {
+        let mut lhs = self.parse_multiplicative()?
+        while self.peek().kind == TokKind.Plus || self.peek().kind == TokKind.Minus {
+            let op_tok = self.advance()
+            let rhs = self.parse_multiplicative()?
+            let kind = if op_tok.kind == TokKind.Plus { ExprKind.Add } else { ExprKind.Sub }
+            let lty = self.expr_ty(lhs)
+            let rty = self.expr_ty(rhs)
+            let ty = if lty == ShaderType.Float { rty } else { lty }
+            let mut args: Vec<i64> = Vec.new()
+            args.push(lhs)
+            args.push(rhs)
+            lhs = self.module.add_expr(ExprNode {
+                kind: kind,
+                float_val: 0.0,
+                name: "",
+                args: args,
+                inferred_ty: ty,
+            })
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_multiplicative(mut self) -> Result<i64, str> {
+        let mut lhs = self.parse_unary()?
+        while self.peek().kind == TokKind.Star || self.peek().kind == TokKind.Slash {
+            let op_tok = self.advance()
+            let rhs = self.parse_unary()?
+            let kind = if op_tok.kind == TokKind.Star { ExprKind.Mul } else { ExprKind.Div }
+            let lty = self.expr_ty(lhs)
+            let rty = self.expr_ty(rhs)
+            let ty = if lty == ShaderType.Float { rty } else { lty }
+            let mut args: Vec<i64> = Vec.new()
+            args.push(lhs)
+            args.push(rhs)
+            lhs = self.module.add_expr(ExprNode {
+                kind: kind,
+                float_val: 0.0,
+                name: "",
+                args: args,
+                inferred_ty: ty,
+            })
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_unary(mut self) -> Result<i64, str> {
+        if self.peek().kind == TokKind.Minus {
+            self.advance()
+            let inner = self.parse_unary()?
+            let ty = self.expr_ty(inner)
+            let mut args: Vec<i64> = Vec.new()
+            args.push(inner)
+            let id = self.module.add_expr(ExprNode {
+                kind: ExprKind.Neg,
+                float_val: 0.0,
+                name: "",
+                args: args,
+                inferred_ty: ty,
+            })
+            return .Ok(id)
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(mut self) -> Result<i64, str> {
+        let mut node_id = self.parse_primary()?
+        while self.peek().kind == TokKind.Dot {
+            self.advance()
+            let sw = self.expect_kind(TokKind.Ident, "wgsl: expected swizzle field after '.'")?
+            let sw_ty = if sw.text == "x" || sw.text == "y" || sw.text == "z" || sw.text == "w"
+                || sw.text == "r" || sw.text == "g" || sw.text == "b" || sw.text == "a"
+            {
+                ShaderType.Float
+            } else if sw.text == "xy" || sw.text == "rg" {
+                ShaderType.Vec2
+            } else if sw.text == "xyz" || sw.text == "rgb" {
+                ShaderType.Vec3
+            } else {
+                return .Err("wgsl: unsupported swizzle '.${sw.text}'")
+            }
+            let mut args: Vec<i64> = Vec.new()
+            args.push(node_id)
+            node_id = self.module.add_expr(ExprNode {
+                kind: ExprKind.Swizzle,
+                float_val: 0.0,
+                name: sw.text,
+                args: args,
+                inferred_ty: sw_ty,
+            })
+        }
+        .Ok(node_id)
+    }
+
+    fn parse_primary(mut self) -> Result<i64, str> {
+        let t = self.peek()
+        if t.kind == TokKind.Number {
+            self.advance()
+            let id = self.module.add_expr(ExprNode {
+                kind: ExprKind.FloatLit,
+                float_val: t.num_val,
+                name: "",
+                args: Vec.new(),
+                inferred_ty: ShaderType.Float,
+            })
+            return .Ok(id)
+        }
+        if t.kind == TokKind.LParen {
+            self.advance()
+            let inner = self.parse_expr()?
+            self.expect_kind(TokKind.RParen, "wgsl: expected ')'")?
+            return .Ok(inner)
+        }
+        if t.kind == TokKind.Ident {
+            self.advance()
+            // Optional `<f32>` on constructor calls such as `vec3<f32>(...)`
+            if self.peek().kind == TokKind.LAngle {
+                self.advance()
+                let _elem = self.expect_kind(TokKind.Ident, "wgsl: expected type inside <...>")?
+                self.expect_kind(TokKind.RAngle, "wgsl: expected '>'")?
+            }
+            if self.peek().kind == TokKind.LParen {
+                self.advance()
+                let mut args: Vec<i64> = Vec.new()
+                if self.peek().kind != TokKind.RParen {
+                    let first = self.parse_expr()?
+                    args.push(first)
+                    while self.peek().kind == TokKind.Comma {
+                        self.advance()
+                        let next_arg = self.parse_expr()?
+                        args.push(next_arg)
+                    }
+                }
+                self.expect_kind(TokKind.RParen, "wgsl: expected ')' after call arguments")?
+                let argc = args.len().to_i64()
+                if t.text == "vec2" || t.text == "vec2f" {
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Vec2Ctor,
+                        float_val: 0.0,
+                        name: t.text,
+                        args: args,
+                        inferred_ty: ShaderType.Vec2,
+                    })
+                    return .Ok(id)
+                } else if t.text == "vec3" || t.text == "vec3f" {
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Vec3Ctor,
+                        float_val: 0.0,
+                        name: t.text,
+                        args: args,
+                        inferred_ty: ShaderType.Vec3,
+                    })
+                    return .Ok(id)
+                } else if t.text == "vec4" || t.text == "vec4f" {
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Vec4Ctor,
+                        float_val: 0.0,
+                        name: t.text,
+                        args: args,
+                        inferred_ty: ShaderType.Vec4,
+                    })
+                    return .Ok(id)
+                } else if t.text == "dot" && argc == 2 {
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Dot,
+                        float_val: 0.0,
+                        name: "dot",
+                        args: args,
+                        inferred_ty: ShaderType.Float,
+                    })
+                    return .Ok(id)
+                } else if t.text == "cross" && argc == 2 {
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Cross,
+                        float_val: 0.0,
+                        name: "cross",
+                        args: args,
+                        inferred_ty: ShaderType.Vec3,
+                    })
+                    return .Ok(id)
+                } else if t.text == "normalize" && argc == 1 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Normalize,
+                        float_val: 0.0,
+                        name: "normalize",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else if t.text == "clamp" && argc == 3 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Clamp,
+                        float_val: 0.0,
+                        name: "clamp",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else if t.text == "mix" && argc == 3 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Mix,
+                        float_val: 0.0,
+                        name: "mix",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else if t.text == "length" && argc == 1 {
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Length,
+                        float_val: 0.0,
+                        name: "length",
+                        args: args,
+                        inferred_ty: ShaderType.Float,
+                    })
+                    return .Ok(id)
+                } else if t.text == "max" && argc == 2 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Max,
+                        float_val: 0.0,
+                        name: "max",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else if t.text == "min" && argc == 2 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Min,
+                        float_val: 0.0,
+                        name: "min",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else if t.text == "reflect" && argc == 2 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Reflect,
+                        float_val: 0.0,
+                        name: "reflect",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else if t.text == "abs" && argc == 1 {
+                    let ty = self.expr_ty(args[0])
+                    let id = self.module.add_expr(ExprNode {
+                        kind: ExprKind.Abs,
+                        float_val: 0.0,
+                        name: "abs",
+                        args: args,
+                        inferred_ty: ty,
+                    })
+                    return .Ok(id)
+                } else {
+                    return .Err("wgsl: unknown function '${t.text}' with ${argc} args")
+                }
+            }
+            let ty = self.lookup_var_type(t.text)
+            let id = self.module.add_expr(ExprNode {
+                kind: ExprKind.Var,
+                float_val: 0.0,
+                name: t.text,
+                args: Vec.new(),
+                inferred_ty: ty,
+            })
+            return .Ok(id)
+        }
+        .Err("wgsl: unexpected token '${t.text}' in expression")
+    }
+}
+
+/// Parses a WGSL-subset shader program into a typed `ShaderModule` AST.
+@sanctuary
+pub fn parse_wgsl(source: str) -> Result<ShaderModule, str> {
+    let toks = tokenize_wgsl(source)?
+    let mut p = Parser {
+        toks: toks,
+        pos: 0,
+        module: ShaderModule {
+            stage: ShaderStage.Fragment,
+            entry_name: "main",
+            uniforms: Vec.new(),
+            params: Vec.new(),
+            return_ty: ShaderType.Vec4,
+            stmts: Vec.new(),
+            return_expr: -1,
+            exprs: Vec.new(),
+            workgroup_x: 1,
+            workgroup_y: 1,
+            workgroup_z: 1,
+        },
+    }
+
+    let mut found_entry = false
+    while p.peek().kind != TokKind.Eof {
+        let mut group: i64 = 0
+        let mut binding: i64 = 0
+        let mut has_stage = false
+        let mut stage = ShaderStage.Fragment
+        let mut wg_x: i64 = 1
+        let mut wg_y: i64 = 1
+        let mut wg_z: i64 = 1
+
+        while p.peek().kind == TokKind.At {
+            p.advance()
+            let attr = p.expect_kind(TokKind.Ident, "wgsl: expected attribute name after '@'")?
+            if attr.text == "group" {
+                p.expect_kind(TokKind.LParen, "wgsl: expected '(' after @group")?
+                let num = p.expect_kind(TokKind.Number, "wgsl: expected group index")?
+                p.expect_kind(TokKind.RParen, "wgsl: expected ')'")?
+                group = num.num_val.round().to_i64()
+            } else if attr.text == "binding" {
+                p.expect_kind(TokKind.LParen, "wgsl: expected '(' after @binding")?
+                let num = p.expect_kind(TokKind.Number, "wgsl: expected binding index")?
+                p.expect_kind(TokKind.RParen, "wgsl: expected ')'")?
+                binding = num.num_val.round().to_i64()
+            } else if attr.text == "vertex" {
+                has_stage = true
+                stage = ShaderStage.Vertex
+            } else if attr.text == "fragment" {
+                has_stage = true
+                stage = ShaderStage.Fragment
+            } else if attr.text == "compute" {
+                has_stage = true
+                stage = ShaderStage.Compute
+            } else if attr.text == "workgroup_size" {
+                p.expect_kind(TokKind.LParen, "wgsl: expected '(' after @workgroup_size")?
+                let nx = p.expect_kind(TokKind.Number, "wgsl: expected X in @workgroup_size")?
+                wg_x = nx.num_val.round().to_i64()
+                wg_y = 1
+                wg_z = 1
+                if p.peek().kind == TokKind.Comma {
+                    p.advance()
+                    let ny = p.expect_kind(TokKind.Number, "wgsl: expected Y in @workgroup_size")?
+                    wg_y = ny.num_val.round().to_i64()
+                }
+                if p.peek().kind == TokKind.Comma {
+                    p.advance()
+                    let nz = p.expect_kind(TokKind.Number, "wgsl: expected Z in @workgroup_size")?
+                    wg_z = nz.num_val.round().to_i64()
+                }
+                if wg_x < 1 || wg_y < 1 || wg_z < 1 {
+                    return .Err("wgsl: @workgroup_size dimensions must be >= 1")
+                }
+                let _rp = p.expect_kind(TokKind.RParen, "wgsl: expected ')' after @workgroup_size")?
+            } else if attr.text == "location" || attr.text == "builtin" {
+                if p.peek().kind == TokKind.LParen {
+                    p.advance()
+                    while p.peek().kind != TokKind.RParen && p.peek().kind != TokKind.Eof {
+                        p.advance()
+                    }
+                    p.expect_kind(TokKind.RParen, "wgsl: expected ')'")?
+                }
+            }
+        }
+
+        let kw = p.peek()
+        if kw.kind == TokKind.Ident && kw.text == "var" {
+            p.advance()
+            if p.peek().kind == TokKind.LAngle {
+                p.advance()
+                let _addr = p.expect_kind(TokKind.Ident, "wgsl: expected address space in var<...>")?
+                p.expect_kind(TokKind.RAngle, "wgsl: expected '>'")?
+            }
+            let uname = p.expect_kind(TokKind.Ident, "wgsl: expected uniform name")?
+            p.expect_kind(TokKind.Colon, "wgsl: expected ':' in uniform decl")?
+            let uty = p.parse_type()?
+            p.expect_kind(TokKind.Semi, "wgsl: expected ';' after uniform decl")?
+            p.module.uniforms.push(UniformDecl {
+                name: uname.text,
+                group: group,
+                binding: binding,
+                ty: uty,
+            })
+        } else if kw.kind == TokKind.Ident && kw.text == "fn" {
+            p.advance()
+            found_entry = true
+            if has_stage {
+                p.module.stage = stage
+            }
+            p.module.workgroup_x = wg_x
+            p.module.workgroup_y = wg_y
+            p.module.workgroup_z = wg_z
+            let fname = p.expect_kind(TokKind.Ident, "wgsl: expected function name")?
+            p.module.entry_name = fname.text.clone()
+            p.expect_kind(TokKind.LParen, "wgsl: expected '(' after fn name")?
+            let mut loc_idx: i64 = 0
+            while p.peek().kind != TokKind.RParen && p.peek().kind != TokKind.Eof {
+                // Optional `@location(N)` before parameter
+                let mut ploc = loc_idx
+                while p.peek().kind == TokKind.At {
+                    p.advance()
+                    let pattr = p.expect_kind(TokKind.Ident, "wgsl: expected param attribute")?
+                    if p.peek().kind == TokKind.LParen {
+                        p.advance()
+                        if pattr.text == "location" && p.peek().kind == TokKind.Number {
+                            ploc = p.advance().num_val.round().to_i64()
+                        } else {
+                            while p.peek().kind != TokKind.RParen && p.peek().kind != TokKind.Eof {
+                                p.advance()
+                            }
+                        }
+                        p.expect_kind(TokKind.RParen, "wgsl: expected ')'")?
+                    }
+                }
+                let pname = p.expect_kind(TokKind.Ident, "wgsl: expected parameter name")?
+                p.expect_kind(TokKind.Colon, "wgsl: expected ':' after parameter name")?
+                let pty = p.parse_type()?
+                p.module.params.push(ParamDecl {
+                    name: pname.text,
+                    location: ploc,
+                    ty: pty,
+                })
+                loc_idx += 1
+                if p.peek().kind == TokKind.Comma {
+                    p.advance()
+                }
+            }
+            p.expect_kind(TokKind.RParen, "wgsl: expected ')' after parameter list")?
+
+            if p.peek().kind == TokKind.Arrow {
+                p.advance()
+                while p.peek().kind == TokKind.At {
+                    p.advance()
+                    let _ra = p.expect_kind(TokKind.Ident, "wgsl: expected return attribute")?
+                    if p.peek().kind == TokKind.LParen {
+                        p.advance()
+                        while p.peek().kind != TokKind.RParen && p.peek().kind != TokKind.Eof {
+                            p.advance()
+                        }
+                        p.expect_kind(TokKind.RParen, "wgsl: expected ')'")?
+                    }
+                }
+                p.module.return_ty = p.parse_type()?
+            } else {
+                p.module.return_ty = ShaderType.Void
+            }
+
+            p.expect_kind(TokKind.LBrace, "wgsl: expected '{' to start function body")?
+            while p.peek().kind != TokKind.RBrace && p.peek().kind != TokKind.Eof {
+                let st = p.peek()
+                if st.kind == TokKind.Ident && st.text == "let" {
+                    p.advance()
+                    let vname = p.expect_kind(TokKind.Ident, "wgsl: expected variable name after let")?
+                    if p.peek().kind == TokKind.Colon {
+                        p.advance()
+                        let _opt_ty = p.parse_type()?
+                    }
+                    p.expect_kind(TokKind.Eq, "wgsl: expected '=' in let binding")?
+                    let eid = p.parse_expr()?
+                    p.expect_kind(TokKind.Semi, "wgsl: expected ';' after let binding")?
+                    p.module.stmts.push(LetStmt { name: vname.text, expr_id: eid })
+                } else if st.kind == TokKind.Ident && st.text == "return" {
+                    p.advance()
+                    if p.peek().kind == TokKind.Semi {
+                        p.advance()
+                        p.module.return_expr = -1
+                    } else {
+                        let reid = p.parse_expr()?
+                        p.expect_kind(TokKind.Semi, "wgsl: expected ';' after return")?
+                        p.module.return_expr = reid
+                    }
+                } else {
+                    return .Err("wgsl: unexpected statement starting with '${st.text}'")
+                }
+            }
+            let _rbrace = p.expect_kind(TokKind.RBrace, "wgsl: expected '}' to close function body")?
+        } else {
+            return .Err("wgsl: expected 'var' or 'fn', got '${kw.text}'")
+        }
+    }
+
+    if !found_entry {
+        return .Err("wgsl: shader module must define an entry point function")
+    }
+    .Ok(p.module)
+}
+
+// ============================================================================
+// Khronos SPIR-V 1.3 Binary Emitter
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct SpirvBinary {
+    pub words: Vec<i64>,
+    pub bytes: Bytes,
+    pub bound: i64,
+    pub instruction_count: i64,
+}
+
+@derive(Clone, Eq, Show)
+struct SpirvVarSlot {
+    name: str,
+    var_id: i64,
+    ty: ShaderType,
+    is_ssa: bool,
+    is_uniform_block: bool,
+}
+
+struct SpirvEmitter {
+    next_id: i64,
+    glsl_ext_id: i64,
+    entry_fn_id: i64,
+    ty_void: i64,
+    ty_i32: i64,
+    const_i32_0: i64,
+    ty_f32: i64,
+    ty_vec2: i64,
+    ty_vec3: i64,
+    ty_vec4: i64,
+    ty_fn_void: i64,
+    ty_ptr_in_f32: i64,
+    ty_ptr_in_vec2: i64,
+    ty_ptr_in_vec3: i64,
+    ty_ptr_in_vec4: i64,
+    ty_ptr_priv_f32: i64,
+    ty_ptr_priv_vec2: i64,
+    ty_ptr_priv_vec3: i64,
+    ty_ptr_priv_vec4: i64,
+    ty_ptr_out_f32: i64,
+    ty_ptr_out_vec2: i64,
+    ty_ptr_out_vec3: i64,
+    ty_ptr_out_vec4: i64,
+    ty_ptr_uni_f32: i64,
+    ty_ptr_uni_vec2: i64,
+    ty_ptr_uni_vec3: i64,
+    ty_ptr_uni_vec4: i64,
+    out_var_id: i64,
+    const_bits: Vec<i64>,
+    const_ids: Vec<i64>,
+    decls_consts: Vec<i64>,
+    body_words: Vec<i64>,
+    var_slots: Vec<SpirvVarSlot>,
+}
+
+impl SpirvEmitter {
+    fn alloc_id(mut self) -> i64
+        ensures { id => id >= 1 }
+    {
+        let id = self.next_id
+        self.next_id += 1
+        if id < 1 { 1 } else { id }
+    }
+
+    fn type_id_for(self, ty: ShaderType) -> i64 {
+        match ty {
+            ShaderType.Void => self.ty_void,
+            ShaderType.Float => self.ty_f32,
+            ShaderType.Vec2 => self.ty_vec2,
+            ShaderType.Vec3 => self.ty_vec3,
+            ShaderType.Vec4 => self.ty_vec4,
+        }
+    }
+
+    fn ptr_in_id_for(self, ty: ShaderType) -> i64 {
+        match ty {
+            ShaderType.Vec2 => self.ty_ptr_in_vec2,
+            ShaderType.Vec3 => self.ty_ptr_in_vec3,
+            ShaderType.Vec4 => self.ty_ptr_in_vec4,
+            _ => self.ty_ptr_in_f32,
+        }
+    }
+
+    fn ptr_priv_id_for(self, ty: ShaderType) -> i64 {
+        match ty {
+            ShaderType.Vec2 => self.ty_ptr_priv_vec2,
+            ShaderType.Vec3 => self.ty_ptr_priv_vec3,
+            ShaderType.Vec4 => self.ty_ptr_priv_vec4,
+            _ => self.ty_ptr_priv_f32,
+        }
+    }
+
+    fn ptr_out_id_for(self, ty: ShaderType) -> i64 {
+        match ty {
+            ShaderType.Vec2 => self.ty_ptr_out_vec2,
+            ShaderType.Vec3 => self.ty_ptr_out_vec3,
+            ShaderType.Vec4 => self.ty_ptr_out_vec4,
+            _ => self.ty_ptr_out_f32,
+        }
+    }
+
+    fn ptr_uni_id_for(self, ty: ShaderType) -> i64 {
+        match ty {
+            ShaderType.Vec2 => self.ty_ptr_uni_vec2,
+            ShaderType.Vec3 => self.ty_ptr_uni_vec3,
+            ShaderType.Vec4 => self.ty_ptr_uni_vec4,
+            _ => self.ty_ptr_uni_f32,
+        }
+    }
+
+    fn get_or_add_f32_const(mut self, val: f64) -> i64 {
+        let bits = f64_to_f32_bits(val)
+        let n = self.const_bits.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            if self.const_bits[i] == bits {
+                return self.const_ids[i]
+            }
+            i += 1
+        }
+        let cid = self.alloc_id()
+        self.const_bits.push(bits)
+        self.const_ids.push(cid)
+        self.decls_consts.push(spirv_inst_word(OP_CONSTANT, 4))
+        self.decls_consts.push(self.ty_f32)
+        self.decls_consts.push(cid)
+        self.decls_consts.push(bits)
+        cid
+    }
+
+    fn emit_extract(mut self, vec_id: i64, comp_idx: i64) -> i64 {
+        let res = self.alloc_id()
+        self.body_words.push(spirv_inst_word(OP_COMPOSITE_EXTRACT, 5))
+        self.body_words.push(self.ty_f32)
+        self.body_words.push(res)
+        self.body_words.push(vec_id)
+        self.body_words.push(comp_idx)
+        res
+    }
+
+    fn emit_splat(mut self, scalar_id: i64, target_ty: ShaderType) -> i64 {
+        if target_ty == ShaderType.Float {
+            return scalar_id
+        }
+        let count = match target_ty {
+            ShaderType.Vec2 => 2,
+            ShaderType.Vec3 => 3,
+            _ => 4,
+        }
+        let res = self.alloc_id()
+        self.body_words.push(spirv_inst_word(OP_COMPOSITE_CONSTRUCT, 3 + count))
+        self.body_words.push(self.type_id_for(target_ty))
+        self.body_words.push(res)
+        let mut i = 0
+        while i < count invariant { i >= 0 } {
+            self.body_words.push(scalar_id)
+            i += 1
+        }
+        res
+    }
+
+    fn emit_expr(mut self, module: ShaderModule, expr_id: i64) -> i64 {
+        let node = module.exprs[expr_id]
+        match node.kind {
+            ExprKind.FloatLit => {
+                self.get_or_add_f32_const(node.float_val)
+            }
+            ExprKind.Var => {
+                let n = self.var_slots.len().to_i64()
+                let mut i = n - 1
+                while i >= 0 {
+                    let slot = self.var_slots[i]
+                    if slot.name == node.name {
+                        if slot.is_ssa {
+                            return slot.var_id
+                        } else if slot.is_uniform_block {
+                            let member_ptr = self.alloc_id()
+                            self.body_words.push(spirv_inst_word(OP_ACCESS_CHAIN, 5))
+                            self.body_words.push(self.ptr_uni_id_for(slot.ty))
+                            self.body_words.push(member_ptr)
+                            self.body_words.push(slot.var_id)
+                            self.body_words.push(self.const_i32_0)
+                            let res = self.alloc_id()
+                            self.body_words.push(spirv_inst_word(OP_LOAD, 4))
+                            self.body_words.push(self.type_id_for(slot.ty))
+                            self.body_words.push(res)
+                            self.body_words.push(member_ptr)
+                            return res
+                        } else {
+                            let res = self.alloc_id()
+                            self.body_words.push(spirv_inst_word(OP_LOAD, 4))
+                            self.body_words.push(self.type_id_for(slot.ty))
+                            self.body_words.push(res)
+                            self.body_words.push(slot.var_id)
+                            return res
+                        }
+                    }
+                    i -= 1
+                }
+                self.get_or_add_f32_const(0.0)
+            }
+            ExprKind.Neg => {
+                let a = self.emit_expr(module, node.args[0])
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_FNEGATE, 4))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                self.body_words.push(a)
+                res
+            }
+            ExprKind.Add | ExprKind.Sub | ExprKind.Mul | ExprKind.Div => {
+                let lhs_node = module.exprs[node.args[0]]
+                let rhs_node = module.exprs[node.args[1]]
+                let mut lhs_id = self.emit_expr(module, node.args[0])
+                let mut rhs_id = self.emit_expr(module, node.args[1])
+
+                if node.kind == ExprKind.Mul && lhs_node.inferred_ty != ShaderType.Float && rhs_node.inferred_ty == ShaderType.Float {
+                    let res = self.alloc_id()
+                    self.body_words.push(spirv_inst_word(OP_VECTOR_TIMES_SCALAR, 5))
+                    self.body_words.push(self.type_id_for(node.inferred_ty))
+                    self.body_words.push(res)
+                    self.body_words.push(lhs_id)
+                    self.body_words.push(rhs_id)
+                    return res
+                }
+                if node.kind == ExprKind.Mul && lhs_node.inferred_ty == ShaderType.Float && rhs_node.inferred_ty != ShaderType.Float {
+                    let res = self.alloc_id()
+                    self.body_words.push(spirv_inst_word(OP_VECTOR_TIMES_SCALAR, 5))
+                    self.body_words.push(self.type_id_for(node.inferred_ty))
+                    self.body_words.push(res)
+                    self.body_words.push(rhs_id)
+                    self.body_words.push(lhs_id)
+                    return res
+                }
+                if lhs_node.inferred_ty == ShaderType.Float && node.inferred_ty != ShaderType.Float {
+                    lhs_id = self.emit_splat(lhs_id, node.inferred_ty)
+                }
+                if rhs_node.inferred_ty == ShaderType.Float && node.inferred_ty != ShaderType.Float {
+                    rhs_id = self.emit_splat(rhs_id, node.inferred_ty)
+                }
+                let op = match node.kind {
+                    ExprKind.Add => OP_FADD,
+                    ExprKind.Sub => OP_FSUB,
+                    ExprKind.Mul => OP_FMUL,
+                    _ => OP_FDIV,
+                }
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(op, 5))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                self.body_words.push(lhs_id)
+                self.body_words.push(rhs_id)
+                res
+            }
+            ExprKind.Vec2Ctor | ExprKind.Vec3Ctor | ExprKind.Vec4Ctor => {
+                let mut comps: Vec<i64> = Vec.new()
+                let argc = node.args.len().to_i64()
+                let mut i = 0
+                while i < argc invariant { i >= 0 } {
+                    let aid = node.args[i]
+                    let anode = module.exprs[aid]
+                    let aty = anode.inferred_ty
+                    let aval = self.emit_expr(module, aid)
+                    if aty == ShaderType.Float {
+                        comps.push(aval)
+                    } else if aty == ShaderType.Vec2 {
+                        comps.push(self.emit_extract(aval, 0))
+                        comps.push(self.emit_extract(aval, 1))
+                    } else if aty == ShaderType.Vec3 {
+                        comps.push(self.emit_extract(aval, 0))
+                        comps.push(self.emit_extract(aval, 1))
+                        comps.push(self.emit_extract(aval, 2))
+                    } else {
+                        comps.push(self.emit_extract(aval, 0))
+                        comps.push(self.emit_extract(aval, 1))
+                        comps.push(self.emit_extract(aval, 2))
+                        comps.push(self.emit_extract(aval, 3))
+                    }
+                    i += 1
+                }
+                let needed = match node.kind {
+                    ExprKind.Vec2Ctor => 2,
+                    ExprKind.Vec3Ctor => 3,
+                    _ => 4,
+                }
+                if comps.len().to_i64() == 1 && needed > 1 {
+                    let s0 = comps[0]
+                    while comps.len().to_i64() < needed {
+                        comps.push(s0)
+                    }
+                }
+                while comps.len().to_i64() < needed {
+                    comps.push(self.get_or_add_f32_const(0.0))
+                }
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_COMPOSITE_CONSTRUCT, 3 + needed))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                let mut k = 0
+                while k < needed invariant { k >= 0 } {
+                    self.body_words.push(comps[k])
+                    k += 1
+                }
+                res
+            }
+            ExprKind.Dot => {
+                let a = self.emit_expr(module, node.args[0])
+                let b = self.emit_expr(module, node.args[1])
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_DOT, 5))
+                self.body_words.push(self.ty_f32)
+                self.body_words.push(res)
+                self.body_words.push(a)
+                self.body_words.push(b)
+                res
+            }
+            ExprKind.Cross => {
+                let a = self.emit_expr(module, node.args[0])
+                let b = self.emit_expr(module, node.args[1])
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_EXT_INST, 7))
+                self.body_words.push(self.ty_vec3)
+                self.body_words.push(res)
+                self.body_words.push(self.glsl_ext_id)
+                self.body_words.push(GLSL450_CROSS)
+                self.body_words.push(a)
+                self.body_words.push(b)
+                res
+            }
+            ExprKind.Normalize => {
+                let a = self.emit_expr(module, node.args[0])
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_EXT_INST, 6))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                self.body_words.push(self.glsl_ext_id)
+                self.body_words.push(GLSL450_NORMALIZE)
+                self.body_words.push(a)
+                res
+            }
+            ExprKind.Length => {
+                let a = self.emit_expr(module, node.args[0])
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_EXT_INST, 6))
+                self.body_words.push(self.ty_f32)
+                self.body_words.push(res)
+                self.body_words.push(self.glsl_ext_id)
+                self.body_words.push(GLSL450_LENGTH)
+                self.body_words.push(a)
+                res
+            }
+            ExprKind.Abs => {
+                let a = self.emit_expr(module, node.args[0])
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_EXT_INST, 6))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                self.body_words.push(self.glsl_ext_id)
+                self.body_words.push(GLSL450_FABS)
+                self.body_words.push(a)
+                res
+            }
+            ExprKind.Max | ExprKind.Min | ExprKind.Reflect => {
+                let a = self.emit_expr(module, node.args[0])
+                let mut b = self.emit_expr(module, node.args[1])
+                let bnode = module.exprs[node.args[1]]
+                if bnode.inferred_ty == ShaderType.Float && node.inferred_ty != ShaderType.Float {
+                    b = self.emit_splat(b, node.inferred_ty)
+                }
+                let ext_op = match node.kind {
+                    ExprKind.Max => GLSL450_FMAX,
+                    ExprKind.Min => GLSL450_FMIN,
+                    _ => GLSL450_REFLECT,
+                }
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_EXT_INST, 7))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                self.body_words.push(self.glsl_ext_id)
+                self.body_words.push(ext_op)
+                self.body_words.push(a)
+                self.body_words.push(b)
+                res
+            }
+            ExprKind.Clamp | ExprKind.Mix => {
+                let a = self.emit_expr(module, node.args[0])
+                let mut b = self.emit_expr(module, node.args[1])
+                let mut c = self.emit_expr(module, node.args[2])
+                let bnode = module.exprs[node.args[1]]
+                let cnode = module.exprs[node.args[2]]
+                if bnode.inferred_ty == ShaderType.Float && node.inferred_ty != ShaderType.Float {
+                    b = self.emit_splat(b, node.inferred_ty)
+                }
+                if cnode.inferred_ty == ShaderType.Float && node.inferred_ty != ShaderType.Float {
+                    c = self.emit_splat(c, node.inferred_ty)
+                }
+                let ext_op = if node.kind == ExprKind.Clamp { GLSL450_FCLAMP } else { GLSL450_FMIX }
+                let res = self.alloc_id()
+                self.body_words.push(spirv_inst_word(OP_EXT_INST, 8))
+                self.body_words.push(self.type_id_for(node.inferred_ty))
+                self.body_words.push(res)
+                self.body_words.push(self.glsl_ext_id)
+                self.body_words.push(ext_op)
+                self.body_words.push(a)
+                self.body_words.push(b)
+                self.body_words.push(c)
+                res
+            }
+            ExprKind.Swizzle => {
+                let base = self.emit_expr(module, node.args[0])
+                if node.name == "x" || node.name == "r" {
+                    self.emit_extract(base, 0)
+                } else if node.name == "y" || node.name == "g" {
+                    self.emit_extract(base, 1)
+                } else if node.name == "z" || node.name == "b" {
+                    self.emit_extract(base, 2)
+                } else if node.name == "w" || node.name == "a" {
+                    self.emit_extract(base, 3)
+                } else if node.name == "xy" || node.name == "rg" {
+                    let c0 = self.emit_extract(base, 0)
+                    let c1 = self.emit_extract(base, 1)
+                    let res = self.alloc_id()
+                    self.body_words.push(spirv_inst_word(OP_COMPOSITE_CONSTRUCT, 5))
+                    self.body_words.push(self.ty_vec2)
+                    self.body_words.push(res)
+                    self.body_words.push(c0)
+                    self.body_words.push(c1)
+                    res
+                } else {
+                    let c0 = self.emit_extract(base, 0)
+                    let c1 = self.emit_extract(base, 1)
+                    let c2 = self.emit_extract(base, 2)
+                    let res = self.alloc_id()
+                    self.body_words.push(spirv_inst_word(OP_COMPOSITE_CONSTRUCT, 6))
+                    self.body_words.push(self.ty_vec3)
+                    self.body_words.push(res)
+                    self.body_words.push(c0)
+                    self.body_words.push(c1)
+                    self.body_words.push(c2)
+                    res
+                }
+            }
+        }
+    }
+}
+
+/// Compiles a parsed `ShaderModule` into a Khronos SPIR-V 1.3 binary (`SpirvBinary`).
+@sanctuary
+pub fn compile_to_spirv(module: ShaderModule) -> Result<SpirvBinary, str> {
+    let mut em = SpirvEmitter {
+        next_id: 1,
+        glsl_ext_id: 0,
+        entry_fn_id: 0,
+        ty_void: 0,
+        ty_i32: 0,
+        const_i32_0: 0,
+        ty_f32: 0,
+        ty_vec2: 0,
+        ty_vec3: 0,
+        ty_vec4: 0,
+        ty_fn_void: 0,
+        ty_ptr_in_f32: 0,
+        ty_ptr_in_vec2: 0,
+        ty_ptr_in_vec3: 0,
+        ty_ptr_in_vec4: 0,
+        ty_ptr_priv_f32: 0,
+        ty_ptr_priv_vec2: 0,
+        ty_ptr_priv_vec3: 0,
+        ty_ptr_priv_vec4: 0,
+        ty_ptr_out_f32: 0,
+        ty_ptr_out_vec2: 0,
+        ty_ptr_out_vec3: 0,
+        ty_ptr_out_vec4: 0,
+        ty_ptr_uni_f32: 0,
+        ty_ptr_uni_vec2: 0,
+        ty_ptr_uni_vec3: 0,
+        ty_ptr_uni_vec4: 0,
+        out_var_id: 0,
+        const_bits: Vec.new(),
+        const_ids: Vec.new(),
+        decls_consts: Vec.new(),
+        body_words: Vec.new(),
+        var_slots: Vec.new(),
+    }
+
+    em.glsl_ext_id = em.alloc_id()
+    em.entry_fn_id = em.alloc_id()
+    em.ty_void = em.alloc_id()
+    em.ty_i32 = em.alloc_id()
+    em.const_i32_0 = em.alloc_id()
+    em.ty_f32 = em.alloc_id()
+    em.ty_vec2 = em.alloc_id()
+    em.ty_vec3 = em.alloc_id()
+    em.ty_vec4 = em.alloc_id()
+    em.ty_fn_void = em.alloc_id()
+    em.ty_ptr_in_f32 = em.alloc_id()
+    em.ty_ptr_in_vec2 = em.alloc_id()
+    em.ty_ptr_in_vec3 = em.alloc_id()
+    em.ty_ptr_in_vec4 = em.alloc_id()
+    em.ty_ptr_priv_f32 = em.alloc_id()
+    em.ty_ptr_priv_vec2 = em.alloc_id()
+    em.ty_ptr_priv_vec3 = em.alloc_id()
+    em.ty_ptr_priv_vec4 = em.alloc_id()
+    em.ty_ptr_out_f32 = em.alloc_id()
+    em.ty_ptr_out_vec2 = em.alloc_id()
+    em.ty_ptr_out_vec3 = em.alloc_id()
+    em.ty_ptr_out_vec4 = em.alloc_id()
+    em.ty_ptr_uni_f32 = em.alloc_id()
+    em.ty_ptr_uni_vec2 = em.alloc_id()
+    em.ty_ptr_uni_vec3 = em.alloc_id()
+    em.ty_ptr_uni_vec4 = em.alloc_id()
+
+    // Allocate interface & uniform variables
+    let mut interface_ids: Vec<i64> = Vec.new()
+    let mut debug_words: Vec<i64> = Vec.new()
+    let mut decor_words: Vec<i64> = Vec.new()
+    let mut struct_type_words: Vec<i64> = Vec.new()
+    let mut var_words: Vec<i64> = Vec.new()
+
+    // OpName for entry point
+    let ename_words = encode_spirv_string(module.entry_name)
+    debug_words.push(spirv_inst_word(OP_NAME, 2 + ename_words.len().to_i64()))
+    debug_words.push(em.entry_fn_id)
+    let mut ei = 0
+    while ei < ename_words.len().to_i64() invariant { ei >= 0 } {
+        debug_words.push(ename_words[ei])
+        ei += 1
+    }
+
+    // Uniform variables: Khronos SPIR-V/Vulkan requires Block-decorated OpTypeStruct in StorageClass Uniform
+    let un = module.uniforms.len().to_i64()
+    let mut ui = 0
+    while ui < un invariant { ui >= 0 } {
+        let u = module.uniforms[ui]
+        let struct_ty_id = em.alloc_id()
+        let ptr_struct_id = em.alloc_id()
+        let vid = em.alloc_id()
+        em.var_slots.push(SpirvVarSlot {
+            name: u.name.clone(),
+            var_id: vid,
+            ty: u.ty.clone(),
+            is_ssa: false,
+            is_uniform_block: true,
+        })
+        let uw = encode_spirv_string(u.name.clone())
+        debug_words.push(spirv_inst_word(OP_NAME, 2 + uw.len().to_i64()))
+        debug_words.push(vid)
+        let mut wi = 0
+        while wi < uw.len().to_i64() invariant { wi >= 0 } {
+            debug_words.push(uw[wi])
+            wi += 1
+        }
+        // Decorate uniform wrapper struct with Block + member 0 Offset 0
+        decor_words.push(spirv_inst_word(OP_DECORATE, 3))
+        decor_words.push(struct_ty_id)
+        decor_words.push(DECORATION_BLOCK)
+        decor_words.push(spirv_inst_word(OP_MEMBER_DECORATE, 5))
+        decor_words.push(struct_ty_id)
+        decor_words.push(0)
+        decor_words.push(DECORATION_OFFSET)
+        decor_words.push(0)
+        // Decorate variable with DescriptorSet + Binding
+        decor_words.push(spirv_inst_word(OP_DECORATE, 4))
+        decor_words.push(vid)
+        decor_words.push(DECORATION_DESCRIPTOR_SET)
+        decor_words.push(u.group)
+        decor_words.push(spirv_inst_word(OP_DECORATE, 4))
+        decor_words.push(vid)
+        decor_words.push(DECORATION_BINDING)
+        decor_words.push(u.binding)
+        // OpTypeStruct %struct_ty_id %member_ty + OpTypePointer %ptr_struct_id Uniform %struct_ty_id
+        struct_type_words.push(spirv_inst_word(OP_TYPE_STRUCT, 3))
+        struct_type_words.push(struct_ty_id)
+        struct_type_words.push(em.type_id_for(u.ty.clone()))
+        struct_type_words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+        struct_type_words.push(ptr_struct_id)
+        struct_type_words.push(STORAGE_UNIFORM)
+        struct_type_words.push(struct_ty_id)
+        // OpVariable %ptr_struct_id %vid Uniform
+        var_words.push(spirv_inst_word(OP_VARIABLE, 4))
+        var_words.push(ptr_struct_id)
+        var_words.push(vid)
+        var_words.push(STORAGE_UNIFORM)
+        ui += 1
+    }
+
+    // Stage input parameters (GLCompute forbids Input/Location variables — use Private storage for compute params)
+    let pn = module.params.len().to_i64()
+    let mut pi = 0
+    while pi < pn invariant { pi >= 0 } {
+        let param = module.params[pi]
+        let vid = em.alloc_id()
+        em.var_slots.push(SpirvVarSlot {
+            name: param.name.clone(),
+            var_id: vid,
+            ty: param.ty.clone(),
+            is_ssa: false,
+            is_uniform_block: false,
+        })
+        if module.stage == ShaderStage.Compute {
+            var_words.push(spirv_inst_word(OP_VARIABLE, 4))
+            var_words.push(em.ptr_priv_id_for(param.ty.clone()))
+            var_words.push(vid)
+            var_words.push(STORAGE_PRIVATE)
+        } else {
+            interface_ids.push(vid)
+            decor_words.push(spirv_inst_word(OP_DECORATE, 4))
+            decor_words.push(vid)
+            decor_words.push(DECORATION_LOCATION)
+            decor_words.push(param.location)
+            var_words.push(spirv_inst_word(OP_VARIABLE, 4))
+            var_words.push(em.ptr_in_id_for(param.ty.clone()))
+            var_words.push(vid)
+            var_words.push(STORAGE_INPUT)
+        }
+        pi += 1
+    }
+
+    // Stage output variable (matches module.return_ty exactly; omitted for Compute / Void)
+    if module.return_ty != ShaderType.Void && module.stage != ShaderStage.Compute {
+        em.out_var_id = em.alloc_id()
+        interface_ids.push(em.out_var_id)
+        decor_words.push(spirv_inst_word(OP_DECORATE, 4))
+        decor_words.push(em.out_var_id)
+        decor_words.push(DECORATION_LOCATION)
+        decor_words.push(0)
+        var_words.push(spirv_inst_word(OP_VARIABLE, 4))
+        var_words.push(em.ptr_out_id_for(module.return_ty))
+        var_words.push(em.out_var_id)
+        var_words.push(STORAGE_OUTPUT)
+    }
+
+    // Emit function body SSA instructions
+    let label_id = em.alloc_id()
+    em.body_words.push(spirv_inst_word(OP_FUNCTION, 5))
+    em.body_words.push(em.ty_void)
+    em.body_words.push(em.entry_fn_id)
+    em.body_words.push(0) // FunctionControl None
+    em.body_words.push(em.ty_fn_void)
+
+    em.body_words.push(spirv_inst_word(OP_LABEL, 2))
+    em.body_words.push(label_id)
+
+    let sn = module.stmts.len().to_i64()
+    let mut si = 0
+    while si < sn invariant { si >= 0 } {
+        let st = module.stmts[si]
+        let ssa_id = em.emit_expr(module.clone(), st.expr_id)
+        let snode = module.exprs[st.expr_id]
+        let sty = snode.inferred_ty
+        em.var_slots.push(SpirvVarSlot {
+            name: st.name.clone(),
+            var_id: ssa_id,
+            ty: sty,
+            is_ssa: true,
+            is_uniform_block: false,
+        })
+        si += 1
+    }
+
+    if module.return_expr >= 0 && em.out_var_id > 0 {
+        let mut ret_val = em.emit_expr(module.clone(), module.return_expr)
+        let rnode = module.exprs[module.return_expr]
+        let rty = rnode.inferred_ty
+        if rty != module.return_ty {
+            if rty == ShaderType.Float {
+                ret_val = em.emit_splat(ret_val, module.return_ty)
+            } else if rty == ShaderType.Vec3 && module.return_ty == ShaderType.Vec4 {
+                let cx = em.emit_extract(ret_val, 0)
+                let cy = em.emit_extract(ret_val, 1)
+                let cz = em.emit_extract(ret_val, 2)
+                let one = em.get_or_add_f32_const(1.0)
+                let promoted = em.alloc_id()
+                em.body_words.push(spirv_inst_word(OP_COMPOSITE_CONSTRUCT, 7))
+                em.body_words.push(em.ty_vec4)
+                em.body_words.push(promoted)
+                em.body_words.push(cx)
+                em.body_words.push(cy)
+                em.body_words.push(cz)
+                em.body_words.push(one)
+                ret_val = promoted
+            }
+        }
+        em.body_words.push(spirv_inst_word(OP_STORE, 3))
+        em.body_words.push(em.out_var_id)
+        em.body_words.push(ret_val)
+    }
+
+    em.body_words.push(spirv_inst_word(OP_RETURN, 1))
+    em.body_words.push(spirv_inst_word(OP_FUNCTION_END, 1))
+
+    // Assemble final SPIR-V 1.3 word stream in Khronos logical layout order:
+    // 1. Header (5 words)
+    // 2. OpCapability
+    // 3. OpExtInstImport
+    // 4. OpMemoryModel
+    // 5. OpEntryPoint
+    // 6. OpExecutionMode
+    // 7. Debug (OpName)
+    // 8. Annotations (OpDecorate)
+    // 9. Types, Constants, Global Variables
+    // 10. Function Definitions
+    let bound = em.next_id
+    let mut words: Vec<i64> = Vec.new()
+
+    // 1. Header
+    words.push(SPIRV_MAGIC)
+    words.push(SPIRV_VERSION_1_3)
+    words.push(SPIRV_GENERATOR_STONE)
+    words.push(bound)
+    words.push(SPIRV_SCHEMA)
+
+    // 2. OpCapability Shader
+    words.push(spirv_inst_word(OP_CAPABILITY, 2))
+    words.push(CAP_SHADER)
+
+    // 3. OpExtInstImport %glsl "GLSL.std.450"
+    let glsl_str = encode_spirv_string("GLSL.std.450")
+    words.push(spirv_inst_word(OP_EXT_INST_IMPORT, 2 + glsl_str.len().to_i64()))
+    words.push(em.glsl_ext_id)
+    let mut gi = 0
+    while gi < glsl_str.len().to_i64() invariant { gi >= 0 } {
+        words.push(glsl_str[gi])
+        gi += 1
+    }
+
+    // 4. OpMemoryModel Logical GLSL450
+    words.push(spirv_inst_word(OP_MEMORY_MODEL, 3))
+    words.push(ADDR_MODEL_LOGICAL)
+    words.push(MEM_MODEL_GLSL450)
+
+    // 5. OpEntryPoint
+    let exec_model = match module.stage {
+        ShaderStage.Vertex => EXEC_MODEL_VERTEX,
+        ShaderStage.Fragment => EXEC_MODEL_FRAGMENT,
+        ShaderStage.Compute => EXEC_MODEL_GLCOMPUTE,
+    }
+    let ep_wc = 3 + ename_words.len().to_i64() + interface_ids.len().to_i64()
+    words.push(spirv_inst_word(OP_ENTRY_POINT, ep_wc))
+    words.push(exec_model)
+    words.push(em.entry_fn_id)
+    let mut epi = 0
+    while epi < ename_words.len().to_i64() invariant { epi >= 0 } {
+        words.push(ename_words[epi])
+        epi += 1
+    }
+    let mut ii = 0
+    while ii < interface_ids.len().to_i64() invariant { ii >= 0 } {
+        words.push(interface_ids[ii])
+        ii += 1
+    }
+
+    // 6. OpExecutionMode
+    if module.stage == ShaderStage.Fragment {
+        words.push(spirv_inst_word(OP_EXECUTION_MODE, 3))
+        words.push(em.entry_fn_id)
+        words.push(EXEC_MODE_ORIGIN_UPPER_LEFT)
+    } else if module.stage == ShaderStage.Compute {
+        words.push(spirv_inst_word(OP_EXECUTION_MODE, 6))
+        words.push(em.entry_fn_id)
+        words.push(EXEC_MODE_LOCAL_SIZE)
+        words.push(module.workgroup_x)
+        words.push(module.workgroup_y)
+        words.push(module.workgroup_z)
+    }
+
+    // 7. Debug
+    let mut di = 0
+    while di < debug_words.len().to_i64() invariant { di >= 0 } {
+        words.push(debug_words[di])
+        di += 1
+    }
+
+    // 8. Annotations
+    let mut ai = 0
+    while ai < decor_words.len().to_i64() invariant { ai >= 0 } {
+        words.push(decor_words[ai])
+        ai += 1
+    }
+
+    // 9. Types
+    words.push(spirv_inst_word(OP_TYPE_VOID, 2))
+    words.push(em.ty_void)
+
+    words.push(spirv_inst_word(OP_TYPE_FUNCTION, 3))
+    words.push(em.ty_fn_void)
+    words.push(em.ty_void)
+
+    words.push(spirv_inst_word(OP_TYPE_INT, 4))
+    words.push(em.ty_i32)
+    words.push(32)
+    words.push(1)
+
+    words.push(spirv_inst_word(OP_CONSTANT, 4))
+    words.push(em.ty_i32)
+    words.push(em.const_i32_0)
+    words.push(0)
+
+    words.push(spirv_inst_word(OP_TYPE_FLOAT, 3))
+    words.push(em.ty_f32)
+    words.push(32)
+
+    words.push(spirv_inst_word(OP_TYPE_VECTOR, 4))
+    words.push(em.ty_vec2)
+    words.push(em.ty_f32)
+    words.push(2)
+
+    words.push(spirv_inst_word(OP_TYPE_VECTOR, 4))
+    words.push(em.ty_vec3)
+    words.push(em.ty_f32)
+    words.push(3)
+
+    words.push(spirv_inst_word(OP_TYPE_VECTOR, 4))
+    words.push(em.ty_vec4)
+    words.push(em.ty_f32)
+    words.push(4)
+
+    // Pointer types
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_in_f32)
+    words.push(STORAGE_INPUT)
+    words.push(em.ty_f32)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_in_vec2)
+    words.push(STORAGE_INPUT)
+    words.push(em.ty_vec2)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_in_vec3)
+    words.push(STORAGE_INPUT)
+    words.push(em.ty_vec3)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_in_vec4)
+    words.push(STORAGE_INPUT)
+    words.push(em.ty_vec4)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_priv_f32)
+    words.push(STORAGE_PRIVATE)
+    words.push(em.ty_f32)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_priv_vec2)
+    words.push(STORAGE_PRIVATE)
+    words.push(em.ty_vec2)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_priv_vec3)
+    words.push(STORAGE_PRIVATE)
+    words.push(em.ty_vec3)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_priv_vec4)
+    words.push(STORAGE_PRIVATE)
+    words.push(em.ty_vec4)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_out_f32)
+    words.push(STORAGE_OUTPUT)
+    words.push(em.ty_f32)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_out_vec2)
+    words.push(STORAGE_OUTPUT)
+    words.push(em.ty_vec2)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_out_vec3)
+    words.push(STORAGE_OUTPUT)
+    words.push(em.ty_vec3)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_out_vec4)
+    words.push(STORAGE_OUTPUT)
+    words.push(em.ty_vec4)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_uni_f32)
+    words.push(STORAGE_UNIFORM)
+    words.push(em.ty_f32)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_uni_vec2)
+    words.push(STORAGE_UNIFORM)
+    words.push(em.ty_vec2)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_uni_vec3)
+    words.push(STORAGE_UNIFORM)
+    words.push(em.ty_vec3)
+
+    words.push(spirv_inst_word(OP_TYPE_POINTER, 4))
+    words.push(em.ty_ptr_uni_vec4)
+    words.push(STORAGE_UNIFORM)
+    words.push(em.ty_vec4)
+
+    // Uniform Block struct & pointer types
+    let mut sti = 0
+    while sti < struct_type_words.len().to_i64() invariant { sti >= 0 } {
+        words.push(struct_type_words[sti])
+        sti += 1
+    }
+
+    // Constants
+    let mut ci = 0
+    while ci < em.decls_consts.len().to_i64() invariant { ci >= 0 } {
+        words.push(em.decls_consts[ci])
+        ci += 1
+    }
+
+    // Global variables
+    let mut vi = 0
+    while vi < var_words.len().to_i64() invariant { vi >= 0 } {
+        words.push(var_words[vi])
+        vi += 1
+    }
+
+    // 10. Function body
+    let mut bi = 0
+    while bi < em.body_words.len().to_i64() invariant { bi >= 0 } {
+        words.push(em.body_words[bi])
+        bi += 1
+    }
+
+    // Serialize little-endian bytes & count instructions
+    let mut out = Bytes.new()
+    let wn = words.len().to_i64()
+    let mut wi = 0
+    while wi < wn invariant { wi >= 0 && wi <= wn } {
+        push_u32_le(mut out, words[wi])
+        wi += 1
+    }
+
+    let report = validate_spirv(out.clone())?
+    .Ok(SpirvBinary {
+        words: words,
+        bytes: out,
+        bound: bound,
+        instruction_count: report.instruction_count,
+    })
+}
+
+/// Convenience helper: parses WGSL source and compiles directly to Khronos SPIR-V 1.3 `Bytes`.
+@sanctuary
+pub fn compile_wgsl_to_spirv(source: str) -> Result<SpirvBinary, str> {
+    let module = parse_wgsl(source)?
+    compile_to_spirv(module)
+}
+
+// ============================================================================
+// SPIR-V 1.3 Binary Validator
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct SpirvReport {
+    pub magic: i64,
+    pub version: i64,
+    pub generator: i64,
+    pub bound: i64,
+    pub schema: i64,
+    pub word_count: i64,
+    pub instruction_count: i64,
+    pub function_count: i64,
+    pub has_capability: bool,
+    pub has_memory_model: bool,
+    pub has_entry_point: bool,
+}
+
+/// Validates a Khronos SPIR-V binary stream: checks 4-byte alignment, exact magic `0x07230203`,
+/// version, bound, schema `0`, instruction word-count framing, required sections
+/// (`OpCapability`, `OpMemoryModel`, `OpEntryPoint`), and balanced `OpFunction`/`OpFunctionEnd`.
+@sanctuary
+pub fn validate_spirv(data: Bytes) -> Result<SpirvReport, str> {
+    let n = data.len().to_i64()
+    if n < 20 {
+        return .Err("spirv: binary shorter than 20-byte header")
+    }
+    if (n % 4) != 0 {
+        return .Err("spirv: binary byte length not a multiple of 4")
+    }
+    let magic = read_u32_le(data.clone(), 0)
+    if magic != SPIRV_MAGIC {
+        return .Err("spirv: invalid magic word (expected 0x07230203)")
+    }
+    let version = read_u32_le(data.clone(), 4)
+    if version < 0x00010000 || version > 0x00010600 {
+        return .Err("spirv: unsupported SPIR-V version")
+    }
+    let generator = read_u32_le(data.clone(), 8)
+    let bound = read_u32_le(data.clone(), 12)
+    if bound <= 0 {
+        return .Err("spirv: ID bound must be > 0")
+    }
+    let schema = read_u32_le(data.clone(), 16)
+    if schema != 0 {
+        return .Err("spirv: schema must be 0")
+    }
+
+    let total_words = n / 4
+    let mut wpos: i64 = 5
+    let mut inst_count: i64 = 0
+    let mut fn_count: i64 = 0
+    let mut in_fn = false
+    let mut has_cap = false
+    let mut has_mem = false
+    let mut has_ep = false
+
+    while wpos < total_words invariant { wpos >= 5 && wpos <= total_words } {
+        let head = read_u32_le(data.clone(), wpos * 4)
+        let wc = spirv_inst_word_count(head)
+        let op = spirv_inst_opcode(head)
+        if wc < 1 {
+            return .Err("spirv: instruction with zero word count")
+        }
+        if wpos + wc > total_words {
+            return .Err("spirv: truncated instruction exceeds stream length")
+        }
+
+        if op == OP_CAPABILITY {
+            if wc < 2 {
+                return .Err("spirv: malformed OpCapability")
+            }
+            has_cap = true
+        } else if op == OP_MEMORY_MODEL {
+            if wc != 3 {
+                return .Err("spirv: malformed OpMemoryModel")
+            }
+            has_mem = true
+        } else if op == OP_ENTRY_POINT {
+            if wc < 4 {
+                return .Err("spirv: malformed OpEntryPoint")
+            }
+            let fn_id = read_u32_le(data.clone(), (wpos + 2) * 4)
+            if fn_id <= 0 || fn_id >= bound {
+                return .Err("spirv: OpEntryPoint function ID out of bound")
+            }
+            has_ep = true
+        } else if op == OP_FUNCTION {
+            if in_fn {
+                return .Err("spirv: nested OpFunction without OpFunctionEnd")
+            }
+            if wc != 5 {
+                return .Err("spirv: malformed OpFunction")
+            }
+            let res_id = read_u32_le(data.clone(), (wpos + 2) * 4)
+            if res_id <= 0 || res_id >= bound {
+                return .Err("spirv: OpFunction result ID out of bound")
+            }
+            in_fn = true
+            fn_count += 1
+        } else if op == OP_FUNCTION_END {
+            if !in_fn {
+                return .Err("spirv: OpFunctionEnd outside function")
+            }
+            if wc != 1 {
+                return .Err("spirv: malformed OpFunctionEnd")
+            }
+            in_fn = false
+        } else if op == OP_TYPE_VOID || op == OP_TYPE_FLOAT || op == OP_TYPE_VECTOR || op == OP_TYPE_FUNCTION {
+            let tid = read_u32_le(data.clone(), (wpos + 1) * 4)
+            if tid <= 0 || tid >= bound {
+                return .Err("spirv: OpType result ID out of bound")
+            }
+        }
+
+        wpos += wc
+        inst_count += 1
+    }
+
+    if in_fn {
+        return .Err("spirv: unterminated OpFunction missing OpFunctionEnd")
+    }
+    if !has_cap || !has_mem || !has_ep {
+        return .Err("spirv: missing required OpCapability, OpMemoryModel, or OpEntryPoint")
+    }
+
+    .Ok(SpirvReport {
+        magic: magic,
+        version: version,
+        generator: generator,
+        bound: bound,
+        schema: schema,
+        word_count: total_words,
+        instruction_count: inst_count,
+        function_count: fn_count,
+        has_capability: has_cap,
+        has_memory_model: has_mem,
+        has_entry_point: has_ep,
+    })
+}
+
+// ============================================================================
+// Software Shader Evaluator (for Software GPU Execution)
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct ShaderVal {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+    pub lanes: i64,
+}
+
+impl ShaderVal {
+    @sanctuary
+    pub fn scalar(v: f64) -> ShaderVal {
+        ShaderVal { x: v, y: v, z: v, w: v, lanes: 1 }
+    }
+
+    @sanctuary
+    pub fn vec2(x: f64, y: f64) -> ShaderVal {
+        ShaderVal { x: x, y: y, z: 0.0, w: 0.0, lanes: 2 }
+    }
+
+    @sanctuary
+    pub fn vec3(x: f64, y: f64, z: f64) -> ShaderVal {
+        ShaderVal { x: x, y: y, z: z, w: 0.0, lanes: 3 }
+    }
+
+    @sanctuary
+    pub fn vec4(x: f64, y: f64, z: f64, w: f64) -> ShaderVal {
+        ShaderVal { x: x, y: y, z: z, w: w, lanes: 4 }
+    }
+}
+
+@derive(Clone, Show)
+pub struct ShaderBinding {
+    pub name: str,
+    pub val: ShaderVal,
+}
+
+@derive(Clone, Show)
+pub struct ShaderEnv {
+    pub bindings: Vec<ShaderBinding>,
+}
+
+impl ShaderEnv {
+    @sanctuary
+    pub fn new() -> ShaderEnv {
+        ShaderEnv { bindings: Vec.new() }
+    }
+
+    pub fn set(mut self, name: str, val: ShaderVal) {
+        self.bindings.push(ShaderBinding { name: name.clone(), val: val })
+    }
+
+    @sanctuary
+    pub fn get(self, name: str) -> ShaderVal {
+        let n = self.bindings.len().to_i64()
+        let mut i = n - 1
+        while i >= 0 {
+            let b = self.bindings[i]
+            if b.name == name {
+                return b.val
+            }
+            i -= 1
+        }
+        ShaderVal.scalar(0.0)
+    }
+}
+
+@sanctuary
+fn clamp_f(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@sanctuary
+fn max_f(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+@sanctuary
+fn min_f(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+@sanctuary
+fn eval_expr_node(module: ShaderModule, expr_id: i64, env: ShaderEnv) -> ShaderVal {
+    let node = module.exprs[expr_id]
+    match node.kind {
+        ExprKind.FloatLit => ShaderVal.scalar(node.float_val),
+        ExprKind.Var => env.get(node.name),
+        ExprKind.Neg => {
+            let a = eval_expr_node(module, node.args[0], env)
+            ShaderVal { x: -a.x, y: -a.y, z: -a.z, w: -a.w, lanes: a.lanes }
+        }
+        ExprKind.Add => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            let lanes = if a.lanes >= b.lanes { a.lanes } else { b.lanes }
+            ShaderVal { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w, lanes: lanes }
+        }
+        ExprKind.Sub => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            let lanes = if a.lanes >= b.lanes { a.lanes } else { b.lanes }
+            ShaderVal { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z, w: a.w - b.w, lanes: lanes }
+        }
+        ExprKind.Mul => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            let lanes = if a.lanes >= b.lanes { a.lanes } else { b.lanes }
+            ShaderVal { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z, w: a.w * b.w, lanes: lanes }
+        }
+        ExprKind.Div => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            let lanes = if a.lanes >= b.lanes { a.lanes } else { b.lanes }
+            let dx = if b.x == 0.0 { 0.0 } else { a.x / b.x }
+            let dy = if b.y == 0.0 { 0.0 } else { a.y / b.y }
+            let dz = if b.z == 0.0 { 0.0 } else { a.z / b.z }
+            let dw = if b.w == 0.0 { 0.0 } else { a.w / b.w }
+            ShaderVal { x: dx, y: dy, z: dz, w: dw, lanes: lanes }
+        }
+        ExprKind.Vec2Ctor | ExprKind.Vec3Ctor | ExprKind.Vec4Ctor => {
+            let mut cs: Vec<f64> = Vec.new()
+            let argc = node.args.len().to_i64()
+            let mut i = 0
+            while i < argc invariant { i >= 0 } {
+                let v = eval_expr_node(module.clone(), node.args[i], env.clone())
+                if v.lanes == 1 {
+                    cs.push(v.x)
+                } else if v.lanes == 2 {
+                    cs.push(v.x)
+                    cs.push(v.y)
+                } else if v.lanes == 3 {
+                    cs.push(v.x)
+                    cs.push(v.y)
+                    cs.push(v.z)
+                } else {
+                    cs.push(v.x)
+                    cs.push(v.y)
+                    cs.push(v.z)
+                    cs.push(v.w)
+                }
+                i += 1
+            }
+            let target = match node.kind {
+                ExprKind.Vec2Ctor => 2,
+                ExprKind.Vec3Ctor => 3,
+                _ => 4,
+            }
+            if cs.len().to_i64() == 1 {
+                let s = cs[0]
+                while cs.len().to_i64() < target {
+                    cs.push(s)
+                }
+            }
+            while cs.len().to_i64() < 4 {
+                cs.push(0.0)
+            }
+            ShaderVal { x: cs[0], y: cs[1], z: cs[2], w: cs[3], lanes: target }
+        }
+        ExprKind.Dot => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            let d = if a.lanes == 2 {
+                a.x * b.x + a.y * b.y
+            } else if a.lanes == 3 {
+                a.x * b.x + a.y * b.y + a.z * b.z
+            } else if a.lanes == 4 {
+                a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+            } else {
+                a.x * b.x
+            }
+            ShaderVal.scalar(d)
+        }
+        ExprKind.Cross => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            ShaderVal.vec3(
+                a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z,
+                a.x * b.y - a.y * b.x,
+            )
+        }
+        ExprKind.Length => {
+            let a = eval_expr_node(module, node.args[0], env)
+            let sq = if a.lanes == 2 {
+                a.x * a.x + a.y * a.y
+            } else if a.lanes == 3 {
+                a.x * a.x + a.y * a.y + a.z * a.z
+            } else if a.lanes == 4 {
+                a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
+            } else {
+                a.x * a.x
+            }
+            ShaderVal.scalar(sq.sqrt())
+        }
+        ExprKind.Normalize => {
+            let a = eval_expr_node(module, node.args[0], env)
+            let sq = if a.lanes == 2 {
+                a.x * a.x + a.y * a.y
+            } else if a.lanes == 3 {
+                a.x * a.x + a.y * a.y + a.z * a.z
+            } else if a.lanes == 4 {
+                a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w
+            } else {
+                a.x * a.x
+            }
+            let len = sq.sqrt()
+            if len == 0.0 {
+                a
+            } else {
+                ShaderVal { x: a.x / len, y: a.y / len, z: a.z / len, w: a.w / len, lanes: a.lanes }
+            }
+        }
+        ExprKind.Clamp => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let lo = eval_expr_node(module.clone(), node.args[1], env.clone())
+            let hi = eval_expr_node(module, node.args[2], env)
+            ShaderVal {
+                x: clamp_f(a.x, lo.x, hi.x),
+                y: clamp_f(a.y, lo.y, hi.y),
+                z: clamp_f(a.z, lo.z, hi.z),
+                w: clamp_f(a.w, lo.w, hi.w),
+                lanes: a.lanes,
+            }
+        }
+        ExprKind.Mix => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module.clone(), node.args[1], env.clone())
+            let t = eval_expr_node(module, node.args[2], env)
+            ShaderVal {
+                x: a.x + (b.x - a.x) * t.x,
+                y: a.y + (b.y - a.y) * t.y,
+                z: a.z + (b.z - a.z) * t.z,
+                w: a.w + (b.w - a.w) * t.w,
+                lanes: a.lanes,
+            }
+        }
+        ExprKind.Max => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            ShaderVal {
+                x: max_f(a.x, b.x),
+                y: max_f(a.y, b.y),
+                z: max_f(a.z, b.z),
+                w: max_f(a.w, b.w),
+                lanes: a.lanes,
+            }
+        }
+        ExprKind.Min => {
+            let a = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let b = eval_expr_node(module, node.args[1], env)
+            ShaderVal {
+                x: min_f(a.x, b.x),
+                y: min_f(a.y, b.y),
+                z: min_f(a.z, b.z),
+                w: min_f(a.w, b.w),
+                lanes: a.lanes,
+            }
+        }
+        ExprKind.Reflect => {
+            let inc = eval_expr_node(module.clone(), node.args[0], env.clone())
+            let nrm = eval_expr_node(module, node.args[1], env)
+            let d = inc.x * nrm.x + inc.y * nrm.y + inc.z * nrm.z
+            ShaderVal.vec3(
+                inc.x - 2.0 * d * nrm.x,
+                inc.y - 2.0 * d * nrm.y,
+                inc.z - 2.0 * d * nrm.z,
+            )
+        }
+        ExprKind.Abs => {
+            let a = eval_expr_node(module, node.args[0], env)
+            ShaderVal { x: a.x.abs(), y: a.y.abs(), z: a.z.abs(), w: a.w.abs(), lanes: a.lanes }
+        }
+        ExprKind.Swizzle => {
+            let a = eval_expr_node(module, node.args[0], env)
+            if node.name == "x" || node.name == "r" {
+                ShaderVal.scalar(a.x)
+            } else if node.name == "y" || node.name == "g" {
+                ShaderVal.scalar(a.y)
+            } else if node.name == "z" || node.name == "b" {
+                ShaderVal.scalar(a.z)
+            } else if node.name == "w" || node.name == "a" {
+                ShaderVal.scalar(a.w)
+            } else if node.name == "xy" || node.name == "rg" {
+                ShaderVal.vec2(a.x, a.y)
+            } else {
+                ShaderVal.vec3(a.x, a.y, a.z)
+            }
+        }
+    }
+}
+
+/// Evaluates a parsed `ShaderModule` on CPU with the given input/uniform environment.
+@sanctuary
+pub fn eval_shader(module: ShaderModule, initial_env: ShaderEnv) -> ShaderVal {
+    let mut env = initial_env.clone()
+    let sn = module.stmts.len().to_i64()
+    let mut i = 0
+    while i < sn invariant { i >= 0 } {
+        let st = module.stmts[i]
+        let v = eval_expr_node(module.clone(), st.expr_id, env.clone())
+        env.set(st.name, v)
+        i += 1
+    }
+    if module.return_expr >= 0 {
+        eval_expr_node(module, module.return_expr, env)
+    } else {
+        ShaderVal.vec4(0.0, 0.0, 0.0, 1.0)
+    }
+}
+
+// ============================================================================
+// Standalone Entry Point for Native Verification
+// ============================================================================
+
+pub fn main() -> i64 {
+    let wgsl = """
+@group(0) @binding(0) var<uniform> light_dir: vec3<f32>;
+@group(0) @binding(1) var<uniform> base_color: vec3<f32>;
+
+@fragment
+fn fs_main(@location(0) normal: vec3<f32>) -> vec4<f32> {
+    let n = normalize(normal);
+    let l = normalize(light_dir);
+    let ndotl = max(dot(n, l), 0.0);
+    let lit = base_color * (0.2 + 0.8 * ndotl);
+    return vec4<f32>(lit, 1.0);
+}
+"""
+    let bin = match compile_wgsl_to_spirv(wgsl) {
+        .Ok(b) => b,
+        .Err(_) => { return 1 }
+    }
+    if bin.words[0] != SPIRV_MAGIC || bin.words[1] != SPIRV_VERSION_1_3 {
+        return 2
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "spirv 1.3 header magic version opcodes and validator on fragment lighting shader" {
+    let wgsl = """
+// Cathedral stone Lambertian directional lighting fragment shader
+@group(0) @binding(0) var<uniform> light_dir: vec3<f32>;
+@group(0) @binding(1) var<uniform> base_color: vec3<f32>;
+
+@fragment
+fn fs_lit(@location(0) normal: vec3<f32>) -> vec4<f32> {
+    let n = normalize(normal);
+    let l = normalize(light_dir);
+    let diff = clamp(dot(n, l), 0.0, 1.0);
+    let ambient = vec3<f32>(0.15, 0.14, 0.18);
+    let lit = base_color * diff + ambient;
+    return vec4<f32>(lit, 1.0);
+}
+"""
+    let module = parse_wgsl(wgsl).unwrap()
+    assert module.stage == ShaderStage.Fragment
+    assert module.entry_name == "fs_lit"
+    assert module.uniforms.len().to_i64() == 2
+    assert module.params.len().to_i64() == 1
+
+    let bin = compile_to_spirv(module.clone()).unwrap()
+
+    // Exact Khronos SPIR-V 1.3 header verification (both words and little-endian Bytes!)
+    assert bin.words[0] == 0x07230203
+    assert bin.words[1] == 0x00010300
+    assert bin.words[2] == SPIRV_GENERATOR_STONE
+    assert bin.words[3] == bin.bound && bin.bound > 15
+    assert bin.words[4] == 0
+
+    // Verify exact little-endian magic bytes: 03 02 23 07
+    assert bin.bytes[0] == 0x03u8
+    assert bin.bytes[1] == 0x02u8
+    assert bin.bytes[2] == 0x23u8
+    assert bin.bytes[3] == 0x07u8
+    // Version 1.3 LE bytes: 00 03 01 00
+    assert bin.bytes[4] == 0x00u8
+    assert bin.bytes[5] == 0x03u8
+    assert bin.bytes[6] == 0x01u8
+    assert bin.bytes[7] == 0x00u8
+
+    // Verify OpCapability Shader immediately follows 5-word header
+    assert spirv_inst_opcode(bin.words[5]) == OP_CAPABILITY
+    assert spirv_inst_word_count(bin.words[5]) == 2
+    assert bin.words[6] == CAP_SHADER
+
+    // Full validator pass
+    let rep = validate_spirv(bin.bytes.clone()).unwrap()
+    assert rep.magic == 0x07230203
+    assert rep.version == 0x00010300
+    assert rep.schema == 0
+    assert rep.has_capability
+    assert rep.has_memory_model
+    assert rep.has_entry_point
+    assert rep.function_count == 1
+    assert rep.instruction_count > 25
+
+    // Software evaluator executes the exact same lighting math
+    let mut env = ShaderEnv.new()
+    env.set("normal", ShaderVal.vec3(0.0, 0.0, 2.0))
+    env.set("light_dir", ShaderVal.vec3(0.0, 0.0, 1.0))
+    env.set("base_color", ShaderVal.vec3(0.8, 0.6, 0.4))
+    let out = eval_shader(module, env)
+    assert (out.x - 0.95).abs() < 1.0e-6
+    assert (out.y - 0.74).abs() < 1.0e-6
+    assert (out.z - 0.58).abs() < 1.0e-6
+    assert (out.w - 1.0).abs() < 1.0e-6
+}
+
+test "vertex and compute shader stages emit valid spirv 1.3 with distinct execution models" {
+    let vs = """
+@group(0) @binding(0) var<uniform> offset: vec3<f32>;
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>) -> vec4<f32> {
+    let p = pos + offset;
+    return vec4<f32>(p.x, p.y, p.z, 1.0);
+}
+"""
+    let vs_bin = compile_wgsl_to_spirv(vs).unwrap()
+    let vs_rep = validate_spirv(vs_bin.bytes).unwrap()
+    assert vs_rep.magic == SPIRV_MAGIC && vs_rep.function_count == 1
+
+    let cs = """
+@group(0) @binding(0) var<uniform> scale: f32;
+
+@compute
+fn cs_step(@location(0) vel: vec3<f32>) {
+    let next_v = vel * scale;
+    return;
+}
+"""
+    let cs_bin = compile_wgsl_to_spirv(cs).unwrap()
+    let cs_rep = validate_spirv(cs_bin.bytes).unwrap()
+    assert cs_rep.magic == SPIRV_MAGIC && cs_rep.function_count == 1
+}
+
+test "ieee754 f32 constant encoding and spirv validator rejects corrupted binaries" {
+    assert f64_to_f32_bits(0.0) == 0x00000000
+    assert f64_to_f32_bits(1.0) == 0x3F800000
+    assert f64_to_f32_bits(-1.0) == 0xBF800000
+    assert f64_to_f32_bits(0.5) == 0x3F000000
+    assert f64_to_f32_bits(2.0) == 0x40000000
+
+    // Corrupted magic must fail validation
+    let mut bad = Bytes.new()
+    push_u32_le(mut bad, 0xDEADBEEF)
+    push_u32_le(mut bad, SPIRV_VERSION_1_3)
+    push_u32_le(mut bad, 0)
+    push_u32_le(mut bad, 10)
+    push_u32_le(mut bad, 0)
+    assert validate_spirv(bad).is_err()
+
+    // Non-multiple of 4 length must fail validation
+    let mut unaligned = Bytes.new()
+    unaligned.push(1u8)
+    unaligned.push(2u8)
+    assert validate_spirv(unaligned).is_err()
+
+    assert main() == 0
+}
+
+test "prop: spirv instruction header packing and f32/mix shader evaluation invariants" (seed: u64, mut rng: Tape) {
+    let op = rng.range(0, 500)
+    let wc = rng.range(1, 100)
+    let packed = spirv_inst_word(op, wc)
+    assert spirv_inst_opcode(packed) == op
+    assert spirv_inst_word_count(packed) == wc
+
+    let t_i = rng.range(0, 100)
+    let t = t_i.to_f64() / 100.0
+    let src = """
+@group(0) @binding(0) var<uniform> a: vec3<f32>;
+@group(0) @binding(1) var<uniform> b: vec3<f32>;
+@group(0) @binding(2) var<uniform> factor: f32;
+@fragment
+fn fs_mix() -> vec4<f32> {
+    let m = mix(a, b, clamp(factor, 0.0, 1.0));
+    return vec4<f32>(m, 1.0);
+}
+"""
+    let module = parse_wgsl(src).unwrap()
+    let mut env = ShaderEnv.new()
+    env.set("a", ShaderVal.vec3(0.0, 0.2, 0.4))
+    env.set("b", ShaderVal.vec3(1.0, 0.8, 0.6))
+    env.set("factor", ShaderVal.scalar(t))
+    let res = eval_shader(module, env)
+    assert (res.x - t).abs() < 1.0e-6
+    assert res.y >= 0.199999 && res.y <= 0.800001
+    assert (res.w - 1.0).abs() < 1.0e-6
+}
+
+test "SPIR-V 1.3 structural validity: Uniform Block struct, vec3 return, @compute workgroup_size, f32 subnormal/-0.0" {
+    // 1. f64_to_f32_bits: -0.0 and subnormals (1e-40 == 0x000116C2 == 71362, 2^-149 == 1)
+    assert f64_to_f32_bits(-0.0) == 0x80000000
+    assert f64_to_f32_bits(1.0e-40) == 71362
+    assert f64_to_f32_bits(1.401298464324817e-45) == 1
+
+    // 2. Fragment returning vec3<f32> emits Block-decorated Uniform struct & NO illegal OpCompositeConstruct vec4
+    let frag3 = """
+@group(0) @binding(0) var<uniform> tint: vec3<f32>;
+
+@fragment
+fn fs_rgb(@location(0) col: vec3<f32>) -> vec3<f32> {
+    return col * tint;
+}
+"""
+    let fbin = compile_wgsl_to_spirv(frag3).unwrap()
+    let mut saw_block = false
+    let mut saw_struct = false
+    let mut saw_uniform_var = false
+    let mut saw_uniform_const = false
+    let mut saw_bad_construct = false
+    let wn = fbin.words.len().to_i64()
+    let mut pc = 5
+    while pc < wn invariant { pc >= 5 } {
+        let op = spirv_inst_opcode(fbin.words[pc])
+        let wc = spirv_inst_word_count(fbin.words[pc])
+        if op == OP_DECORATE && wc == 3 && fbin.words[pc + 2] == DECORATION_BLOCK {
+            saw_block = true
+        }
+        if op == OP_TYPE_STRUCT {
+            saw_struct = true
+        }
+        if op == OP_VARIABLE && wc == 4 && fbin.words[pc + 3] == STORAGE_UNIFORM {
+            saw_uniform_var = true
+        }
+        if op == OP_VARIABLE && wc == 4 && fbin.words[pc + 3] == STORAGE_UNIFORM_CONSTANT {
+            saw_uniform_const = true
+        }
+        if op == OP_COMPOSITE_CONSTRUCT && wc == 7 {
+            saw_bad_construct = true
+        }
+        pc += wc
+    }
+    assert saw_block && saw_struct && saw_uniform_var && !saw_uniform_const && !saw_bad_construct
+
+    // 3. @compute honors @workgroup_size(16, 4, 2) and emits NO StorageClass Input or Location
+    let comp = """
+@group(0) @binding(0) var<uniform> factor: f32;
+
+@compute @workgroup_size(16, 4, 2)
+fn cs_custom(@location(0) x: f32) {
+    let y = x * factor;
+    return;
+}
+"""
+    let cbin = compile_wgsl_to_spirv(comp).unwrap()
+    let mut saw_local_size = false
+    let mut saw_input_var = false
+    let mut saw_location_dec = false
+    let cwn = cbin.words.len().to_i64()
+    pc = 5
+    while pc < cwn invariant { pc >= 5 } {
+        let op = spirv_inst_opcode(cbin.words[pc])
+        let wc = spirv_inst_word_count(cbin.words[pc])
+        if op == OP_EXECUTION_MODE && wc == 6 && cbin.words[pc + 2] == EXEC_MODE_LOCAL_SIZE {
+            assert cbin.words[pc + 3] == 16 && cbin.words[pc + 4] == 4 && cbin.words[pc + 5] == 2
+            saw_local_size = true
+        }
+        if op == OP_VARIABLE && wc == 4 && cbin.words[pc + 3] == STORAGE_INPUT {
+            saw_input_var = true
+        }
+        if op == OP_DECORATE && wc == 4 && cbin.words[pc + 2] == DECORATION_LOCATION {
+            saw_location_dec = true
+        }
+        pc += wc
+    }
+    assert saw_local_size && !saw_input_var && !saw_location_dec
+}

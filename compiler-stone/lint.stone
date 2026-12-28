@@ -1,0 +1,1152 @@
+/// Stone Static Linter (`compiler-stone/lint.stone`)
+///
+/// Comment- and string-aware static analyzer implementing 5 lint rules:
+///   - W001 (`unused-variable`): `let name = ...` / `let mut name = ...` (not `_`-prefixed)
+///     where `name` never appears again in the enclosing function body.
+///   - W002 (`unnecessary-mut`): `let mut name = ...` where `name` is never reassigned,
+///     mutated via field/index, passed as `mut name`, or mutated via a mutating method.
+///   - W003 (`empty-block`): empty `if ... {}`, `while ... {}`, `for ... {}` blocks.
+///   - W004 (`silent-catch`): `catch { _ => () }` or `catch { _ => {} }`.
+///   - W005 (`clone-in-loop`): `.clone()` inside a `while`/`for`/`loop` body.
+
+@derive(Clone, Eq, Show)
+pub struct LintWarning {
+    pub line: i64,
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Clone, Eq, Show)
+struct LintTok {
+    kind: i64,
+    text: str,
+    line: i64,
+}
+
+const LTK_IDENT: i64 = 1
+const LTK_NUM: i64 = 2
+const LTK_STR: i64 = 3
+const LTK_CHAR: i64 = 4
+const LTK_INTERP_IDENT: i64 = 5
+
+const LTK_LBRACE: i64 = 10
+const LTK_RBRACE: i64 = 11
+const LTK_LPAREN: i64 = 12
+const LTK_RPAREN: i64 = 13
+const LTK_LBRACKET: i64 = 14
+const LTK_RBRACKET: i64 = 15
+const LTK_DOT: i64 = 16
+const LTK_COMMA: i64 = 17
+const LTK_COLON: i64 = 18
+const LTK_SEMI: i64 = 19
+const LTK_FATARROW: i64 = 20
+const LTK_ARROW: i64 = 21
+
+const LTK_EQ: i64 = 30
+const LTK_ASSIGN_OP: i64 = 31
+const LTK_EQEQ: i64 = 32
+const LTK_OTHER: i64 = 40
+
+fn lint_is_digit(c: char) -> bool {
+    let code = c.to_i64()
+    code >= 48 && code <= 57
+}
+
+fn lint_is_alpha(c: char) -> bool {
+    let code = c.to_i64()
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+}
+
+fn lint_is_alnum(c: char) -> bool {
+    lint_is_alpha(c) || lint_is_digit(c)
+}
+
+fn lint_is_ws(c: char) -> bool {
+    let code = c.to_i64()
+    code == 32 || code == 9 || code == 10 || code == 13
+}
+
+fn lint_is_assign_op(kind: i64) -> bool {
+    kind == LTK_EQ || kind == LTK_ASSIGN_OP
+}
+
+fn lint_tok(kind: i64, text: str, line: i64) -> LintTok {
+    LintTok {
+        kind: kind,
+        text: text.clone(),
+        line: line,
+    }
+}
+
+fn lint_lex(src: str) -> Vec<LintTok> {
+    let chars = src.chars()
+    let n: i64 = chars.len().to_i64()
+    let mut toks: Vec<LintTok> = Vec.new()
+    let mut i: i64 = 0
+    let mut line: i64 = 1
+
+    while i < n {
+        let c = chars[i]
+
+        if lint_is_ws(c) {
+            if c == '\n' {
+                line += 1
+            }
+            i += 1
+            continue
+        }
+
+        // Line comment (`//` or `///`)
+        if c == '/' && i + 1 < n && chars[i + 1] == '/' {
+            i += 2
+            while i < n && chars[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+
+        // Nested block comment (`/* ... */`)
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            i += 2
+            let mut bdepth: i64 = 1
+            while i < n && bdepth > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    bdepth += 1
+                    i += 2
+                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    bdepth -= 1
+                    i += 2
+                } else {
+                    if chars[i] == '\n' {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+            continue
+        }
+
+        let start_line = line
+
+        // Identifier / keyword
+        if lint_is_alpha(c) {
+            let mut word = ""
+            while i < n && lint_is_alnum(chars[i]) {
+                word.push_str(chars[i].to_str())
+                i += 1
+            }
+            toks.push(lint_tok(LTK_IDENT, word, start_line))
+            continue
+        }
+
+        // Numeric literal
+        if lint_is_digit(c) {
+            let mut num = ""
+            while i < n && (lint_is_alnum(chars[i]) || chars[i] == '_') {
+                num.push_str(chars[i].to_str())
+                i += 1
+            }
+            if i + 1 < n && chars[i] == '.' && lint_is_digit(chars[i + 1]) {
+                num.push_str(".")
+                i += 1
+                while i < n && (lint_is_alnum(chars[i]) || chars[i] == '_') {
+                    num.push_str(chars[i].to_str())
+                    i += 1
+                }
+            }
+            toks.push(lint_tok(LTK_NUM, num, start_line))
+            continue
+        }
+
+        // String literal (with escapes and `${...}` interpolation identifier capture)
+        if c == '"' {
+            i += 1
+            let mut interp_idents: Vec<str> = Vec.new()
+            while i < n {
+                let sc = chars[i]
+                if sc == '\\' && i + 1 < n {
+                    if chars[i + 1] == '\n' {
+                        line += 1
+                    }
+                    i += 2
+                } else if sc == '"' {
+                    i += 1
+                    break
+                } else if sc == '$' && i + 1 < n && chars[i + 1] == '{' {
+                    i += 2
+                    let mut depth: i64 = 1
+                    while i < n && depth > 0 {
+                        let ic = chars[i]
+                        if ic == '\n' {
+                            line += 1
+                            i += 1
+                        } else if ic == '"' {
+                            i += 1
+                            while i < n {
+                                if chars[i] == '\\' && i + 1 < n {
+                                    i += 2
+                                } else if chars[i] == '"' {
+                                    i += 1
+                                    break
+                                } else {
+                                    if chars[i] == '\n' {
+                                        line += 1
+                                    }
+                                    i += 1
+                                }
+                            }
+                        } else if ic == '{' {
+                            depth += 1
+                            i += 1
+                        } else if ic == '}' {
+                            depth -= 1
+                            i += 1
+                        } else if lint_is_alpha(ic) {
+                            let mut iw = ""
+                            while i < n && lint_is_alnum(chars[i]) {
+                                iw.push_str(chars[i].to_str())
+                                i += 1
+                            }
+                            interp_idents.push(iw)
+                        } else {
+                            i += 1
+                        }
+                    }
+                } else {
+                    if sc == '\n' {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+            toks.push(lint_tok(LTK_STR, "\"\"", start_line))
+            let icnt = interp_idents.len().to_i64()
+            let mut k: i64 = 0
+            while k < icnt {
+                toks.push(lint_tok(LTK_INTERP_IDENT, interp_idents[k], start_line))
+                k += 1
+            }
+            continue
+        }
+
+        // Char literal
+        if c == '\'' {
+            if i + 1 < n && chars[i + 1] == '\\' && i + 3 < n && chars[i + 3] == '\'' {
+                i += 4
+            } else if i + 2 < n && chars[i + 2] == '\'' {
+                i += 3
+            } else {
+                i += 1
+            }
+            toks.push(lint_tok(LTK_CHAR, "''", start_line))
+            continue
+        }
+
+        // Three-character operators (`<<=`, `>>=`)
+        if i + 2 < n {
+            if c == '<' && chars[i + 1] == '<' && chars[i + 2] == '=' {
+                toks.push(lint_tok(LTK_ASSIGN_OP, "<<=", start_line))
+                i += 3
+                continue
+            }
+            if c == '>' && chars[i + 1] == '>' && chars[i + 2] == '=' {
+                toks.push(lint_tok(LTK_ASSIGN_OP, ">>=", start_line))
+                i += 3
+                continue
+            }
+        }
+
+        // Two-character operators
+        if i + 1 < n {
+            let nxt = chars[i + 1]
+            if c == '=' && nxt == '=' {
+                toks.push(lint_tok(LTK_EQEQ, "==", start_line))
+                i += 2
+                continue
+            }
+            if c == '=' && nxt == '>' {
+                toks.push(lint_tok(LTK_FATARROW, "=>", start_line))
+                i += 2
+                continue
+            }
+            if c == '-' && nxt == '>' {
+                toks.push(lint_tok(LTK_ARROW, "->", start_line))
+                i += 2
+                continue
+            }
+            if nxt == '=' && (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^') {
+                toks.push(lint_tok(LTK_ASSIGN_OP, c.to_str() + "=", start_line))
+                i += 2
+                continue
+            }
+            if (c == '!' && nxt == '=') || (c == '<' && nxt == '=') || (c == '>' && nxt == '=') ||
+               (c == '&' && nxt == '&') || (c == '|' && nxt == '|') || (c == ':' && nxt == ':') ||
+               (c == '.' && nxt == '.') || (c == '<' && nxt == '<') || (c == '>' && nxt == '>') ||
+               (c == '?' && nxt == '?') {
+                toks.push(lint_tok(LTK_OTHER, c.to_str() + nxt.to_str(), start_line))
+                i += 2
+                continue
+            }
+        }
+
+        // Single-character punctuation & operators
+        if c == '{' {
+            toks.push(lint_tok(LTK_LBRACE, "{", start_line))
+        } else if c == '}' {
+            toks.push(lint_tok(LTK_RBRACE, "}", start_line))
+        } else if c == '(' {
+            toks.push(lint_tok(LTK_LPAREN, "(", start_line))
+        } else if c == ')' {
+            toks.push(lint_tok(LTK_RPAREN, ")", start_line))
+        } else if c == '[' {
+            toks.push(lint_tok(LTK_LBRACKET, "[", start_line))
+        } else if c == ']' {
+            toks.push(lint_tok(LTK_RBRACKET, "]", start_line))
+        } else if c == '.' {
+            toks.push(lint_tok(LTK_DOT, ".", start_line))
+        } else if c == ',' {
+            toks.push(lint_tok(LTK_COMMA, ",", start_line))
+        } else if c == ':' {
+            toks.push(lint_tok(LTK_COLON, ":", start_line))
+        } else if c == ';' {
+            toks.push(lint_tok(LTK_SEMI, ";", start_line))
+        } else if c == '=' {
+            toks.push(lint_tok(LTK_EQ, "=", start_line))
+        } else {
+            toks.push(lint_tok(LTK_OTHER, c.to_str(), start_line))
+        }
+        i += 1
+    }
+
+    toks
+}
+
+fn lint_find_matching_brace(toks: Vec<LintTok>, open_idx: i64) -> i64 {
+    let n = toks.len().to_i64()
+    if open_idx < 0 || open_idx >= n || toks[open_idx].kind != LTK_LBRACE {
+        return -1
+    }
+    let mut depth: i64 = 0
+    let mut i = open_idx
+    while i < n {
+        if toks[i].kind == LTK_LBRACE {
+            depth += 1
+        } else if toks[i].kind == LTK_RBRACE {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn lint_find_matching_bracket(toks: Vec<LintTok>, open_idx: i64, limit: i64) -> i64 {
+    if open_idx < 0 || open_idx > limit || toks[open_idx].kind != LTK_LBRACKET {
+        return -1
+    }
+    let mut depth: i64 = 0
+    let mut i = open_idx
+    while i <= limit {
+        if toks[i].kind == LTK_LBRACKET {
+            depth += 1
+        } else if toks[i].kind == LTK_RBRACKET {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn lint_is_clause_kw(word: str) -> bool {
+    word == "needs" || word == "fails" || word == "requires" || word == "ensures" || word == "invariant"
+}
+
+fn lint_find_fn_body_open(toks: Vec<LintTok>, fn_idx: i64) -> i64 {
+    let n = toks.len().to_i64()
+    if fn_idx + 1 >= n || toks[fn_idx + 1].kind != LTK_IDENT {
+        return -1
+    }
+    let mut i = fn_idx + 2
+    let mut paren_depth: i64 = 0
+    let mut bracket_depth: i64 = 0
+    let mut seen_paren = false
+
+    while i < n {
+        let t = toks[i]
+        if t.kind == LTK_LPAREN {
+            paren_depth += 1
+            seen_paren = true
+            i += 1
+            continue
+        }
+        if t.kind == LTK_RPAREN {
+            if paren_depth > 0 {
+                paren_depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if t.kind == LTK_LBRACKET {
+            bracket_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == LTK_RBRACKET {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+            i += 1
+            continue
+        }
+
+        if paren_depth == 0 && bracket_depth == 0 {
+            // Skip contract/capability clauses (`needs { ... }`, `requires { ... }`, etc.)
+            if t.kind == LTK_IDENT && lint_is_clause_kw(t.text) && i + 1 < n && toks[i + 1].kind == LTK_LBRACE {
+                let close = lint_find_matching_brace(toks, i + 1)
+                if close < 0 {
+                    return -1
+                }
+                i = close + 1
+                continue
+            }
+            if t.kind == LTK_LBRACE {
+                if seen_paren {
+                    return i
+                }
+                return -1
+            }
+            if t.kind == LTK_SEMI {
+                return -1
+            }
+            if t.kind == LTK_IDENT && (t.text == "fn" || t.text == "struct" || t.text == "enum" || t.text == "const" || t.text == "test" || t.text == "verify" || t.text == "impl" || t.text == "pub" || t.text == "priv") {
+                return -1
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn lint_find_ctrl_body_open(toks: Vec<LintTok>, kw_idx: i64) -> i64 {
+    let n = toks.len().to_i64()
+    let mut i = kw_idx + 1
+    let mut paren_depth: i64 = 0
+    let mut bracket_depth: i64 = 0
+
+    while i < n {
+        let t = toks[i]
+        if t.kind == LTK_LPAREN {
+            paren_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == LTK_RPAREN {
+            if paren_depth > 0 {
+                paren_depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if t.kind == LTK_LBRACKET {
+            bracket_depth += 1
+            i += 1
+            continue
+        }
+        if t.kind == LTK_RBRACKET {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+            i += 1
+            continue
+        }
+
+        if paren_depth == 0 && bracket_depth == 0 {
+            // Skip `while cond invariant { ... } { body }`
+            if t.kind == LTK_IDENT && t.text == "invariant" && i + 1 < n && toks[i + 1].kind == LTK_LBRACE {
+                let close = lint_find_matching_brace(toks, i + 1)
+                if close < 0 {
+                    return -1
+                }
+                i = close + 1
+                continue
+            }
+            if t.kind == LTK_LBRACE {
+                return i
+            }
+            if t.kind == LTK_SEMI || t.kind == LTK_RBRACE {
+                return -1
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn lint_is_mutating_method(name: str) -> bool {
+    name == "push" || name == "pop" || name == "insert" || name == "remove" ||
+    name == "clear" || name == "sort" || name == "sort_by" || name == "push_str" ||
+    name == "push_byte" || name == "set" || name == "append" || name == "extend" ||
+    name == "swap" || name == "reverse" || name == "bump" || name == "inc" ||
+    name == "dec" || name == "write" || name == "resize" || name == "truncate"
+}
+
+fn lint_is_continuation_tok(t: LintTok) -> bool {
+    if t.kind == LTK_DOT || t.kind == LTK_EQEQ {
+        return true
+    }
+    if t.kind == LTK_IDENT {
+        return t.text == "else" || t.text == "catch" || t.text == "as" || t.text == "is"
+    }
+    if t.kind == LTK_OTHER {
+        return t.text == "+" || t.text == "-" || t.text == "*" || t.text == "/" || t.text == "%" ||
+               t.text == "&&" || t.text == "||" || t.text == "!=" || t.text == "<" || t.text == ">" ||
+               t.text == "<=" || t.text == ">=" || t.text == "&" || t.text == "|" || t.text == "^" ||
+               t.text == "<<" || t.text == ">>" || t.text == "??" || t.text == "?"
+    }
+    false
+}
+
+fn lint_is_trailing_cont_tok(t: LintTok) -> bool {
+    if t.kind == LTK_DOT || t.kind == LTK_EQ || t.kind == LTK_EQEQ || t.kind == LTK_COMMA {
+        return true
+    }
+    if t.kind == LTK_IDENT {
+        return t.text == "else" || t.text == "catch" || t.text == "as" || t.text == "is" ||
+               t.text == "move" || t.text == "view" || t.text == "try"
+    }
+    if t.kind == LTK_OTHER {
+        return t.text == "+" || t.text == "-" || t.text == "*" || t.text == "/" || t.text == "%" ||
+               t.text == "&&" || t.text == "||" || t.text == "!=" || t.text == "<" || t.text == ">" ||
+               t.text == "<=" || t.text == ">=" || t.text == "&" || t.text == "|" || t.text == "^" ||
+               t.text == "<<" || t.text == ">>" || t.text == "??" || t.text == "!"
+    }
+    false
+}
+
+fn lint_find_let_rhs_end(toks: Vec<LintTok>, eq_idx: i64, body_end: i64) -> i64 {
+    let mut i = eq_idx + 1
+    let mut brace_depth: i64 = 0
+    let mut paren_depth: i64 = 0
+    let mut bracket_depth: i64 = 0
+
+    while i < body_end {
+        let t = toks[i]
+        if t.kind == LTK_LBRACE {
+            brace_depth += 1
+        } else if t.kind == LTK_RBRACE {
+            if brace_depth == 0 {
+                return i
+            }
+            brace_depth -= 1
+        } else if t.kind == LTK_LPAREN {
+            paren_depth += 1
+        } else if t.kind == LTK_RPAREN {
+            if paren_depth > 0 {
+                paren_depth -= 1
+            }
+        } else if t.kind == LTK_LBRACKET {
+            bracket_depth += 1
+        } else if t.kind == LTK_RBRACKET {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+        } else if t.kind == LTK_SEMI && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            return i + 1
+        }
+
+        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            if i + 1 < body_end {
+                let nxt = toks[i + 1]
+                if nxt.line > t.line {
+                    if !lint_is_continuation_tok(nxt) && !lint_is_trailing_cont_tok(t) {
+                        return i + 1
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    body_end
+}
+
+fn lint_starts_with_underscore(name: str) -> bool {
+    let chars = name.chars()
+    if chars.is_empty() {
+        return false
+    }
+    chars[0] == '_'
+}
+
+fn lint_is_reserved_binding(name: str) -> bool {
+    name == "true" || name == "false" || name == "mut" || name == "move" || name == "view"
+}
+
+fn lint_check_body_bindings(toks: Vec<LintTok>, body_start: i64, body_end: i64, mut warnings: Vec<LintWarning>) {
+    let mut i = body_start + 1
+    while i < body_end {
+        if toks[i].kind != LTK_IDENT || toks[i].text != "let" {
+            i += 1
+            continue
+        }
+
+        let mut j = i + 1
+        let mut is_mut = false
+        if j < body_end && toks[j].kind == LTK_IDENT && toks[j].text == "mut" {
+            is_mut = true
+            j += 1
+        }
+
+        if j >= body_end || toks[j].kind != LTK_IDENT {
+            i += 1
+            continue
+        }
+
+        let name = toks[j].text.clone()
+        let name_line = toks[j].line
+        if lint_starts_with_underscore(name) || lint_is_reserved_binding(name) {
+            i += 1
+            continue
+        }
+
+        // Must be simple binding: `let [mut] name [: Type] = ...`
+        if j + 1 >= body_end {
+            i += 1
+            continue
+        }
+        let next_kind = toks[j + 1].kind
+        if next_kind != LTK_EQ && next_kind != LTK_COLON {
+            i += 1
+            continue
+        }
+
+        // Locate the `=` sign of this `let` statement
+        let mut eq_idx: i64 = -1
+        if next_kind == LTK_EQ {
+            eq_idx = j + 1
+        } else {
+            let mut k = j + 2
+            let mut pd: i64 = 0
+            let mut bd: i64 = 0
+            while k < body_end {
+                let kt = toks[k]
+                if kt.kind == LTK_LPAREN { pd += 1 }
+                else if kt.kind == LTK_RPAREN { if pd > 0 { pd -= 1 } }
+                else if kt.kind == LTK_LBRACKET { bd += 1 }
+                else if kt.kind == LTK_RBRACKET { if bd > 0 { bd -= 1 } }
+                else if pd == 0 && bd == 0 && kt.kind == LTK_EQ {
+                    eq_idx = k
+                    break
+                } else if pd == 0 && bd == 0 && kt.kind == LTK_SEMI {
+                    break
+                }
+                k += 1
+            }
+        }
+        if eq_idx < 0 {
+            i += 1
+            continue
+        }
+
+        let scan_start = lint_find_let_rhs_end(toks, eq_idx, body_end)
+        let mut used = false
+        let mut mutated = false
+
+        let mut k = scan_start
+        while k < body_end {
+            let tk = toks[k]
+
+            // Interpolated usage inside `"${name}"`
+            if tk.kind == LTK_INTERP_IDENT && tk.text == name {
+                used = true
+                k += 1
+                continue
+            }
+
+            if tk.kind == LTK_IDENT && tk.text == name {
+                // Ignore field access `other.name`
+                if k > body_start && toks[k - 1].kind == LTK_DOT {
+                    k += 1
+                    continue
+                }
+                // Ignore struct literal field label `{ name: expr }` or `, name: expr`
+                if k > body_start && k + 1 < body_end &&
+                   toks[k + 1].kind == LTK_COLON &&
+                   (toks[k - 1].kind == LTK_LBRACE || toks[k - 1].kind == LTK_COMMA) {
+                    k += 1
+                    continue
+                }
+                // Ignore the binding site of a later shadowing `let [mut] name = ...`
+                if k >= body_start + 1 && toks[k - 1].kind == LTK_IDENT && toks[k - 1].text == "let" {
+                    k += 1
+                    continue
+                }
+                if k >= body_start + 2 &&
+                   toks[k - 1].kind == LTK_IDENT && toks[k - 1].text == "mut" &&
+                   toks[k - 2].kind == LTK_IDENT && toks[k - 2].text == "let" {
+                    k += 1
+                    continue
+                }
+
+                used = true
+
+                if is_mut && !mutated {
+                    // Passed as `mut name`
+                    if k > body_start && toks[k - 1].kind == LTK_IDENT && toks[k - 1].text == "mut" {
+                        mutated = true
+                    }
+                    // Direct reassignment (`=`, `+=`, `-=`, `*=`, `/=`, etc.)
+                    if !mutated && k + 1 < body_end && lint_is_assign_op(toks[k + 1].kind) {
+                        mutated = true
+                    }
+                    // Field/index chain followed by assignment or mutating method call
+                    if !mutated {
+                        let mut p = k + 1
+                        while p < body_end {
+                            if toks[p].kind == LTK_DOT && p + 1 < body_end && toks[p + 1].kind == LTK_IDENT {
+                                if p + 2 < body_end && toks[p + 2].kind == LTK_LPAREN {
+                                    if lint_is_mutating_method(toks[p + 1].text) {
+                                        mutated = true
+                                    }
+                                    break
+                                }
+                                p += 2
+                            } else if toks[p].kind == LTK_LBRACKET {
+                                let rb = lint_find_matching_bracket(toks, p, body_end - 1)
+                                if rb < 0 {
+                                    break
+                                }
+                                p = rb + 1
+                            } else {
+                                break
+                            }
+                        }
+                        if !mutated && p < body_end && lint_is_assign_op(toks[p].kind) {
+                            mutated = true
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+
+        if !used {
+            warnings.push(LintWarning {
+                line: name_line,
+                code: "W001",
+                message: "unused-variable: variable `" + name + "` is never used",
+            })
+        }
+        if is_mut && !mutated {
+            warnings.push(LintWarning {
+                line: name_line,
+                code: "W002",
+                message: "unnecessary-mut: variable `" + name + "` does not need to be `mut`",
+            })
+        }
+
+        i += 1
+    }
+}
+
+fn lint_check_silent_catch(toks: Vec<LintTok>, catch_idx: i64, mut warnings: Vec<LintWarning>) {
+    let n = toks.len().to_i64()
+    if catch_idx + 1 >= n || toks[catch_idx + 1].kind != LTK_LBRACE {
+        return
+    }
+    let open = catch_idx + 1
+    let close = lint_find_matching_brace(toks, open)
+    if close < 0 {
+        return
+    }
+
+    let mut depth: i64 = 0
+    let mut k = open + 1
+    while k < close {
+        if toks[k].kind == LTK_LBRACE {
+            depth += 1
+            k += 1
+            continue
+        }
+        if toks[k].kind == LTK_RBRACE {
+            if depth > 0 {
+                depth -= 1
+            }
+            k += 1
+            continue
+        }
+        if depth == 0 && toks[k].kind == LTK_IDENT && toks[k].text == "_" {
+            if k + 1 < close && toks[k + 1].kind == LTK_FATARROW {
+                let r = k + 2
+                // `_ => ()`
+                let is_unit = r + 1 < close &&
+                    toks[r].kind == LTK_LPAREN &&
+                    toks[r + 1].kind == LTK_RPAREN &&
+                    (r + 2 == close || toks[r + 2].kind == LTK_COMMA)
+                // `_ => {}`
+                let is_empty_blk = r + 1 < close &&
+                    toks[r].kind == LTK_LBRACE &&
+                    toks[r + 1].kind == LTK_RBRACE &&
+                    (r + 2 == close || toks[r + 2].kind == LTK_COMMA)
+                if is_unit || is_empty_blk {
+                    warnings.push(LintWarning {
+                        line: toks[catch_idx].line,
+                        code: "W004",
+                        message: "silent-catch: catch block silently ignores errors",
+                    })
+                    return
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+fn lint_sort_warnings(mut warnings: Vec<LintWarning>) {
+    let n = warnings.len().to_i64()
+    let mut i: i64 = 1
+    while i < n {
+        let cur = warnings[i]
+        let mut j = i - 1
+        while j >= 0 && warnings[j].line > cur.line {
+            warnings[j + 1] = warnings[j]
+            j -= 1
+        }
+        warnings[j + 1] = cur
+        i += 1
+    }
+}
+
+pub fn lint_stone_source(src: str) -> Vec<LintWarning> {
+    let toks = lint_lex(src)
+    let n = toks.len().to_i64()
+    let mut warnings: Vec<LintWarning> = Vec.new()
+
+    // Mark `{` tokens that open loop bodies (`while`, `for`, `loop`)
+    let mut is_loop_open: Vec<i64> = Vec.new()
+    let mut z: i64 = 0
+    while z < n {
+        is_loop_open.push(0)
+        z += 1
+    }
+
+    let mut i: i64 = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == LTK_IDENT {
+            // W001 & W002 inside `fn` and `test` bodies
+            if t.text == "fn" {
+                let body_open = lint_find_fn_body_open(toks, i)
+                if body_open >= 0 {
+                    let body_close = lint_find_matching_brace(toks, body_open)
+                    if body_close > body_open {
+                        lint_check_body_bindings(toks, body_open, body_close, mut warnings)
+                    }
+                }
+            } else if t.text == "test" && i + 2 < n && toks[i + 1].kind == LTK_STR && toks[i + 2].kind == LTK_LBRACE {
+                let body_close = lint_find_matching_brace(toks, i + 2)
+                if body_close > i + 2 {
+                    lint_check_body_bindings(toks, i + 2, body_close, mut warnings)
+                }
+            }
+
+            // W003 (`empty-block`) for `if`, `while`, `for`
+            if t.text == "if" || t.text == "while" || t.text == "for" {
+                let bopen = lint_find_ctrl_body_open(toks, i)
+                if bopen >= 0 {
+                    if bopen + 1 < n && toks[bopen + 1].kind == LTK_RBRACE {
+                        warnings.push(LintWarning {
+                            line: t.line,
+                            code: "W003",
+                            message: "empty-block: empty `" + t.text + "` block",
+                        })
+                    }
+                    if t.text == "while" || t.text == "for" {
+                        is_loop_open[bopen] = 1
+                    }
+                }
+            } else if t.text == "loop" {
+                let bopen = lint_find_ctrl_body_open(toks, i)
+                if bopen >= 0 {
+                    is_loop_open[bopen] = 1
+                }
+            }
+
+            // W004 (`silent-catch`)
+            if t.text == "catch" {
+                lint_check_silent_catch(toks, i, mut warnings)
+            }
+        }
+        i += 1
+    }
+
+    // W005 (`clone-in-loop`): track loop brace depth across token stream
+    let mut brace_flags: Vec<i64> = Vec.new()
+    let mut loop_depth: i64 = 0
+    i = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == LTK_LBRACE {
+            let flag = is_loop_open[i]
+            brace_flags.push(flag)
+            if flag == 1 {
+                loop_depth += 1
+            }
+        } else if t.kind == LTK_RBRACE {
+            if !brace_flags.is_empty() {
+                let top = brace_flags[brace_flags.len().to_i64() - 1]
+                let _ = brace_flags.pop()
+                if top == 1 && loop_depth > 0 {
+                    loop_depth -= 1
+                }
+            }
+        } else if loop_depth > 0 && t.kind == LTK_DOT {
+            if i + 3 < n &&
+               toks[i + 1].kind == LTK_IDENT &&
+               toks[i + 1].text == "clone" &&
+               toks[i + 2].kind == LTK_LPAREN &&
+               toks[i + 3].kind == LTK_RPAREN {
+                warnings.push(LintWarning {
+                    line: toks[i + 1].line,
+                    code: "W005",
+                    message: "clone-in-loop: avoid `.clone()` inside a loop body",
+                })
+            }
+        }
+        i += 1
+    }
+
+    lint_sort_warnings(mut warnings)
+    warnings
+}
+
+fn lint_json_escape(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let c = chars[i]
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn lint_format_json(path: str, warnings: Vec<LintWarning>) -> str {
+    let count = warnings.len().to_i64()
+    let mut out = "{\"file\":\"" + lint_json_escape(path) + "\",\"warnings\":["
+    let mut i: i64 = 0
+    while i < count {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let w = warnings[i]
+        out.push_str("{\"line\":")
+        out.push_str(w.line.to_str())
+        out.push_str(",\"code\":\"")
+        out.push_str(lint_json_escape(w.code))
+        out.push_str("\",\"message\":\"")
+        out.push_str(lint_json_escape(w.message))
+        out.push_str("\"}")
+        i += 1
+    }
+    out.push_str("],\"count\":")
+    out.push_str(count.to_str())
+    out.push_str("}")
+    out
+}
+
+pub fn run_lint_cli(path: str, json_mode: bool) -> i64
+    needs { Fs, Stdio }
+{
+    if !Fs.exists(path) {
+        Stdio.eprintln("lint error: file not found: " + path)
+        return 1
+    }
+    let mut read_ok = true
+    let src = try {
+        Fs.read_text(path)
+    } catch {
+        IoError => {
+            read_ok = false
+            ""
+        }
+    }
+    if !read_ok {
+        Stdio.eprintln("lint error: unable to read: " + path)
+        return 1
+    }
+
+    let warnings = lint_stone_source(src)
+    if json_mode {
+        Stdio.println(lint_format_json(path, warnings))
+        return 0
+    }
+
+    let count = warnings.len().to_i64()
+    if count == 0 {
+        Stdio.println(path + ": 0 warnings")
+        return 0
+    }
+    let mut i: i64 = 0
+    while i < count {
+        let w = warnings[i]
+        Stdio.println(path + ":" + w.line.to_str() + ": warning[" + w.code + "]: " + w.message)
+        i += 1
+    }
+    Stdio.println(path + ": " + count.to_str() + " warning(s)")
+    0
+}
+
+test "lint W001 detects unused variables and ignores _-prefixed and used variables" {
+    let mut bad = "pub fn demo() -> i64 {\n"
+    bad.push_str("    let unused_val = 42\n")
+    bad.push_str("    let _ignored = 99\n")
+    bad.push_str("    let used_val = 10\n")
+    bad.push_str("    used_val + 1\n")
+    bad.push_str("}\n")
+
+    let ws = lint_stone_source(bad)
+    assert ws.len().to_i64() == 1
+    assert ws[0].code == "W001"
+    assert ws[0].line == 2
+    assert ws[0].message.contains("unused_val")
+
+    // Interpolated variable usage must NOT trigger W001
+    let mut interp_src = "pub fn greet(who: str) -> str {\n"
+    interp_src.push_str("    let label = who\n")
+    interp_src.push_str("    \"hello $" + "{label}\"\n")
+    interp_src.push_str("}\n")
+    assert lint_stone_source(interp_src).is_empty()
+}
+
+test "lint W002 detects unnecessary mut and allows all mutation forms" {
+    let mut bad = "pub fn demo() -> i64 {\n"
+    bad.push_str("    let mut never_changed = 5\n")
+    bad.push_str("    never_changed + 1\n")
+    bad.push_str("}\n")
+    let ws = lint_stone_source(bad)
+    assert ws.len().to_i64() == 1
+    assert ws[0].code == "W002"
+    assert ws[0].line == 2
+    assert ws[0].message.contains("never_changed")
+
+    // All valid mutation patterns must produce ZERO warnings
+    let mut clean = "pub fn mut_clean(mut p: Box) -> i64 {\n"
+    clean.push_str("    let mut a = 1\n")
+    clean.push_str("    a += 2\n")
+    clean.push_str("    let mut b = 3\n")
+    clean.push_str("    b = 4\n")
+    clean.push_str("    let mut xs: Vec<i64> = Vec.new()\n")
+    clean.push_str("    xs.push(a)\n")
+    clean.push_str("    xs[0] = b\n")
+    clean.push_str("    let mut s = \"hi\"\n")
+    clean.push_str("    s.push_str(\"!\")\n")
+    clean.push_str("    let mut c = make_box()\n")
+    clean.push_str("    c.val = 10\n")
+    clean.push_str("    let mut d = make_box()\n")
+    clean.push_str("    helper(mut d)\n")
+    clean.push_str("    let mut e = make_box()\n")
+    clean.push_str("    e.bump(1)\n")
+    clean.push_str("    xs.len().to_i64() + s.len().to_i64() + c.val + d.val + e.val + p.val\n")
+    clean.push_str("}\n")
+    assert lint_stone_source(clean).is_empty()
+}
+
+test "lint W003 detects empty if/while/for blocks and ignores non-empty blocks and invariants" {
+    let mut bad = "pub fn demo(flag: bool, xs: Vec<i64>) {\n"
+    bad.push_str("    if flag {}\n")
+    bad.push_str("    while flag invariant { true } {}\n")
+    bad.push_str("    for x in xs {}\n")
+    bad.push_str("}\n")
+    let ws = lint_stone_source(bad)
+    assert ws.len().to_i64() == 3
+    assert ws[0].code == "W003"
+    assert ws[0].line == 2
+    assert ws[1].code == "W003"
+    assert ws[1].line == 3
+    assert ws[2].code == "W003"
+    assert ws[2].line == 4
+}
+
+test "lint W004 detects silent catch blocks and allows real handlers" {
+    let mut bad = "pub fn demo() -> i64 {\n"
+    bad.push_str("    try { work() } catch { _ => () }\n")
+    bad.push_str("    try { work() } catch { _ => {} }\n")
+    bad.push_str("    0\n")
+    bad.push_str("}\n")
+    let ws = lint_stone_source(bad)
+    assert ws.len().to_i64() == 2
+    assert ws[0].code == "W004"
+    assert ws[0].line == 2
+    assert ws[1].code == "W004"
+    assert ws[1].line == 3
+
+    let mut clean = "pub fn ok_catch() -> i64 {\n"
+    clean.push_str("    let v = try { work() } catch { _ => 0 }\n")
+    clean.push_str("    v\n")
+    clean.push_str("}\n")
+    assert lint_stone_source(clean).is_empty()
+}
+
+test "lint W005 detects .clone() inside loops and ignores outside loops and comments/strings" {
+    let mut bad = "pub fn demo(s: str) -> i64 {\n"
+    bad.push_str("    let outside = s.clone()\n")
+    bad.push_str("    let mut i = 0\n")
+    bad.push_str("    while i < 3 {\n")
+    bad.push_str("        let a = outside.clone()\n")
+    bad.push_str("        let _ = a\n")
+    bad.push_str("        i += 1\n")
+    bad.push_str("    }\n")
+    bad.push_str("    loop (k = 0) {\n")
+    bad.push_str("        if k > 0 { break 0 }\n")
+    bad.push_str("        let b = s.clone()\n")
+    bad.push_str("        let _ = b\n")
+    bad.push_str("        continue(k + 1)\n")
+    bad.push_str("    }\n")
+    bad.push_str("}\n")
+    let ws = lint_stone_source(bad)
+    assert ws.len().to_i64() == 2
+    assert ws[0].code == "W005"
+    assert ws[0].line == 5
+    assert ws[1].code == "W005"
+    assert ws[1].line == 11
+
+    // Comments and strings containing lint triggers must produce ZERO warnings
+    let mut clean = "pub fn clean_code(n: i64) -> i64 requires { n >= 0 } {\n"
+    clean.push_str("    // let unused = 1; if true {} catch { _ => () } while true { x.clone() }\n")
+    clean.push_str("    let msg = \"let mut x = 1; while true { y.clone() }\"\n")
+    clean.push_str("    let mut acc = msg.len().to_i64()\n")
+    clean.push_str("    let mut i = 0\n")
+    clean.push_str("    while i < n invariant { i >= 0 } {\n")
+    clean.push_str("        acc += i\n")
+    clean.push_str("        i += 1\n")
+    clean.push_str("    }\n")
+    clean.push_str("    acc\n")
+    clean.push_str("}\n")
+    let clean_ws = lint_stone_source(clean)
+    assert clean_ws.is_empty()
+
+    // JSON formatting check
+    let j = lint_format_json("demo.stone", ws)
+    assert j.contains("\"file\":\"demo.stone\"")
+    assert j.contains("\"code\":\"W005\"")
+    assert j.contains("\"count\":2")
+}

@@ -1,0 +1,1324 @@
+/// Stone First-Party Package — JSON-RPC 2.0 Framing, Codec & Dispatcher (`pkg.jsonrpc`)
+///
+/// Full pure-Stone JSON-RPC 2.0 implementation:
+/// - **Content-Length Wire Framing** (LSP / JSON-RPC stream framing:
+///   `frame_encode`, `frame_decode`, `frame_decode_all` for pipelined streams)
+/// - **Recursive Pure `@sanctuary` JSON Parser & Serializer** (`JsonValue`)
+/// - **JSON-RPC 2.0 Objects**: Request, Notification (`id == .None`), Success
+///   Response, Error Response, and all 5 Standard Error Codes (`-32700..-32603`)
+/// - **Method Dispatcher** (`RpcDispatcher`) supporting both raw JSON and
+///   `Content-Length`-framed dispatch
+
+// ============================================================================
+// Standard JSON-RPC 2.0 Error Codes (-32700..-32603)
+// ============================================================================
+
+pub const ERR_PARSE_ERROR: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+
+@sanctuary
+pub fn is_standard_error_code(code: i64) -> bool {
+    code == ERR_PARSE_ERROR
+        || (code >= ERR_INTERNAL_ERROR && code <= ERR_INVALID_REQUEST)
+}
+
+@sanctuary
+pub fn standard_error_message(code: i64) -> str {
+    if code == ERR_PARSE_ERROR { "Parse error" }
+    else if code == ERR_INVALID_REQUEST { "Invalid Request" }
+    else if code == ERR_METHOD_NOT_FOUND { "Method not found" }
+    else if code == ERR_INVALID_PARAMS { "Invalid params" }
+    else if code == ERR_INTERNAL_ERROR { "Internal error" }
+    else { "Server error" }
+}
+
+// ============================================================================
+// Pure @sanctuary Recursive JSON Value, Parser & Serializer
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Array(Vec<JsonValue>),
+    Object(Map<str, JsonValue>),
+}
+
+@derive(Clone, Show)
+struct JsonParseStep {
+    val: JsonValue,
+    next_pos: i64,
+}
+
+@sanctuary
+fn str_char_len(s: str) -> i64 {
+    s.chars().len().to_i64()
+}
+
+@sanctuary
+fn str_find_or(s: str, pat: str, fallback: i64) -> i64 {
+    if pat.is_empty() {
+        return 0
+    }
+    if !s.contains(pat) {
+        return fallback
+    }
+    let parts = s.split(pat)
+    if parts.is_empty() {
+        fallback
+    } else {
+        parts[0].chars().len().to_i64()
+    }
+}
+
+@sanctuary
+fn bytes_find_sub(hay: Bytes, needle: Bytes, start: i64) -> i64
+    requires { start >= 0 }
+{
+    let hn: i64 = hay.len().to_i64()
+    let nn: i64 = needle.len().to_i64()
+    if nn == 0 {
+        return start
+    }
+    if start + nn > hn {
+        return -1
+    }
+    let limit = hn - nn
+    let mut i = start + 0
+    while i <= limit invariant { i >= start && i <= limit + 1 } {
+        let mut j = 0
+        let mut matched = true
+        while j < nn invariant { j >= 0 && j <= nn } {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+fn decode_utf8_bytes_slice(buf: Bytes, start: i64, end: i64) -> Result<str, str>
+    requires { start >= 0, end >= start }
+{
+    let n: i64 = buf.len().to_i64()
+    if end > n {
+        return .Err("utf8 slice out of bounds")
+    }
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        let b0 = buf[i].to_i64()
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end {
+                return .Err("truncated 2-byte UTF-8 sequence")
+            }
+            let b1 = buf[i + 1].to_i64()
+            if (b1 & 192) != 128 {
+                return .Err("invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 31) << 6) | (b1 & 63)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end {
+                return .Err("truncated 3-byte UTF-8 sequence")
+            }
+            let b1 = buf[i + 1].to_i64()
+            let b2 = buf[i + 2].to_i64()
+            if (b1 & 192) != 128 || (b2 & 192) != 128 {
+                return .Err("invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return .Err("overlong or surrogate UTF-8 sequence")
+            }
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end {
+                return .Err("truncated 4-byte UTF-8 sequence")
+            }
+            let b1 = buf[i + 1].to_i64()
+            let b2 = buf[i + 2].to_i64()
+            let b3 = buf[i + 3].to_i64()
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+                return .Err("invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp < 65536 || cp > 1114111 {
+                return .Err("overlong or out-of-range UTF-8 sequence")
+            }
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return .Err("invalid UTF-8 lead byte")
+        }
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn hex_nibble_char(c: char) -> i64 {
+    let code = c.to_i64()
+    if code >= 48 && code <= 57 { code - 48 }
+    else if code >= 97 && code <= 102 { code - 87 }
+    else if code >= 65 && code <= 70 { code - 55 }
+    else { -1 }
+}
+
+@sanctuary
+fn hex_lower_digit(v: i64) -> str {
+    let n = v & 15
+    if n < 10 { (48 + n).to_char().to_str() }
+    else { (87 + n).to_char().to_str() }
+}
+
+@sanctuary
+pub fn json_escape(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        let code = ch.to_i64()
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if code == 8 {
+            out.push_str("\\b")
+        } else if code == 12 {
+            out.push_str("\\f")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else if code >= 0 && code < 32 {
+            out.push_str("\\u00")
+            out.push_str(hex_lower_digit((code >> 4) & 15))
+            out.push_str(hex_lower_digit(code & 15))
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Serializes a `JsonValue` into compact RFC 8259 JSON text.
+@sanctuary
+pub fn json_stringify(val: JsonValue) -> str {
+    match val {
+        JsonValue.Null => "null",
+        JsonValue.Bool(b) => if b { "true" } else { "false" },
+        JsonValue.Int(n) => n.to_str(),
+        JsonValue.Float(f) => if f.is_nan() || f.is_infinite() { "null" } else { f.to_str() },
+        JsonValue.Str(s) => "\"" + json_escape(s) + "\"",
+        JsonValue.Array(items) => {
+            let n = items.len().to_i64()
+            let mut out = "["
+            let mut i = 0
+            while i < n invariant { i >= 0 && i <= n } {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                out.push_str(json_stringify(items[i]))
+                i += 1
+            }
+            out.push_str("]")
+            out
+        }
+        JsonValue.Object(map) => {
+            let keys = map.keys()
+            let n = keys.len().to_i64()
+            let mut out = "{"
+            let mut i = 0
+            while i < n invariant { i >= 0 && i <= n } {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                let k = keys[i]
+                let v = match map.get(k.clone()) {
+                    .Some(found) => found,
+                    .None => JsonValue.Null,
+                }
+                out.push_str("\"" + json_escape(k) + "\":" + json_stringify(v))
+                i += 1
+            }
+            out.push_str("}")
+            out
+        }
+    }
+}
+
+@sanctuary
+fn skip_ws(chars: Vec<char>, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 }
+{
+    let n = chars.len().to_i64()
+    let mut i = pos + 0
+    while i < n invariant { i >= 0 } {
+        let code = chars[i].to_i64()
+        if code == 32 || code == 9 || code == 10 || code == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+@sanctuary
+fn parse_hex4(chars: Vec<char>, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    let n: i64 = chars.len().to_i64()
+    if pos + 4 > n {
+        return .Err("truncated \\uXXXX escape")
+    }
+    let h0 = hex_nibble_char(chars[pos])
+    let h1 = hex_nibble_char(chars[pos + 1])
+    let h2 = hex_nibble_char(chars[pos + 2])
+    let h3 = hex_nibble_char(chars[pos + 3])
+    if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+        return .Err("invalid hex digit in \\uXXXX escape")
+    }
+    .Ok((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+}
+
+@sanctuary
+fn parse_json_string(chars: Vec<char>, pos: i64) -> Result<JsonParseStep, str>
+    requires { pos >= 0 }
+{
+    let n: i64 = chars.len().to_i64()
+    if pos >= n || chars[pos] != '"' {
+        return .Err("expected '\"'")
+    }
+    let mut i = pos + 1
+    let mut out = ""
+    while i < n invariant { i >= 0 } {
+        let ch = chars[i]
+        if ch == '\\' {
+            if i + 1 >= n {
+                return .Err("unterminated escape sequence")
+            }
+            let nxt = chars[i + 1]
+            if nxt == '"' {
+                out.push_str("\"")
+                i += 2
+            } else if nxt == '\\' {
+                out.push_str("\\")
+                i += 2
+            } else if nxt == '/' {
+                out.push_str("/")
+                i += 2
+            } else if nxt == 'b' {
+                out.push_str(8.to_char().to_str())
+                i += 2
+            } else if nxt == 'f' {
+                out.push_str(12.to_char().to_str())
+                i += 2
+            } else if nxt == 'n' {
+                out.push_str("\n")
+                i += 2
+            } else if nxt == 'r' {
+                out.push_str("\r")
+                i += 2
+            } else if nxt == 't' {
+                out.push_str("\t")
+                i += 2
+            } else if nxt == 'u' {
+                let u1 = match parse_hex4(chars, i + 2) {
+                    .Ok(v) => v,
+                    .Err(e) => { return .Err(e) }
+                }
+                i += 6
+                if u1 >= 55296 && u1 <= 56319 {
+                    if i + 6 > n || chars[i] != '\\' || chars[i + 1] != 'u' {
+                        return .Err("unpaired high UTF-16 surrogate in \\u escape")
+                    }
+                    let u2 = match parse_hex4(chars, i + 2) {
+                        .Ok(v) => v,
+                        .Err(e) => { return .Err(e) }
+                    }
+                    if u2 < 56320 || u2 > 57343 {
+                        return .Err("invalid low UTF-16 surrogate in \\u escape")
+                    }
+                    let cp = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
+                    out.push_str(cp.to_char().to_str())
+                    i += 6
+                } else if u1 >= 56320 && u1 <= 57343 {
+                    return .Err("unpaired low UTF-16 surrogate in \\u escape")
+                } else {
+                    out.push_str(u1.to_char().to_str())
+                }
+            } else {
+                return .Err("unsupported escape sequence")
+            }
+        } else if ch == '"' {
+            return .Ok(JsonParseStep { val: JsonValue.Str(out), next_pos: i + 1 })
+        } else if ch.to_i64() < 32 {
+            return .Err("unescaped control character in JSON string")
+        } else {
+            out.push_str(ch.to_str())
+            i += 1
+        }
+    }
+    .Err("unterminated JSON string")
+}
+
+@sanctuary
+fn parse_json_number(chars: Vec<char>, pos: i64) -> Result<JsonParseStep, str>
+    requires { pos >= 0 }
+{
+    let n: i64 = chars.len().to_i64()
+    let mut i = pos + 0
+    let mut neg = false
+    let mut num_txt = ""
+    if i < n && chars[i] == '-' {
+        neg = true
+        num_txt.push_str("-")
+        i += 1
+    }
+    if i >= n {
+        return .Err("expected digit")
+    }
+    let first = chars[i].to_i64()
+    if first < 48 || first > 57 {
+        return .Err("expected digit")
+    }
+    let mut acc: i64 = 0
+    if first == 48 {
+        num_txt.push_str("0")
+        i += 1
+        if i < n && chars[i].to_i64() >= 48 && chars[i].to_i64() <= 57 {
+            return .Err("leading zero not allowed in JSON number")
+        }
+    } else {
+        while i < n invariant { i >= 0 } {
+            let code = chars[i].to_i64()
+            if code >= 48 && code <= 57 {
+                acc = acc * 10 + (code - 48)
+                num_txt.push_str(chars[i].to_str())
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    let mut is_float = false
+    if i < n && chars[i] == '.' {
+        is_float = true
+        num_txt.push_str(".")
+        i += 1
+        let mut frac_digits = 0
+        while i < n invariant { i >= 0 } {
+            let code = chars[i].to_i64()
+            if code >= 48 && code <= 57 {
+                num_txt.push_str(chars[i].to_str())
+                frac_digits += 1
+                i += 1
+            } else {
+                break
+            }
+        }
+        if frac_digits == 0 {
+            return .Err("expected digit after decimal point")
+        }
+    }
+
+    if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+        is_float = true
+        num_txt.push_str(chars[i].to_str())
+        i += 1
+        if i < n && (chars[i] == '+' || chars[i] == '-') {
+            num_txt.push_str(chars[i].to_str())
+            i += 1
+        }
+        let mut exp_digits = 0
+        while i < n invariant { i >= 0 } {
+            let code = chars[i].to_i64()
+            if code >= 48 && code <= 57 {
+                num_txt.push_str(chars[i].to_str())
+                exp_digits += 1
+                i += 1
+            } else {
+                break
+            }
+        }
+        if exp_digits == 0 {
+            return .Err("expected digit in JSON exponent")
+        }
+    }
+
+    if is_float {
+        let fv = match num_txt.parse_f64() {
+            .Ok(v) => v,
+            .Err(_) => { return .Err("invalid JSON float") }
+        }
+        if fv.is_nan() || fv.is_infinite() {
+            return .Err("non-finite JSON float")
+        }
+        return .Ok(JsonParseStep { val: JsonValue.Float(fv), next_pos: i })
+    }
+
+    let final_val = if neg { 0 - acc } else { acc }
+    .Ok(JsonParseStep { val: JsonValue.Int(final_val), next_pos: i })
+}
+
+@sanctuary
+fn matches_literal(chars: Vec<char>, pos: i64, lit: str) -> bool
+    requires { pos >= 0 }
+{
+    let lchars = lit.chars()
+    let ln = lchars.len().to_i64()
+    let n = chars.len().to_i64()
+    if pos + ln > n {
+        return false
+    }
+    let mut i = 0
+    while i < ln invariant { i >= 0 && i <= ln } {
+        if chars[pos + i] != lchars[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn parse_json_value_at(chars: Vec<char>, pos: i64, depth: i64) -> Result<JsonParseStep, str>
+    requires { pos >= 0, depth >= 0 }
+{
+    if depth > 64 {
+        return .Err("JSON nesting depth exceeded")
+    }
+    let i = skip_ws(chars, pos)
+    let n: i64 = chars.len().to_i64()
+    if i >= n {
+        return .Err("unexpected end of JSON input")
+    }
+    let ch = chars[i]
+    if ch == '"' {
+        return parse_json_string(chars, i)
+    }
+    if ch == '-' || (ch.to_i64() >= 48 && ch.to_i64() <= 57) {
+        return parse_json_number(chars, i)
+    }
+    if matches_literal(chars, i, "true") {
+        return .Ok(JsonParseStep { val: JsonValue.Bool(true), next_pos: i + 4 })
+    }
+    if matches_literal(chars, i, "false") {
+        return .Ok(JsonParseStep { val: JsonValue.Bool(false), next_pos: i + 5 })
+    }
+    if matches_literal(chars, i, "null") {
+        return .Ok(JsonParseStep { val: JsonValue.Null, next_pos: i + 4 })
+    }
+    if ch == '[' {
+        let mut cur = skip_ws(chars, i + 1)
+        let mut items: Vec<JsonValue> = Vec.new()
+        if cur < n && chars[cur] == ']' {
+            return .Ok(JsonParseStep { val: JsonValue.Array(items), next_pos: cur + 1 })
+        }
+        while cur < n invariant { cur >= 0 } {
+            let step = match parse_json_value_at(chars, cur, depth + 1) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+            items.push(step.val)
+            cur = skip_ws(chars, step.next_pos)
+            if cur < n && chars[cur] == ',' {
+                cur = skip_ws(chars, cur + 1)
+            } else if cur < n && chars[cur] == ']' {
+                return .Ok(JsonParseStep { val: JsonValue.Array(items), next_pos: cur + 1 })
+            } else {
+                return .Err("expected ',' or ']' in JSON array")
+            }
+        }
+        return .Err("unterminated JSON array")
+    }
+    if ch == '{' {
+        let mut cur = skip_ws(chars, i + 1)
+        let mut map: Map<str, JsonValue> = Map.new()
+        if cur < n && chars[cur] == '}' {
+            return .Ok(JsonParseStep { val: JsonValue.Object(map), next_pos: cur + 1 })
+        }
+        while cur < n invariant { cur >= 0 } {
+            let kstep = match parse_json_string(chars, cur) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+            let key = match kstep.val {
+                JsonValue.Str(ks) => ks,
+                _ => { return .Err("expected string key") }
+            }
+            cur = skip_ws(chars, kstep.next_pos)
+            if cur >= n || chars[cur] != ':' {
+                return .Err("expected ':' after object key")
+            }
+            let vstep = match parse_json_value_at(chars, cur + 1, depth + 1) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+            let _ = map.insert(key, vstep.val)
+            cur = skip_ws(chars, vstep.next_pos)
+            if cur < n && chars[cur] == ',' {
+                cur = skip_ws(chars, cur + 1)
+            } else if cur < n && chars[cur] == '}' {
+                return .Ok(JsonParseStep { val: JsonValue.Object(map), next_pos: cur + 1 })
+            } else {
+                return .Err("expected ',' or '}' in JSON object")
+            }
+        }
+        return .Err("unterminated JSON object")
+    }
+    .Err("unexpected character in JSON")
+}
+
+/// Parses a complete RFC 8259 JSON document into a `JsonValue`.
+@sanctuary
+pub fn json_parse(src: str) -> Result<JsonValue, str> {
+    let chars = src.chars()
+    let step = match parse_json_value_at(chars, 0, 0) {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(e) }
+    }
+    let after = skip_ws(chars, step.next_pos)
+    if after != chars.len().to_i64() {
+        return .Err("trailing characters after JSON value")
+    }
+    .Ok(step.val)
+}
+
+// ============================================================================
+// Content-Length Stream Framing (JSON-RPC / LSP Base Protocol)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct FramedMessage {
+    pub body: str,
+    pub remainder: str,
+}
+
+@sanctuary
+fn parse_nonneg_int(s: str) -> Result<i64, str> {
+    let trimmed = s.trim()
+    let chars = trimmed.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return .Err("empty Content-Length")
+    }
+    let mut acc: i64 = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && acc >= 0 } {
+        let code = chars[i].to_i64()
+        if code < 48 || code > 57 {
+            return .Err("invalid digit in Content-Length")
+        }
+        acc = acc * 10 + (code - 48)
+        i += 1
+    }
+    .Ok(acc)
+}
+
+/// Wraps a JSON-RPC payload with standard `Content-Length: <n>\r\n\r\n` framing
+/// where `<n>` is the UTF-8 octet length of `json_body`.
+@sanctuary
+pub fn frame_encode(json_body: str) -> str {
+    "Content-Length: " + json_body.as_bytes().len().to_i64().to_str() + "\r\n\r\n" + json_body
+}
+
+/// Decodes one `Content-Length`-framed message from `stream` (operating on UTF-8
+/// octets), returning the extracted body and any unconsumed trailing bytes.
+@sanctuary
+pub fn frame_decode(stream: str) -> Result<FramedMessage, str> {
+    let raw = stream.as_bytes()
+    let total_len: i64 = raw.len().to_i64()
+    let sep = bytes_find_sub(raw, "\r\n\r\n".as_bytes(), 0)
+    if sep < 0 {
+        return .Err("frame: missing CRLF header terminator")
+    }
+    let header_block = match decode_utf8_bytes_slice(raw, 0, sep) {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(e) }
+    }
+    let body_start = sep + 4
+    let lines = header_block.lines()
+    let nlines = lines.len().to_i64()
+    let mut content_len: i64 = -1
+    let mut i = 0
+    while i < nlines invariant { i >= 0 && i <= nlines } {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let colon = str_find_or(line, ":", -1)
+            if colon <= 0 {
+                return .Err("frame: malformed header line")
+            }
+            let llen = str_char_len(line)
+            let hname = line.slice(0, colon).trim().to_lower()
+            let hval = line.slice(colon + 1, llen).trim()
+            if hname == "content-length" {
+                content_len = match parse_nonneg_int(hval) {
+                    .Ok(v) => v,
+                    .Err(e) => { return .Err(e) }
+                }
+            }
+        }
+        i += 1
+    }
+    if content_len < 0 {
+        return .Err("frame: missing Content-Length header")
+    }
+    if body_start + content_len > total_len {
+        return .Err("frame: truncated payload (need more bytes)")
+    }
+    let body = match decode_utf8_bytes_slice(raw, body_start, body_start + content_len) {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(e) }
+    }
+    let rem = match decode_utf8_bytes_slice(raw, body_start + content_len, total_len) {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(FramedMessage { body: body, remainder: rem })
+}
+
+/// Decodes all consecutive `Content-Length`-framed messages from a pipelined stream.
+@sanctuary
+pub fn frame_decode_all(stream: str) -> Result<Vec<str>, str> {
+    let mut out: Vec<str> = Vec.new()
+    let mut cur = stream.clone()
+    while !cur.is_empty() invariant { true } {
+        let step = match frame_decode(cur) {
+            .Ok(m) => m,
+            .Err(e) => { return .Err(e) }
+        }
+        out.push(step.body)
+        cur = step.remainder
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Types & Codecs
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub enum RpcId {
+    Int(i64),
+    Str(str),
+    Null,
+}
+
+@derive(Clone, Eq, Show)
+pub struct RpcError {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<JsonValue>,
+}
+
+impl RpcError {
+    @sanctuary
+    pub fn new(code: i64, message: str) -> RpcError {
+        RpcError { code: code, message: message.clone(), data: .None }
+    }
+
+    @sanctuary
+    pub fn with_data(code: i64, message: str, data: JsonValue) -> RpcError {
+        RpcError { code: code, message: message.clone(), data: .Some(data.clone()) }
+    }
+}
+
+@derive(Clone, Eq, Show)
+pub struct RpcRequest {
+    pub jsonrpc: str,
+    pub id: Option<RpcId>,
+    pub method: str,
+    pub params: JsonValue,
+}
+
+impl RpcRequest {
+    @sanctuary
+    pub fn call(id: RpcId, method: str, params: JsonValue) -> RpcRequest {
+        RpcRequest {
+            jsonrpc: "2.0",
+            id: .Some(id.clone()),
+            method: method.clone(),
+            params: params.clone(),
+        }
+    }
+
+    @sanctuary
+    pub fn notification(method: str, params: JsonValue) -> RpcRequest {
+        RpcRequest {
+            jsonrpc: "2.0",
+            id: .None,
+            method: method.clone(),
+            params: params.clone(),
+        }
+    }
+
+    @sanctuary
+    pub fn is_notification(self) -> bool {
+        match self.id {
+            .None => true,
+            .Some(_) => false,
+        }
+    }
+}
+
+@derive(Clone, Eq, Show)
+pub struct RpcResponse {
+    pub jsonrpc: str,
+    pub id: RpcId,
+    pub result: Option<JsonValue>,
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    @sanctuary
+    pub fn ok(id: RpcId, result: JsonValue) -> RpcResponse {
+        RpcResponse {
+            jsonrpc: "2.0",
+            id: id.clone(),
+            result: .Some(result.clone()),
+            error: .None,
+        }
+    }
+
+    @sanctuary
+    pub fn err(id: RpcId, code: i64, message: str) -> RpcResponse {
+        RpcResponse {
+            jsonrpc: "2.0",
+            id: id.clone(),
+            result: .None,
+            error: .Some(RpcError.new(code, message)),
+        }
+    }
+
+    @sanctuary
+    pub fn err_obj(id: RpcId, error: RpcError) -> RpcResponse {
+        RpcResponse {
+            jsonrpc: "2.0",
+            id: id.clone(),
+            result: .None,
+            error: .Some(error.clone()),
+        }
+    }
+}
+
+@sanctuary
+fn rpc_id_to_json(id: RpcId) -> JsonValue {
+    match id {
+        RpcId.Int(n) => JsonValue.Int(n),
+        RpcId.Str(s) => JsonValue.Str(s),
+        RpcId.Null => JsonValue.Null,
+    }
+}
+
+@sanctuary
+fn json_to_rpc_id(v: JsonValue) -> Result<RpcId, str> {
+    match v {
+        JsonValue.Int(n) => .Ok(RpcId.Int(n)),
+        JsonValue.Str(s) => .Ok(RpcId.Str(s)),
+        JsonValue.Null => .Ok(RpcId.Null),
+        _ => .Err("id must be int, string, or null"),
+    }
+}
+
+/// Serializes a JSON-RPC 2.0 Request or Notification object to JSON text.
+@sanctuary
+pub fn encode_rpc_request(req: RpcRequest) -> str {
+    let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"" + json_escape(req.method) + "\""
+    match req.params {
+        JsonValue.Null => {}
+        other => {
+            out.push_str(",\"params\":" + json_stringify(other))
+        }
+    }
+    match req.id {
+        .Some(rid) => {
+            out.push_str(",\"id\":" + json_stringify(rpc_id_to_json(rid)))
+        }
+        .None => {}
+    }
+    out.push_str("}")
+    out
+}
+
+/// Serializes a JSON-RPC 2.0 Success or Error Response object to JSON text.
+@sanctuary
+pub fn encode_rpc_response(resp: RpcResponse) -> str {
+    let mut out = "{\"jsonrpc\":\"2.0\""
+    match resp.error {
+        .Some(err) => {
+            out.push_str(",\"error\":{\"code\":" + err.code.to_str() + ",\"message\":\"" + json_escape(err.message) + "\"")
+            match err.data {
+                .Some(d) => { out.push_str(",\"data\":" + json_stringify(d)) }
+                .None => {}
+            }
+            out.push_str("}")
+        }
+        .None => {
+            match resp.result {
+                .Some(v) => { out.push_str(",\"result\":" + json_stringify(v)) }
+                .None => { out.push_str(",\"result\":null") }
+            }
+        }
+    }
+    out.push_str(",\"id\":" + json_stringify(rpc_id_to_json(resp.id)) + "}")
+    out
+}
+
+/// Parses a raw JSON string into a JSON-RPC 2.0 `RpcRequest`, returning exact
+/// standard JSON-RPC errors (`-32700` Parse error or `-32600` Invalid Request).
+@sanctuary
+pub fn parse_rpc_request(raw_json: str) -> Result<RpcRequest, RpcError> {
+    let parsed = match json_parse(raw_json) {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(RpcError.new(ERR_PARSE_ERROR, "Parse error")) }
+    }
+    let obj = match parsed {
+        JsonValue.Object(m) => m,
+        _ => { return .Err(RpcError.new(ERR_INVALID_REQUEST, "Invalid Request")) }
+    }
+
+    // Must have "jsonrpc": "2.0"
+    let ver_ok = match obj.get("jsonrpc") {
+        .Some(JsonValue.Str(v)) => v == "2.0",
+        _ => false,
+    }
+    if !ver_ok {
+        return .Err(RpcError.new(ERR_INVALID_REQUEST, "Invalid Request"))
+    }
+
+    // Must have string "method"
+    let method = match obj.get("method") {
+        .Some(JsonValue.Str(m)) => m,
+        _ => { return .Err(RpcError.new(ERR_INVALID_REQUEST, "Invalid Request")) }
+    }
+    if method.is_empty() {
+        return .Err(RpcError.new(ERR_INVALID_REQUEST, "Invalid Request"))
+    }
+
+    // Optional "id" (absent => Notification)
+    let req_id: Option<RpcId> = if obj.contains_key("id") {
+        match obj.get("id") {
+            .Some(idv) => match json_to_rpc_id(idv) {
+                .Ok(rid) => .Some(rid),
+                .Err(_) => { return .Err(RpcError.new(ERR_INVALID_REQUEST, "Invalid Request")) }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    // Optional "params" (must be Array or Object if present, or Null if omitted)
+    let params = if obj.contains_key("params") {
+        match obj.get("params") {
+            .Some(pv) => match pv {
+                JsonValue.Array(_) => pv,
+                JsonValue.Object(_) => pv,
+                _ => { return .Err(RpcError.new(ERR_INVALID_REQUEST, "Invalid Request")) }
+            },
+            .None => JsonValue.Null,
+        }
+    } else {
+        JsonValue.Null
+    }
+
+    .Ok(RpcRequest {
+        jsonrpc: "2.0",
+        id: req_id,
+        method: method,
+        params: params,
+    })
+}
+
+/// Parses a JSON-RPC 2.0 response string into an `RpcResponse`.
+@sanctuary
+pub fn parse_rpc_response(raw_json: str) -> Result<RpcResponse, str> {
+    let parsed = match json_parse(raw_json) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let obj = match parsed {
+        JsonValue.Object(m) => m,
+        _ => { return .Err("response must be a JSON object") }
+    }
+    let ver_ok = match obj.get("jsonrpc") {
+        .Some(JsonValue.Str(v)) => v == "2.0",
+        _ => false,
+    }
+    if !ver_ok {
+        return .Err("missing jsonrpc 2.0")
+    }
+    let rid = match obj.get("id") {
+        .Some(v) => match json_to_rpc_id(v) {
+            .Ok(r) => r,
+            .Err(e) => { return .Err(e) }
+        },
+        .None => { return .Err("missing response id") }
+    }
+    let has_error = obj.contains_key("error")
+    let has_result = obj.contains_key("result")
+    if has_error && has_result {
+        return .Err("JSON-RPC 2.0 response must not contain both result and error")
+    }
+    if !has_error && !has_result {
+        return .Err("JSON-RPC 2.0 response must contain either result or error")
+    }
+    if has_error {
+        let err_obj = match obj.get("error") {
+            .Some(JsonValue.Object(em)) => em,
+            _ => { return .Err("error field must be object") }
+        }
+        let code = match err_obj.get("code") {
+            .Some(JsonValue.Int(c)) => c,
+            _ => { return .Err("error.code must be int") }
+        }
+        let msg = match err_obj.get("message") {
+            .Some(JsonValue.Str(s)) => s,
+            _ => { return .Err("error.message must be string") }
+        }
+        let data = err_obj.get("data")
+        return .Ok(RpcResponse {
+            jsonrpc: "2.0",
+            id: rid,
+            result: .None,
+            error: .Some(RpcError { code: code, message: msg, data: data }),
+        })
+    }
+    let res = obj.get("result")
+    .Ok(RpcResponse {
+        jsonrpc: "2.0",
+        id: rid,
+        result: res,
+        error: .None,
+    })
+}
+
+// ============================================================================
+// JSON-RPC 2.0 Method Dispatcher
+// ============================================================================
+
+pub struct RpcHandlerEntry {
+    pub method: str,
+    pub handler: fn(JsonValue) -> Result<JsonValue, RpcError>,
+}
+
+pub struct RpcDispatcher {
+    pub handlers: Vec<RpcHandlerEntry>,
+}
+
+impl RpcDispatcher {
+    @sanctuary
+    pub fn new() -> RpcDispatcher {
+        RpcDispatcher { handlers: Vec.new() }
+    }
+
+    pub fn register(mut self, method: str, move handler: fn(JsonValue) -> Result<JsonValue, RpcError>) {
+        self.handlers.push(RpcHandlerEntry {
+            method: method.clone(),
+            handler: handler,
+        })
+    }
+
+    /// Dispatches a raw JSON-RPC 2.0 message string.
+    /// Returns `.None` for valid notifications (JSON-RPC 2.0 §4.1), and
+    /// `.Some(response_json)` for calls or parse/invalid-request errors.
+    pub fn dispatch_json(self, raw_json: str) -> Option<str> {
+        let req = match parse_rpc_request(raw_json) {
+            .Ok(r) => r,
+            .Err(err) => {
+                return .Some(encode_rpc_response(RpcResponse.err_obj(RpcId.Null, err)))
+            }
+        }
+
+        let n = self.handlers.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let entry = self.handlers[i]
+            if entry.method == req.method {
+                let h = entry.handler
+                let outcome = h(req.params)
+                return match req.id {
+                    .None => .None,
+                    .Some(rid) => match outcome {
+                        .Ok(val) => .Some(encode_rpc_response(RpcResponse.ok(rid, val))),
+                        .Err(err) => .Some(encode_rpc_response(RpcResponse.err_obj(rid, err))),
+                    },
+                }
+            }
+            i += 1
+        }
+
+        // Method not found: still silent if notification!
+        match req.id {
+            .None => .None,
+            .Some(rid) => .Some(encode_rpc_response(RpcResponse.err(
+                rid,
+                ERR_METHOD_NOT_FOUND,
+                "Method not found: " + req.method,
+            ))),
+        }
+    }
+
+    /// Decodes a `Content-Length`-framed JSON-RPC 2.0 message, dispatches it,
+    /// and re-frames the response (or returns `.Ok(.None)` for notifications).
+    pub fn dispatch_framed(self, framed: str) -> Result<Option<str>, str> {
+        let decoded = match frame_decode(framed) {
+            .Ok(m) => m,
+            .Err(e) => { return .Err(e) }
+        }
+        match self.dispatch_json(decoded.body) {
+            .Some(resp_json) => .Ok(.Some(frame_encode(resp_json))),
+            .None => .Ok(.None),
+        }
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "Content-Length wire framing single, pipelined, and malformed" {
+    let body1 = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}"
+    let body2 = "{\"jsonrpc\":\"2.0\",\"method\":\"pong\",\"id\":2}"
+    let f1 = frame_encode(body1)
+    let f2 = frame_encode(body2)
+    assert f1.starts_with("Content-Length: 40\r\n\r\n")
+
+    let single_ok = match frame_decode(f1.clone()) {
+        .Ok(m) => m.body == body1 && m.remainder == "",
+        .Err(_) => false,
+    }
+    assert single_ok
+
+    // Pipelined concatenated frames
+    let pipe_ok = match frame_decode_all(f1 + f2) {
+        .Ok(msgs) => msgs.len().to_i64() == 2 && msgs[0] == body1 && msgs[1] == body2,
+        .Err(_) => false,
+    }
+    assert pipe_ok
+
+    // Extra Content-Type header allowed alongside Content-Length
+    let with_ct = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}"
+    let ct_ok = match frame_decode(with_ct) {
+        .Ok(m) => m.body == "{}",
+        .Err(_) => false,
+    }
+    assert ct_ok
+
+    // Malformed / truncated frames rejected
+    assert frame_decode("Content-Length: 50\r\n\r\nshort").is_err()
+    assert frame_decode("X-Other: 1\r\n\r\n{}").is_err()
+    assert frame_decode("no-separator").is_err()
+}
+
+test "JSON-RPC 2.0 dispatcher handles calls, notifications, and all standard error codes (-32700..-32603)" {
+    let mut rpc = RpcDispatcher.new()
+
+    rpc.register("math.add", |params: JsonValue| {
+        match params {
+            JsonValue.Array(xs) => {
+                if xs.len().to_i64() != 2 {
+                    return .Err(RpcError.new(ERR_INVALID_PARAMS, "expected 2 integer arguments"))
+                }
+                let a = match xs[0] { JsonValue.Int(n) => n, _ => { return .Err(RpcError.new(ERR_INVALID_PARAMS, "arg 0 must be int")) } }
+                let b = match xs[1] { JsonValue.Int(n) => n, _ => { return .Err(RpcError.new(ERR_INVALID_PARAMS, "arg 1 must be int")) } }
+                .Ok(JsonValue.Int(a + b))
+            }
+            _ => .Err(RpcError.new(ERR_INVALID_PARAMS, "params must be array")),
+        }
+    })
+
+    rpc.register("math.div", |params: JsonValue| {
+        match params {
+            JsonValue.Object(m) => {
+                let a = match m.get("a") { .Some(JsonValue.Int(n)) => n, _ => { return .Err(RpcError.new(ERR_INVALID_PARAMS, "missing int 'a'")) } }
+                let b = match m.get("b") { .Some(JsonValue.Int(n)) => n, _ => { return .Err(RpcError.new(ERR_INVALID_PARAMS, "missing int 'b'")) } }
+                if b == 0 {
+                    return .Err(RpcError.new(ERR_INTERNAL_ERROR, "division by zero"))
+                }
+                .Ok(JsonValue.Int(a / b))
+            }
+            _ => .Err(RpcError.new(ERR_INVALID_PARAMS, "params must be object")),
+        }
+    })
+
+    rpc.register("log.notify", |params: JsonValue| .Ok(JsonValue.Null))
+
+    // 1. Successful call over Content-Length framing
+    let framed_call = frame_encode("{\"jsonrpc\":\"2.0\",\"method\":\"math.add\",\"params\":[19,23],\"id\":1}")
+    let add_ok = match rpc.dispatch_framed(framed_call) {
+        .Ok(.Some(framed_resp)) => match frame_decode(framed_resp) {
+            .Ok(fm) => match parse_rpc_response(fm.body) {
+                .Ok(resp) => resp.id == RpcId.Int(1) && resp.result == .Some(JsonValue.Int(42)) && resp.error.is_none(),
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        },
+        _ => false,
+    }
+    assert add_ok
+
+    // 2. Notification produces NO response (.None)
+    let notif = frame_encode("{\"jsonrpc\":\"2.0\",\"method\":\"log.notify\",\"params\":{\"msg\":\"hi\"}}")
+    let notif_ok = match rpc.dispatch_framed(notif) {
+        .Ok(.None) => true,
+        _ => false,
+    }
+    assert notif_ok
+
+    // 3. -32700 Parse error
+    let parse_err_ok = match rpc.dispatch_json("{broken json") {
+        .Some(resp_s) => match parse_rpc_response(resp_s) {
+            .Ok(r) => match r.error {
+                .Some(e) => e.code == ERR_PARSE_ERROR && is_standard_error_code(e.code),
+                .None => false,
+            },
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    assert parse_err_ok
+
+    // 4. -32600 Invalid Request (wrong jsonrpc version)
+    let inv_req_ok = match rpc.dispatch_json("{\"jsonrpc\":\"1.0\",\"method\":\"math.add\",\"id\":2}") {
+        .Some(resp_s) => match parse_rpc_response(resp_s) {
+            .Ok(r) => match r.error {
+                .Some(e) => e.code == ERR_INVALID_REQUEST && is_standard_error_code(e.code),
+                .None => false,
+            },
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    assert inv_req_ok
+
+    // 5. -32601 Method not found
+    let not_found_ok = match rpc.dispatch_json("{\"jsonrpc\":\"2.0\",\"method\":\"no.such.method\",\"id\":\"req-3\"}") {
+        .Some(resp_s) => match parse_rpc_response(resp_s) {
+            .Ok(r) => r.id == RpcId.Str("req-3") && match r.error {
+                .Some(e) => e.code == ERR_METHOD_NOT_FOUND && is_standard_error_code(e.code),
+                .None => false,
+            },
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    assert not_found_ok
+
+    // 6. -32602 Invalid params
+    let inv_params_ok = match rpc.dispatch_json("{\"jsonrpc\":\"2.0\",\"method\":\"math.add\",\"params\":[1],\"id\":4}") {
+        .Some(resp_s) => match parse_rpc_response(resp_s) {
+            .Ok(r) => match r.error {
+                .Some(e) => e.code == ERR_INVALID_PARAMS && is_standard_error_code(e.code),
+                .None => false,
+            },
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    assert inv_params_ok
+
+    // 7. -32603 Internal error
+    let int_err_ok = match rpc.dispatch_json("{\"jsonrpc\":\"2.0\",\"method\":\"math.div\",\"params\":{\"a\":10,\"b\":0},\"id\":5}") {
+        .Some(resp_s) => match parse_rpc_response(resp_s) {
+            .Ok(r) => match r.error {
+                .Some(e) => e.code == ERR_INTERNAL_ERROR && is_standard_error_code(e.code),
+                .None => false,
+            },
+            .Err(_) => false,
+        },
+        .None => false,
+    }
+    assert int_err_ok
+}
+
+test "prop: JSON-RPC 2.0 request + Content-Length framing roundtrip" (seed: u64, mut rng: Tape) {
+    let id_num = rng.range(1, 10000)
+    let a = rng.range(-500, 500)
+    let b = rng.range(-500, 500)
+    let mut ps: Vec<JsonValue> = Vec.new()
+    ps.push(JsonValue.Int(a))
+    ps.push(JsonValue.Int(b))
+    let req = RpcRequest.call(RpcId.Int(id_num), "calc.sum", JsonValue.Array(ps))
+    let framed = frame_encode(encode_rpc_request(req.clone()))
+
+    let ok = match frame_decode(framed) {
+        .Ok(fm) => match parse_rpc_request(fm.body) {
+            .Ok(parsed) => parsed == req && !parsed.is_notification(),
+            .Err(_) => false,
+        },
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+test "UTF-8 Content-Length framing, JSON floats, unicode escapes, and JSON-RPC 2.0 sec 5" {
+    // UTF-8 multi-byte payload framing (no bounds_check crash)
+    let utf8_body = "{\"jsonrpc\":\"2.0\",\"method\":\"hi\",\"params\":[\"café\"],\"id\":1}"
+    let framed = frame_encode(utf8_body)
+    let dec_ok = match frame_decode(framed.clone()) {
+        .Ok(fm) => fm.body == utf8_body && fm.remainder == "",
+        .Err(_) => false,
+    }
+    assert dec_ok
+
+    // Pipelined UTF-8 frames
+    let utf8_body2 = "{\"jsonrpc\":\"2.0\",\"method\":\"emoji\",\"params\":[\"😀\"],\"id\":2}"
+    let pipe_ok = match frame_decode_all(framed + frame_encode(utf8_body2)) {
+        .Ok(msgs) => msgs.len().to_i64() == 2 && msgs[0] == utf8_body && msgs[1] == utf8_body2,
+        .Err(_) => false,
+    }
+    assert pipe_ok
+
+    // JSON floats
+    let flt_ok = match json_parse("[1.5,-0.25,1e3,2.5e-1]") {
+        .Ok(JsonValue.Array(xs)) => xs.len().to_i64() == 4
+            && xs[0] == JsonValue.Float(1.5)
+            && xs[1] == JsonValue.Float(-0.25)
+            && xs[2] == JsonValue.Float(1000.0)
+            && xs[3] == JsonValue.Float(0.25),
+        _ => false,
+    }
+    assert flt_ok
+
+    // \uXXXX escapes & UTF-16 surrogate pairs
+    let u_ok = match json_parse("\"caf\\u00e9 \\uD83D\\uDE00\"") {
+        .Ok(JsonValue.Str(s)) => s == "café 😀",
+        _ => false,
+    }
+    assert u_ok
+    assert json_parse("\"\\uD83D\"").is_err()
+    assert json_parse("\"\\uDE00\"").is_err()
+
+    // JSON-RPC 2.0 §5: response must have exactly one of result or error
+    assert parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":-32600,\"message\":\"bad\"}}").is_err()
+    assert parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":1}").is_err()
+    assert parse_rpc_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}").is_ok()
+}

@@ -1,0 +1,989 @@
+/// Petra Game Engine — Software 2D RGB Framebuffer & Gothic Architectural Rasterizer
+/// ("Pulchritudo splendor veritatis" — Beauty is the splendor of truth)
+///
+/// Pure `@sanctuary` RGB pixel rasterizer with Demonstratio-verified bounds & color
+/// clamping, twilight sky gradient, starfield, Bresenham lines, filled triangles &
+/// circles, shaded ashlar masonry, Gothic pointed lancet arches, 12-petal radial
+/// stained-glass rose window, warm additive candlelight glow, compact ANSI truecolor
+/// terminal preview, and native binary PPM (P6) exporter via `Fs.write_ppm`.
+
+// ============================================================================
+// Constants & Demonstratio-Verified Math / Color Helpers
+// ============================================================================
+
+pub const PI: f64 = 3.14159265358979323846
+pub const HALF_PI: f64 = 1.57079632679489661923
+pub const TWO_PI: f64 = 6.28318530717958647692
+
+@sanctuary
+pub fn clamp_u8(v: i64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn pixel_offset(x: i64, y: i64, width: i64, height: i64) -> i64
+    requires { width >= 1, height >= 1, x >= 0, x < width, y >= 0, y < height }
+    ensures { r => r >= 0 }
+{
+    (y * width + x) * 3
+}
+
+@sanctuary
+pub fn lerp_i64(a: i64, b: i64, t: f64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    let tc = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    }
+    let v = (a.to_f64() + (b - a).to_f64() * tc).round().to_i64()
+    clamp_u8(v)
+}
+
+@sanctuary
+pub fn blend_channel(dst: i64, src: i64, alpha: f64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    let a = if alpha < 0.0 {
+        0.0
+    } else if alpha > 1.0 {
+        1.0
+    } else {
+        alpha
+    }
+    let out = (dst.to_f64() * (1.0 - a) + src.to_f64() * a).round().to_i64()
+    clamp_u8(out)
+}
+
+/// Accurate `@sanctuary` quadrant-aware `atan2(y, x)` returning radians in `[-PI, PI]`.
+/// Uses octant reduction and a 5th-order minimax polynomial for `atan(z)` on `[0, 1]`.
+@sanctuary
+pub fn approx_atan2(y: f64, x: f64) -> f64 {
+    if x == 0.0 && y == 0.0 {
+        return 0.0
+    }
+    let ax = x.abs()
+    let ay = y.abs()
+    let swap = ay > ax
+    let z = if swap { ax / ay } else { ay / ax }
+    let z2 = z * z
+    // Accurate polynomial approximation for atan(z) on [0, 1] (max error < 0.0015 rad)
+    let mut a = z * (0.999866 + z2 * (-0.3302995 + z2 * (0.180141 + z2 * (-0.085133 + z2 * 0.0208351))))
+    if swap {
+        a = HALF_PI - a
+    }
+    if x < 0.0 {
+        a = PI - a
+    }
+    if y < 0.0 {
+        -a
+    } else {
+        a
+    }
+}
+
+/// Deterministic LCG pseudo-random step for starfield & ashlar grain.
+@sanctuary
+pub fn lcg_next(state: i64) -> i64 {
+    let s = (state * 1103515245 + 12345) % 2147483647
+    if s < 0 { s + 2147483647 } else { s }
+}
+
+// ============================================================================
+// RGB Pixel Framebuffer
+// ============================================================================
+
+pub struct Framebuffer {
+    pub width: i64,
+    pub height: i64,
+    pub pixels: Vec<i64>,
+}
+
+impl Framebuffer {
+    @sanctuary
+    pub fn new(width: i64, height: i64) -> Framebuffer
+        requires { width >= 1, height >= 1 }
+    {
+        let total = width * height * 3
+        let mut pixels: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < total invariant { i >= 0 } {
+            pixels.push(0)
+            i += 1
+        }
+        Framebuffer {
+            width: width,
+            height: height,
+            pixels: pixels,
+        }
+    }
+
+    @sanctuary
+    pub fn in_bounds(self, x: i64, y: i64) -> bool {
+        x >= 0 && x < self.width && y >= 0 && y < self.height
+    }
+
+    @sanctuary
+    pub fn pixel_count(self) -> i64 {
+        self.width * self.height
+    }
+
+    pub fn set_pixel(mut self, x: i64, y: i64, r: i64, g: i64, b: i64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let idx = (y * self.width + x) * 3
+        self.pixels.set(idx.to_u64(), clamp_u8(r))
+        self.pixels.set((idx + 1).to_u64(), clamp_u8(g))
+        self.pixels.set((idx + 2).to_u64(), clamp_u8(b))
+    }
+
+    @sanctuary
+    pub fn get_r(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return 0
+        }
+        let idx = (y * self.width + x) * 3
+        self.pixels[idx.to_u64()]
+    }
+
+    @sanctuary
+    pub fn get_g(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return 0
+        }
+        let idx = (y * self.width + x) * 3 + 1
+        self.pixels[idx.to_u64()]
+    }
+
+    @sanctuary
+    pub fn get_b(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return 0
+        }
+        let idx = (y * self.width + x) * 3 + 2
+        self.pixels[idx.to_u64()]
+    }
+
+    pub fn blend_pixel(mut self, x: i64, y: i64, r: i64, g: i64, b: i64, alpha: f64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let idx = (y * self.width + x) * 3
+        let dr = self.pixels[idx.to_u64()]
+        let dg = self.pixels[(idx + 1).to_u64()]
+        let db = self.pixels[(idx + 2).to_u64()]
+        self.pixels.set(idx.to_u64(), blend_channel(dr, r, alpha))
+        self.pixels.set((idx + 1).to_u64(), blend_channel(dg, g, alpha))
+        self.pixels.set((idx + 2).to_u64(), blend_channel(db, b, alpha))
+    }
+
+    pub fn add_pixel(mut self, x: i64, y: i64, r: i64, g: i64, b: i64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let idx = (y * self.width + x) * 3
+        let nr = clamp_u8(self.pixels[idx.to_u64()] + r)
+        let ng = clamp_u8(self.pixels[(idx + 1).to_u64()] + g)
+        let nb = clamp_u8(self.pixels[(idx + 2).to_u64()] + b)
+        self.pixels.set(idx.to_u64(), nr)
+        self.pixels.set((idx + 1).to_u64(), ng)
+        self.pixels.set((idx + 2).to_u64(), nb)
+    }
+
+    pub fn clear(mut self, r: i64, g: i64, b: i64) -> () {
+        let cr = clamp_u8(r)
+        let cg = clamp_u8(g)
+        let cb = clamp_u8(b)
+        let mut y = 0
+        while y < self.height invariant { y >= 0 } {
+            let mut x = 0
+            while x < self.width invariant { x >= 0 } {
+                let idx = (y * self.width + x) * 3
+                self.pixels.set(idx.to_u64(), cr)
+                self.pixels.set((idx + 1).to_u64(), cg)
+                self.pixels.set((idx + 2).to_u64(), cb)
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    // ========================================================================
+    // Twilight Sky Gradient, Crescent Moon & Starfield
+    // ========================================================================
+
+    /// Renders a multi-stop Vespers twilight sky gradient:
+    /// deep midnight indigo -> royal violet -> twilight plum -> warm amber horizon.
+    pub fn fill_twilight_sky(mut self, horizon_y: i64) -> () {
+        let hy = if horizon_y < 1 { self.height } else { horizon_y }
+        let hf = hy.to_f64()
+        let mut y = 0
+        while y < self.height invariant { y >= 0 } {
+            let t = if y < hy {
+                y.to_f64() / hf
+            } else {
+                1.0
+            }
+            let mut r = 0
+            let mut g = 0
+            let mut b = 0
+            if t < 0.42 {
+                // Midnight indigo (8, 12, 34) -> Vespers violet (28, 28, 76)
+                let u = t / 0.42
+                r = lerp_i64(8, 28, u)
+                g = lerp_i64(12, 28, u)
+                b = lerp_i64(34, 76, u)
+            } else if t < 0.76 {
+                // Vespers violet (28, 28, 76) -> Twilight plum (88, 44, 96)
+                let u = (t - 0.42) / 0.34
+                r = lerp_i64(28, 88, u)
+                g = lerp_i64(28, 44, u)
+                b = lerp_i64(76, 96, u)
+            } else {
+                // Twilight plum (88, 44, 96) -> Sunset gold-amber (224, 128, 66)
+                let u = (t - 0.76) / 0.24
+                r = lerp_i64(88, 224, u)
+                g = lerp_i64(44, 128, u)
+                b = lerp_i64(96, 66, u)
+            }
+
+            let mut x = 0
+            while x < self.width invariant { x >= 0 } {
+                // Subtle warm sunset glow centered near the cathedral horizon
+                let dx = (x.to_f64() - self.width.to_f64() * 0.5) / (self.width.to_f64() * 0.65)
+                let dy = (y.to_f64() - hf * 0.92) / (hf * 0.48)
+                let dist2 = dx * dx + dy * dy
+                let glow = if dist2 < 1.8 {
+                    let g0 = 1.0 - dist2 / 1.8
+                    g0 * g0 * 0.38
+                } else {
+                    0.0
+                }
+                let rr = clamp_u8(r + (glow * 115.0).round().to_i64())
+                let gg = clamp_u8(g + (glow * 74.0).round().to_i64())
+                let bb = clamp_u8(b + (glow * 34.0).round().to_i64())
+                let idx = (y * self.width + x) * 3
+                self.pixels.set(idx.to_u64(), rr)
+                self.pixels.set((idx + 1).to_u64(), gg)
+                self.pixels.set((idx + 2).to_u64(), bb)
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    /// Scatters deterministic twinkling twilight stars across the upper sky.
+    pub fn draw_stars(mut self, count: i64, seed: i64, max_y: i64) -> () {
+        let mut rng = if seed <= 0 { 1618033 } else { seed }
+        let my = if max_y > self.height { self.height } else { max_y }
+        if my <= 2 || self.width <= 2 {
+            return ()
+        }
+        let mut i = 0
+        while i < count invariant { i >= 0 } {
+            rng = lcg_next(rng)
+            let sx = rng % self.width
+            rng = lcg_next(rng)
+            let sy = rng % my
+            rng = lcg_next(rng)
+            let bright = 140 + (rng % 115)
+            rng = lcg_next(rng)
+            let tint = rng % 3
+
+            // Fade stars slightly toward the warmer lower horizon
+            let fade: f64 = 1.0 - (sy.to_f64() / my.to_f64()) * 0.55
+            let br: i64 = (bright.to_f64() * fade).round().to_i64()
+
+            let sr = if tint == 0 { br } else if tint == 1 { clamp_u8(br + 18) } else { clamp_u8(br - 20) }
+            let sg = if tint == 0 { br } else if tint == 1 { clamp_u8(br + 8) } else { clamp_u8(br - 4) }
+            let sb = if tint == 0 { clamp_u8(br + 12) } else if tint == 1 { clamp_u8(br - 24) } else { clamp_u8(br + 24) }
+
+            self.blend_pixel(sx, sy, sr, sg, sb, 0.88)
+
+            // Prominent stars receive a delicate 4-point cross sparkle
+            if bright > 225 && sy < (my * 2) / 3 {
+                self.blend_pixel(sx - 1, sy, sr, sg, sb, 0.42)
+                self.blend_pixel(sx + 1, sy, sr, sg, sb, 0.42)
+                self.blend_pixel(sx, sy - 1, sr, sg, sb, 0.42)
+                self.blend_pixel(sx, sy + 1, sr, sg, sb, 0.42)
+            }
+            i += 1
+        }
+    }
+
+    /// Draws an illuminated waxing crescent moon with soft atmospheric aureole.
+    pub fn draw_crescent_moon(mut self, cx: i64, cy: i64, radius: i64) -> () {
+        if radius <= 1 {
+            return ()
+        }
+        // Soft lunar halo
+        self.draw_candle_glow(cx, cy, radius * 3, 185, 200, 245, 0.28)
+        let r2 = (radius * radius).to_f64()
+        let cut_cx = cx + (radius * 42) / 100
+        let cut_cy = cy - (radius * 18) / 100
+        let cut_r2 = ((radius * 88) / 100) * ((radius * 88) / 100)
+        let mut dy = -radius
+        while dy <= radius {
+            let mut dx = -radius
+            while dx <= radius {
+                let d2 = (dx * dx + dy * dy).to_f64()
+                if d2 <= r2 {
+                    let px = cx + dx
+                    let py = cy + dy
+                    let cdx = px - cut_cx
+                    let cdy = py - cut_cy
+                    if cdx * cdx + cdy * cdy > cut_r2 {
+                        self.blend_pixel(px, py, 252, 244, 214, 0.95)
+                    }
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+    }
+
+    // ========================================================================
+    // Core 2D Geometry Primitives
+    // ========================================================================
+
+    pub fn fill_rect(mut self, x0: i64, y0: i64, w: i64, h: i64, r: i64, g: i64, b: i64) -> () {
+        if w <= 0 || h <= 0 {
+            return ()
+        }
+        let sx = if x0 < 0 { 0 } else { x0 }
+        let sy = if y0 < 0 { 0 } else { y0 }
+        let ex = if x0 + w > self.width { self.width } else { x0 + w }
+        let ey = if y0 + h > self.height { self.height } else { y0 + h }
+        let cr = clamp_u8(r)
+        let cg = clamp_u8(g)
+        let cb = clamp_u8(b)
+
+        let mut y = sy
+        while y < ey {
+            let mut x = sx
+            while x < ex {
+                let idx = (y * self.width + x) * 3
+                self.pixels.set(idx.to_u64(), cr)
+                self.pixels.set((idx + 1).to_u64(), cg)
+                self.pixels.set((idx + 2).to_u64(), cb)
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    /// Renders a dressed Gothic limestone ashlar block with directional twilight
+    /// lighting, warm beveled edges, horizontal masonry courses, and mortar joints.
+    pub fn fill_ashlar_rect(mut self, x0: i64, y0: i64, w: i64, h: i64, r: i64, g: i64, b: i64) -> () {
+        if w <= 0 || h <= 0 {
+            return ()
+        }
+        let mut y = y0
+        while y < y0 + h {
+            let ly = y - y0
+            let mut x = x0
+            while x < x0 + w {
+                if x >= 0 && x < self.width && y >= 0 && y < self.height {
+                    let lx = x - x0
+                    // Subtle deterministic limestone grain
+                    let hash = ((x * 73 + y * 151) % 13) - 6
+                    // Subtle horizontal & vertical coursing lines inside large blocks
+                    let course_y = ly % 6 == 0 && ly > 0
+                    let stagger = ((ly / 6) % 2) * 6
+                    let course_x = ((lx + stagger) % 12 == 0) && lx > 0
+                    let is_border = lx == 0 || ly == 0 || lx == w - 1 || ly == h - 1
+
+                    let mut dr = hash
+                    let mut dg = hash
+                    let mut db = hash
+
+                    // Rim bevels: bright warm highlight on top/left, cool shadow on bottom/right
+                    if ly == 0 || lx == 0 {
+                        dr += 22
+                        dg += 18
+                        db += 12
+                    } else if ly == h - 1 || lx == w - 1 {
+                        dr -= 28
+                        dg -= 26
+                        db -= 22
+                    } else if course_y || course_x {
+                        dr -= 15
+                        dg -= 15
+                        db -= 13
+                    }
+
+                    // Gentle horizontal shading gradient across the facade
+                    let shade = ((lx.to_f64() / w.to_f64()) - 0.5) * -14.0
+                    let sh = shade.round().to_i64()
+                    if !is_border {
+                        dr += sh
+                        dg += sh
+                        db += sh
+                    }
+
+                    self.set_pixel(x, y, r + dr, g + dg, b + db)
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    pub fn draw_rect_outline(mut self, x0: i64, y0: i64, w: i64, h: i64, r: i64, g: i64, b: i64) -> () {
+        if w <= 0 || h <= 0 {
+            return ()
+        }
+        self.draw_line(x0, y0, x0 + w - 1, y0, r, g, b)
+        self.draw_line(x0, y0 + h - 1, x0 + w - 1, y0 + h - 1, r, g, b)
+        self.draw_line(x0, y0, x0, y0 + h - 1, r, g, b)
+        self.draw_line(x0 + w - 1, y0, x0 + w - 1, y0 + h - 1, r, g, b)
+    }
+
+    /// Integer Bresenham line rasterizer.
+    pub fn draw_line(mut self, x0: i64, y0: i64, x1: i64, y1: i64, r: i64, g: i64, b: i64) -> () {
+        let mut cx = x0
+        let mut cy = y0
+        let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+        let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+        let sx = if x0 < x1 { 1 } else { -1 }
+        let sy = if y0 < y1 { 1 } else { -1 }
+        let mut err = dx - dy
+
+        let max_steps = dx + dy + 2
+        let mut step = 0
+        while step < max_steps invariant { step >= 0 } {
+            self.set_pixel(cx, cy, r, g, b)
+            if cx == x1 && cy == y1 {
+                break
+            }
+            let e2 = err * 2
+            if e2 > -dy {
+                err = err - dy
+                cx += sx
+            }
+            if e2 < dx {
+                err = err + dx
+                cy += sy
+            }
+            step += 1
+        }
+    }
+
+    /// Thick line stroke via circular brush along Bresenham trajectory.
+    pub fn draw_thick_line(
+        mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        radius: i64,
+        r: i64,
+        g: i64,
+        b: i64,
+    ) -> () {
+        let mut cx = x0
+        let mut cy = y0
+        let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+        let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+        let sx = if x0 < x1 { 1 } else { -1 }
+        let sy = if y0 < y1 { 1 } else { -1 }
+        let mut err = dx - dy
+        let max_steps = dx + dy + 2
+        let mut step = 0
+        while step < max_steps invariant { step >= 0 } {
+            if radius <= 0 {
+                self.set_pixel(cx, cy, r, g, b)
+            } else {
+                self.fill_circle(cx, cy, radius, r, g, b)
+            }
+            if cx == x1 && cy == y1 {
+                break
+            }
+            let e2 = err * 2
+            if e2 > -dy {
+                err = err - dy
+                cx += sx
+            }
+            if e2 < dx {
+                err = err + dx
+                cy += sy
+            }
+            step += 1
+        }
+    }
+
+    pub fn fill_circle(mut self, cx: i64, cy: i64, radius: i64, r: i64, g: i64, b: i64) -> () {
+        if radius < 0 {
+            return ()
+        }
+        let r2 = radius * radius
+        let mut dy = -radius
+        while dy <= radius {
+            let mut dx = -radius
+            while dx <= radius {
+                if dx * dx + dy * dy <= r2 {
+                    self.set_pixel(cx + dx, cy + dy, r, g, b)
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+    }
+
+    pub fn fill_triangle(
+        mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        x2: i64,
+        y2: i64,
+        r: i64,
+        g: i64,
+        b: i64,
+    ) -> () {
+        let mut min_x = x0
+        if x1 < min_x { min_x = x1 }
+        if x2 < min_x { min_x = x2 }
+        let mut max_x = x0
+        if x1 > max_x { max_x = x1 }
+        if x2 > max_x { max_x = x2 }
+        let mut min_y = y0
+        if y1 < min_y { min_y = y1 }
+        if y2 < min_y { min_y = y2 }
+        let mut max_y = y0
+        if y1 > max_y { max_y = y1 }
+        if y2 > max_y { max_y = y2 }
+
+        if min_x < 0 { min_x = 0 }
+        if min_y < 0 { min_y = 0 }
+        if max_x >= self.width { max_x = self.width - 1 }
+        if max_y >= self.height { max_y = self.height - 1 }
+
+        let mut y = min_y
+        while y <= max_y {
+            let mut x = min_x
+            while x <= max_x {
+                let e0 = (x - x1) * (y0 - y1) - (x0 - x1) * (y - y1)
+                let e1 = (x - x2) * (y1 - y2) - (x1 - x2) * (y - y2)
+                let e2 = (x - x0) * (y2 - y0) - (x2 - x0) * (y - y0)
+                let has_neg = e0 < 0 || e1 < 0 || e2 < 0
+                let has_pos = e0 > 0 || e1 > 0 || e2 > 0
+                if !(has_neg && has_pos) {
+                    self.set_pixel(x, y, r, g, b)
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    // ========================================================================
+    // Gothic Architectural Primitives: Pointed Lancet Arch & Rose Window
+    // ========================================================================
+
+    /// Renders a Gothic pointed lancet arch window with ogival top curve, carved
+    /// limestone surround, central stone mullion, diamond lead cames, and luminous
+    /// stained-glass interior gradient.
+    pub fn draw_pointed_lancet_arch(
+        mut self,
+        cx: i64,
+        base_y: i64,
+        half_w: i64,
+        wall_h: i64,
+        arch_h: i64,
+        glass_r: i64,
+        glass_g: i64,
+        glass_b: i64,
+        frame_r: i64,
+        frame_g: i64,
+        frame_b: i64,
+    ) -> () {
+        if half_w < 2 || wall_h < 2 || arch_h < 2 {
+            return ()
+        }
+        let spring_y = base_y - wall_h
+        let apex_y = spring_y - arch_h
+        let frame_pad = 2
+        let hw_f: f64 = half_w.to_f64()
+        let ah_f: f64 = arch_h.to_f64()
+
+        let mut y = apex_y - frame_pad
+        while y <= base_y {
+            // Compute half-span of the pointed Gothic ogive at scanline y
+            let mut inner_hw = hw_f
+            let mut outer_hw = hw_f + frame_pad.to_f64()
+            if y < spring_y {
+                let dy = (spring_y - y).to_f64() / ah_f
+                if dy >= 1.0 {
+                    inner_hw = -1.0
+                } else {
+                    // Pointed equilateral ogive profile: w(u) = half_w * (sqrt(4 - 3*u^2) - 1)
+                    let rad = 4.0 - 3.0 * dy * dy
+                    let s = if rad > 0.0 { rad.sqrt() - 1.0 } else { 0.0 }
+                    inner_hw = hw_f * s
+                }
+                let dy_out = (spring_y - y).to_f64() / (ah_f + frame_pad.to_f64())
+                if dy_out >= 1.0 {
+                    outer_hw = -1.0
+                } else {
+                    let rad_o = 4.0 - 3.0 * dy_out * dy_out
+                    let s_o = if rad_o > 0.0 { rad_o.sqrt() - 1.0 } else { 0.0 }
+                    outer_hw = (hw_f + frame_pad.to_f64()) * s_o
+                }
+            }
+
+            if outer_hw >= 0.0 {
+                let x_start = cx - outer_hw.round().to_i64() - 1
+                let x_end = cx + outer_hw.round().to_i64() + 1
+                let mut x = x_start
+                while x <= x_end {
+                    let adx = (x - cx).to_f64().abs()
+                    if adx <= inner_hw && y >= apex_y && y < base_y {
+                        // Inside stained glass: vertical warm sanctuary luminance gradient
+                        let vfrac = (y - apex_y).to_f64() / (wall_h + arch_h).to_f64()
+                        let hfrac = if inner_hw > 0.5 { 1.0 - (adx / inner_hw) * 0.25 } else { 1.0 }
+                        let boost = (0.72 + vfrac * 0.45) * hfrac
+
+                        // Delicate dark-lead diamond lattice & central mullion bar
+                        let is_mullion = (x == cx && half_w >= 5) || ((y - spring_y) == 0 && half_w >= 5)
+                        let is_lead = ((x + y) % 6 == 0) || ((x - y) % 6 == 0)
+
+                        if is_mullion {
+                            self.set_pixel(x, y, frame_r - 24, frame_g - 24, frame_b - 20)
+                        } else if is_lead {
+                            let lr = (glass_r.to_f64() * boost * 0.62).round().to_i64()
+                            let lg = (glass_g.to_f64() * boost * 0.62).round().to_i64()
+                            let lb = (glass_b.to_f64() * boost * 0.62).round().to_i64()
+                            self.set_pixel(x, y, lr, lg, lb)
+                        } else {
+                            let gr = (glass_r.to_f64() * boost).round().to_i64()
+                            let gg = (glass_g.to_f64() * boost).round().to_i64()
+                            let gb = (glass_b.to_f64() * boost).round().to_i64()
+                            self.set_pixel(x, y, gr, gg, gb)
+                        }
+                    } else if adx <= outer_hw {
+                        // Carved stone tracery surround
+                        let bevel = if x < cx { 14 } else { -12 }
+                        self.set_pixel(x, y, frame_r + bevel, frame_g + bevel, frame_b + bevel)
+                    }
+                    x += 1
+                }
+            }
+            y += 1
+        }
+    }
+
+    /// Renders a luminous 12-petal radial Gothic stained-glass rose window with
+    /// ruby crimson, Chartres sapphire, emerald viridian, and Byzantine gold panels,
+    /// stone radial mullions, concentric tracery rings, and outer sanctuary glow.
+    pub fn draw_rose_window(mut self, cx: i64, cy: i64, radius: i64) -> () {
+        if radius < 6 {
+            return ()
+        }
+        let rf = radius.to_f64()
+        // Outer carved limestone rose surround
+        self.fill_circle(cx, cy, radius + 3, 72, 68, 80)
+        self.fill_circle(cx, cy, radius + 1, 118, 112, 122)
+
+        let mut dy = -radius
+        while dy <= radius {
+            let mut dx = -radius
+            while dx <= radius {
+                let dist = (dx * dx + dy * dy).to_f64().sqrt()
+                if dist <= rf {
+                    let rn = dist / rf
+                    let angle = approx_atan2(dy.to_f64(), dx.to_f64()) + PI
+                    let petal_f = angle * 12.0 / TWO_PI
+                    let sector = petal_f.floor().to_i64() % 12
+                    let frac = petal_f - petal_f.floor()
+
+                    // Stone tracery rings & radial spokes
+                    let spoke_dist = if frac < 0.5 { frac } else { 1.0 - frac }
+                    let is_outer_ring = rn > 0.90
+                    let is_mid_ring = (rn - 0.56).abs() < 0.055
+                    let is_inner_ring = (rn - 0.22).abs() < 0.055
+                    let is_spoke = rn > 0.20 && spoke_dist * rn < 0.068
+
+                    if is_outer_ring || is_mid_ring || is_inner_ring || is_spoke {
+                        // Dark backlit limestone tracery mullions
+                        self.set_pixel(cx + dx, cy + dy, 46, 42, 54)
+                    } else if rn < 0.20 {
+                        // Central Byzantine gold & pearl Christogram medallion
+                        let core = 1.0 - (rn / 0.20) * 0.25
+                        let cr = (255.0 * core).round().to_i64()
+                        let cg = (220.0 * core).round().to_i64()
+                        let cb = (110.0 * core).round().to_i64()
+                        self.set_pixel(cx + dx, cy + dy, cr, cg, cb)
+                    } else {
+                        // Alternating jewel-toned stained glass petals:
+                        // Ruby (0), Sapphire (1), Gold (2), Emerald (3)
+                        let band_shift = if rn > 0.56 { 0 } else { 2 }
+                        let jewel = (sector + band_shift) % 4
+                        let mut jr = 235
+                        let mut jg = 42
+                        let mut jb = 64
+                        if jewel == 0 {
+                            // Ruby crimson
+                            jr = 235
+                            jg = 38
+                            jb = 62
+                        } else if jewel == 1 {
+                            // Chartres sapphire blue
+                            jr = 38
+                            jg = 112
+                            jb = 248
+                        } else if jewel == 2 {
+                            // Byzantine gold
+                            jr = 252
+                            jg = 204
+                            jb = 54
+                        } else {
+                            // Liturgical emerald green
+                            jr = 36
+                            jg = 196
+                            jb = 112
+                        }
+
+                        // Bright stained-glass jewel scintillation toward petal center
+                        let petal_center = 1.0 - (frac - 0.5).abs() * 1.4
+                        let lum = 0.72 + (if petal_center > 0.0 { petal_center * 0.42 } else { 0.0 })
+                        self.set_pixel(
+                            cx + dx,
+                            cy + dy,
+                            (jr.to_f64() * lum).round().to_i64(),
+                            (jg.to_f64() * lum).round().to_i64(),
+                            (jb.to_f64() * lum).round().to_i64(),
+                        )
+                    }
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+
+        // Warm stained-glass halo spilling softly over the surrounding facade
+        self.draw_candle_glow(cx, cy, radius + 12, 245, 165, 95, 0.24)
+    }
+
+    /// Adds a smooth quadratic-falloff warm radial candlelight glow to the framebuffer.
+    pub fn draw_candle_glow(
+        mut self,
+        cx: i64,
+        cy: i64,
+        radius: i64,
+        r: i64,
+        g: i64,
+        b: i64,
+        intensity: f64,
+    ) -> () {
+        if radius <= 0 || intensity <= 0.0 {
+            return ()
+        }
+        let rf = radius.to_f64()
+        let mut dy = -radius
+        while dy <= radius {
+            let py = cy + dy
+            if py >= 0 && py < self.height {
+                let mut dx = -radius
+                while dx <= radius {
+                    let px = cx + dx
+                    if px >= 0 && px < self.width {
+                        let d = (dx * dx + dy * dy).to_f64().sqrt()
+                        if d < rf {
+                            let f = 1.0 - d / rf
+                            let w = f * f * intensity
+                            let ar = (r.to_f64() * w).round().to_i64()
+                            let ag = (g.to_f64() * w).round().to_i64()
+                            let ab = (b.to_f64() * w).round().to_i64()
+                            self.add_pixel(px, py, ar, ag, ab)
+                        }
+                    }
+                    dx += 1
+                }
+            }
+            dy += 1
+        }
+    }
+
+    // ========================================================================
+    // Compact ANSI Truecolor & Plain ASCII Preview + Binary PPM Export
+    // ========================================================================
+
+    /// Renders a compact 24-bit ANSI truecolor half-block preview (`▀`) suitable
+    /// for terminal inspection (each row encodes 2 vertical pixel bands).
+    @sanctuary
+    pub fn render_ansi_preview(self, cols: i64, rows: i64) -> str
+        requires { cols >= 1, rows >= 1 }
+    {
+        let mut out = ""
+        let mut row = 0
+        while row < rows invariant { row >= 0 } {
+            let y_top = (row * 2 * self.height) / (rows * 2)
+            let y_bot = ((row * 2 + 1) * self.height) / (rows * 2)
+            let mut col = 0
+            while col < cols invariant { col >= 0 } {
+                let x = (col * self.width) / cols
+                let tr = self.get_r(x, y_top)
+                let tg = self.get_g(x, y_top)
+                let tb = self.get_b(x, y_top)
+                let br = self.get_r(x, y_bot)
+                let bg = self.get_g(x, y_bot)
+                let bb = self.get_b(x, y_bot)
+                out.push_str("\x1b[38;2;${tr};${tg};${tb};48;2;${br};${bg};${bb}m\u{2580}")
+                col += 1
+            }
+            out.push_str("\x1b[0m\n")
+            row += 1
+        }
+        out
+    }
+
+    /// Renders a pure ASCII luminance miniature preview.
+    @sanctuary
+    pub fn render_ascii_preview(self, cols: i64, rows: i64) -> str
+        requires { cols >= 1, rows >= 1 }
+    {
+        let mut out = ""
+        let mut row = 0
+        while row < rows invariant { row >= 0 } {
+            let y = (row * self.height) / rows
+            let mut col = 0
+            while col < cols invariant { col >= 0 } {
+                let x = (col * self.width) / cols
+                let r = self.get_r(x, y)
+                let g = self.get_g(x, y)
+                let b = self.get_b(x, y)
+                let lum = (r * 30 + g * 59 + b * 11) / 100
+                let ch = if lum < 28 {
+                    " "
+                } else if lum < 58 {
+                    "."
+                } else if lum < 92 {
+                    ":"
+                } else if lum < 126 {
+                    "-"
+                } else if lum < 160 {
+                    "="
+                } else if lum < 192 {
+                    "+"
+                } else if lum < 220 {
+                    "*"
+                } else if lum < 242 {
+                    "#"
+                } else {
+                    "@"
+                }
+                out.push_str(ch)
+                col += 1
+            }
+            out.push_str("\n")
+            row += 1
+        }
+        out
+    }
+
+    /// Exports the framebuffer as a binary PPM (P6) image file via `Fs.write_ppm`.
+    pub fn export_ppm(self, path: str) -> () needs { Fs } {
+        Fs.write_ppm(path, self.width, self.height, self.pixels)
+    }
+}
+
+// ============================================================================
+// Unit Tests & Property Tests
+// ============================================================================
+
+test "framebuffer bounds safety and color clamping" {
+    let mut fb = Framebuffer.new(16, 12)
+    assert fb.pixel_count() == 192
+    assert fb.pixels.len().to_i64() == 576
+
+    // Out-of-bounds writes are silently ignored
+    fb.set_pixel(-5, 0, 255, 255, 255)
+    fb.set_pixel(16, 12, 255, 255, 255)
+    assert fb.get_r(-1, 0) == 0
+    assert fb.get_r(99, 99) == 0
+
+    // In-bounds write clamps channel values cleanly to [0, 255]
+    fb.set_pixel(4, 5, 310, -15, 128)
+    assert fb.get_r(4, 5) == 255
+    assert fb.get_g(4, 5) == 0
+    assert fb.get_b(4, 5) == 128
+
+    // Additive glow saturates cleanly at 255
+    fb.add_pixel(4, 5, 50, 40, 200)
+    assert fb.get_r(4, 5) == 255
+    assert fb.get_g(4, 5) == 40
+    assert fb.get_b(4, 5) == 255
+}
+
+test "gothic lancet arch, rose window, twilight sky, and ppm export" {
+    let mut fb = Framebuffer.new(64, 48)
+    fb.fill_twilight_sky(42)
+    fb.draw_stars(20, 42, 30)
+    fb.draw_line(2, 44, 61, 44, 200, 190, 175)
+    fb.draw_pointed_lancet_arch(18, 42, 6, 12, 8, 240, 190, 90, 160, 155, 150)
+    fb.draw_rose_window(44, 24, 10)
+    fb.draw_candle_glow(18, 36, 10, 255, 180, 70, 0.5)
+
+    // Twilight zenith is darker blue-indigo than warm horizon
+    assert fb.get_b(32, 1) > fb.get_r(32, 1)
+    assert fb.get_r(32, 41) > fb.get_r(32, 1)
+
+    // Rose window center is bright Byzantine gold
+    assert fb.get_r(44, 24) > 200
+    assert fb.get_g(44, 24) > 170
+
+    // ANSI and ASCII previews are non-empty
+    let ansi = fb.render_ansi_preview(16, 8)
+    let ascii = fb.render_ascii_preview(16, 8)
+    assert ansi.len().to_i64() > 64
+    assert ascii.len().to_i64() == 136
+
+    // Export PPM via MemFs and verify P6 header
+    entrust { MemFs } {
+        fb.export_ppm("test/cathedral.ppm")
+        assert Fs.exists("test/cathedral.ppm")
+        let raw = Fs.read_bytes("test/cathedral.ppm")
+        assert raw.len().to_i64() > 64 * 48 * 3
+    }
+}
+
+test "approx_atan2 quadrant accuracy" {
+    let a0 = approx_atan2(0.0, 1.0)
+    let a90 = approx_atan2(1.0, 0.0)
+    let a180 = approx_atan2(0.0, -1.0)
+    let am90 = approx_atan2(-1.0, 0.0)
+    let a45 = approx_atan2(1.0, 1.0)
+    assert a0.abs() < 0.005
+    assert (a90 - HALF_PI).abs() < 0.005
+    assert (a180 - PI).abs() < 0.005
+    assert (am90 + HALF_PI).abs() < 0.005
+    assert (a45 - PI * 0.25).abs() < 0.005
+}
+
+test "prop: clamp_u8 and pixel_offset invariants" (seed: u64, mut rng: Tape) {
+    let v = rng.range(-500, 1000)
+    let c = clamp_u8(v)
+    assert c >= 0 && c <= 255
+
+    let w = rng.range(1, 320)
+    let h = rng.range(1, 240)
+    let x = rng.range(0, w - 1)
+    let y = rng.range(0, h - 1)
+    let off = pixel_offset(x, y, w, h)
+    assert off >= 0
+    assert off + 2 < w * h * 3
+}

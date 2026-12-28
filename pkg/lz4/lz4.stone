@@ -1,0 +1,770 @@
+/// Stone First-Party Package — LZ4 Block & Frame Compressor/Decompressor (`pkg.lz4`)
+///
+/// Pure `@sanctuary` implementation of the official LZ4 Block & Frame specifications:
+/// - **LZ4 Block format**: token byte `[literal_len:4 | match_len:4]`, extended
+///   `0xFF` length bytes, 16-bit little-endian match offset (`1..=65535`),
+///   hash-table accelerated 4-byte match finder, and byte-wise overlapping match copy
+/// - **XXH32** (xxHash32, verified against official `xxh32("", 0) == 0x02CC5D05`)
+///   using overflow-safe 32-bit modular multiplication in signed `i64`
+/// - **LZ4 Frame format**: `0x184D2204` LE magic, FLG/BD descriptor, 64-bit LE
+///   content size, XXH32 header checksum byte, compressed/uncompressed data blocks,
+///   `0x00000000` EndMark, and 32-bit LE XXH32 content checksum
+
+// ============================================================================
+// Constants & Overflow-Safe 32-Bit / XXH32 Helpers (@sanctuary)
+// ============================================================================
+
+const MASK32: i64 = 0xFFFFFFFF
+const LZ4_FRAME_MAGIC: i64 = 0x184D2204
+const LZ4_MIN_MATCH: i64 = 4
+const LZ4_MFLIMIT: i64 = 12
+const LZ4_LASTLITERALS: i64 = 5
+const LZ4_MAX_OFFSET: i64 = 65535
+const LZ4_HASH_SIZE: i64 = 512
+
+const XXH_PRIME1: i64 = 0x9E3779B1
+const XXH_PRIME2: i64 = 0x85EBCA77
+const XXH_PRIME3: i64 = 0xC2B2AE3D
+const XXH_PRIME4: i64 = 0x27D4EB2F
+const XXH_PRIME5: i64 = 0x165667B1
+
+/// Returns compression ratio scaled by 100 (`250` == `2.50x`).
+@sanctuary
+pub fn compression_ratio_x100(orig_len: i64, comp_len: i64) -> i64
+    requires { orig_len >= 0, comp_len > 0 }
+    ensures { r => r >= 0 }
+{
+    (orig_len * 100) / comp_len
+}
+
+/// Overflow-safe unsigned 32-bit addition mod 2^32.
+@sanctuary
+fn u32_add(a: i64, b: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let v = ((a & MASK32) + (b & MASK32)) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+/// Overflow-safe unsigned 32-bit multiplication mod 2^32 in signed `i64`.
+@sanctuary
+fn u32_mul(a: i64, b: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let a0 = a & 0xFFFF
+    let a1 = (a >> 16) & 0xFFFF
+    let b0 = b & 0xFFFF
+    let b1 = (b >> 16) & 0xFFFF
+    let lo = a0 * b0
+    let mid = ((a1 * b0) + (a0 * b1)) & 0xFFFF
+    let v = (lo + (mid << 16)) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+/// Unsigned 32-bit left rotation by `r` bits (`1..=31`).
+@sanctuary
+fn u32_rotl(x: i64, r: i64) -> i64
+    requires { r > 0, r < 32 }
+    ensures { res => res >= 0 }
+{
+    let v = x & MASK32
+    let out = (((v << r) & MASK32) | (v >> (32 - r))) & MASK32
+    if out < 0 { 0 } else { out }
+}
+
+@sanctuary
+fn u32_le_bytes(val: i64) -> Bytes {
+    let v = val & MASK32
+    let mut out = Bytes.new()
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out
+}
+
+@sanctuary
+fn u64_le_bytes(val: i64) -> Bytes {
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < 8 invariant { i >= 0 && i <= 8 } {
+        out.push(((val >> (i * 8)) & 0xFF).to_u8())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn read_u32_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    let v = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+@sanctuary
+fn read_u64_le_nonneg(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let lo = read_u32_le(data.clone(), pos)
+    let hi = read_u32_le(data, pos + 4) & 0x7FFFFFFF
+    (hi << 32) | lo
+}
+
+@sanctuary
+pub fn bytes_eq(a: Bytes, b: Bytes) -> bool {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    if na != nb {
+        return false
+    }
+    let mut i = 0
+    while i < na invariant { i >= 0 && i <= na } {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Computes standard xxHash32 (`XXH32`) of `data` with `seed`.
+/// Reference vector: `xxh32(Bytes.new(), 0) == 0x02CC5D05`.
+@sanctuary
+pub fn xxh32(data: Bytes, seed: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let n = data.len().to_i64()
+    let mut pos = 0
+    let mut h32: i64 = 0
+
+    if n >= 16 {
+        let mut v1 = u32_add(u32_add(seed, XXH_PRIME1), XXH_PRIME2)
+        let mut v2 = u32_add(seed, XXH_PRIME2)
+        let mut v3 = seed & MASK32
+        let mut v4 = u32_add(seed, (0 - XXH_PRIME1) & MASK32)
+        let limit = n - 16
+
+        while pos <= limit invariant { pos >= 0 } {
+            let k1 = read_u32_le(data.clone(), pos)
+            v1 = u32_mul(u32_rotl(u32_add(v1, u32_mul(k1, XXH_PRIME2)), 13), XXH_PRIME1)
+            let k2 = read_u32_le(data.clone(), pos + 4)
+            v2 = u32_mul(u32_rotl(u32_add(v2, u32_mul(k2, XXH_PRIME2)), 13), XXH_PRIME1)
+            let k3 = read_u32_le(data.clone(), pos + 8)
+            v3 = u32_mul(u32_rotl(u32_add(v3, u32_mul(k3, XXH_PRIME2)), 13), XXH_PRIME1)
+            let k4 = read_u32_le(data.clone(), pos + 12)
+            v4 = u32_mul(u32_rotl(u32_add(v4, u32_mul(k4, XXH_PRIME2)), 13), XXH_PRIME1)
+            pos += 16
+        }
+        h32 = u32_add(
+            u32_add(u32_rotl(v1, 1), u32_rotl(v2, 7)),
+            u32_add(u32_rotl(v3, 12), u32_rotl(v4, 18)),
+        )
+    } else {
+        h32 = u32_add(seed, XXH_PRIME5)
+    }
+
+    h32 = u32_add(h32, n)
+
+    while pos + 4 <= n invariant { pos >= 0 } {
+        let lane = read_u32_le(data.clone(), pos)
+        h32 = u32_add(h32, u32_mul(lane, XXH_PRIME3))
+        h32 = u32_mul(u32_rotl(h32, 17), XXH_PRIME4)
+        pos += 4
+    }
+
+    while pos < n invariant { pos >= 0 && pos <= n } {
+        let b = data[pos].to_i64() & 0xFF
+        h32 = u32_add(h32, u32_mul(b, XXH_PRIME5))
+        h32 = u32_mul(u32_rotl(h32, 11), XXH_PRIME1)
+        pos += 1
+    }
+
+    h32 = (h32 ^ (h32 >> 15)) & MASK32
+    h32 = u32_mul(h32, XXH_PRIME2)
+    h32 = (h32 ^ (h32 >> 13)) & MASK32
+    h32 = u32_mul(h32, XXH_PRIME3)
+    h32 = (h32 ^ (h32 >> 16)) & MASK32
+    if h32 < 0 { 0 } else { h32 }
+}
+
+// ============================================================================
+// LZ4 Block Format Compressor & Decompressor
+// ============================================================================
+
+@sanctuary
+fn lz4_hash4(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 && r < LZ4_HASH_SIZE }
+{
+    let seq = read_u32_le(data, pos)
+    let h = (u32_mul(seq, 2654435761) >> 23) & (LZ4_HASH_SIZE - 1)
+    if h < 0 { 0 } else if h >= LZ4_HASH_SIZE { 0 } else { h }
+}
+
+@sanctuary
+fn emit_ext_len(len_rem: i64) -> Bytes
+    requires { len_rem >= 0 }
+{
+    let mut out = Bytes.new()
+    let mut rem = len_rem + 0
+    while rem >= 255 invariant { rem >= 0 } {
+        out.push(255u8)
+        rem -= 255
+    }
+    out.push((rem & 0xFF).to_u8())
+    out
+}
+
+/// Compresses `data` into a standard raw LZ4 block (`[token][ext_lit][literals][u16_le_offset][ext_match]...`).
+@sanctuary
+pub fn lz4_compress_block(data: Bytes) -> Bytes {
+    let n = data.len().to_i64()
+    let mut out = Bytes.new()
+    if n == 0 {
+        return out
+    }
+
+    // Small inputs (< 13 bytes) are emitted as a single trailing literal sequence per LZ4 spec
+    if n < LZ4_MFLIMIT + 1 {
+        let lit_tok = if n >= 15 { 15 } else { n + 0 }
+        out.push(((lit_tok << 4) & 0xF0).to_u8())
+        if n >= 15 {
+            out.extend(emit_ext_len(n - 15))
+        }
+        let mut k = 0
+        while k < n invariant { k >= 0 && k <= n } {
+            out.push(data[k])
+            k += 1
+        }
+        return out
+    }
+
+    // Initialize 4096-entry LZ4 hash table to -1
+    let mut table: Vec<i64> = Vec.new()
+    let mut ti = 0
+    while ti < LZ4_HASH_SIZE invariant { ti >= 0 && ti <= LZ4_HASH_SIZE } {
+        table.push(-1)
+        ti += 1
+    }
+
+    let mf_limit = n - LZ4_MFLIMIT
+    let match_limit = n - LZ4_LASTLITERALS
+    let mut anchor = 0
+    let mut pos = 0
+
+    while pos <= mf_limit invariant { pos >= 0 && anchor >= 0 } {
+        let h = lz4_hash4(data.clone(), pos)
+        let cand = table[h]
+        table.set(h, pos)
+
+        let mut matched = false
+        if cand >= 0 && pos - cand <= LZ4_MAX_OFFSET && pos > cand {
+            if data[cand] == data[pos]
+                && data[cand + 1] == data[pos + 1]
+                && data[cand + 2] == data[pos + 2]
+                && data[cand + 3] == data[pos + 3]
+            {
+                matched = true
+            }
+        }
+
+        if !matched {
+            pos += 1
+            continue
+        }
+
+        // Extend match length up to match_limit (supports overlapping copies where cand + mlen >= pos!)
+        let mut mlen = LZ4_MIN_MATCH
+        while pos + mlen < match_limit && data[cand + mlen] == data[pos + mlen] invariant { mlen >= 4 } {
+            mlen += 1
+        }
+
+        let lit_len = pos - anchor
+        let match_code = mlen - LZ4_MIN_MATCH
+        let tok_lit = if lit_len >= 15 { 15 } else { lit_len }
+        let tok_mat = if match_code >= 15 { 15 } else { match_code }
+
+        // 1. Token byte: [lit_len:4 | match_len-4:4]
+        out.push((((tok_lit << 4) | tok_mat) & 0xFF).to_u8())
+
+        // 2. Extended literal length
+        if lit_len >= 15 {
+            out.extend(emit_ext_len(lit_len - 15))
+        }
+
+        // 3. Literal bytes
+        let mut li = 0
+        while li < lit_len invariant { li >= 0 && li <= lit_len } {
+            out.push(data[anchor + li])
+            li += 1
+        }
+
+        // 4. 16-bit LE match offset
+        let offset = pos - cand
+        out.push((offset & 0xFF).to_u8())
+        out.push(((offset >> 8) & 0xFF).to_u8())
+
+        // 5. Extended match length
+        if match_code >= 15 {
+            out.extend(emit_ext_len(match_code - 15))
+        }
+
+        // Advance past matched bytes and update hash table for intermediate positions
+        pos += mlen
+        anchor = pos + 0
+        if pos >= 2 && pos <= mf_limit {
+            let h_prev = lz4_hash4(data.clone(), pos - 2)
+            table.set(h_prev, pos - 2)
+        }
+    }
+
+    // Emit final literals sequence (no offset/match after last literals)
+    let rem_lit = n - anchor
+    if rem_lit > 0 {
+        let tok_lit = if rem_lit >= 15 { 15 } else { rem_lit }
+        out.push(((tok_lit << 4) & 0xF0).to_u8())
+        if rem_lit >= 15 {
+            out.extend(emit_ext_len(rem_lit - 15))
+        }
+        let mut k = 0
+        while k < rem_lit invariant { k >= 0 && k <= rem_lit } {
+            out.push(data[anchor + k])
+            k += 1
+        }
+    }
+
+    out
+}
+
+/// Decompresses a standard raw LZ4 block up to `max_output_len` bytes.
+/// Handles arbitrary extended lengths and overlapping byte-wise match copies.
+@sanctuary
+pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes, str>
+    requires { max_output_len >= 0 }
+{
+    let n = encoded.len().to_i64()
+    let mut out = Bytes.new()
+    if n == 0 {
+        return Result.Ok(out)
+    }
+
+    let mut pos = 0
+    while pos < n invariant { pos >= 0 && pos <= n } {
+        let token = encoded[pos].to_i64() & 0xFF
+        pos += 1
+
+        // 1. Decode literal length
+        let mut lit_len = (token >> 4) & 0x0F
+        if lit_len == 15 {
+            let mut reading = true
+            while reading invariant { pos >= 0 } {
+                if pos >= n {
+                    return Result.Err("lz4: truncated extended literal length")
+                }
+                let ext = encoded[pos].to_i64() & 0xFF
+                pos += 1
+                lit_len += ext
+                if ext != 255 {
+                    reading = false
+                }
+            }
+        }
+
+        // 2. Copy literals
+        if pos + lit_len > n {
+            return Result.Err("lz4: truncated literal payload")
+        }
+        if out.len().to_i64() + lit_len > max_output_len {
+            return Result.Err("lz4: literal output exceeds declared max length")
+        }
+        let mut li = 0
+        while li < lit_len invariant { li >= 0 && li <= lit_len } {
+            out.push(encoded[pos + li])
+            li += 1
+        }
+        pos += lit_len
+
+        // End of block after last literals sequence
+        if pos >= n {
+            break
+        }
+
+        // 3. Read 16-bit LE match offset
+        if pos + 2 > n {
+            return Result.Err("lz4: truncated match offset")
+        }
+        let off_lo = encoded[pos].to_i64() & 0xFF
+        let off_hi = encoded[pos + 1].to_i64() & 0xFF
+        pos += 2
+        let offset = off_lo | (off_hi << 8)
+
+        let cur_out = out.len().to_i64()
+        if offset <= 0 || offset > cur_out {
+            return Result.Err("lz4: invalid match offset")
+        }
+
+        // 4. Decode match length
+        let mut match_len = (token & 0x0F) + LZ4_MIN_MATCH
+        if (token & 0x0F) == 15 {
+            let mut reading_m = true
+            while reading_m invariant { pos >= 0 } {
+                if pos >= n {
+                    return Result.Err("lz4: truncated extended match length")
+                }
+                let ext = encoded[pos].to_i64() & 0xFF
+                pos += 1
+                match_len += ext
+                if ext != 255 {
+                    reading_m = false
+                }
+            }
+        }
+
+        if cur_out + match_len > max_output_len {
+            return Result.Err("lz4: match output exceeds declared max length")
+        }
+
+        // 5. Byte-by-byte overlapping copy (handles RLE/overlapping matches!)
+        let mut mi = 0
+        while mi < match_len invariant { mi >= 0 && mi <= match_len } {
+            let src_idx = out.len().to_i64() - offset
+            let b = out[src_idx]
+            out.push(b)
+            mi += 1
+        }
+    }
+
+    Result.Ok(out)
+}
+
+// ============================================================================
+// LZ4 Frame Format (`0x184D2204` Magic + Descriptor + Blocks + XXH32)
+// ============================================================================
+
+/// Encodes `data` into a standard LZ4 Frame (`0x184D2204` LE magic, FLG=`0x6C`,
+/// BD=`0x70`, 8-byte content size, XXH32 header checksum, block, EndMark, XXH32 content checksum).
+@sanctuary
+pub fn lz4_compress_frame(data: Bytes) -> Bytes {
+    let orig_len = data.len().to_i64()
+    let mut frame = Bytes.new()
+
+    // 4-byte LE magic: 0x184D2204
+    frame.extend(u32_le_bytes(LZ4_FRAME_MAGIC))
+
+    // Frame Descriptor: FLG (0x6C = v01 | B.Indep | C.Size | C.Checksum), BD (0x70 = 4MB), C.Size (8B LE)
+    let mut desc = Bytes.new()
+    desc.push(0x6Cu8)
+    desc.push(0x70u8)
+    desc.extend(u64_le_bytes(orig_len))
+    let hc = (xxh32(desc.clone(), 0) >> 8) & 0xFF
+
+    frame.extend(desc)
+    frame.push(hc.to_u8())
+
+    // Single independent data block (if non-empty)
+    if orig_len > 0 {
+        let block = lz4_compress_block(data.clone())
+        let blen = block.len().to_i64()
+        if blen < orig_len {
+            frame.extend(u32_le_bytes(blen))
+            frame.extend(block)
+        } else {
+            // Uncompressed flag = bit 31 set
+            frame.extend(u32_le_bytes(orig_len | 0x80000000))
+            frame.extend(data.clone())
+        }
+    }
+
+    // EndMark (4 zero bytes)
+    frame.extend(u32_le_bytes(0))
+
+    // Content Checksum (4-byte LE XXH32)
+    let cchk = xxh32(data, 0)
+    frame.extend(u32_le_bytes(cchk))
+    frame
+}
+
+/// Decodes and verifies a standard LZ4 Frame, checking magic, header checksum,
+/// block integrity, declared content size, and XXH32 content checksum.
+@sanctuary
+pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
+    let n = frame.len().to_i64()
+    if n < 11 {
+        return Result.Err("lz4-frame: truncated frame")
+    }
+    let magic = read_u32_le(frame.clone(), 0)
+    if magic != LZ4_FRAME_MAGIC {
+        return Result.Err("lz4-frame: invalid magic number (expected 0x184D2204)")
+    }
+
+    let flg = frame[4].to_i64() & 0xFF
+    let bd = frame[5].to_i64() & 0xFF
+    let version = (flg >> 6) & 0x03
+    if version != 1 {
+        return Result.Err("lz4-frame: unsupported frame version")
+    }
+    let has_block_chk = (flg & 0x10) != 0
+    let has_content_size = (flg & 0x08) != 0
+    let has_content_chk = (flg & 0x04) != 0
+    let has_dict_id = (flg & 0x01) != 0
+    if has_dict_id {
+        return Result.Err("lz4-frame: dictionary ID not supported")
+    }
+
+    let mut pos = 6
+    let mut declared_size: i64 = -1
+    if has_content_size {
+        if pos + 8 >= n {
+            return Result.Err("lz4-frame: truncated content size field")
+        }
+        declared_size = read_u64_le_nonneg(frame.clone(), pos)
+        pos += 8
+    }
+
+    // Verify Header Checksum byte over FLG..pos
+    if pos >= n {
+        return Result.Err("lz4-frame: missing header checksum byte")
+    }
+    let mut desc = Bytes.new()
+    let mut di = 4
+    while di < pos invariant { di >= 4 && di <= pos } {
+        desc.push(frame[di])
+        di += 1
+    }
+    let expected_hc = (xxh32(desc, 0) >> 8) & 0xFF
+    let actual_hc = frame[pos].to_i64() & 0xFF
+    if expected_hc != actual_hc {
+        return Result.Err("lz4-frame: header checksum mismatch")
+    }
+    pos += 1
+    // Unused bd check (validate block max size bits 6..4 are 4..7)
+    let max_blk_code = (bd >> 4) & 0x07
+    if max_blk_code < 4 || max_blk_code > 7 {
+        return Result.Err("lz4-frame: invalid BD block max size code")
+    }
+
+    let max_out = if declared_size >= 0 { declared_size } else { 16777216 }
+    let mut out = Bytes.new()
+    let mut done = false
+
+    while !done invariant { pos >= 7 } {
+        if pos + 4 > n {
+            return Result.Err("lz4-frame: truncated block size header")
+        }
+        let raw_blk_size = read_u32_le(frame.clone(), pos)
+        pos += 4
+        if raw_blk_size == 0 {
+            done = true
+            break
+        }
+        let is_uncompressed = (raw_blk_size & 0x80000000) != 0
+        let blk_size = raw_blk_size & 0x7FFFFFFF
+        if pos + blk_size > n {
+            return Result.Err("lz4-frame: truncated block payload")
+        }
+
+        let mut blk_bytes = Bytes.new()
+        let mut bi = 0
+        while bi < blk_size invariant { bi >= 0 && bi <= blk_size } {
+            blk_bytes.push(frame[pos + bi])
+            bi += 1
+        }
+        pos += blk_size
+
+        if has_block_chk {
+            if pos + 4 > n {
+                return Result.Err("lz4-frame: truncated block checksum")
+            }
+            let bchk = read_u32_le(frame.clone(), pos)
+            if xxh32(blk_bytes.clone(), 0) != bchk {
+                return Result.Err("lz4-frame: block XXH32 checksum mismatch")
+            }
+            pos += 4
+        }
+
+        if is_uncompressed {
+            out.extend(blk_bytes)
+        } else {
+            let rem_cap = max_out - out.len().to_i64()
+            if rem_cap < 0 {
+                return Result.Err("lz4-frame: output exceeded declared size")
+            }
+            match lz4_decompress_block(blk_bytes, rem_cap) {
+                Result.Ok(decoded) => { out.extend(decoded) }
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        }
+    }
+
+    if declared_size >= 0 && out.len().to_i64() != declared_size {
+        return Result.Err("lz4-frame: decoded length does not match declared content size")
+    }
+
+    if has_content_chk {
+        if pos + 4 > n {
+            return Result.Err("lz4-frame: missing content checksum")
+        }
+        let expected_cchk = read_u32_le(frame, pos)
+        let actual_cchk = xxh32(out.clone(), 0)
+        if expected_cchk != actual_cchk {
+            return Result.Err("lz4-frame: XXH32 content checksum mismatch")
+        }
+    }
+
+    Result.Ok(out)
+}
+
+// ============================================================================
+// Native Entry Point (Self-Test for `stone build --release`)
+// ============================================================================
+
+pub fn main() needs { Stdio } {
+    assert xxh32(Bytes.new(), 0) == 0x02CC5D05
+
+    let line = "2026-12-24T19:54:25Z INFO pkg.lz4 event=block_compress status=verified region=cathedral-west-1\n"
+    let mut text = ""
+    let mut i = 0
+    while i < 16 invariant { i >= 0 && i <= 16 } {
+        text.push_str(line)
+        i += 1
+    }
+    let raw = Bytes.from_str(text)
+    let frame = lz4_compress_frame(raw.clone())
+    assert read_u32_le(frame.clone(), 0) == LZ4_FRAME_MAGIC
+
+    let ratio = compression_ratio_x100(raw.len().to_i64(), frame.len().to_i64())
+    assert ratio > 200
+
+    let ok = match lz4_decompress_frame(frame.clone()) {
+        Result.Ok(restored) => bytes_eq(restored, raw.clone()),
+        Result.Err(_) => false,
+    }
+    assert ok
+    Stdio.println("pkg.lz4 native self-check OK — orig=" + raw.len().to_i64().to_str() + "B frame=" + frame.len().to_i64().to_str() + "B ratio_x100=" + ratio.to_str())
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "xxh32 standard test vector and overflow-safe arithmetic" {
+    assert xxh32(Bytes.new(), 0) == 0x02CC5D05
+    assert u32_mul(0xFFFFFFFF, 0xFFFFFFFF) == 1
+    assert u32_mul(0x12345678, 0x9ABCDEF0) == 0x242D2080
+}
+
+test "lz4 block overlapping match copy and extended 0xFF length encoding" {
+    // 400 repeated 'A' bytes -> triggers overlapping match copy (offset=1) AND extended 0xFF match length!
+    let mut repeated = Bytes.new()
+    let mut i = 0
+    while i < 400 invariant { i >= 0 && i <= 400 } {
+        repeated.push(65u8)
+        i += 1
+    }
+    let comp = lz4_compress_block(repeated.clone())
+    assert compression_ratio_x100(400, comp.len().to_i64()) > 1000 // > 10x!
+
+    let ok = match lz4_decompress_block(comp, 400) {
+        Result.Ok(d) => bytes_eq(d, repeated),
+        Result.Err(_) => false,
+    }
+    assert ok
+
+    // Period-3 overlapping pattern ("ABCABCABC...")
+    let mut pat = ""
+    let mut j = 0
+    while j < 80 invariant { j >= 0 && j <= 80 } {
+        pat.push_str("ABC")
+        j += 1
+    }
+    let pat_bytes = Bytes.from_str(pat)
+    let pcomp = lz4_compress_block(pat_bytes.clone())
+    assert compression_ratio_x100(pat_bytes.len().to_i64(), pcomp.len().to_i64()) > 500
+    let pok = match lz4_decompress_block(pcomp, pat_bytes.len().to_i64()) {
+        Result.Ok(d) => bytes_eq(d, pat_bytes),
+        Result.Err(_) => false,
+    }
+    assert pok
+}
+
+test "lz4 frame 0x184D2204 magic ratio > 2x and tamper detection" {
+    let para = "Super hanc petram aedificabo Ecclesiam meam. LZ4 fast lossless compression in Stone! "
+    let mut doc = ""
+    let mut i = 0
+    while i < 12 invariant { i >= 0 && i <= 12 } {
+        doc.push_str(para)
+        i += 1
+    }
+    let raw = Bytes.from_str(doc)
+    let frame = lz4_compress_frame(raw.clone())
+
+    // Verify exact little-endian LZ4 Frame Magic: 04 22 4D 18
+    assert frame[0] == 0x04u8
+    assert frame[1] == 0x22u8
+    assert frame[2] == 0x4Du8
+    assert frame[3] == 0x18u8
+    assert read_u32_le(frame.clone(), 0) == LZ4_FRAME_MAGIC
+
+    let ratio = compression_ratio_x100(raw.len().to_i64(), frame.len().to_i64())
+    assert ratio > 200
+
+    let ok = match lz4_decompress_frame(frame.clone()) {
+        Result.Ok(d) => bytes_eq(d, raw.clone()),
+        Result.Err(_) => false,
+    }
+    assert ok
+
+    // Empty input frame roundtrip
+    let empty_f = lz4_compress_frame(Bytes.new())
+    let empty_ok = match lz4_decompress_frame(empty_f) {
+        Result.Ok(d) => d.len().to_i64() == 0,
+        Result.Err(_) => false,
+    }
+    assert empty_ok
+
+    // Tampering with content checksum must be rejected
+    let fn_len = frame.len().to_i64()
+    let mut bad = Bytes.new()
+    let mut k = 0
+    while k < fn_len invariant { k >= 0 && k <= fn_len } {
+        if k == fn_len - 1 {
+            bad.push(((frame[k].to_i64() ^ 0xFF) & 0xFF).to_u8())
+        } else {
+            bad.push(frame[k])
+        }
+        k += 1
+    }
+    assert lz4_decompress_frame(bad).is_err()
+}
+
+test "prop: lz4 block and frame lossless roundtrip" (seed: u64, mut rng: Tape) {
+    let len = rng.range(0, 120)
+    let alphabet = rng.range(1, 6)
+    let mut data = Bytes.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        let b = 65 + rng.range(0, alphabet)
+        data.push(b.to_u8())
+        i += 1
+    }
+
+    let blk = lz4_compress_block(data.clone())
+    let blk_ok = match lz4_decompress_block(blk, len) {
+        Result.Ok(d) => bytes_eq(d, data.clone()),
+        Result.Err(_) => false,
+    }
+    assert blk_ok
+
+    let frm = lz4_compress_frame(data.clone())
+    let frm_ok = match lz4_decompress_frame(frm) {
+        Result.Ok(d) => bytes_eq(d, data),
+        Result.Err(_) => false,
+    }
+    assert frm_ok
+}

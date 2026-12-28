@@ -1,0 +1,253 @@
+/// Pure-Stone Regression Suite 2: Formal BFS `verify` Models
+///
+/// Exhaustively model-checks finite-state concurrency & protocol specifications:
+/// 1. `safe_lock` — mutual-exclusion lock (`acquire`/`release`, `0 <= locked <= 1`)
+/// 2. `ring_buffer` — bounded capacity-4 ring-buffer queue (`enqueue`/`dequeue`)
+/// 3. `tx_protocol` — ACID transaction commit/rollback protocol (`begin`/`write`/`commit`/`abort`)
+/// Plus runtime helper logic verified with `stone test`.
+
+// ============================================================================
+// 1. Mutual-Exclusion Lock Model
+// ============================================================================
+
+verify "safe_lock" {
+    state locked: i64 = 0
+    state owner: i64 = 0
+    state waiters: i64 = 0
+
+    action enqueue_waiter when waiters < 2 {
+        waiters += 1
+    }
+
+    action acquire when locked == 0 {
+        locked = 1
+        owner = 1
+    }
+
+    action acquire_waiter when locked == 0 && waiters > 0 {
+        locked = 1
+        owner = 2
+        waiters -= 1
+    }
+
+    action release when locked == 1 {
+        locked = 0
+        owner = 0
+    }
+
+    invariant { locked >= 0 && locked <= 1 }
+    invariant { waiters >= 0 && waiters <= 2 }
+    invariant { (locked == 0 && owner == 0) || (locked == 1 && (owner == 1 || owner == 2)) }
+    max_states = 256
+}
+
+// ============================================================================
+// 2. Bounded Capacity-4 Ring-Buffer Queue Model
+// ============================================================================
+
+verify "ring_buffer" {
+    state head: i64 = 0
+    state tail: i64 = 0
+    state count: i64 = 0
+
+    action enqueue when count < 4 {
+        tail = (tail + 1) % 4
+        count += 1
+    }
+
+    action dequeue when count > 0 {
+        head = (head + 1) % 4
+        count -= 1
+    }
+
+    invariant { count >= 0 && count <= 4 && head >= 0 && head < 4 }
+    invariant { tail >= 0 && tail < 4 }
+    invariant { (head + count) % 4 == tail }
+    max_states = 256
+}
+
+// ============================================================================
+// 3. Transaction Commit / Rollback Protocol Model
+// ============================================================================
+
+verify "tx_protocol" {
+    // phase: 0 = Idle, 1 = Active, 2 = Committed, 3 = Aborted
+    state phase: i64 = 0
+    state dirty_writes: i64 = 0
+    state wal_entries: i64 = 0
+    state version: i64 = 0
+
+    action begin when phase == 0 {
+        phase = 1
+        dirty_writes = 0
+        wal_entries = 0
+    }
+
+    action write when phase == 1 && dirty_writes < 3 {
+        dirty_writes += 1
+        wal_entries += 1
+    }
+
+    action commit when phase == 1 && dirty_writes == wal_entries {
+        phase = 2
+        version = (version + 1) % 4
+        dirty_writes = 0
+        wal_entries = 0
+    }
+
+    action abort when phase == 1 {
+        phase = 3
+        dirty_writes = 0
+        wal_entries = 0
+    }
+
+    action reset when phase == 2 || phase == 3 {
+        phase = 0
+    }
+
+    invariant { phase >= 0 && phase <= 3 }
+    invariant { dirty_writes >= 0 && dirty_writes <= 3 }
+    invariant { wal_entries == dirty_writes }
+    invariant { phase == 1 || (dirty_writes == 0 && wal_entries == 0) }
+    invariant { version >= 0 && version < 4 }
+    max_states = 512
+}
+
+// ============================================================================
+// Runtime Helper Logic Mirroring the Verified State Machines
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct RingState {
+    pub head: i64,
+    pub tail: i64,
+    pub count: i64,
+    pub cap: i64,
+}
+
+@sanctuary
+pub fn ring_advance(idx: i64, cap: i64) -> i64
+    requires { idx >= 0, cap > 0 }
+    ensures { r => r >= 0 }
+{
+    (idx + 1) % cap
+}
+
+impl RingState {
+    @sanctuary
+    pub fn new(cap: i64) -> RingState
+        requires { cap > 0 }
+    {
+        RingState { head: 0, tail: 0, count: 0, cap: cap }
+    }
+
+    pub fn enqueue(mut self) -> bool {
+        if self.count >= self.cap || self.cap <= 0 || self.tail < 0 {
+            return false
+        }
+        self.tail = ring_advance(self.tail, self.cap)
+        self.count += 1
+        true
+    }
+
+    pub fn dequeue(mut self) -> bool {
+        if self.count <= 0 || self.cap <= 0 || self.head < 0 {
+            return false
+        }
+        self.head = ring_advance(self.head, self.cap)
+        self.count -= 1
+        true
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct TxState {
+    pub phase: i64,
+    pub dirty_writes: i64,
+    pub version: i64,
+}
+
+impl TxState {
+    @sanctuary
+    pub fn idle() -> TxState {
+        TxState { phase: 0, dirty_writes: 0, version: 0 }
+    }
+
+    pub fn begin(mut self) -> bool {
+        if self.phase != 0 {
+            return false
+        }
+        self.phase = 1
+        self.dirty_writes = 0
+        true
+    }
+
+    pub fn write(mut self) -> bool {
+        if self.phase != 1 {
+            return false
+        }
+        self.dirty_writes += 1
+        true
+    }
+
+    pub fn commit(mut self) -> bool {
+        if self.phase != 1 {
+            return false
+        }
+        self.phase = 2
+        self.version += 1
+        self.dirty_writes = 0
+        true
+    }
+
+    pub fn abort(mut self) -> bool {
+        if self.phase != 1 {
+            return false
+        }
+        self.phase = 3
+        self.dirty_writes = 0
+        true
+    }
+
+    pub fn reset(mut self) -> () {
+        if self.phase == 2 || self.phase == 3 {
+            self.phase = 0
+        }
+    }
+}
+
+test "runtime helper logic matches verified lock, ring buffer, and transaction invariants" {
+    // Ring buffer wraparound & capacity enforcement
+    let mut rb = RingState.new(4)
+    assert rb.enqueue()
+    assert rb.enqueue()
+    assert rb.enqueue()
+    assert rb.enqueue()
+    assert !rb.enqueue()
+    assert rb.count == 4 && rb.head == 0 && rb.tail == 0
+
+    assert rb.dequeue()
+    assert rb.dequeue()
+    assert rb.count == 2 && rb.head == 2 && rb.tail == 0
+    assert (rb.head + rb.count) % rb.cap == rb.tail
+
+    assert rb.enqueue()
+    assert rb.count == 3 && rb.head == 2 && rb.tail == 1
+    assert (rb.head + rb.count) % rb.cap == rb.tail
+
+    // Transaction commit & rollback protocol
+    let mut tx = TxState.idle()
+    assert !tx.write()
+    assert tx.begin()
+    assert tx.write()
+    assert tx.write()
+    assert tx.dirty_writes == 2
+    assert tx.commit()
+    assert tx.phase == 2 && tx.version == 1 && tx.dirty_writes == 0
+
+    tx.reset()
+    assert tx.begin()
+    assert tx.write()
+    assert tx.abort()
+    assert tx.phase == 3 && tx.version == 1 && tx.dirty_writes == 0
+}

@@ -1,0 +1,837 @@
+/// Scriptorium Suite — `codex.stone`
+/// Monastic Markdown-to-HTML Codex & Static Site Publisher
+///
+/// Pure `@sanctuary` Markdown parser & HTML5 renderer with classical
+/// monastic rubrication CSS (stone parchment `#faf7f0`, deep crimson
+/// `#8b1e3f`, serif typography), automatic Table of Contents extraction,
+/// internal & external link validation, and capability-safe `Fs` publishing
+/// verified with `entrust { MemFs }`.
+
+use canon.text
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct TocEntry {
+    pub level: i64,
+    pub title: str,
+    pub slug: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct LinkRecord {
+    pub label: str,
+    pub href: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct LinkAudit {
+    pub total: i64,
+    pub valid: i64,
+    pub broken: i64,
+    pub issues: Vec<str>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CodexDocument {
+    pub title: str,
+    pub word_total: i64,
+    pub toc: Vec<TocEntry>,
+    pub audit: LinkAudit,
+    pub body_html: str,
+    pub full_html: str,
+}
+
+// ============================================================================
+// Pure `@sanctuary` Inline Markdown Parser & Link Extractor
+// ============================================================================
+
+@sanctuary
+pub fn chars_slice_to_str(chars: Vec<char>, start: i64, end_excl: i64) -> str
+    requires { start >= 0, end_excl >= start }
+{
+    let n = chars.len().to_i64()
+    let limit = if end_excl < n { end_excl } else { n }
+    let mut out = ""
+    let mut i = start
+    while i < limit invariant { i >= start } {
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn find_char_from(chars: Vec<char>, target: char, start: i64) -> i64
+    requires { start >= 0 }
+{
+    let n = chars.len().to_i64()
+    let mut i = start
+    while i < n invariant { i >= start } {
+        if chars[i] == target {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn find_matching_paren_from(chars: Vec<char>, start: i64) -> i64
+    requires { start >= 0 }
+{
+    let n = chars.len().to_i64()
+    let mut depth = 1
+    let mut i = start
+    while i < n invariant { i >= start } {
+        let c = chars[i]
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn find_double_star_from(chars: Vec<char>, start: i64) -> i64
+    requires { start >= 0 }
+{
+    let n = chars.len().to_i64()
+    let mut i = start
+    while i + 1 < n invariant { i >= start } {
+        if chars[i] == '*' && chars[i + 1] == '*' {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn is_safe_href(href: str) -> bool {
+    let lower = to_ascii_lower(href.trim())
+    if lower.is_empty() {
+        return false
+    }
+    if lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:") {
+        return false
+    }
+    true
+}
+
+/// Extracts all Markdown inline links `[label](href)` from a text fragment.
+@sanctuary
+pub fn extract_links(md: str) -> Vec<LinkRecord> {
+    let chars = md.chars()
+    let n = chars.len().to_i64()
+    let mut out: Vec<LinkRecord> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let ch = chars[i]
+        if ch == '`' {
+            // Skip inline code spans so `[x](y)` inside code is not parsed as a link
+            let close = find_char_from(chars, '`', i + 1)
+            if close >= 0 {
+                i = close + 1
+            } else {
+                i += 1
+            }
+        } else if ch == '[' {
+            let close_br = find_char_from(chars, ']', i + 1)
+            if close_br >= 0 && close_br + 1 < n && chars[close_br + 1] == '(' {
+                let close_par = find_matching_paren_from(chars, close_br + 2)
+                if close_par >= 0 {
+                    let label = chars_slice_to_str(chars, i + 1, close_br)
+                    let href = chars_slice_to_str(chars, close_br + 2, close_par)
+                    out.push(LinkRecord { label: label, href: href })
+                    i = close_par + 1
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// Renders inline Markdown (`code`, **bold**, *italic*, [label](href)) into escaped HTML.
+@sanctuary
+pub fn render_inline(text: str) -> str {
+    let chars = text.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let ch = chars[i]
+        // 1. Inline code: `code`
+        if ch == '`' {
+            let close = find_char_from(chars, '`', i + 1)
+            if close > i {
+                let code_txt = chars_slice_to_str(chars, i + 1, close)
+                out.push_str("<code>")
+                out.push_str(escape_html(code_txt))
+                out.push_str("</code>")
+                i = close + 1
+            } else {
+                out.push_str("`")
+                i += 1
+            }
+        } else if ch == '*' && i + 1 < n && chars[i + 1] == '*' {
+            // 2. Bold: **text**
+            let close = find_double_star_from(chars, i + 2)
+            if close > i + 2 {
+                let inner = chars_slice_to_str(chars, i + 2, close)
+                out.push_str("<strong>")
+                out.push_str(render_inline(inner))
+                out.push_str("</strong>")
+                i = close + 2
+            } else {
+                out.push_str("*")
+                i += 1
+            }
+        } else if ch == '*' {
+            // 3. Italic: *text*
+            let close = find_char_from(chars, '*', i + 1)
+            if close > i + 1 {
+                let inner = chars_slice_to_str(chars, i + 1, close)
+                out.push_str("<em>")
+                out.push_str(render_inline(inner))
+                out.push_str("</em>")
+                i = close + 1
+            } else {
+                out.push_str("*")
+                i += 1
+            }
+        } else if ch == '[' {
+            // 4. Inline link: [label](href)
+            let close_br = find_char_from(chars, ']', i + 1)
+            if close_br >= 0 && close_br + 1 < n && chars[close_br + 1] == '(' {
+                let close_par = find_matching_paren_from(chars, close_br + 2)
+                if close_par >= 0 {
+                    let label = chars_slice_to_str(chars, i + 1, close_br)
+                    let href = chars_slice_to_str(chars, close_br + 2, close_par).trim()
+                    if is_safe_href(href) {
+                        out.push_str("<a href=\"")
+                        out.push_str(escape_html(href))
+                        out.push_str("\">")
+                        out.push_str(render_inline(label))
+                        out.push_str("</a>")
+                    } else {
+                        out.push_str("<span class=\"broken-link\">")
+                        out.push_str(escape_html(label))
+                        out.push_str("</span>")
+                    }
+                    i = close_par + 1
+                } else {
+                    out.push_str("[")
+                    i += 1
+                }
+            } else {
+                out.push_str("[")
+                i += 1
+            }
+        } else {
+            out.push_str(escape_html(ch.to_str()))
+            i += 1
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Pure `@sanctuary` Block Parser, TOC Extractor & Link Validator
+// ============================================================================
+
+@sanctuary
+pub fn is_horizontal_rule(trimmed: str) -> bool {
+    trimmed == "---" || trimmed == "***" || trimmed == "___" || trimmed == "----"
+}
+
+@sanctuary
+pub fn heading_level(trimmed: str) -> i64
+    ensures { r => r >= 0 && r <= 3 }
+{
+    if trimmed.starts_with("### ") {
+        3
+    } else if trimmed.starts_with("## ") {
+        2
+    } else if trimmed.starts_with("# ") {
+        1
+    } else {
+        0
+    }
+}
+
+@sanctuary
+pub fn strip_prefix_chars(s: str, count: i64) -> str
+    requires { count >= 0 }
+{
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    if count >= n {
+        return ""
+    }
+    chars_slice_to_str(chars, count, n)
+}
+
+@sanctuary
+pub fn next_unique_slug(base: str, used: Map<str, i64>) -> str {
+    let clean = if base.is_empty() { "section" } else { base.clone() }
+    let prev = used.get(clean).unwrap_or(0)
+    if prev == 0 {
+        clean
+    } else {
+        "${clean}-${prev + 1}"
+    }
+}
+
+@sanctuary
+pub fn validate_links(md: str, toc: Vec<TocEntry>) -> LinkAudit {
+    let mut slug_map: Map<str, bool> = Map.new()
+    let tn = toc.len().to_i64()
+    let mut ti = 0
+    while ti < tn invariant { ti >= 0 && ti <= tn } {
+        slug_map.insert(toc[ti].slug, true)
+        ti += 1
+    }
+
+    let links = extract_links(md)
+    let ln = links.len().to_i64()
+    let mut valid = 0
+    let mut broken = 0
+    let mut issues: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < ln invariant { i >= 0 && i <= ln && valid >= 0 && broken >= 0 } {
+        let rec = links[i]
+        let href = rec.href.trim()
+        if href.is_empty() {
+            broken += 1
+            issues.push("BROKEN: empty href for link '[${rec.label}]'")
+        } else if !is_safe_href(href) {
+            broken += 1
+            issues.push("UNSAFE: disallowed scheme in '[${rec.label}](${href})'")
+        } else if href.starts_with("#") {
+            let target = strip_prefix_chars(href, 1)
+            if slug_map.contains(target) {
+                valid += 1
+            } else {
+                broken += 1
+                issues.push("BROKEN ANCHOR: '${href}' referenced by '[${rec.label}]' has no matching heading")
+            }
+        } else if href.starts_with("https://")
+            || href.starts_with("http://")
+            || href.starts_with("mailto:")
+            || href.starts_with("/")
+            || href.starts_with("./")
+            || href.starts_with("../")
+            || href.ends_with(".html")
+            || href.ends_with(".md")
+        {
+            valid += 1
+        } else {
+            broken += 1
+            issues.push("MALFORMED: unrecognized link target '${href}' for '[${rec.label}]'")
+        }
+        i += 1
+    }
+
+    LinkAudit {
+        total: ln,
+        valid: valid,
+        broken: broken,
+        issues: issues,
+    }
+}
+
+@sanctuary
+pub fn render_toc_html(toc: Vec<TocEntry>) -> str {
+    let n = toc.len().to_i64()
+    if n == 0 {
+        return ""
+    }
+    let mut out = "<nav class=\"toc\" aria-label=\"Table of Contents\">\n"
+    out.push_str("  <div class=\"toc-title\">Tabula Materiarum &mdash; Outline</div>\n")
+    out.push_str("  <ol>\n")
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let item = toc[i]
+        out.push_str("    <li class=\"toc-l${item.level}\"><a href=\"#${escape_html(item.slug)}\">${escape_html(item.title)}</a></li>\n")
+        i += 1
+    }
+    out.push_str("  </ol>\n")
+    out.push_str("</nav>\n")
+    out
+}
+
+@sanctuary
+pub fn rubrication_css() -> str {
+    let mut css = ""
+    css.push_str(":root {\n")
+    css.push_str("  --parchment: #faf7f0;\n")
+    css.push_str("  --parchment-deep: #f2ecde;\n")
+    css.push_str("  --rubric: #8b1e3f;\n")
+    css.push_str("  --rubric-soft: #a83355;\n")
+    css.push_str("  --ink: #241e1a;\n")
+    css.push_str("  --muted: #665c52;\n")
+    css.push_str("  --rule: #d8ceba;\n")
+    css.push_str("}\n")
+    css.push_str("* { box-sizing: border-box; }\n")
+    css.push_str("body {\n")
+    css.push_str("  margin: 0; padding: 2.5rem 1.25rem 4rem;\n")
+    css.push_str("  background: var(--parchment); color: var(--ink);\n")
+    css.push_str("  font-family: \"Palatino Linotype\", \"Book Antiqua\", Palatino, Georgia, serif;\n")
+    css.push_str("  font-size: 18px; line-height: 1.72;\n")
+    css.push_str("}\n")
+    css.push_str(".codex-page {\n")
+    css.push_str("  max-width: 740px; margin: 0 auto;\n")
+    css.push_str("  padding: 2.5rem 2.75rem;\n")
+    css.push_str("  background: #fdfbf6;\n")
+    css.push_str("  border: 1px solid var(--rule);\n")
+    css.push_str("  border-top: 4px solid var(--rubric);\n")
+    css.push_str("  box-shadow: 0 8px 28px rgba(36, 30, 26, 0.06);\n")
+    css.push_str("}\n")
+    css.push_str("h1, h2, h3 {\n")
+    css.push_str("  color: var(--rubric);\n")
+    css.push_str("  font-weight: 600; letter-spacing: 0.015em;\n")
+    css.push_str("  line-height: 1.28;\n")
+    css.push_str("}\n")
+    css.push_str("h1 {\n")
+    css.push_str("  font-size: 2.15rem; margin: 0 0 1.25rem;\n")
+    css.push_str("  padding-bottom: 0.6rem; border-bottom: 2px solid var(--rubric);\n")
+    css.push_str("}\n")
+    css.push_str("h2 { font-size: 1.45rem; margin: 2.1rem 0 0.75rem; }\n")
+    css.push_str("h3 { font-size: 1.15rem; margin: 1.5rem 0 0.5rem; font-style: italic; }\n")
+    css.push_str("p { margin: 0.9rem 0; text-align: justify; hyphens: auto; }\n")
+    css.push_str("a { color: var(--rubric); text-decoration: underline; text-underline-offset: 3px; }\n")
+    css.push_str("a:hover { color: var(--rubric-soft); }\n")
+    css.push_str("blockquote {\n")
+    css.push_str("  margin: 1.4rem 0; padding: 0.85rem 1.35rem;\n")
+    css.push_str("  background: var(--parchment);\n")
+    css.push_str("  border-left: 4px solid var(--rubric);\n")
+    css.push_str("  font-style: italic; color: #3a2f28;\n")
+    css.push_str("}\n")
+    css.push_str("blockquote p { margin: 0.35rem 0; text-align: left; }\n")
+    css.push_str("ul { margin: 0.9rem 0 1.2rem 1.4rem; padding: 0; }\n")
+    css.push_str("li { margin: 0.35rem 0; }\n")
+    css.push_str("code {\n")
+    css.push_str("  font-family: \"JetBrains Mono\", \"Fira Code\", Consolas, monospace;\n")
+    css.push_str("  font-size: 0.86em; background: var(--parchment-deep);\n")
+    css.push_str("  color: #5b1429; padding: 0.14em 0.38em; border-radius: 3px;\n")
+    css.push_str("}\n")
+    css.push_str("hr {\n")
+    css.push_str("  border: 0; height: 1px; margin: 2rem 0;\n")
+    css.push_str("  background: linear-gradient(90deg, transparent, var(--rubric), transparent);\n")
+    css.push_str("}\n")
+    css.push_str(".toc {\n")
+    css.push_str("  margin: 1.5rem 0 2rem; padding: 1rem 1.35rem;\n")
+    css.push_str("  background: var(--parchment); border: 1px solid var(--rule);\n")
+    css.push_str("}\n")
+    css.push_str(".toc-title {\n")
+    css.push_str("  font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.12em;\n")
+    css.push_str("  color: var(--rubric); font-weight: 700; margin-bottom: 0.5rem;\n")
+    css.push_str("}\n")
+    css.push_str(".toc ol { margin: 0; padding-left: 1.25rem; }\n")
+    css.push_str(".toc-l2 { margin-left: 0.9rem; }\n")
+    css.push_str(".toc-l3 { margin-left: 1.8rem; font-size: 0.94em; }\n")
+    css.push_str(".colophon {\n")
+    css.push_str("  margin-top: 2.5rem; padding-top: 1rem; border-top: 1px solid var(--rule);\n")
+    css.push_str("  font-size: 0.85rem; color: var(--muted); text-align: center; font-style: italic;\n")
+    css.push_str("}\n")
+    css
+}
+
+/// Compiles a complete Markdown source string into a `CodexDocument` with
+/// extracted TOC, link audit, body HTML, and standalone rubricated HTML5.
+@sanctuary
+pub fn compile_codex(md: str) -> CodexDocument {
+    let lines = md.lines()
+    let n = lines.len().to_i64()
+
+    let mut toc: Vec<TocEntry> = Vec.new()
+    let mut used_slugs: Map<str, i64> = Map.new()
+    let mut doc_title = "Scriptorium Codex"
+    let mut found_title = false
+
+    let mut body = ""
+    let mut in_list = false
+    let mut in_quote = false
+    let mut para_buf = ""
+
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+
+        if trimmed.is_empty() {
+            if !para_buf.is_empty() {
+                body.push_str("<p>${render_inline(para_buf)}</p>\n")
+                para_buf = ""
+            }
+            if in_list {
+                body.push_str("</ul>\n")
+                in_list = false
+            }
+            if in_quote {
+                body.push_str("</blockquote>\n")
+                in_quote = false
+            }
+        } else if is_horizontal_rule(trimmed) {
+            if !para_buf.is_empty() {
+                body.push_str("<p>${render_inline(para_buf)}</p>\n")
+                para_buf = ""
+            }
+            if in_list {
+                body.push_str("</ul>\n")
+                in_list = false
+            }
+            if in_quote {
+                body.push_str("</blockquote>\n")
+                in_quote = false
+            }
+            body.push_str("<hr>\n")
+        } else {
+            let hlevel = heading_level(trimmed)
+            if hlevel > 0 {
+                if !para_buf.is_empty() {
+                    body.push_str("<p>${render_inline(para_buf)}</p>\n")
+                    para_buf = ""
+                }
+                if in_list {
+                    body.push_str("</ul>\n")
+                    in_list = false
+                }
+                if in_quote {
+                    body.push_str("</blockquote>\n")
+                    in_quote = false
+                }
+                let heading_text = strip_prefix_chars(trimmed, hlevel + 1).trim()
+                let base_slug = slugify(heading_text)
+                let clean_base = if base_slug.is_empty() { "section" } else { base_slug }
+                let slug = next_unique_slug(clean_base, used_slugs)
+                let prev_cnt = used_slugs.get(clean_base).unwrap_or(0)
+                used_slugs.insert(clean_base, prev_cnt + 1)
+                used_slugs.insert(slug.clone(), 1)
+                if hlevel == 1 && !found_title {
+                    doc_title = heading_text.clone()
+                    found_title = true
+                }
+                toc.push(TocEntry {
+                    level: hlevel,
+                    title: heading_text.clone(),
+                    slug: slug.clone(),
+                })
+                body.push_str("<h${hlevel} id=\"${escape_html(slug)}\">${render_inline(heading_text)}</h${hlevel}>\n")
+            } else if trimmed.starts_with("> ") || trimmed == ">" {
+                if !para_buf.is_empty() {
+                    body.push_str("<p>${render_inline(para_buf)}</p>\n")
+                    para_buf = ""
+                }
+                if in_list {
+                    body.push_str("</ul>\n")
+                    in_list = false
+                }
+                if !in_quote {
+                    body.push_str("<blockquote>\n")
+                    in_quote = true
+                }
+                let qtext = if trimmed == ">" { "" } else { strip_prefix_chars(trimmed, 2).trim() }
+                if !qtext.is_empty() {
+                    body.push_str("  <p>${render_inline(qtext)}</p>\n")
+                }
+            } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                if !para_buf.is_empty() {
+                    body.push_str("<p>${render_inline(para_buf)}</p>\n")
+                    para_buf = ""
+                }
+                if in_quote {
+                    body.push_str("</blockquote>\n")
+                    in_quote = false
+                }
+                if !in_list {
+                    body.push_str("<ul>\n")
+                    in_list = true
+                }
+                let item_txt = strip_prefix_chars(trimmed, 2).trim()
+                body.push_str("  <li>${render_inline(item_txt)}</li>\n")
+            } else {
+                if in_list {
+                    body.push_str("</ul>\n")
+                    in_list = false
+                }
+                if in_quote {
+                    body.push_str("</blockquote>\n")
+                    in_quote = false
+                }
+                if para_buf.is_empty() {
+                    para_buf = trimmed
+                } else {
+                    para_buf.push_str(" ")
+                    para_buf.push_str(trimmed)
+                }
+            }
+        }
+        i += 1
+    }
+
+    if !para_buf.is_empty() {
+        body.push_str("<p>${render_inline(para_buf)}</p>\n")
+    }
+    if in_list {
+        body.push_str("</ul>\n")
+    }
+    if in_quote {
+        body.push_str("</blockquote>\n")
+    }
+
+    let audit = validate_links(md, toc)
+    let words = word_count(md)
+    let toc_html = render_toc_html(toc)
+
+    let mut full = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"
+    full.push_str("  <meta charset=\"utf-8\">\n")
+    full.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    full.push_str("  <title>${escape_html(doc_title)}</title>\n")
+    full.push_str("  <style>\n")
+    full.push_str(rubrication_css())
+    full.push_str("  </style>\n")
+    full.push_str("</head>\n<body>\n")
+    full.push_str("<article class=\"codex-page\">\n")
+    full.push_str(toc_html)
+    full.push_str(body)
+    full.push_str("<footer class=\"colophon\">Typeset by Scriptorium Codex (Stone) &middot; ${words} words &middot; ${toc.len()} headings &middot; ${audit.valid}/${audit.total} links verified</footer>\n")
+    full.push_str("</article>\n</body>\n</html>\n")
+
+    CodexDocument {
+        title: doc_title,
+        word_total: words,
+        toc: toc,
+        audit: audit,
+        body_html: body,
+        full_html: full,
+    }
+}
+
+@sanctuary
+pub fn sample_monastic_codex_md() -> str {
+    let mut md = ""
+    md.push_str("# The Scriptorium Charter of Monte Petrae\n\n")
+    md.push_str("> *\"Super hanc petram aedificabo Ecclesiam meam.\"* — Matthew 16:18\n")
+    md.push_str("> Every codex is copied with **patience**, verified in `@sanctuary`, and bound to endure.\n\n")
+    md.push_str("## Principles of the Scriptorium\n\n")
+    md.push_str("Our brethren preserve timeless manuscripts using **Stone** — a statically verified systems language. Consult the [Rule of Copying](#rule-of-copying) and the [Rubrication Standards](#rubrication-standards) before preparing new parchment.\n\n")
+    md.push_str("- **Clarity of Ink**: Pure `@sanctuary` parsers guarantee zero hidden side effects.\n")
+    md.push_str("- **Fidelity of Cross-References**: Every internal `#anchor` link is audited against extracted headings.\n")
+    md.push_str("- **Enduring Beauty**: Stone parchment `#faf7f0` paired with crimson rubrication `#8b1e3f`.\n\n")
+    md.push_str("---\n\n")
+    md.push_str("## Rule of Copying\n\n")
+    md.push_str("Invoke `codex input.md output.html` to publish a self-contained HTML5 folio. External citations such as [Vatican Library](https://www.vaticanlibrary.va) are preserved with escaped attributes.\n\n")
+    md.push_str("### Rubrication Standards\n\n")
+    md.push_str("Major initials and section rubrics are set in deep crimson (`#8b1e3f`), while body prose rests on warm stone parchment (`#faf7f0`) in classical serif typography.\n")
+    md
+}
+
+@sanctuary
+pub fn format_codex_summary(doc: CodexDocument) -> str {
+    let mut out = ""
+    out.push_str("========================================================================\n")
+    out.push_str("  SCRIPTORIUM CODEX — Monastic Markdown-to-HTML Publisher\n")
+    out.push_str("========================================================================\n")
+    out.push_str("  Title       : ${doc.title}\n")
+    out.push_str("  Words       : ${doc.word_total}\n")
+    out.push_str("  HTML Bytes  : ${doc.full_html.len()}\n")
+    out.push_str("  Headings    : ${doc.toc.len()}\n")
+    out.push_str("  Links Audit : ${doc.audit.valid} valid, ${doc.audit.broken} broken (${doc.audit.total} total)\n\n")
+    out.push_str("DOCUMENT OUTLINE (TOC)\n")
+    let n = doc.toc.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let entry = doc.toc[i]
+        let indent = if entry.level == 1 {
+            "  "
+        } else if entry.level == 2 {
+            "    "
+        } else {
+            "      "
+        }
+        out.push_str("${indent}[H${entry.level}] ${entry.title}  (#${entry.slug})\n")
+        i += 1
+    }
+    let iss_n = doc.audit.issues.len().to_i64()
+    if iss_n > 0 {
+        out.push_str("\nLINK VALIDATION DIAGNOSTICS\n")
+        let mut j = 0
+        while j < iss_n invariant { j >= 0 && j <= iss_n } {
+            out.push_str("  ! ${doc.audit.issues[j]}\n")
+            j += 1
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Capability-Safe File Publisher (`needs { Fs } fails { IoError }`)
+// ============================================================================
+
+pub fn publish_markdown_file(input_path: str, output_path: str) -> CodexDocument
+    needs { Fs }
+    fails { IoError }
+{
+    let md = Fs.read_text(input_path)
+    let doc = compile_codex(md)
+    Fs.write_text(output_path, doc.full_html)
+    doc
+}
+
+pub fn publish_markdown_text(md: str, output_path: str) -> CodexDocument
+    needs { Fs }
+    fails { IoError }
+{
+    let doc = compile_codex(md)
+    Fs.write_text(output_path, doc.full_html)
+    doc
+}
+
+// ============================================================================
+// CLI Entry Point
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { LiveStdio, LiveEnv, LiveFs } {
+        let args = Env.args()
+        let argc = args.len().to_i64()
+
+        if argc == 3 && args[1] == "--demo" {
+            let out_path = args[2]
+            let status = try {
+                let doc = publish_markdown_text(sample_monastic_codex_md(), out_path)
+                Stdio.print(format_codex_summary(doc))
+                Stdio.println("\nPublished demo codex to: ${out_path}")
+                0
+            } catch {
+                _ => {
+                    Stdio.eprintln("codex: failed to write demo HTML to '${out_path}'")
+                    1
+                },
+            }
+            return status.to_u8()
+        } else if argc >= 3 {
+            let in_path = args[1]
+            let out_path = args[2]
+            let status = try {
+                let doc = publish_markdown_file(in_path, out_path)
+                Stdio.print(format_codex_summary(doc))
+                Stdio.println("\nPublished '${in_path}' -> '${out_path}'")
+                0
+            } catch {
+                _ => {
+                    Stdio.eprintln("codex: I/O error publishing '${in_path}' -> '${out_path}'")
+                    1
+                },
+            }
+            return status.to_u8()
+        } else {
+            let doc = compile_codex(sample_monastic_codex_md())
+            Stdio.print(format_codex_summary(doc))
+            Stdio.println("\nRENDERED HTML5 PREVIEW (BODY)")
+            Stdio.println("------------------------------------------------------------------------")
+            Stdio.print(doc.body_html)
+            Stdio.println("------------------------------------------------------------------------")
+            Stdio.println("Usage: codex <input.md> <output.html>  |  codex --demo <output.html>")
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Unit Tests (Pure `@sanctuary` + Virtual `entrust { MemFs }`)
+// ============================================================================
+
+test "inline markdown rendering bold italic code links and html escaping" {
+    assert render_inline("Hello **World**") == "Hello <strong>World</strong>"
+    assert render_inline("Use `stone build` now") == "Use <code>stone build</code> now"
+    assert render_inline("See *italic* and **bold `code`**") == "See <em>italic</em> and <strong>bold <code>code</code></strong>"
+    assert render_inline("Read [Charter](#charter)") == "Read <a href=\"#charter\">Charter</a>"
+    assert render_inline("Escape <script> & \"quotes\"") == "Escape &lt;script&gt; &amp; &quot;quotes&quot;"
+    assert render_inline("Bad [xss](javascript:alert(1))") == "Bad <span class=\"broken-link\">xss</span>"
+}
+
+test "block markdown headings blockquotes lists hr paragraphs and rubrication css" {
+    let md = "# First Folio\n\n> Faith and reason\n> walk together.\n\n- Alpha\n- **Beta** with `code`\n\n---\n\n## Second Section\n\nA closing paragraph with [link](#first-folio).\n"
+    let doc = compile_codex(md)
+    assert doc.title == "First Folio"
+    assert doc.toc.len() == 2
+    assert doc.toc[0].slug == "first-folio"
+    assert doc.toc[1].level == 2
+    assert doc.toc[1].slug == "second-section"
+    assert doc.body_html.contains("<h1 id=\"first-folio\">First Folio</h1>")
+    assert doc.body_html.contains("<blockquote>")
+    assert doc.body_html.contains("<ul>")
+    assert doc.body_html.contains("<li><strong>Beta</strong> with <code>code</code></li>")
+    assert doc.body_html.contains("<hr>")
+    assert doc.body_html.contains("<h2 id=\"second-section\">Second Section</h2>")
+    assert doc.full_html.contains("<!DOCTYPE html>")
+    assert doc.full_html.contains("#faf7f0")
+    assert doc.full_html.contains("#8b1e3f")
+    assert doc.full_html.contains("Palatino")
+    assert doc.audit.total == 1
+    assert doc.audit.valid == 1
+    assert doc.audit.broken == 0
+}
+
+test "link validator catches broken anchors empty links and unsafe schemes" {
+    let md = "# Intro\n\nValid [self](#intro) and [ext](https://example.org).\nBroken [missing](#nowhere), [empty](), and [bad](javascript:void(0)).\n"
+    let doc = compile_codex(md)
+    assert doc.audit.total == 5
+    assert doc.audit.valid == 2
+    assert doc.audit.broken == 3
+    assert doc.audit.issues.len() == 3
+    assert doc.audit.issues[0].contains("BROKEN ANCHOR")
+    assert doc.audit.issues[1].contains("empty href")
+    assert doc.audit.issues[2].contains("UNSAFE")
+}
+
+test "memfs virtual filesystem static site publishing roundtrip" {
+    entrust { MemFs } {
+        let ok = try {
+            Fs.write_text("scriptorium/charter.md", sample_monastic_codex_md())
+            let doc = publish_markdown_file("scriptorium/charter.md", "site/charter.html")
+            assert doc.title == "The Scriptorium Charter of Monte Petrae"
+            assert doc.toc.len() == 4
+            assert doc.audit.total == 3
+            assert doc.audit.valid == 3
+            assert doc.audit.broken == 0
+            assert Fs.exists("site/charter.html")
+            let written = Fs.read_text("site/charter.html")
+            assert written == doc.full_html
+            assert written.contains("<nav class=\"toc\"")
+            assert written.contains("--parchment: #faf7f0;")
+            assert written.contains("--rubric: #8b1e3f;")
+            assert written.contains("id=\"rule-of-copying\"")
+            true
+        } catch {
+            _ => false,
+        }
+        assert ok
+    }
+}
+
+test "duplicate heading slugs receive deterministic suffixes" {
+    let md = "# Notes\n\n## Notes\n\n### Notes\n"
+    let doc = compile_codex(md)
+    assert doc.toc.len() == 3
+    assert doc.toc[0].slug == "notes"
+    assert doc.toc[1].slug == "notes-2"
+    assert doc.toc[2].slug == "notes-3"
+}

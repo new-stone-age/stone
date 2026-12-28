@@ -1,0 +1,679 @@
+/// Petra Game Engine — 2D Architectural AABB Physics & Structural Stability
+///
+/// `@sanctuary` 2D AABB overlap detection, penetration manifold computation,
+/// 1D normal impulse & Coulomb friction kernels, 2D slab ray-AABB intersection,
+/// multi-iteration gravity + stacking solver over the Petra SoA `World`, and
+/// structural load / balance stability scoring for Gothic masonry arches and towers.
+
+use core.ecs
+
+// ============================================================================
+// Constants & Verified Helpers
+// ============================================================================
+
+pub const DEFAULT_GRAVITY: f64 = 420.0
+pub const DEFAULT_SOLVER_ITERS: i64 = 8
+pub const PHYS_EPS: f64 = 1.0e-9
+
+@sanctuary
+pub fn clamp_solver_iters(iters: i64) -> i64
+    requires { iters >= 1, iters <= 64 }
+    ensures { r => r >= 1 && r <= 64 }
+{
+    iters
+}
+
+@sanctuary
+pub fn inv_mass(mass: f64) -> f64 {
+    if mass <= 0.0 {
+        0.0
+    } else {
+        1.0 / mass
+    }
+}
+
+// ============================================================================
+// Collision & Raycast Result Structs
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct Overlap {
+    pub hit: bool,
+    pub pen_x: f64,
+    pub pen_y: f64,
+    pub normal_x: f64,
+    pub normal_y: f64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct RayHit {
+    pub hit: bool,
+    pub t_near: f64,
+    pub t_far: f64,
+    pub hit_x: f64,
+    pub hit_y: f64,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct StabilityReport {
+    pub total_dynamic: i64,
+    pub settled_blocks: i64,
+    pub supported_blocks: i64,
+    pub max_residual_speed: f64,
+    pub center_of_mass_x: f64,
+    pub base_center_x: f64,
+    pub score: f64,
+}
+
+// ============================================================================
+// @sanctuary Pure Collision & Raycast Primitives
+// ============================================================================
+
+/// Returns true iff axis-aligned boxes A `[ax, ax+aw] x [ay, ay+ah]` and
+/// B `[bx, bx+bw] x [by, by+bh]` overlap with positive area.
+@sanctuary
+pub fn aabb_overlap(
+    ax: f64,
+    ay: f64,
+    aw: f64,
+    ah: f64,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> bool {
+    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+/// Computes minimum translation axis penetration and contact normal pointing
+/// from B toward A (the direction to push A out of B).
+@sanctuary
+pub fn aabb_penetration(
+    ax: f64,
+    ay: f64,
+    aw: f64,
+    ah: f64,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> Overlap {
+    let acx = ax + aw * 0.5
+    let acy = ay + ah * 0.5
+    let bcx = bx + bw * 0.5
+    let bcy = by + bh * 0.5
+
+    let dx = acx - bcx
+    let dy = acy - bcy
+    let overlap_x = (aw + bw) * 0.5 - dx.abs()
+    let overlap_y = (ah + bh) * 0.5 - dy.abs()
+
+    if overlap_x <= 0.0 || overlap_y <= 0.0 {
+        return Overlap {
+            hit: false,
+            pen_x: 0.0,
+            pen_y: 0.0,
+            normal_x: 0.0,
+            normal_y: 0.0,
+        }
+    }
+
+    if overlap_x < overlap_y {
+        let nx = if dx < 0.0 { -1.0 } else { 1.0 }
+        Overlap {
+            hit: true,
+            pen_x: overlap_x,
+            pen_y: overlap_y,
+            normal_x: nx,
+            normal_y: 0.0,
+        }
+    } else {
+        let ny = if dy < 0.0 { -1.0 } else { 1.0 }
+        Overlap {
+            hit: true,
+            pen_x: overlap_x,
+            pen_y: overlap_y,
+            normal_x: 0.0,
+            normal_y: ny,
+        }
+    }
+}
+
+/// Computes scalar normal impulse magnitude `j >= 0` for closing relative velocity
+/// `rel_vn = (vA - vB) . n` (where `n` points from B toward A).
+@sanctuary
+pub fn compute_impulse_1d(
+    rel_vn: f64,
+    restitution: f64,
+    inv_mass_a: f64,
+    inv_mass_b: f64,
+) -> f64 {
+    let inv_sum = inv_mass_a + inv_mass_b
+    if inv_sum <= PHYS_EPS || rel_vn >= 0.0 {
+        0.0
+    } else {
+        let e = if rel_vn.abs() < 18.0 { 0.0 } else { restitution }
+        (-(1.0 + e) * rel_vn) / inv_sum
+    }
+}
+
+/// 2D Kay-Kajiya slab ray-AABB intersection test for ray `P(t) = (ox, oy) + t * (dx, dy)`
+/// with `t >= 0.0` against box `[bx, bx + bw] x [by, by + bh]`.
+@sanctuary
+pub fn ray_aabb_intersect(
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> RayHit {
+    let min_x = bx
+    let max_x = bx + bw
+    let min_y = by
+    let max_y = by + bh
+
+    let mut tmin = 0.0
+    let mut tmax = 1.0e30
+
+    if dx.abs() < PHYS_EPS {
+        if ox < min_x || ox > max_x {
+            return RayHit { hit: false, t_near: 0.0, t_far: 0.0, hit_x: 0.0, hit_y: 0.0 }
+        }
+    } else {
+        let inv_dx = 1.0 / dx
+        let mut t1 = (min_x - ox) * inv_dx
+        let mut t2 = (max_x - ox) * inv_dx
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+        }
+        if t1 > tmin {
+            tmin = t1
+        }
+        if t2 < tmax {
+            tmax = t2
+        }
+        if tmin > tmax {
+            return RayHit { hit: false, t_near: 0.0, t_far: 0.0, hit_x: 0.0, hit_y: 0.0 }
+        }
+    }
+
+    if dy.abs() < PHYS_EPS {
+        if oy < min_y || oy > max_y {
+            return RayHit { hit: false, t_near: 0.0, t_far: 0.0, hit_x: 0.0, hit_y: 0.0 }
+        }
+    } else {
+        let inv_dy = 1.0 / dy
+        let mut ty1 = (min_y - oy) * inv_dy
+        let mut ty2 = (max_y - oy) * inv_dy
+        if ty1 > ty2 {
+            let tmp = ty1
+            ty1 = ty2
+            ty2 = tmp
+        }
+        if ty1 > tmin {
+            tmin = ty1
+        }
+        if ty2 < tmax {
+            tmax = ty2
+        }
+        if tmin > tmax {
+            return RayHit { hit: false, t_near: 0.0, t_far: 0.0, hit_x: 0.0, hit_y: 0.0 }
+        }
+    }
+
+    if tmax < 0.0 {
+        return RayHit { hit: false, t_near: 0.0, t_far: 0.0, hit_x: 0.0, hit_y: 0.0 }
+    }
+
+    let hit_t = if tmin < 0.0 { 0.0 } else { tmin }
+    RayHit {
+        hit: true,
+        t_near: hit_t,
+        t_far: tmax,
+        hit_x: ox + dx * hit_t,
+        hit_y: oy + dy * hit_t,
+    }
+}
+
+// ============================================================================
+// Gravity Integration + Ground & Block-Stacking Impulse Solver
+// ============================================================================
+
+/// Steps the Petra SoA `World` forward by `dt` seconds under downward `gravity`,
+/// resolving ground plane (`ground_y`) and pairwise AABB stacking impulses over
+/// `solver_iters` iterations. Returns total contact resolutions performed.
+pub fn physics_step(
+    mut world: World,
+    dt: f64,
+    gravity: f64,
+    ground_y: f64,
+    solver_iters: i64,
+) -> i64
+    requires { solver_iters >= 1, solver_iters <= 64 }
+{
+    let n = world.alive.len().to_i64()
+    let iters = clamp_solver_iters(solver_iters)
+
+    // 1. Semi-implicit Euler gravity integration for dynamic bodies
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let ui = i.to_u64()
+        if world.alive[ui] {
+            let m = world.mass[ui]
+            if m > 0.0 {
+                let vx = world.vel_x[ui] * 0.992
+                let vy = (world.vel_y[ui] + gravity * dt) * 0.998
+                world.vel_x.set(ui, vx)
+                world.vel_y.set(ui, vy)
+                world.pos_x.set(ui, world.pos_x[ui] + vx * dt)
+                world.pos_y.set(ui, world.pos_y[ui] + vy * dt)
+            }
+        }
+        i += 1
+    }
+
+    // 2. Iterative constraint & impulse solver (ground + pairwise stone stacking)
+    let mut contacts = 0
+    let mut iter = 0
+    while iter < iters invariant { iter >= 0 } {
+        // 2a. Ground plane contact resolution
+        let mut g = 0
+        while g < n invariant { g >= 0 } {
+            let ug = g.to_u64()
+            if world.alive[ug] && world.mass[ug] > 0.0 {
+                let py = world.pos_y[ug]
+                let h = world.h[ug]
+                if py + h > ground_y {
+                    world.pos_y.set(ug, ground_y - h)
+                    let vy = world.vel_y[ug]
+                    if vy > 0.0 {
+                        let bounce = if vy > 32.0 { -vy * 0.04 } else { 0.0 }
+                        world.vel_y.set(ug, bounce)
+                    }
+                    // Ground masonry friction
+                    world.vel_x.set(ug, world.vel_x[ug] * 0.72)
+                    contacts += 1
+                }
+            }
+            g += 1
+        }
+
+        // 2b. Pairwise AABB penetration + normal impulse + tangential friction
+        let mut a = 0
+        while a < n invariant { a >= 0 } {
+            let ua = a.to_u64()
+            if world.alive[ua] {
+                let mut b = a + 1
+                while b < n invariant { b >= 0 } {
+                    let ub = b.to_u64()
+                    if world.alive[ub] {
+                        let inv_a = inv_mass(world.mass[ua])
+                        let inv_b = inv_mass(world.mass[ub])
+                        let inv_sum = inv_a + inv_b
+                        if inv_sum > PHYS_EPS {
+                            let ax = world.pos_x[ua]
+                            let ay = world.pos_y[ua]
+                            let aw = world.w[ua]
+                            let ah = world.h[ua]
+                            let bx = world.pos_x[ub]
+                            let by = world.pos_y[ub]
+                            let bw = world.w[ub]
+                            let bh = world.h[ub]
+
+                            let ov = aabb_penetration(ax, ay, aw, ah, bx, by, bw, bh)
+                            if ov.hit {
+                                contacts += 1
+                                let ra = inv_a / inv_sum
+                                let rb = inv_b / inv_sum
+
+                                if ov.normal_y != 0.0 {
+                                    // Vertical stacking contact
+                                    let sep = ov.pen_y
+                                    world.pos_y.set(ua, ay + ov.normal_y * sep * ra)
+                                    world.pos_y.set(ub, by - ov.normal_y * sep * rb)
+
+                                    let rvy = world.vel_y[ua] - world.vel_y[ub]
+                                    let vn = rvy * ov.normal_y
+                                    let j = compute_impulse_1d(vn, 0.03, inv_a, inv_b)
+                                    if j > 0.0 {
+                                        world.vel_y.set(ua, world.vel_y[ua] + ov.normal_y * j * inv_a)
+                                        world.vel_y.set(ub, world.vel_y[ub] - ov.normal_y * j * inv_b)
+                                    }
+
+                                    // Stone-on-stone tangential friction along X
+                                    let rvx = world.vel_x[ua] - world.vel_x[ub]
+                                    let jt = -rvx * 0.45 / inv_sum
+                                    world.vel_x.set(ua, world.vel_x[ua] + jt * inv_a)
+                                    world.vel_x.set(ub, world.vel_x[ub] - jt * inv_b)
+                                } else {
+                                    // Horizontal contact
+                                    let sep = ov.pen_x
+                                    world.pos_x.set(ua, ax + ov.normal_x * sep * ra)
+                                    world.pos_x.set(ub, bx - ov.normal_x * sep * rb)
+
+                                    let rvx = world.vel_x[ua] - world.vel_x[ub]
+                                    let vn = rvx * ov.normal_x
+                                    let j = compute_impulse_1d(vn, 0.03, inv_a, inv_b)
+                                    if j > 0.0 {
+                                        world.vel_x.set(ua, world.vel_x[ua] + ov.normal_x * j * inv_a)
+                                        world.vel_x.set(ub, world.vel_x[ub] - ov.normal_x * j * inv_b)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b += 1
+                }
+            }
+            a += 1
+        }
+        iter += 1
+    }
+
+    // 3. Final ground clamp & settling classification
+    let mut k = 0
+    while k < n invariant { k >= 0 } {
+        let uk = k.to_u64()
+        if world.alive[uk] {
+            if world.mass[uk] <= 0.0 {
+                world.settled.set(uk, true)
+            } else {
+                let py = world.pos_y[uk]
+                let h = world.h[uk]
+                if py + h > ground_y {
+                    world.pos_y.set(uk, ground_y - h)
+                    if world.vel_y[uk] > 0.0 {
+                        world.vel_y.set(uk, 0.0)
+                    }
+                }
+                let vx = world.vel_x[uk]
+                let vy = world.vel_y[uk]
+                if vx.abs() < 0.75 {
+                    world.vel_x.set(uk, 0.0)
+                }
+                if vy.abs() < 1.25 {
+                    world.vel_y.set(uk, 0.0)
+                }
+                let speed = (world.vel_x[uk] * world.vel_x[uk] + world.vel_y[uk] * world.vel_y[uk]).sqrt()
+                world.settled.set(uk, speed < 2.0)
+            }
+        }
+        k += 1
+    }
+
+    contacts
+}
+
+// ============================================================================
+// @sanctuary Structural Load & Balance Stability Scoring
+// ============================================================================
+
+/// Evaluates how cleanly an arch, tower, or cathedral balances under gravity:
+/// checks support contact (ground or block-under-block with horizontal bearing
+/// overlap), settling velocity, and center-of-mass symmetry over the base plinth.
+/// Returns a `StabilityReport` with score in `[0.0, 100.0]`.
+@sanctuary
+pub fn evaluate_stability(world: World, ground_y: f64) -> StabilityReport {
+    let n = world.alive.len().to_i64()
+    let mut total_dyn = 0
+    let mut settled_cnt = 0
+    let mut supported_cnt = 0
+    let mut max_speed = 0.0
+    let mut mass_sum = 0.0
+    let mut weighted_cx = 0.0
+    let mut base_min_x = 1.0e18
+    let mut base_max_x = -1.0e18
+    let mut has_base = false
+
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let ui = i.to_u64()
+        if world.alive[ui] && world.mass[ui] > 0.0 {
+            total_dyn += 1
+            let ax: f64 = world.pos_x[ui]
+            let ay: f64 = world.pos_y[ui]
+            let aw: f64 = world.w[ui]
+            let ah: f64 = world.h[ui]
+            let m: f64 = world.mass[ui]
+
+            let vx: f64 = world.vel_x[ui]
+            let vy: f64 = world.vel_y[ui]
+            let spd: f64 = (vx * vx + vy * vy).sqrt()
+            if spd > max_speed {
+                max_speed = spd
+            }
+            if world.settled[ui] && spd < 2.5 {
+                settled_cnt += 1
+            }
+
+            let cx = ax + aw * 0.5
+            mass_sum = mass_sum + m
+            weighted_cx = weighted_cx + cx * m
+
+            // Check if block rests directly on ground
+            let on_ground = (ay + ah) >= ground_y - 1.5
+            if on_ground {
+                has_base = true
+                if ax < base_min_x {
+                    base_min_x = ax
+                }
+                if ax + aw > base_max_x {
+                    base_max_x = ax + aw
+                }
+                supported_cnt += 1
+            } else {
+                // Check if block has vertical bearing support from another block underneath
+                let mut left_bearing = false
+                let mut right_bearing = false
+                let mut center_bearing = false
+                let mut j = 0
+                while j < n invariant { j >= 0 } {
+                    if j != i {
+                        let uj = j.to_u64()
+                        if world.alive[uj] {
+                            let bx: f64 = world.pos_x[uj]
+                            let by: f64 = world.pos_y[uj]
+                            let bw: f64 = world.w[uj]
+                            let gap: f64 = (by - (ay + ah)).abs()
+                            if gap <= 2.2 {
+                                let ox0 = if ax > bx { ax } else { bx }
+                                let ox1 = if ax + aw < bx + bw { ax + aw } else { bx + bw }
+                                let overlap = ox1 - ox0
+                                if overlap >= 2.0 {
+                                    if cx >= bx - 1.0 && cx <= bx + bw + 1.0 {
+                                        center_bearing = true
+                                    }
+                                    if ox0 <= cx {
+                                        left_bearing = true
+                                    }
+                                    if ox1 >= cx {
+                                        right_bearing = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                // Either directly centered over a pier OR bridged cleanly across two piers (arch/lintel!)
+                if center_bearing || (left_bearing && right_bearing) {
+                    supported_cnt += 1
+                }
+            }
+        }
+        i += 1
+    }
+
+    if total_dyn == 0 {
+        return StabilityReport {
+            total_dynamic: 0,
+            settled_blocks: 0,
+            supported_blocks: 0,
+            max_residual_speed: 0.0,
+            center_of_mass_x: 0.0,
+            base_center_x: 0.0,
+            score: 100.0,
+        }
+    }
+
+    let com_x = if mass_sum > PHYS_EPS { weighted_cx / mass_sum } else { 0.0 }
+    let base_cx = if has_base { (base_min_x + base_max_x) * 0.5 } else { com_x }
+    let base_half_w = if has_base {
+        let hw = (base_max_x - base_min_x) * 0.5
+        if hw < 1.0 { 1.0 } else { hw }
+    } else {
+        1.0
+    }
+
+    let support_ratio = supported_cnt.to_f64() / total_dyn.to_f64()
+    let settled_ratio = settled_cnt.to_f64() / total_dyn.to_f64()
+    let ecc = (com_x - base_cx).abs() / base_half_w
+    let balance_factor = if ecc >= 1.0 { 0.0 } else { 1.0 - ecc * 0.65 }
+    let calm_factor = if max_speed <= 2.0 {
+        1.0
+    } else if max_speed >= 40.0 {
+        0.0
+    } else {
+        1.0 - (max_speed - 2.0) / 38.0
+    }
+
+    let raw_score = (support_ratio * 45.0 + settled_ratio * 25.0 + balance_factor * 20.0 + calm_factor * 10.0)
+    let clamped = if raw_score < 0.0 {
+        0.0
+    } else if raw_score > 100.0 {
+        100.0
+    } else {
+        raw_score
+    }
+
+    StabilityReport {
+        total_dynamic: total_dyn,
+        settled_blocks: settled_cnt,
+        supported_blocks: supported_cnt,
+        max_residual_speed: max_speed,
+        center_of_mass_x: com_x,
+        base_center_x: base_cx,
+        score: clamped,
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "aabb overlap and penetration manifold" {
+    assert aabb_overlap(0.0, 0.0, 10.0, 10.0, 5.0, 5.0, 10.0, 10.0)
+    assert !aabb_overlap(0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 10.0, 10.0)
+    assert !aabb_overlap(0.0, 0.0, 10.0, 10.0, 20.0, 20.0, 5.0, 5.0)
+
+    // Box A sitting slightly embedded into top of Box B -> vertical separation pushing A upward (ny = -1)
+    let ov = aabb_penetration(10.0, 8.0, 20.0, 10.0, 10.0, 16.0, 20.0, 10.0)
+    assert ov.hit
+    assert ov.normal_x == 0.0
+    assert ov.normal_y == -1.0
+    assert (ov.pen_y - 2.0).abs() < 1.0e-9
+
+    // Non-overlapping boxes return hit = false
+    let miss = aabb_penetration(0.0, 0.0, 4.0, 4.0, 10.0, 10.0, 4.0, 4.0)
+    assert !miss.hit
+}
+
+test "2d ray aabb intersection" {
+    // Horizontal ray from (0, 5) toward box [10, 20] x [0, 10]
+    let h1 = ray_aabb_intersect(0.0, 5.0, 1.0, 0.0, 10.0, 0.0, 10.0, 10.0)
+    assert h1.hit
+    assert (h1.t_near - 10.0).abs() < 1.0e-9
+    assert (h1.t_far - 20.0).abs() < 1.0e-9
+    assert (h1.hit_x - 10.0).abs() < 1.0e-9
+    assert (h1.hit_y - 5.0).abs() < 1.0e-9
+
+    // Ray pointing away misses
+    let m1 = ray_aabb_intersect(0.0, 5.0, -1.0, 0.0, 10.0, 0.0, 10.0, 10.0)
+    assert !m1.hit
+
+    // Parallel ray outside slab misses
+    let m2 = ray_aabb_intersect(0.0, 15.0, 1.0, 0.0, 10.0, 0.0, 10.0, 10.0)
+    assert !m2.hit
+}
+
+test "gravity stacking and gothic arch structural stability" {
+    let mut w = World.new()
+    let ground = 200.0
+    // Two balanced piers + spanning lintel arch dropped slightly above ground
+    let _p1 = w.spawn(100.0, 158.0, 20.0, 40.0, 4.0, KIND_PILLAR, 180, 175, 165)
+    let _p2 = w.spawn(160.0, 158.0, 20.0, 40.0, 4.0, KIND_PILLAR, 180, 175, 165)
+    let _arch = w.spawn(100.0, 140.0, 80.0, 14.0, 3.0, KIND_ARCH, 195, 190, 180)
+
+    let dt = 1.0 / 60.0
+    let mut step = 0
+    while step < 90 {
+        let _c = physics_step(mut w, dt, DEFAULT_GRAVITY, ground, 6)
+        step += 1
+    }
+
+    let rep = evaluate_stability(w, ground)
+    assert rep.total_dynamic == 3
+    assert rep.supported_blocks == 3
+    assert rep.settled_blocks == 3
+    assert rep.score >= 95.0
+
+    // Compare with an unsupported floating/cantilevered block
+    let mut w2 = World.new()
+    let _base = w2.spawn(100.0, 160.0, 20.0, 40.0, 4.0, KIND_PILLAR, 180, 175, 165)
+    let _float = w2.spawn(180.0, 50.0, 20.0, 20.0, 2.0, KIND_ASHLAR, 180, 175, 165)
+    let rep2 = evaluate_stability(w2, ground)
+    assert rep2.supported_blocks == 1
+    assert rep2.score < rep.score
+}
+
+// ============================================================================
+// Property-Based Tests (`Tape`)
+// ============================================================================
+
+test "prop: aabb overlap is reflexive and symmetric" (seed: u64, mut rng: Tape) {
+    let ax = rng.range(-100, 100).to_f64()
+    let ay = rng.range(-100, 100).to_f64()
+    let aw = rng.range(1, 50).to_f64()
+    let ah = rng.range(1, 50).to_f64()
+    let bx = rng.range(-100, 100).to_f64()
+    let by = rng.range(-100, 100).to_f64()
+    let bw = rng.range(1, 50).to_f64()
+    let bh = rng.range(1, 50).to_f64()
+
+    // Every positive-size box overlaps itself
+    assert aabb_overlap(ax, ay, aw, ah, ax, ay, aw, ah)
+    // Symmetry: overlap(A, B) == overlap(B, A)
+    assert aabb_overlap(ax, ay, aw, ah, bx, by, bw, bh)
+        == aabb_overlap(bx, by, bw, bh, ax, ay, aw, ah)
+
+    // Penetration agrees with overlap predicate
+    let ov = aabb_penetration(ax, ay, aw, ah, bx, by, bw, bh)
+    assert ov.hit == aabb_overlap(ax, ay, aw, ah, bx, by, bw, bh)
+}
+
+test "prop: ray aimed at box center always hits with valid interval" (seed: u64, mut rng: Tape) {
+    let bx = rng.range(-50, 50).to_f64()
+    let by = rng.range(-50, 50).to_f64()
+    let bw = rng.range(4, 40).to_f64()
+    let bh = rng.range(4, 40).to_f64()
+
+    let cx = bx + bw * 0.5
+    let cy = by + bh * 0.5
+
+    // Pick origin outside box on a random offset
+    let ox = bx - rng.range(5, 60).to_f64()
+    let oy = by + rng.range(-40, 40).to_f64()
+    let dx = cx - ox
+    let dy = cy - oy
+
+    let hit = ray_aabb_intersect(ox, oy, dx, dy, bx, by, bw, bh)
+    assert hit.hit
+    assert hit.t_near >= 0.0
+    assert hit.t_near <= hit.t_far
+    assert hit.t_near <= 1.0 + 1.0e-6
+}

@@ -1,0 +1,2351 @@
+/// Petra Graphics & Physics Showcase Suite (`examples/petra_showcases.stone`)
+///
+/// Pure, zero-GC, zero-external-dependency native Stone software renderer
+/// producing three 640x400 showcase frames via `Fs.write_ppm`:
+///   1. `petra_terrain_3d.ppm`  — 50x50 (5,002-tri) Z-buffered 3D Phong Alpine Archipelago
+///   2. `petra_raycast_25d.ppm` — 2.5D DDA Sandstone & Basalt Architectural Labyrinth
+///   3. `petra_orbital_2d.ppm`  — 2D RK4 Multi-Body Orbital Mechanics & Aerospace Telemetry
+
+pub const W: i64 = 640
+pub const H: i64 = 400
+pub const PI: f64 = 3.14159265358979323846
+pub const TWO_PI: f64 = 6.28318530717958647692
+
+// ============================================================================
+// SECTION 1: Pure Math, Canvas & Packed 5x7 Bitmap Font
+// ============================================================================
+
+@sanctuary
+pub fn clamp_u8(v: i64) -> i64 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+@sanctuary
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@sanctuary
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@sanctuary
+pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    let tc = clamp_f64(t, 0.0, 1.0)
+    a + (b - a) * tc
+}
+
+@sanctuary
+pub fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = clamp_f64((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+@sanctuary
+pub fn frac_f64(x: f64) -> f64 {
+    x - x.floor()
+}
+
+@sanctuary
+pub fn lcg_next(state: i64) -> i64 {
+    let s = (state * 1103515245 + 12345) % 2147483647
+    if s < 0 { s + 2147483647 } else { s }
+}
+
+@derive(Copy, Clone, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl Vec3 {
+    @sanctuary
+    pub fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3 { x: x, y: y, z: z }
+    }
+
+    @sanctuary
+    pub fn sub(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+    }
+
+    @sanctuary
+    pub fn dot(self, o: Vec3) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    @sanctuary
+    pub fn cross(self, o: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.y * o.z - self.z * o.y,
+            y: self.z * o.x - self.x * o.z,
+            z: self.x * o.y - self.y * o.x,
+        }
+    }
+
+    @sanctuary
+    pub fn normalize(self) -> Vec3 {
+        let l = (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+        if l <= 1.0e-9 {
+            Vec3.new(0.0, 1.0, 0.0)
+        } else {
+            Vec3.new(self.x / l, self.y / l, self.z / l)
+        }
+    }
+}
+
+pub struct Canvas {
+    pub width: i64,
+    pub height: i64,
+    pub pixels: Vec<i64>,
+    pub zbuf: Vec<f64>,
+}
+
+impl Canvas {
+    pub fn new(width: i64, height: i64) -> Canvas {
+        let n_px = width * height
+        let n_rgb = n_px * 3
+        let mut pixels: Vec<i64> = Vec.new()
+        let mut i: i64 = 0
+        while i < n_rgb {
+            pixels.push(0)
+            i += 1
+        }
+        let mut zbuf: Vec<f64> = Vec.new()
+        let mut j: i64 = 0
+        while j < n_px {
+            zbuf.push(1.0e9)
+            j += 1
+        }
+        Canvas {
+            width: width,
+            height: height,
+            pixels: pixels,
+            zbuf: zbuf,
+        }
+    }
+
+    pub fn clear_zbuf(mut self) -> () {
+        let n_px = self.width * self.height
+        let mut i: i64 = 0
+        while i < n_px {
+            self.zbuf.set(i.to_u64(), 1.0e9)
+            i += 1
+        }
+    }
+
+    pub fn set_pixel(mut self, x: i64, y: i64, r: i64, g: i64, b: i64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let idx = (y * self.width + x) * 3
+        self.pixels.set(idx.to_u64(), clamp_u8(r))
+        self.pixels.set((idx + 1).to_u64(), clamp_u8(g))
+        self.pixels.set((idx + 2).to_u64(), clamp_u8(b))
+    }
+
+    pub fn blend_pixel(mut self, x: i64, y: i64, r: i64, g: i64, b: i64, alpha: f64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let a = clamp_f64(alpha, 0.0, 1.0)
+        if a <= 0.001 {
+            return ()
+        }
+        let idx = (y * self.width + x) * 3
+        let dr = self.pixels[idx.to_u64()]
+        let dg = self.pixels[(idx + 1).to_u64()]
+        let db = self.pixels[(idx + 2).to_u64()]
+        let inv = 1.0 - a
+        let nr = (dr.to_f64() * inv + r.to_f64() * a).round().to_i64()
+        let ng = (dg.to_f64() * inv + g.to_f64() * a).round().to_i64()
+        let nb = (db.to_f64() * inv + b.to_f64() * a).round().to_i64()
+        self.pixels.set(idx.to_u64(), clamp_u8(nr))
+        self.pixels.set((idx + 1).to_u64(), clamp_u8(ng))
+        self.pixels.set((idx + 2).to_u64(), clamp_u8(nb))
+    }
+
+    pub fn add_pixel(mut self, x: i64, y: i64, dr: i64, dg: i64, db: i64) -> () {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return ()
+        }
+        let idx = (y * self.width + x) * 3
+        let nr = clamp_u8(self.pixels[idx.to_u64()] + dr)
+        let ng = clamp_u8(self.pixels[(idx + 1).to_u64()] + dg)
+        let nb = clamp_u8(self.pixels[(idx + 2).to_u64()] + db)
+        self.pixels.set(idx.to_u64(), nr)
+        self.pixels.set((idx + 1).to_u64(), ng)
+        self.pixels.set((idx + 2).to_u64(), nb)
+    }
+
+    pub fn fill_rect_alpha(mut self, x0: i64, y0: i64, w: i64, h: i64, r: i64, g: i64, b: i64, alpha: f64) -> () {
+        let sx = clamp_i64(x0, 0, self.width)
+        let sy = clamp_i64(y0, 0, self.height)
+        let ex = clamp_i64(x0 + w, 0, self.width)
+        let ey = clamp_i64(y0 + h, 0, self.height)
+        let mut y: i64 = sy + 0
+        while y < ey {
+            let mut x: i64 = sx + 0
+            while x < ex {
+                self.blend_pixel(x, y, r, g, b, alpha)
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    pub fn draw_rect_border(mut self, x0: i64, y0: i64, w: i64, h: i64, r: i64, g: i64, b: i64, alpha: f64) -> () {
+        let mut x: i64 = x0 + 0
+        while x < x0 + w {
+            self.blend_pixel(x, y0, r, g, b, alpha)
+            self.blend_pixel(x, y0 + h - 1, r, g, b, alpha)
+            x += 1
+        }
+        let mut y: i64 = y0 + 1
+        while y < y0 + h - 1 {
+            self.blend_pixel(x0, y, r, g, b, alpha)
+            self.blend_pixel(x0 + w - 1, y, r, g, b, alpha)
+            y += 1
+        }
+    }
+
+    pub fn add_glow(mut self, cx: f64, cy: f64, radius: f64, r: f64, g: f64, b: f64, intensity: f64) -> () {
+        let x0 = clamp_i64((cx - radius).floor().to_i64(), 0, self.width - 1)
+        let x1 = clamp_i64((cx + radius).ceil().to_i64(), 0, self.width - 1)
+        let y0 = clamp_i64((cy - radius).floor().to_i64(), 0, self.height - 1)
+        let y1 = clamp_i64((cy + radius).ceil().to_i64(), 0, self.height - 1)
+        let inv_r = 1.0 / radius
+        let r2_max = radius * radius
+        let mut y: i64 = y0 + 0
+        while y <= y1 {
+            let dy = (y.to_f64() + 0.5) - cy
+            let dy2 = dy * dy
+            let mut x: i64 = x0 + 0
+            while x <= x1 {
+                let dx = (x.to_f64() + 0.5) - cx
+                let d2 = dx * dx + dy2
+                if d2 < r2_max {
+                    let f = 1.0 - d2.sqrt() * inv_r
+                    let wgt = f * f * f * intensity
+                    let idx = (y * self.width + x) * 3
+                    let nr = clamp_u8(self.pixels[idx.to_u64()] + (r * wgt).round().to_i64())
+                    let ng = clamp_u8(self.pixels[(idx + 1).to_u64()] + (g * wgt).round().to_i64())
+                    let nb = clamp_u8(self.pixels[(idx + 2).to_u64()] + (b * wgt).round().to_i64())
+                    self.pixels.set(idx.to_u64(), nr)
+                    self.pixels.set((idx + 1).to_u64(), ng)
+                    self.pixels.set((idx + 2).to_u64(), nb)
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    pub fn draw_aa_line(
+        mut self,
+        x0: f64, y0: f64,
+        x1: f64, y1: f64,
+        thickness: f64,
+        r: i64, g: i64, b: i64,
+        alpha: f64,
+    ) -> () {
+        let pad = thickness + 1.5
+        let min_x = if x0 < x1 { x0 } else { x1 }
+        let max_x = if x0 > x1 { x0 } else { x1 }
+        let min_y = if y0 < y1 { y0 } else { y1 }
+        let max_y = if y0 > y1 { y0 } else { y1 }
+        let bx0 = clamp_i64((min_x - pad).floor().to_i64(), 0, self.width - 1)
+        let bx1 = clamp_i64((max_x + pad).ceil().to_i64(), 0, self.width - 1)
+        let by0 = clamp_i64((min_y - pad).floor().to_i64(), 0, self.height - 1)
+        let by1 = clamp_i64((max_y + pad).ceil().to_i64(), 0, self.height - 1)
+
+        let vx = x1 - x0
+        let vy = y1 - y0
+        let vlen2 = vx * vx + vy * vy
+        if vlen2 <= 1.0e-8 {
+            return ()
+        }
+        let inv_vlen2 = 1.0 / vlen2
+        let half_t = thickness * 0.5
+
+        let mut py: i64 = by0 + 0
+        while py <= by1 {
+            let fy = py.to_f64() + 0.5
+            let mut px: i64 = bx0 + 0
+            while px <= bx1 {
+                let fx = px.to_f64() + 0.5
+                let t = clamp_f64(((fx - x0) * vx + (fy - y0) * vy) * inv_vlen2, 0.0, 1.0)
+                let dx = fx - (x0 + vx * t)
+                let dy = fy - (y0 + vy * t)
+                let dist = (dx * dx + dy * dy).sqrt()
+                let cov = clamp_f64(half_t + 0.75 - dist, 0.0, 1.0)
+                if cov > 0.005 {
+                    self.blend_pixel(px, py, r, g, b, alpha * cov)
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+
+    pub fn draw_aa_circle_outline(
+        mut self,
+        cx: f64, cy: f64,
+        radius: f64,
+        thickness: f64,
+        r: i64, g: i64, b: i64,
+        alpha: f64,
+    ) -> () {
+        let pad = radius + thickness + 2.0
+        let bx0 = clamp_i64((cx - pad).floor().to_i64(), 0, self.width - 1)
+        let bx1 = clamp_i64((cx + pad).ceil().to_i64(), 0, self.width - 1)
+        let by0 = clamp_i64((cy - pad).floor().to_i64(), 0, self.height - 1)
+        let by1 = clamp_i64((cy + pad).ceil().to_i64(), 0, self.height - 1)
+        let half_t = thickness * 0.5
+        let mut py: i64 = by0 + 0
+        while py <= by1 {
+            let dy = (py.to_f64() + 0.5) - cy
+            let mut px: i64 = bx0 + 0
+            while px <= bx1 {
+                let dx = (px.to_f64() + 0.5) - cx
+                let dist = ((dx * dx + dy * dy).sqrt() - radius).abs()
+                let cov = clamp_f64(half_t + 0.75 - dist, 0.0, 1.0)
+                if cov > 0.005 {
+                    self.blend_pixel(px, py, r, g, b, alpha * cov)
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+
+    pub fn draw_aa_disk(mut self, cx: f64, cy: f64, radius: f64, r: i64, g: i64, b: i64, alpha: f64) -> () {
+        let pad = radius + 1.5
+        let bx0 = clamp_i64((cx - pad).floor().to_i64(), 0, self.width - 1)
+        let bx1 = clamp_i64((cx + pad).ceil().to_i64(), 0, self.width - 1)
+        let by0 = clamp_i64((cy - pad).floor().to_i64(), 0, self.height - 1)
+        let by1 = clamp_i64((cy + pad).ceil().to_i64(), 0, self.height - 1)
+        let mut py: i64 = by0 + 0
+        while py <= by1 {
+            let dy = (py.to_f64() + 0.5) - cy
+            let mut px: i64 = bx0 + 0
+            while px <= bx1 {
+                let dx = (px.to_f64() + 0.5) - cx
+                let dist = (dx * dx + dy * dy).sqrt()
+                let cov = clamp_f64(radius + 0.6 - dist, 0.0, 1.0)
+                if cov > 0.005 {
+                    self.blend_pixel(px, py, r, g, b, alpha * cov)
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+}
+
+// --- Compact 5x7 Pixel Font (35-bit packed i64 per glyph) ---
+
+@sanctuary
+fn pack5x7(r0: i64, r1: i64, r2: i64, r3: i64, r4: i64, r5: i64, r6: i64) -> i64 {
+    (r0 << 30) | (r1 << 25) | (r2 << 20) | (r3 << 15) | (r4 << 10) | (r5 << 5) | r6
+}
+
+@sanctuary
+fn glyph_5x7(ch: char) -> i64 {
+    if ch == '0' { return pack5x7(14, 17, 19, 21, 25, 17, 14) }
+    if ch == '1' { return pack5x7(4, 12, 4, 4, 4, 4, 14) }
+    if ch == '2' { return pack5x7(14, 17, 1, 2, 4, 8, 31) }
+    if ch == '3' { return pack5x7(14, 17, 1, 6, 1, 17, 14) }
+    if ch == '4' { return pack5x7(2, 6, 10, 18, 31, 2, 2) }
+    if ch == '5' { return pack5x7(31, 16, 30, 1, 1, 17, 14) }
+    if ch == '6' { return pack5x7(6, 8, 16, 30, 17, 17, 14) }
+    if ch == '7' { return pack5x7(31, 1, 2, 4, 8, 8, 8) }
+    if ch == '8' { return pack5x7(14, 17, 17, 14, 17, 17, 14) }
+    if ch == '9' { return pack5x7(14, 17, 17, 15, 1, 2, 12) }
+
+    if ch == 'A' { return pack5x7(14, 17, 17, 31, 17, 17, 17) }
+    if ch == 'B' { return pack5x7(30, 17, 17, 30, 17, 17, 30) }
+    if ch == 'C' { return pack5x7(14, 17, 16, 16, 16, 17, 14) }
+    if ch == 'D' { return pack5x7(30, 17, 17, 17, 17, 17, 30) }
+    if ch == 'E' { return pack5x7(31, 16, 16, 30, 16, 16, 31) }
+    if ch == 'F' { return pack5x7(31, 16, 16, 30, 16, 16, 16) }
+    if ch == 'G' { return pack5x7(14, 17, 16, 23, 17, 17, 15) }
+    if ch == 'H' { return pack5x7(17, 17, 17, 31, 17, 17, 17) }
+    if ch == 'I' { return pack5x7(14, 4, 4, 4, 4, 4, 14) }
+    if ch == 'J' { return pack5x7(7, 2, 2, 2, 2, 18, 12) }
+    if ch == 'K' { return pack5x7(17, 18, 20, 24, 20, 18, 17) }
+    if ch == 'L' { return pack5x7(16, 16, 16, 16, 16, 16, 31) }
+    if ch == 'M' { return pack5x7(17, 27, 21, 21, 17, 17, 17) }
+    if ch == 'N' { return pack5x7(17, 25, 21, 19, 17, 17, 17) }
+    if ch == 'O' { return pack5x7(14, 17, 17, 17, 17, 17, 14) }
+    if ch == 'P' { return pack5x7(30, 17, 17, 30, 16, 16, 16) }
+    if ch == 'Q' { return pack5x7(14, 17, 17, 17, 21, 18, 13) }
+    if ch == 'R' { return pack5x7(30, 17, 17, 30, 20, 18, 17) }
+    if ch == 'S' { return pack5x7(14, 17, 16, 14, 1, 17, 14) }
+    if ch == 'T' { return pack5x7(31, 4, 4, 4, 4, 4, 4) }
+    if ch == 'U' { return pack5x7(17, 17, 17, 17, 17, 17, 14) }
+    if ch == 'V' { return pack5x7(17, 17, 17, 17, 17, 10, 4) }
+    if ch == 'W' { return pack5x7(17, 17, 17, 21, 21, 27, 17) }
+    if ch == 'X' { return pack5x7(17, 17, 10, 4, 10, 17, 17) }
+    if ch == 'Y' { return pack5x7(17, 17, 10, 4, 4, 4, 4) }
+    if ch == 'Z' { return pack5x7(31, 1, 2, 4, 8, 16, 31) }
+
+    if ch == '.' { return pack5x7(0, 0, 0, 0, 0, 12, 12) }
+    if ch == ',' { return pack5x7(0, 0, 0, 0, 0, 4, 8) }
+    if ch == ':' { return pack5x7(0, 12, 12, 0, 12, 12, 0) }
+    if ch == '-' { return pack5x7(0, 0, 0, 14, 0, 0, 0) }
+    if ch == '/' { return pack5x7(1, 2, 2, 4, 8, 8, 16) }
+    if ch == '%' { return pack5x7(25, 26, 2, 4, 8, 11, 19) }
+    0
+}
+
+fn draw_text(mut fb: Canvas, x: i64, y: i64, text: str, r: i64, g: i64, b: i64, alpha: f64) -> () {
+    let chars = text.chars()
+    let n = chars.len().to_i64()
+    let mut ci: i64 = 0
+    while ci < n {
+        let ch = chars[ci.to_u64()]
+        let bits = glyph_5x7(ch)
+        if bits != 0 {
+            let mut row: i64 = 0
+            while row < 7 {
+                let mut col: i64 = 0
+                while col < 5 {
+                    let shift = (6 - row) * 5 + (4 - col)
+                    if ((bits >> shift) & 1) == 1 {
+                        fb.blend_pixel(x + ci * 6 + col, y + row, r, g, b, alpha)
+                    }
+                    col += 1
+                }
+                row += 1
+            }
+        }
+        ci += 1
+    }
+}
+
+// ============================================================================
+// SECTION 2: SHOWCASE 1 — 3D Z-Buffered Phong Alpine Archipelago (640x400)
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct TerrainStats {
+    pub tris_total: i64,
+    pub tris_drawn: i64,
+    pub pixels_shaded: i64,
+}
+
+@sanctuary
+fn ridge_octave(x: f64, z: f64) -> f64 {
+    let s = (x.sin() * z.cos() + (x * 0.71 - z * 0.70).sin() * 0.65) * 0.606
+    let r = 1.0 - s.abs()
+    r * r
+}
+
+@sanctuary
+fn fbm_ridge(x: f64, z: f64) -> f64 {
+    let o1 = ridge_octave(x * 0.21 + 0.7, z * 0.21 - 0.4)
+    let o2 = ridge_octave(x * 0.41 - z * 0.23 + 1.9, x * 0.23 + z * 0.41 + 0.5)
+    let o3 = ridge_octave(x * 0.81 + z * 0.46 - 1.1, -x * 0.46 + z * 0.81 + 2.3)
+    let o4 = ridge_octave(x * 1.55 - z * 0.92 + 0.3, x * 0.92 + z * 1.55 - 1.7)
+    o1 * 0.50 + o2 * 0.28 + o3 * 0.15 + o4 * 0.07
+}
+
+@sanctuary
+fn peak_cone(x: f64, z: f64, cx: f64, cz: f64, rx: f64, rz: f64, height: f64) -> f64 {
+    let dx = (x - cx) / rx
+    let dz = (z - cz) / rz
+    let d2 = dx * dx + dz * dz
+    if d2 > 6.5 {
+        return 0.0
+    }
+    // Sharp pyramidal alpine silhouette blended with broad glacial base
+    let d = (d2 + 0.04).sqrt()
+    height * (-d * 1.32).exp()
+}
+
+/// Sculpted Golden-Hour Alpine Archipelago heightfield:
+/// Dramatic snow-capped peaks cleanly framed beneath the sunset sky, pine-green
+/// foothills, granite cliffs, foreground turquoise coves & wide sapphire bay.
+@sanctuary
+fn raw_terrain_height(x: f64, z: f64) -> f64 {
+    let rf = fbm_ridge(x, z)
+    let crag = 0.54 + 0.84 * rf
+
+    // 1. Eastern Hero Alpine Massif (twin glacial peaks + granite shoulder + forested peninsula)
+    let e_main = peak_cone(x, z, 9.5, -5.2, 8.8, 8.2, 9.6) * crag
+    let e_twin = peak_cone(x, z, 16.5, -10.5, 8.4, 7.6, 8.6) * (0.60 + 0.74 * rf)
+    let e_spur = peak_cone(x, z, 6.2, 2.2, 5.4, 4.8, 3.6) * (0.68 + 0.56 * rf)
+
+    // 2. Western Alpine Peak Island (craggy Matterhorn-like peak across the sapphire strait)
+    let w_main = peak_cone(x, z, -11.8, -3.5, 7.6, 7.2, 8.8) * crag
+    let w_back = peak_cone(x, z, -19.0, -9.8, 8.5, 7.8, 8.2) * (0.62 + 0.72 * rf)
+    let w_spur = peak_cone(x, z, -9.4, 4.2, 4.8, 4.6, 3.2) * (0.72 + 0.50 * rf)
+
+    // 3. Distant Horizon Alpine Range framed across the open sunlit strait
+    let d_mid = peak_cone(x, z, -1.6, -21.5, 8.5, 6.2, 8.5) * (0.64 + 0.72 * rf)
+    let d_far_e = peak_cone(x, z, 24.0, -18.0, 9.5, 7.8, 8.2) * crag
+    let d_far_w = peak_cone(x, z, -25.5, -17.5, 9.5, 7.8, 8.0) * crag
+
+    // 4. Foreground Turquoise-Lagoon Islets framing the wide sapphire bay
+    let fg_l = peak_cone(x, z, -14.8, 12.2, 5.2, 4.0, 3.4) * (0.74 + 0.48 * rf)
+    let fg_r = peak_cone(x, z, 13.6, 11.4, 4.8, 3.8, 2.9) * (0.76 + 0.44 * rf)
+    let fg_islet = peak_cone(x, z, -6.2, 13.8, 2.6, 2.1, 1.55) * (0.78 + 0.36 * rf)
+
+    // Open central sapphire strait & wide foreground bay
+    let chan_x = (x + 0.6 + (z * 0.09).sin() * 1.4) / 4.2
+    let chan_mask = smoothstep(-16.0, -4.0, z)
+    let channel_cut = 2.4 * (-(chan_x * chan_x)).exp() * chan_mask
+
+    // Deepen foreground bay center so shimmering sapphire ocean dominates lower foreground
+    let bay_dx = x / 9.2
+    let bay_dz = (z - 15.5) / 8.5
+    let bay_cut = 2.2 * (-(bay_dx * bay_dx + bay_dz * bay_dz)).exp()
+
+    e_main + e_twin + e_spur + w_main + w_back + w_spur + d_mid + d_far_e + d_far_w + fg_l + fg_r + fg_islet - channel_cut - bay_cut - 1.68
+}
+
+@sanctuary
+fn clamped_y(raw_h: f64) -> f64 {
+    if raw_h < 0.0 { 0.0 } else { raw_h }
+}
+
+@sanctuary
+fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+/// Renders vibrant golden-hour sunset sky gradient, crisp radiant sun, and warm sunlit clouds.
+fn draw_alpine_sunset_sky(mut fb: Canvas, sun_sx: f64, sun_sy: f64) -> () {
+    let w = fb.width
+    let h = fb.height
+    let horizon_y = 205.0
+    let mut y: i64 = 0
+    while y < h {
+        let yf = y.to_f64()
+        let t = clamp_f64(yf / horizon_y, 0.0, 1.0)
+        let mut sr: f64 = 0.0
+        let mut sg: f64 = 0.0
+        let mut sb: f64 = 0.0
+        if t < 0.36 {
+            let u = t / 0.36
+            sr = lerp_f64(18.0, 52.0, u)
+            sg = lerp_f64(52.0, 112.0, u)
+            sb = lerp_f64(126.0, 186.0, u)
+        } else if t < 0.68 {
+            let u = (t - 0.36) / 0.32
+            sr = lerp_f64(52.0, 212.0, u)
+            sg = lerp_f64(112.0, 146.0, u)
+            sb = lerp_f64(186.0, 152.0, u)
+        } else {
+            let u = (t - 0.68) / 0.32
+            sr = lerp_f64(212.0, 255.0, u)
+            sg = lerp_f64(146.0, 198.0, u)
+            sb = lerp_f64(152.0, 112.0, u)
+        }
+
+        let cloud_band = smoothstep(0.12, 0.34, t) * (1.0 - smoothstep(0.68, 0.94, t))
+        let cy_n = yf * 0.068
+        let row_off = y * w * 3
+
+        let mut x: i64 = 0
+        while x < w {
+            let xf = x.to_f64()
+            let dx = (xf - sun_sx) / 250.0
+            let dy = (yf - sun_sy) / 135.0
+            let d2 = dx * dx + dy * dy
+            let sun_halo = if d2 < 2.2 {
+                let g0 = 1.0 - d2 / 2.2
+                g0 * g0
+            } else {
+                0.0
+            }
+
+            let dsx = xf - sun_sx
+            let dsy = yf - sun_sy
+            let d_sun = (dsx * dsx + dsy * dsy).sqrt()
+            let corona = (-d_sun * 0.040).exp() * 0.92
+            let disc = smoothstep(14.0, 9.5, d_sun)
+
+            let cx_n = xf * 0.0115 + (yf * 0.048).sin() * 1.3
+            let c1 = cx_n.sin() * cy_n.cos() + (cx_n * 2.0 - cy_n * 1.3).sin() * 0.55 + (cx_n * 3.5 + cy_n * 2.2).cos() * 0.25
+            let cloud = smoothstep(0.30, 1.12, c1) * cloud_band * 0.48
+
+            let mut rr = sr + sun_halo * 74.0 + corona * 138.0
+            let mut gg = sg + sun_halo * 48.0 + corona * 96.0
+            let mut bb = sb + sun_halo * 16.0 + corona * 36.0
+
+            let c_sun = clamp_f64(1.0 - d2 * 0.55, 0.0, 1.0)
+            rr = lerp_f64(rr, lerp_f64(248.0, 255.0, c_sun), cloud)
+            gg = lerp_f64(gg, lerp_f64(186.0, 228.0, c_sun), cloud)
+            bb = lerp_f64(bb, lerp_f64(158.0, 148.0, c_sun), cloud)
+
+            rr = lerp_f64(rr, 255.0, disc)
+            gg = lerp_f64(gg, 248.0, disc)
+            bb = lerp_f64(bb, 218.0, disc)
+
+            let pidx = row_off + x * 3
+            fb.pixels.set(pidx.to_u64(), clamp_u8(rr.round().to_i64()))
+            fb.pixels.set((pidx + 1).to_u64(), clamp_u8(gg.round().to_i64()))
+            fb.pixels.set((pidx + 2).to_u64(), clamp_u8(bb.round().to_i64()))
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Zero-allocation scalar 3D triangle rasterizer with perspective-correct 1/z Z-buffer
+/// and true per-pixel Phong + crag normal detail + sapphire ocean wave glints!
+fn rasterize_terrain_tri_fast(
+    mut fb: Canvas,
+    ax: f64, ay: f64, az: f64, anx: f64, any: f64, anz: f64, arh: f64,
+    bx: f64, by: f64, bz: f64, bnx: f64, bny: f64, bnz: f64, brh: f64,
+    cx: f64, cy: f64, cz: f64, cnx: f64, cny: f64, cnz: f64, crh: f64,
+    ex: f64, ey: f64, ez: f64,
+    rx: f64, ry: f64, rz: f64,
+    ux: f64, uy: f64, uz: f64,
+    fx: f64, fy: f64, fz: f64,
+    focal: f64,
+    ksx: f64, ksy: f64, ksz: f64,
+    wsx: f64, wsy: f64, wsz: f64,
+    sfx: f64, sfy: f64, sfz: f64,
+) -> i64 {
+    let w = fb.width
+    let h = fb.height
+    let half_w = w.to_f64() * 0.5
+    let half_h = h.to_f64() * 0.5
+
+    let dax = ax - ex
+    let day = ay - ey
+    let daz = az - ez
+    let dbx = bx - ex
+    let dby = by - ey
+    let dbz = bz - ez
+    let dcx = cx - ex
+    let dcy = cy - ey
+    let dcz = cz - ez
+
+    let za = dax * fx + day * fy + daz * fz
+    let zb = dbx * fx + dby * fy + dbz * fz
+    let zc = dcx * fx + dcy * fy + dcz * fz
+    if za <= 0.6 || zb <= 0.6 || zc <= 0.6 {
+        return 0
+    }
+
+    let iza = 1.0 / za
+    let izb = 1.0 / zb
+    let izc = 1.0 / zc
+
+    let sxa = half_w + (dax * rx + day * ry + daz * rz) * iza * focal
+    let sya = half_h - (dax * ux + day * uy + daz * uz) * iza * focal
+    let sxb = half_w + (dbx * rx + dby * ry + dbz * rz) * izb * focal
+    let syb = half_h - (dbx * ux + dby * uy + dbz * uz) * izb * focal
+    let sxc = half_w + (dcx * rx + dcy * ry + dcz * rz) * izc * focal
+    let syc = half_h - (dcx * ux + dcy * uy + dcz * uz) * izc * focal
+
+    let area = edge_fn(sxa, sya, sxb, syb, sxc, syc)
+    // Backface cull downward/rear-facing triangles cleanly (CCW front faces have area < 0 in Y-down screen space)
+    if area.abs() < 0.08 {
+        return 0
+    }
+
+    let min_xf = if sxa < sxb { if sxa < sxc { sxa } else { sxc } } else { if sxb < sxc { sxb } else { sxc } }
+    let max_xf = if sxa > sxb { if sxa > sxc { sxa } else { sxc } } else { if sxb > sxc { sxb } else { sxc } }
+    let min_yf = if sya < syb { if sya < syc { sya } else { syc } } else { if syb < syc { syb } else { syc } }
+    let max_yf = if sya > syb { if sya > syc { sya } else { syc } } else { if syb > syc { syb } else { syc } }
+
+    let bx0 = clamp_i64(min_xf.floor().to_i64(), 0, w - 1)
+    let bx1 = clamp_i64(max_xf.ceil().to_i64(), 0, w - 1)
+    let by0 = clamp_i64(min_yf.floor().to_i64(), 0, h - 1)
+    let by1 = clamp_i64(max_yf.ceil().to_i64(), 0, h - 1)
+    if bx0 > bx1 || by0 > by1 {
+        return 0
+    }
+
+    // Flat geometric face normal blended lightly with smooth vertex normals for crisp alpine rock facets!
+    let e1x = bx - ax
+    let e1y = by - ay
+    let e1z = bz - az
+    let e2x = cx - ax
+    let e2y = cy - ay
+    let e2z = cz - az
+    let mut fnx = e1y * e2z - e1z * e2y
+    let mut fny = e1z * e2x - e1x * e2z
+    let mut fnz = e1x * e2y - e1y * e2x
+    let fn_len = (fnx * fnx + fny * fny + fnz * fnz).sqrt()
+    if fn_len > 1.0e-9 {
+        let inv_fn = if fny < 0.0 { -1.0 / fn_len } else { 1.0 / fn_len }
+        fnx *= inv_fn
+        fny *= inv_fn
+        fnz *= inv_fn
+    } else {
+        fnx = 0.0
+        fny = 1.0
+        fnz = 0.0
+    }
+
+    let inv_area = 1.0 / area
+    let pos_wind = area > 0.0
+    let mut shaded: i64 = 0
+
+    let mut py: i64 = by0 + 0
+    while py <= by1 {
+        let pyf = py.to_f64() + 0.5
+        let row_px = py * w
+        let mut px: i64 = bx0 + 0
+        while px <= bx1 {
+            let pxf = px.to_f64() + 0.5
+            let w0 = edge_fn(sxb, syb, sxc, syc, pxf, pyf)
+            let w1 = edge_fn(sxc, syc, sxa, sya, pxf, pyf)
+            let w2 = edge_fn(sxa, sya, sxb, syb, pxf, pyf)
+            let inside = if pos_wind {
+                w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
+            } else {
+                w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0
+            }
+            if inside {
+                let b0 = w0 * inv_area
+                let b1 = w1 * inv_area
+                let b2 = w2 * inv_area
+                let inv_z = b0 * iza + b1 * izb + b2 * izc
+                let depth = 1.0 / inv_z
+                let zidx = (row_px + px).to_u64()
+                if depth < fb.zbuf[zidx] {
+                    fb.zbuf.set(zidx, depth)
+                    let p0 = b0 * iza * depth
+                    let p1 = b1 * izb * depth
+                    let p2 = b2 * izc * depth
+
+                    let wx = p0 * ax + p1 * bx + p2 * cx
+                    let wy = p0 * ay + p1 * by + p2 * cy
+                    let wz = p0 * az + p1 * bz + p2 * cz
+                    let rh = p0 * arh + p1 * brh + p2 * crh
+
+                    // View vector (scalar unboxed)
+                    let vdx = ex - wx
+                    let vdy = ey - wy
+                    let vdz = ez - wz
+                    let vinv = 1.0 / (vdx * vdx + vdy * vdy + vdz * vdz).sqrt()
+                    let vx = vdx * vinv
+                    let vy = vdy * vinv
+                    let vz = vdz * vinv
+
+                    let mut rr: f64 = 0.0
+                    let mut gg: f64 = 0.0
+                    let mut bb: f64 = 0.0
+
+                    if rh <= 0.025 {
+                        // ---- Deep Sapphire Ocean + Turquoise Shallows + Anisotropic Golden Sun Shimmer ----
+                        // Attenuate wave normal amplitude smoothly with distance to eliminate horizon moire!
+                        let wave_fade = clamp_f64(1.0 - (depth - 14.0) / 42.0, 0.05, 1.0)
+                        // Slender horizontal ocean swells (higher Z freq than X freq -> crisp realistic shimmer streaks!)
+                        let swell1 = (wz * 5.2 + (wx * 0.95).sin() * 1.8).cos() * 0.042
+                        let swell2 = (wz * 10.6 - wx * 1.75).sin() * 0.022
+                        let cross_w = (wx * 2.1 + wz * 3.4).sin() * 0.018
+                        let r1 = cross_w * wave_fade
+                        let r2 = (swell1 + swell2) * wave_fade
+                        let wn_inv = 1.0 / (r1 * r1 + 1.0 + r2 * r2).sqrt()
+                        let wnx = r1 * wn_inv
+                        let wny = wn_inv
+                        let wnz = r2 * wn_inv
+
+                        let shallow = smoothstep(-1.60, -0.04, rh)
+                        let base_r = lerp_f64(12.0, 20.0, shallow)
+                        let base_g = lerp_f64(52.0, 154.0, shallow)
+                        let base_b = lerp_f64(128.0, 176.0, shallow)
+
+                        let ndv = clamp_f64(wnx * vx + wny * vy + wnz * vz, 0.0, 1.0)
+                        let omv = 1.0 - ndv
+                        let fresnel = omv * omv * omv
+
+                        // Rich sapphire water transitioning cleanly to sunlit horizon reflection at grazing angles
+                        let w_diff = clamp_f64(wnx * ksx + wny * ksy + wnz * ksz, 0.0, 1.0) * 0.35 + 0.68
+                        rr = lerp_f64(base_r * w_diff, 142.0, fresnel * 0.42)
+                        gg = lerp_f64(base_g * w_diff, 162.0, fresnel * 0.42)
+                        bb = lerp_f64(base_b * w_diff, 198.0, fresnel * 0.48)
+
+                        // Focused slender golden sun-reflection shimmer path right beneath the sunset sun!
+                        let hx = wsx + vx
+                        let hy = wsy + vy
+                        let hz = wsz + vz
+                        let hinv = 1.0 / (hx * hx + hy * hy + hz * hz).sqrt()
+                        let nh = clamp_f64(wnx * hx * hinv + wny * hy * hinv + wnz * hz * hinv, 0.0, 1.0)
+                        let nh2 = nh * nh
+                        let nh4 = nh2 * nh2
+                        let nh8 = nh4 * nh4
+                        let nh16 = nh8 * nh8
+                        let nh32 = nh16 * nh16
+                        let nh64 = nh32 * nh32
+                        let nh128 = nh64 * nh64
+                        let glint = nh32 * 0.45 + nh128 * 2.15
+                        rr += glint * 255.0
+                        gg += glint * 212.0
+                        bb += glint * 118.0
+
+                        // Crisp white seafoam lace hugging island coves
+                        let foam_n = (wx * 3.4 + wz * 2.9).sin() * 0.022
+                        let foam = smoothstep(-0.10, -0.005, rh + foam_n)
+                        rr = lerp_f64(rr, 240.0, foam * 0.80)
+                        gg = lerp_f64(gg, 248.0, foam * 0.80)
+                        bb = lerp_f64(bb, 254.0, foam * 0.82)
+                    } else {
+                        // ---- Crisp Alpine Terrain: Golden Sand -> Pine Forest -> Craggy Granite -> Sunlit Snow ----
+                        let snx = p0 * anx + p1 * bnx + p2 * cnx
+                        let sny = p0 * any + p1 * bny + p2 * cny
+                        let snz = p0 * anz + p1 * bnz + p2 * cnz
+
+                        // Blend 66% smooth vertex normal + 34% crisp geometric face normal + crag rock micro-relief
+                        let micro_x = (wx * 3.1 + wz * 2.2).cos() * 0.16
+                        let micro_z = (wz * 3.3 - wx * 2.4).sin() * 0.16
+                        let mut nx = snx * 0.66 + fnx * 0.34 + micro_x
+                        let mut ny = sny * 0.66 + fny * 0.34
+                        let mut nz = snz * 0.66 + fnz * 0.34 + micro_z
+                        let ninv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt()
+                        nx *= ninv
+                        ny *= ninv
+                        nz *= ninv
+
+                        let slope = clamp_f64(ny, 0.0, 1.0)
+                        let micro = (wx * 2.4).sin() * (wz * 2.7).cos() * 0.5
+
+                        // Rich emerald conifer foothills & sunlit alpine meadows
+                        let med_t = smoothstep(0.5, 2.2, wy)
+                        let mut alb_r = lerp_f64(28.0, 66.0, med_t) + micro * 12.0
+                        let mut alb_g = lerp_f64(104.0, 132.0, med_t) + micro * 16.0
+                        let mut alb_b = lerp_f64(46.0, 52.0, med_t) + micro * 8.0
+
+                        // Warm sunlit sandy beach collar
+                        let beach_t = 1.0 - smoothstep(0.06, 0.34, wy)
+                        alb_r = lerp_f64(alb_r, 218.0, beach_t)
+                        alb_g = lerp_f64(alb_g, 186.0, beach_t)
+                        alb_b = lerp_f64(alb_b, 132.0, beach_t)
+
+                        // Exposed craggy granite cliffs on steep slopes & upper ridges
+                        let rock_slope = 1.0 - smoothstep(0.62, 0.87, slope)
+                        let rock_alt = smoothstep(1.75, 3.2, wy)
+                        let rock_w = clamp_f64(rock_slope * 1.32 + rock_alt * 0.78, 0.0, 1.0)
+                        let strata = (wy * 4.8 + wx * 0.42).sin() * 0.5 + 0.5
+                        let rk_r = lerp_f64(76.0, 132.0, strata) + micro * 15.0
+                        let rk_g = lerp_f64(76.0, 122.0, strata) + micro * 13.0
+                        let rk_b = lerp_f64(88.0, 124.0, strata) + micro * 10.0
+                        alb_r = lerp_f64(alb_r, rk_r, rock_w)
+                        alb_g = lerp_f64(alb_g, rk_g, rock_w)
+                        alb_b = lerp_f64(alb_b, rk_b, rock_w)
+
+                        // Luminous alpine snow on upper ridges & summits (warm golden sun vs glacier-blue shadow!)
+                        let snow_line = 2.95 + (1.0 - slope) * 2.65 + micro * 0.34
+                        let snow_w = smoothstep(snow_line, snow_line + 0.55, wy)
+                        alb_r = lerp_f64(alb_r, 236.0, snow_w)
+                        alb_g = lerp_f64(alb_g, 240.0, snow_w)
+                        alb_b = lerp_f64(alb_b, 248.0, snow_w)
+
+                        // Golden-hour raking key sun vs deep cool glacier-blue sky shadows
+                        let n_sun = clamp_f64(nx * ksx + ny * ksy + nz * ksz, 0.0, 1.0)
+                        let n_fill = clamp_f64((nx * sfx + ny * sfy + nz * sfz) * 0.5 + 0.5, 0.0, 1.0)
+                        let hemi = 0.42 + 0.58 * slope
+
+                        let lit_r = 0.17 * hemi + n_sun * 0.94 + n_fill * 0.09
+                        let lit_g = 0.21 * hemi + n_sun * 0.76 + n_fill * 0.17
+                        let lit_b = 0.36 * hemi + n_sun * 0.50 + n_fill * 0.34
+
+                        let hx = ksx + vx
+                        let hy = ksy + vy
+                        let hz = ksz + vz
+                        let hinv = 1.0 / (hx * hx + hy * hy + hz * hz).sqrt()
+                        let nh = clamp_f64(nx * hx * hinv + ny * hy * hinv + nz * hz * hinv, 0.0, 1.0)
+                        let nh4 = nh * nh * nh * nh
+                        let spec = nh4 * nh4 * lerp_f64(0.05, 0.24, snow_w) * 78.0
+
+                        rr = alb_r * lit_r + spec * 1.05
+                        gg = alb_g * lit_g + spec * 0.90
+                        bb = alb_b * lit_b + spec * 0.72
+                    }
+
+                    // Aerial perspective haze matching the golden-azure horizon cleanly (different blend for distant sea vs peaks)
+                    if rh <= 0.025 {
+                        let sea_fog = clamp_f64((depth - 34.0) / 86.0, 0.0, 0.72)
+                        // Horizon blue-gold mist transitioning seamlessly into sunset sky!
+                        let sun_prox = clamp_f64(1.0 - ((wx + 6.0) / 38.0).abs(), 0.0, 1.0)
+                        let hfog_r = lerp_f64(122.0, 246.0, sun_prox * sun_prox)
+                        let hfog_g = lerp_f64(148.0, 198.0, sun_prox * sun_prox)
+                        let hfog_b = lerp_f64(186.0, 142.0, sun_prox * sun_prox)
+                        rr = lerp_f64(rr, hfog_r, sea_fog)
+                        gg = lerp_f64(gg, hfog_g, sea_fog)
+                        bb = lerp_f64(bb, hfog_b, sea_fog)
+                    } else {
+                        let fog = clamp_f64((depth - 30.0) / 62.0, 0.0, 0.48)
+                        rr = lerp_f64(rr, 204.0, fog)
+                        gg = lerp_f64(gg, 178.0, fog)
+                        bb = lerp_f64(bb, 186.0, fog)
+                    }
+
+                    let pidx = (row_px + px) * 3
+                    fb.pixels.set(pidx.to_u64(), clamp_u8(rr.round().to_i64()))
+                    fb.pixels.set((pidx + 1).to_u64(), clamp_u8(gg.round().to_i64()))
+                    fb.pixels.set((pidx + 2).to_u64(), clamp_u8(bb.round().to_i64()))
+                    shaded += 1
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+    shaded
+}
+
+pub fn render_terrain_3d(mut fb: Canvas) -> TerrainStats {
+    fb.clear_zbuf()
+
+    // Panoramic elevated camera so ALL snow-capped summits sit cleanly beneath the sunset sky!
+    let eye = Vec3.new(-0.8, 12.6, 30.8)
+    let target = Vec3.new(0.0, 2.2, -5.5)
+    let world_up = Vec3.new(0.0, 1.0, 0.0)
+    let forward = target.sub(eye).normalize()
+    let right = forward.cross(world_up).normalize()
+    let cam_up = right.cross(forward).normalize()
+    let focal = 472.0
+
+    // Glowing golden sunset sun framed right above the central alpine strait!
+    let sun_sx = 248.0
+    let sun_sy = 90.0
+    draw_alpine_sunset_sky(mut fb, sun_sx, sun_sy)
+
+    // Raking golden-hour key light from left-front + visible sun vector for water glitter + azure sky fill
+    let key_sun = Vec3.new(-0.80, 0.50, 0.33).normalize()
+    let water_sun = Vec3.new(-0.18, 0.25, -0.95).normalize()
+    let sky_fill = Vec3.new(0.68, 0.52, 0.52).normalize()
+
+    // 50x50 cell (51x51 vertex) 3D heightfield = 5,000 terrain triangles (+2 horizon ocean = 5,002 tris!)
+    let cells: i64 = 50
+    let verts_n: i64 = cells + 1
+    let x_min = -36.0
+    let x_max = 36.0
+    let z_min = -28.0
+    let z_max = 25.0
+    let dx_step = (x_max - x_min) / cells.to_f64()
+    let dz_step = (z_max - z_min) / cells.to_f64()
+
+    // Store flat Structure-of-Arrays (SoA) f64 Vecs -> zero struct allocation overhead!
+    let mut gx_arr: Vec<f64> = Vec.new()
+    let mut gy_arr: Vec<f64> = Vec.new()
+    let mut gz_arr: Vec<f64> = Vec.new()
+    let mut gnx_arr: Vec<f64> = Vec.new()
+    let mut gny_arr: Vec<f64> = Vec.new()
+    let mut gnz_arr: Vec<f64> = Vec.new()
+    let mut grh_arr: Vec<f64> = Vec.new()
+
+    let eps = 0.28
+    let mut gz: i64 = 0
+    while gz < verts_n {
+        let wz = z_min + gz.to_f64() * dz_step
+        let mut gx: i64 = 0
+        while gx < verts_n {
+            let wx = x_min + gx.to_f64() * dx_step
+            let rh = raw_terrain_height(wx, wz)
+            let wy = clamped_y(rh)
+            let hx0 = clamped_y(raw_terrain_height(wx - eps, wz))
+            let hx1 = clamped_y(raw_terrain_height(wx + eps, wz))
+            let hz0 = clamped_y(raw_terrain_height(wx, wz - eps))
+            let hz1 = clamped_y(raw_terrain_height(wx, wz + eps))
+            let nx = hx0 - hx1
+            let ny = 2.0 * eps
+            let nz = hz0 - hz1
+            let ninv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt()
+            gx_arr.push(wx)
+            gy_arr.push(wy)
+            gz_arr.push(wz)
+            gnx_arr.push(nx * ninv)
+            gny_arr.push(ny * ninv)
+            gnz_arr.push(nz * ninv)
+            grh_arr.push(rh)
+            gx += 1
+        }
+        gz += 1
+    }
+
+    let mut tris_total: i64 = 0
+    let mut tris_drawn: i64 = 0
+    let mut pixels_shaded: i64 = 0
+
+    // Front-to-back traversal (cz from cells-1 down to 0) maximizes Z-buffer early rejection!
+    let mut cz: i64 = cells - 1
+    while cz >= 0 {
+        let mut cx: i64 = 0
+        while cx < cells {
+            let i00 = (cz * verts_n + cx).to_u64()
+            let i10 = (cz * verts_n + (cx + 1)).to_u64()
+            let i01 = ((cz + 1) * verts_n + cx).to_u64()
+            let i11 = ((cz + 1) * verts_n + (cx + 1)).to_u64()
+
+            let p_a = rasterize_terrain_tri_fast(
+                mut fb,
+                gx_arr[i00], gy_arr[i00], gz_arr[i00], gnx_arr[i00], gny_arr[i00], gnz_arr[i00], grh_arr[i00],
+                gx_arr[i10], gy_arr[i10], gz_arr[i10], gnx_arr[i10], gny_arr[i10], gnz_arr[i10], grh_arr[i10],
+                gx_arr[i11], gy_arr[i11], gz_arr[i11], gnx_arr[i11], gny_arr[i11], gnz_arr[i11], grh_arr[i11],
+                eye.x, eye.y, eye.z,
+                right.x, right.y, right.z,
+                cam_up.x, cam_up.y, cam_up.z,
+                forward.x, forward.y, forward.z,
+                focal,
+                key_sun.x, key_sun.y, key_sun.z,
+                water_sun.x, water_sun.y, water_sun.z,
+                sky_fill.x, sky_fill.y, sky_fill.z,
+            )
+            let p_b = rasterize_terrain_tri_fast(
+                mut fb,
+                gx_arr[i00], gy_arr[i00], gz_arr[i00], gnx_arr[i00], gny_arr[i00], gnz_arr[i00], grh_arr[i00],
+                gx_arr[i11], gy_arr[i11], gz_arr[i11], gnx_arr[i11], gny_arr[i11], gnz_arr[i11], grh_arr[i11],
+                gx_arr[i01], gy_arr[i01], gz_arr[i01], gnx_arr[i01], gny_arr[i01], gnz_arr[i01], grh_arr[i01],
+                eye.x, eye.y, eye.z,
+                right.x, right.y, right.z,
+                cam_up.x, cam_up.y, cam_up.z,
+                forward.x, forward.y, forward.z,
+                focal,
+                key_sun.x, key_sun.y, key_sun.z,
+                water_sun.x, water_sun.y, water_sun.z,
+                sky_fill.x, sky_fill.y, sky_fill.z,
+            )
+            tris_total += 2
+            if p_a > 0 { tris_drawn += 1 }
+            if p_b > 0 { tris_drawn += 1 }
+            pixels_shaded += p_a + p_b
+            cx += 1
+        }
+        cz -= 1
+    }
+
+    // Full-span horizon ocean plane (y = -0.02, spanning z = -150..+24) eliminates any side corner gaps!
+    let sh0 = rasterize_terrain_tri_fast(
+        mut fb,
+        -190.0, -0.02, -150.0, 0.0, 1.0, 0.0, -3.5,
+        190.0, -0.02, -150.0, 0.0, 1.0, 0.0, -3.5,
+        190.0, -0.02, 24.0, 0.0, 1.0, 0.0, -3.5,
+        eye.x, eye.y, eye.z,
+        right.x, right.y, right.z,
+        cam_up.x, cam_up.y, cam_up.z,
+        forward.x, forward.y, forward.z,
+        focal,
+        key_sun.x, key_sun.y, key_sun.z,
+        water_sun.x, water_sun.y, water_sun.z,
+        sky_fill.x, sky_fill.y, sky_fill.z,
+    )
+    let sh1 = rasterize_terrain_tri_fast(
+        mut fb,
+        -190.0, -0.02, -150.0, 0.0, 1.0, 0.0, -3.5,
+        190.0, -0.02, 24.0, 0.0, 1.0, 0.0, -3.5,
+        -190.0, -0.02, 24.0, 0.0, 1.0, 0.0, -3.5,
+        eye.x, eye.y, eye.z,
+        right.x, right.y, right.z,
+        cam_up.x, cam_up.y, cam_up.z,
+        forward.x, forward.y, forward.z,
+        focal,
+        key_sun.x, key_sun.y, key_sun.z,
+        water_sun.x, water_sun.y, water_sun.z,
+        sky_fill.x, sky_fill.y, sky_fill.z,
+    )
+    tris_total += 2
+    if sh0 > 0 { tris_drawn += 1 }
+    if sh1 > 0 { tris_drawn += 1 }
+    pixels_shaded += sh0 + sh1
+
+    // Delicate solar glare bloom over the visible sunset sun
+    fb.add_glow(sun_sx, sun_sy, 48.0, 255.0, 206.0, 120.0, 0.22)
+
+    TerrainStats {
+        tris_total: tris_total,
+        tris_drawn: tris_drawn,
+        pixels_shaded: pixels_shaded,
+    }
+}
+
+// ============================================================================
+// SECTION 3: SHOWCASE 2 — 2.5D DDA Sandstone & Basalt Architectural Labyrinth
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct RaycastStats {
+    pub rays_cast: i64,
+    pub wall_pixels: i64,
+    pub floor_pixels: i64,
+}
+
+fn build_labyrinth_map() -> Vec<i64> {
+    // 16x16 grand Petra-inspired sandstone & basalt colonnade showcasing ALL 4 materials:
+    // 0 = open walkable checkered promenade
+    // 1 = warm travertine sandstone ashlar blocks (prominent foreground piers, far flanking pylons & gallery walls)
+    // 2 = dark fluted basalt columns with bronze collars (rhythmic mid-corridor colonnade piers)
+    // 3 = burnished copper/gold geometric diamond-lattice panels (recessed sunlit alcove bays)
+    // 4 = unified monumental glowing cyan & gold beacon portal at far end (x=12, y=7..8)
+    let mut m: Vec<i64> = Vec.new()
+    let mut y: i64 = 0
+    while y < 16 {
+        let mut x: i64 = 0
+        while x < 16 {
+            let is_outer = x == 0 || y == 0 || x == 15 || y == 15
+            let mut tile: i64 = if is_outer { 1 } else { 0 }
+
+            // Outer corridor gallery walls at y=4 and y=11: alternating sandstone (1) & copper lattice (3)
+            if y <= 4 || y >= 11 {
+                if (y == 4 || y == 11) && (x == 6 || x == 7 || x == 9 || x == 10) {
+                    tile = 3
+                } else {
+                    tile = 1
+                }
+            }
+
+            // Foreground Warm Travertine Sandstone piers at x=4, y=5 & y=10 (immediately showcases golden ashlar!)
+            if (y == 5 || y == 10) && x == 4 {
+                tile = 1
+            }
+            // Midground Dark Fluted Basalt columns at x=8 and x=11, y=5 & y=10
+            if (y == 5 || y == 10) && (x == 8 || x == 11) {
+                tile = 2
+            }
+
+            // Grand Portal End Wall at x=12:
+            // Center y=7..8 = Unified Glowing Cyan/Gold Beacon Portal (4)
+            // Flanking y=6, 9 = Warm Travertine Sandstone Ashlar Pylons (1)
+            // Outer corners y=5, 10 = Copper Lattice (3)
+            if x >= 12 {
+                if x == 12 && (y == 7 || y == 8) {
+                    tile = 4
+                } else if x == 12 && (y == 6 || y == 9) {
+                    tile = 1
+                } else if x == 12 && (y == 5 || y == 10) {
+                    tile = 3
+                } else {
+                    tile = 1
+                }
+            }
+
+            // Rear basalt framing columns behind camera for sleek minimap silhouette
+            if x == 1 && (y == 5 || y == 10) {
+                tile = 2
+            }
+
+            m.push(tile)
+            x += 1
+        }
+        y += 1
+    }
+    m
+}
+
+pub fn render_raycast_25d(mut fb: Canvas, measured_fps: i64) -> RaycastStats {
+    let w = fb.width
+    let h = fb.height
+    let half_h = h / 2
+    let half_hf = half_h.to_f64()
+
+    let map = build_labyrinth_map()
+
+    // Camera inside the sunlit sandstone & basalt colonnade looking toward the glowing cyan beacon
+    let cam_x = 1.62
+    let cam_y = 7.92
+    let angle = 0.014
+    let dir_x = angle.cos()
+    let dir_y = angle.sin()
+    let fov_scale = 0.68
+    let plane_x = -dir_y * fov_scale
+    let plane_y = dir_x * fov_scale
+    let wall_scale = 1.62
+
+    // 1. Vibrant warm sunlit desert-canyon sky ceiling (top half)
+    let mut y: i64 = 0
+    while y < half_h {
+        let t = y.to_f64() / half_hf
+        let mut sr: f64 = 0.0
+        let mut sg: f64 = 0.0
+        let mut sb: f64 = 0.0
+        if t < 0.46 {
+            let u = t / 0.46
+            sr = lerp_f64(34.0, 96.0, u)
+            sg = lerp_f64(88.0, 152.0, u)
+            sb = lerp_f64(164.0, 206.0, u)
+        } else {
+            let u = (t - 0.46) / 0.54
+            sr = lerp_f64(96.0, 252.0, u)
+            sg = lerp_f64(152.0, 198.0, u)
+            sb = lerp_f64(206.0, 134.0, u)
+        }
+        let sy_n = t - 0.80
+        let sy_d = sy_n * sy_n * 2.4
+        let row_off = y * w * 3
+        let mut x: i64 = 0
+        while x < w {
+            let sx_n = (x.to_f64() / w.to_f64()) - 0.48
+            let d2 = sx_n * sx_n * 1.45 + sy_d
+            let glow = if d2 < 0.48 {
+                let g0 = 1.0 - d2 / 0.48
+                g0 * g0 * 52.0
+            } else {
+                0.0
+            }
+            let pidx = row_off + x * 3
+            fb.pixels.set(pidx.to_u64(), clamp_u8((sr + glow).round().to_i64()))
+            fb.pixels.set((pidx + 1).to_u64(), clamp_u8((sg + glow * 0.76).round().to_i64()))
+            fb.pixels.set((pidx + 2).to_u64(), clamp_u8((sb + glow * 0.30).round().to_i64()))
+            x += 1
+        }
+        y += 1
+    }
+
+    // 2. Perspective-correct checkered travertine & slate stone floor (zero struct allocs!)
+    let mut floor_pixels: i64 = 0
+    let ray_dx0 = dir_x - plane_x
+    let ray_dy0 = dir_y - plane_y
+    let ray_dx1 = dir_x + plane_x
+    let ray_dy1 = dir_y + plane_y
+    let pos_z = half_hf * wall_scale
+    let inv_w = 1.0 / w.to_f64()
+
+    let mut fy_i: i64 = half_h + 0
+    while fy_i < h {
+        let p = (fy_i - half_h).to_f64() + 0.5
+        let row_dist = pos_z / p
+        let step_x = row_dist * (ray_dx1 - ray_dx0) * inv_w
+        let step_y = row_dist * (ray_dy1 - ray_dy0) * inv_w
+        let mut fx = cam_x + row_dist * ray_dx0
+        let mut fy = cam_y + row_dist * ray_dy0
+
+        let dist_shade = clamp_f64(1.0 / (1.0 + row_dist * row_dist * 0.015), 0.26, 1.0)
+        let haze = clamp_f64((row_dist - 4.5) / 16.0, 0.0, 0.36) * 0.42
+        let inv_haze = 1.0 - haze
+        let row_off = fy_i * w * 3
+
+        let mut x: i64 = 0
+        while x < w {
+            let fx2 = fx * 2.0
+            let fy2 = fy * 2.0
+            let tx = fx2.floor().to_i64()
+            let ty = fy2.floor().to_i64()
+            let ux = fx2 - tx.to_f64()
+            let uy = fy2 - ty.to_f64()
+            let checker = ((tx + ty) & 1) == 0
+
+            let is_grout = ux < 0.042 || uy < 0.042 || ux > 0.958 || uy > 0.958
+            // Fast deterministic subtle stone polish variation (no per-pixel sin!)
+            let g_var = (ux * (1.0 - ux) * uy * (1.0 - uy)) * 110.0
+            let mut fr: f64 = if checker { 206.0 + g_var } else { 54.0 + g_var * 0.5 }
+            let mut fg: f64 = if checker { 176.0 + g_var * 0.85 } else { 64.0 + g_var * 0.55 }
+            let mut fb_c: f64 = if checker { 134.0 + g_var * 0.65 } else { 86.0 + g_var * 0.65 }
+            if is_grout {
+                fr *= 0.52
+                fg *= 0.52
+                fb_c *= 0.56
+            }
+
+            // Radiant cyan reflection bounce across stone floor approaching the far beacon portal
+            let pdx = fx - 11.8
+            let pdy = fy - 8.0
+            let beacon_bounce = 3.8 / (1.0 + (pdx * pdx + pdy * pdy) * 0.38)
+            let refl_mult = if checker { 0.72 } else { 1.32 }
+
+            let out_r = (fr * dist_shade + beacon_bounce * 16.0 * refl_mult) * inv_haze + 178.0 * haze
+            let out_g = (fg * dist_shade + beacon_bounce * 98.0 * refl_mult) * inv_haze + 162.0 * haze
+            let out_b = (fb_c * dist_shade + beacon_bounce * 124.0 * refl_mult) * inv_haze + 146.0 * haze
+
+            let pidx = row_off + x * 3
+            fb.pixels.set(pidx.to_u64(), clamp_u8(out_r.round().to_i64()))
+            fb.pixels.set((pidx + 1).to_u64(), clamp_u8(out_g.round().to_i64()))
+            fb.pixels.set((pidx + 2).to_u64(), clamp_u8(out_b.round().to_i64()))
+            floor_pixels += 1
+
+            fx += step_x
+            fy += step_y
+            x += 1
+        }
+        fy_i += 1
+    }
+
+    // 3. Fast 2.5D DDA Raycasting Pass (zero struct allocations, 4 crisp procedural architectural textures!)
+    let mut wall_pixels: i64 = 0
+    let mut portal_sum_x: f64 = 0.0
+    let mut portal_hits: i64 = 0
+    let mut col: i64 = 0
+    while col < w {
+        let camera_x = (2.0 * (col.to_f64() + 0.5)) * inv_w - 1.0
+        let ray_dx = dir_x + plane_x * camera_x
+        let ray_dy = dir_y + plane_y * camera_x
+
+        let mut map_x = cam_x.floor().to_i64()
+        let mut map_y = cam_y.floor().to_i64()
+
+        let delta_x = if ray_dx.abs() < 1.0e-9 { 1.0e12 } else { (1.0 / ray_dx).abs() }
+        let delta_y = if ray_dy.abs() < 1.0e-9 { 1.0e12 } else { (1.0 / ray_dy).abs() }
+
+        let mut step_x: i64 = 1
+        let mut side_x: f64 = 0.0
+        if ray_dx < 0.0 {
+            step_x = -1
+            side_x = (cam_x - map_x.to_f64()) * delta_x
+        } else {
+            step_x = 1
+            side_x = (map_x.to_f64() + 1.0 - cam_x) * delta_x
+        }
+
+        let mut step_y: i64 = 1
+        let mut side_y: f64 = 0.0
+        if ray_dy < 0.0 {
+            step_y = -1
+            side_y = (cam_y - map_y.to_f64()) * delta_y
+        } else {
+            step_y = 1
+            side_y = (map_y.to_f64() + 1.0 - cam_y) * delta_y
+        }
+
+        let mut hit = false
+        let mut side: i64 = 0
+        let mut tile: i64 = 1
+        let mut steps: i64 = 0
+        while !hit && steps < 64 {
+            if side_x < side_y {
+                side_x += delta_x
+                map_x += step_x
+                side = 0
+            } else {
+                side_y += delta_y
+                map_y += step_y
+                side = 1
+            }
+            if map_x < 0 || map_x >= 16 || map_y < 0 || map_y >= 16 {
+                tile = 1
+                hit = true
+            } else {
+                tile = map[(map_y * 16 + map_x).to_u64()]
+                if tile > 0 {
+                    hit = true
+                }
+            }
+            steps += 1
+        }
+
+        if hit {
+            let perp_raw = if side == 0 { side_x - delta_x } else { side_y - delta_y }
+            let perp_dist = if perp_raw < 0.08 { 0.08 } else { perp_raw }
+
+            let line_h = ((h.to_f64() * wall_scale) / perp_dist).round().to_i64()
+            let draw_start_raw = half_h - line_h / 2
+            let draw_end_raw = half_h + line_h / 2
+            let draw_start = clamp_i64(draw_start_raw, 0, h - 1)
+            let draw_end = clamp_i64(draw_end_raw, 0, h - 1)
+
+            let hit_wx = cam_x + perp_dist * ray_dx
+            let hit_wy = cam_y + perp_dist * ray_dy
+            let wall_x = if side == 0 { hit_wy } else { hit_wx }
+            let u = frac_f64(wall_x + 100.0)
+            // Unified 2-tile UV for the monumental centered Cyan/Gold Beacon Portal spanning y=7..9!
+            let u_portal = clamp_f64((hit_wy - 7.0) * 0.5, 0.0, 0.999)
+
+            let pdx = hit_wx - 11.8
+            let pdy = hit_wy - 8.0
+            let cyan_spill = if tile == 4 { 0.0 } else { 1.45 / (1.0 + (pdx * pdx + pdy * pdy) * 0.55) }
+
+            if tile == 4 {
+                portal_sum_x += col.to_f64()
+                portal_hits += 1
+            }
+
+            // Sunlit architectural face shading (warm sunlit sandstone EW, cool slate shadow NS)
+            let dir_r = if side == 0 { 1.09 } else { 0.78 }
+            let dir_g = if side == 0 { 1.03 } else { 0.80 }
+            let dir_b = if side == 0 { 0.93 } else { 0.90 }
+
+            let dist_att = clamp_f64(1.0 / (1.0 + perp_dist * perp_dist * 0.011), 0.34, 1.0)
+            let fog = clamp_f64((perp_dist - 5.5) / 18.0, 0.0, 0.30) * 0.38
+            let inv_fog = 1.0 - fog
+
+            // Precompute column-constant quantities for Tile 2 (fluted basalt)
+            let flute_phase = u * 7.0 * TWO_PI
+            let flute_shade = flute_phase.sin() * 0.5 + 0.5
+            let flute_ridge = flute_phase.cos().abs()
+            let flute_spec = if flute_ridge > 0.88 { (flute_ridge - 0.88) * 280.0 } else { 0.0 }
+            let bronze_shine = 0.84 + 0.28 * (u * PI).sin()
+
+            let denom = if line_h < 1 { 1.0 } else { line_h.to_f64() }
+            let inv_denom = 1.0 / denom
+
+            let mut sy: i64 = draw_start + 0
+            while sy <= draw_end {
+                let v = clamp_f64((sy - draw_start_raw).to_f64() * inv_denom, 0.0, 0.999)
+                let mut tr: f64 = 0.0
+                let mut tg: f64 = 0.0
+                let mut tb: f64 = 0.0
+
+                if tile == 1 {
+                    // ---- Tile 1: Warm Petra Travertine Sandstone Ashlar Blocks ----
+                    if v < 0.095 {
+                        // Sculpted sandstone cornice frieze with terracotta trim line
+                        if v > 0.070 {
+                            tr = 128.0
+                            tg = 96.0
+                            tb = 66.0
+                        } else if v > 0.042 && v < 0.062 {
+                            tr = 242.0
+                            tg = 186.0
+                            tb = 104.0
+                        } else {
+                            tr = 236.0
+                            tg = 196.0
+                            tb = 142.0
+                        }
+                    } else if v > 0.905 {
+                        let b_sc = if v < 0.925 { 1.12 } else { 0.80 }
+                        tr = 194.0 * b_sc
+                        tg = 156.0 * b_sc
+                        tb = 114.0 * b_sc
+                    } else {
+                        let ry = v * 6.0
+                        let row_i = ry.floor().to_i64()
+                        let fy = ry - row_i.to_f64()
+                        let stagger = if (row_i & 1) == 0 { 0.0 } else { 0.5 }
+                        let rx = u * 3.0 + stagger
+                        let col_i = rx.floor().to_i64()
+                        let fx = rx - col_i.to_f64()
+
+                        if fy < 0.052 || fx < 0.036 {
+                            tr = 102.0
+                            tg = 76.0
+                            tb = 54.0
+                        } else {
+                            let h_blk = (((row_i * 37 + col_i * 73) % 19) - 9).to_f64()
+                            let vein = ((v * 52.0 + u * 5.0).sin()) * 7.5
+                            tr = 228.0 + h_blk * 2.1 + vein
+                            tg = 178.0 + h_blk * 1.7 + vein * 0.85
+                            tb = 122.0 + h_blk * 1.2 + vein * 0.60
+                            if fy < 0.12 || fx < 0.08 {
+                                tr += 22.0
+                                tg += 18.0
+                                tb += 12.0
+                            } else if fy > 0.90 || fx > 0.93 {
+                                tr -= 26.0
+                                tg -= 21.0
+                                tb -= 16.0
+                            }
+                        }
+                    }
+                } else if tile == 2 {
+                    // ---- Tile 2: Dark Fluted Basalt Columns with Burnished Bronze Collars ----
+                    if v < 0.135 || v > 0.865 {
+                        if (v > 0.095 && v < 0.124) || (v > 0.876 && v < 0.905) {
+                            tr = 242.0 * bronze_shine
+                            tg = 182.0 * bronze_shine
+                            tb = 82.0 * bronze_shine
+                        } else {
+                            let edge = if u < 0.06 || u > 0.94 { 0.72 } else { 1.0 }
+                            tr = 74.0 * edge
+                            tg = 82.0 * edge
+                            tb = 100.0 * edge
+                        }
+                    } else {
+                        tr = 46.0 + flute_shade * 54.0 + flute_spec * 0.85
+                        tg = 54.0 + flute_shade * 60.0 + flute_spec * 0.92
+                        tb = 70.0 + flute_shade * 72.0 + flute_spec * 1.05
+                    }
+                } else if tile == 3 {
+                    // ---- Tile 3: Copper & Gold Geometric Diamond Lattice Panels (ZERO crosses!) ----
+                    if u < 0.075 || u > 0.925 || v < 0.085 || v > 0.915 {
+                        if u >= 0.052 && u <= 0.948 && v >= 0.062 && v <= 0.938 {
+                            tr = 232.0
+                            tg = 166.0
+                            tb = 72.0
+                        } else {
+                            tr = 86.0
+                            tg = 72.0
+                            tb = 62.0
+                        }
+                    } else {
+                        let du = (u - 0.075) * 1.1765
+                        let dv = (v - 0.085) * 1.2048
+                        let d1 = (frac_f64(du * 4.0 + dv * 5.0) - 0.5).abs()
+                        let d2 = (frac_f64(du * 4.0 - dv * 5.0 + 10.0) - 0.5).abs()
+                        let bar = if d1 < d2 { d1 + 0.0 } else { d2 + 0.0 }
+                        if bar < 0.098 {
+                            let sheen = 1.0 - (bar * 4.6)
+                            let node = if d1 < 0.098 && d2 < 0.098 { 1.25 } else { 1.0 }
+                            let hi = (0.86 + 0.24 * (du * PI).sin()) * sheen * node
+                            tr = 244.0 * hi
+                            tg = 176.0 * hi
+                            tb = 76.0 * hi
+                        } else {
+                            let cr = (d1 * d1 + d2 * d2).sqrt()
+                            if cr > 0.44 && cr < 0.50 {
+                                tr = 186.0
+                                tg = 118.0
+                                tb = 56.0
+                            } else {
+                                let dg = 1.0 - clamp_f64(cr * 1.15, 0.0, 0.72)
+                                tr = 24.0 + dg * 32.0
+                                tg = 42.0 + dg * 54.0
+                                tb = 62.0 + dg * 56.0
+                            }
+                        }
+                    }
+                } else {
+                    // ---- Tile 4: Unified Grand Glowing Cyan & Gold Octagonal Beacon Portal ----
+                    let dx_p = (u_portal - 0.5).abs()
+                    let dy_p = (v - 0.5).abs() * 1.16
+                    let oct_d = if dx_p > dy_p { dx_p + 0.42 * dy_p } else { dy_p + 0.42 * dx_p }
+
+                    if u_portal < 0.055 || u_portal > 0.945 || v < 0.055 || v > 0.945 {
+                        // Carved basalt & bronze monumental portal surround
+                        tr = 58.0
+                        tg = 66.0
+                        tb = 84.0
+                    } else if oct_d > 0.39 && oct_d <= 0.455 {
+                        // Complete unobstructed gleaming gold beveled octagonal portal bezel!
+                        let gs = 0.88 + 0.22 * (v * 14.0).sin()
+                        tr = 252.0 * gs
+                        tg = 202.0 * gs
+                        tb = 82.0 * gs
+                    } else if oct_d > 0.455 {
+                        // Stepped warm carved sandstone spandrels framing the gold octagon
+                        tr = 178.0
+                        tg = 140.0
+                        tb = 96.0
+                    } else {
+                        // Intense luminous cyan-aqua beacon energy field with concentric wave harmonics
+                        let rad = (dx_p * dx_p + dy_p * dy_p).sqrt()
+                        let ring = ((rad * 38.0).sin() * 0.5 + 0.5) * 0.24
+                        let core = clamp_f64(1.0 - rad * 2.35, 0.0, 1.0)
+                        let core2 = core * core
+                        tr = 24.0 + core2 * 230.0 + ring * 52.0
+                        tg = 194.0 + core * 61.0 + ring * 44.0
+                        tb = 242.0 + core * 13.0 + ring * 18.0
+                    }
+                }
+
+                let ao = if v > 0.92 {
+                    lerp_f64(1.0, 0.68, (v - 0.92) * 12.5)
+                } else if v < 0.035 {
+                    lerp_f64(0.84, 1.0, v * 28.5)
+                } else {
+                    1.0
+                }
+
+                let mut out_r: f64 = 0.0
+                let mut out_g: f64 = 0.0
+                let mut out_b: f64 = 0.0
+                if tile == 4 {
+                    out_r = tr
+                    out_g = tg
+                    out_b = tb
+                } else {
+                    let shade_m = dist_att * ao
+                    out_r = (tr * dir_r * shade_m + cyan_spill * 16.0) * inv_fog + 216.0 * fog
+                    out_g = (tg * dir_g * shade_m + cyan_spill * 76.0) * inv_fog + 188.0 * fog
+                    out_b = (tb * dir_b * shade_m + cyan_spill * 98.0) * inv_fog + 158.0 * fog
+                }
+
+                let pidx = (sy * w + col) * 3
+                fb.pixels.set(pidx.to_u64(), clamp_u8(out_r.round().to_i64()))
+                fb.pixels.set((pidx + 1).to_u64(), clamp_u8(out_g.round().to_i64()))
+                fb.pixels.set((pidx + 2).to_u64(), clamp_u8(out_b.round().to_i64()))
+                wall_pixels += 1
+                sy += 1
+            }
+        }
+        col += 1
+    }
+
+    // 4. Radiant cyan-aqua atmospheric bloom around the grand unified Beacon Portal
+    if portal_hits > 0 {
+        let pcx = portal_sum_x / portal_hits.to_f64()
+        fb.add_glow(pcx, half_hf, 76.0, 56.0, 232.0, 255.0, 0.36)
+        fb.add_glow(pcx, half_hf, 36.0, 186.0, 252.0, 255.0, 0.28)
+    }
+
+    // 5. Sleek Top-Left Radar Minimap (16x16 labyrinth + FOV rays + directional player chevron)
+    let mm_x0: i64 = 14
+    let mm_y0: i64 = 14
+    let cell_px: i64 = 6
+    let mm_w: i64 = 16 * cell_px + 8
+    let mm_h: i64 = 16 * cell_px + 18
+
+    fb.fill_rect_alpha(mm_x0, mm_y0, mm_w, mm_h, 10, 16, 28, 0.80)
+    fb.draw_rect_border(mm_x0, mm_y0, mm_w, mm_h, 64, 212, 238, 0.80)
+    draw_text(mut fb, mm_x0 + 6, mm_y0 + 4, "RADAR 16X16", 132, 238, 255, 0.96)
+
+    let grid_ox = mm_x0 + 4
+    let grid_oy = mm_y0 + 14
+    let mut my: i64 = 0
+    while my < 16 {
+        let mut mx: i64 = 0
+        while mx < 16 {
+            let t = map[(my * 16 + mx).to_u64()]
+            let px = grid_ox + mx * cell_px
+            let py = grid_oy + my * cell_px
+            if t == 0 {
+                fb.fill_rect_alpha(px, py, cell_px - 1, cell_px - 1, 22, 34, 52, 0.65)
+            } else if t == 1 {
+                fb.fill_rect_alpha(px, py, cell_px - 1, cell_px - 1, 212, 166, 112, 0.94)
+            } else if t == 2 {
+                fb.fill_rect_alpha(px, py, cell_px - 1, cell_px - 1, 88, 102, 130, 0.95)
+            } else if t == 3 {
+                fb.fill_rect_alpha(px, py, cell_px - 1, cell_px - 1, 238, 172, 72, 0.96)
+            } else {
+                fb.fill_rect_alpha(px, py, cell_px - 1, cell_px - 1, 64, 245, 255, 1.0)
+            }
+            mx += 1
+        }
+        my += 1
+    }
+
+    let pmx = grid_ox.to_f64() + cam_x * cell_px.to_f64()
+    let pmy = grid_oy.to_f64() + cam_y * cell_px.to_f64()
+    let mut ri: i64 = -4
+    while ri <= 4 {
+        let frac = ri.to_f64() * 0.25
+        let rdx = dir_x + plane_x * frac
+        let rdy = dir_y + plane_y * frac
+        let rinv = 28.0 / (rdx * rdx + rdy * rdy).sqrt()
+        fb.draw_aa_line(pmx, pmy, pmx + rdx * rinv, pmy + rdy * rinv, 0.8, 72, 238, 255, 0.28)
+        ri += 1
+    }
+    fb.draw_aa_line(pmx, pmy, pmx + dir_x * 9.0, pmy + dir_y * 9.0, 1.4, 255, 224, 96, 0.96)
+    fb.draw_aa_disk(pmx, pmy, 2.8, 255, 206, 72, 1.0)
+
+    // 6. Minimal Bottom-Right FPS / Coords HUD Bar
+    let hud_w: i64 = 252
+    let hud_h: i64 = 24
+    let hud_x: i64 = w - hud_w - 14
+    let hud_y: i64 = h - hud_h - 14
+    fb.fill_rect_alpha(hud_x, hud_y, hud_w, hud_h, 10, 16, 28, 0.82)
+    fb.draw_rect_border(hud_x, hud_y, hud_w, hud_h, 64, 212, 238, 0.80)
+    fb.draw_aa_disk((hud_x + 11).to_f64(), (hud_y + 12).to_f64(), 3.2, 68, 245, 168, 1.0)
+    let fps_str = if measured_fps > 0 { "${measured_fps} FPS" } else { "2.5D DDA" }
+    draw_text(mut fb, hud_x + 20, hud_y + 9, "${fps_str}  X:1.6 Y:7.9  640X400", 224, 244, 255, 0.96)
+
+    RaycastStats {
+        rays_cast: w,
+        wall_pixels: wall_pixels,
+        floor_pixels: floor_pixels,
+    }
+}
+
+// ============================================================================
+// SECTION 4: SHOWCASE 3 — 2D Multi-Body Orbital Mechanics & Aerospace Telemetry
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct OrbitalState {
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+}
+
+@derive(Copy, Clone, Show)
+pub struct OrbitalStats {
+    pub bodies: i64,
+    pub rk4_steps: i64,
+    pub max_energy_err_ppm: f64,
+}
+
+@sanctuary
+fn rk4_step(s: OrbitalState, mu: f64, dt: f64) -> OrbitalState {
+    let r1 = (s.x * s.x + s.y * s.y).sqrt()
+    let f1 = -mu / (r1 * r1 * r1)
+    let k1x = s.vx
+    let k1y = s.vy
+    let k1vx = s.x * f1
+    let k1vy = s.y * f1
+
+    let x2 = s.x + 0.5 * dt * k1x
+    let y2 = s.y + 0.5 * dt * k1y
+    let vx2 = s.vx + 0.5 * dt * k1vx
+    let vy2 = s.vy + 0.5 * dt * k1vy
+    let r2 = (x2 * x2 + y2 * y2).sqrt()
+    let f2 = -mu / (r2 * r2 * r2)
+    let k2x = vx2
+    let k2y = vy2
+    let k2vx = x2 * f2
+    let k2vy = y2 * f2
+
+    let x3 = s.x + 0.5 * dt * k2x
+    let y3 = s.y + 0.5 * dt * k2y
+    let vx3 = s.vx + 0.5 * dt * k2vx
+    let vy3 = s.vy + 0.5 * dt * k2vy
+    let r3 = (x3 * x3 + y3 * y3).sqrt()
+    let f3 = -mu / (r3 * r3 * r3)
+    let k3x = vx3
+    let k3y = vy3
+    let k3vx = x3 * f3
+    let k3vy = y3 * f3
+
+    let x4 = s.x + dt * k3x
+    let y4 = s.y + dt * k3y
+    let vx4 = s.vx + dt * k3vx
+    let vy4 = s.vy + dt * k3vy
+    let r4 = (x4 * x4 + y4 * y4).sqrt()
+    let f4 = -mu / (r4 * r4 * r4)
+    let k4x = vx4
+    let k4y = vy4
+    let k4vx = x4 * f4
+    let k4vy = y4 * f4
+
+    OrbitalState {
+        x: s.x + (dt / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
+        y: s.y + (dt / 6.0) * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
+        vx: s.vx + (dt / 6.0) * (k1vx + 2.0 * k2vx + 2.0 * k3vx + k4vx),
+        vy: s.vy + (dt / 6.0) * (k1vy + 2.0 * k2vy + 2.0 * k3vy + k4vy),
+    }
+}
+
+@sanctuary
+fn orbital_energy(s: OrbitalState, mu: f64) -> f64 {
+    let v2 = s.vx * s.vx + s.vy * s.vy
+    let r = (s.x * s.x + s.y * s.y).sqrt()
+    0.5 * v2 - mu / r
+}
+
+@sanctuary
+fn init_kepler_periapsis(a: f64, e: f64, omega: f64, mu: f64) -> OrbitalState {
+    let rp = a * (1.0 - e)
+    let vp = (mu * (1.0 + e) / (a * (1.0 - e))).sqrt()
+    let c = omega.cos()
+    let s = omega.sin()
+    OrbitalState {
+        x: rp * c,
+        y: rp * s,
+        vx: -vp * s,
+        vy: vp * c,
+    }
+}
+
+/// Zero-allocation scalar 3D-shaded planetary sphere lit dynamically by the central star.
+fn draw_shaded_planet(
+    mut fb: Canvas,
+    cx: f64, cy: f64,
+    radius: f64,
+    star_sx: f64, star_sy: f64,
+    style: i64,
+) -> () {
+    let pad = radius + 2.0
+    let bx0 = clamp_i64((cx - pad).floor().to_i64(), 0, fb.width - 1)
+    let bx1 = clamp_i64((cx + pad).ceil().to_i64(), 0, fb.width - 1)
+    let by0 = clamp_i64((cy - pad).floor().to_i64(), 0, fb.height - 1)
+    let by1 = clamp_i64((cy + pad).ceil().to_i64(), 0, fb.height - 1)
+
+    let ldx = star_sx - cx
+    let ldy = star_sy - cy
+    let ldz = 65.0
+    let linv = 1.0 / (ldx * ldx + ldy * ldy + ldz * ldz).sqrt()
+    let lx = ldx * linv
+    let ly = ldy * linv
+    let lz = ldz * linv
+
+    let hx0 = lx
+    let hy0 = ly
+    let hz0 = lz + 1.0
+    let hinv = 1.0 / (hx0 * hx0 + hy0 * hy0 + hz0 * hz0).sqrt()
+    let hx = hx0 * hinv
+    let hy = hy0 * hinv
+    let hz = hz0 * hinv
+
+    let inv_rad = 1.0 / radius
+    let mut py: i64 = by0 + 0
+    while py <= by1 {
+        let dy = (py.to_f64() + 0.5) - cy
+        let mut px: i64 = bx0 + 0
+        while px <= bx1 {
+            let dx = (px.to_f64() + 0.5) - cx
+            let rad_dist = (dx * dx + dy * dy).sqrt()
+            let cov = clamp_f64(radius + 0.7 - rad_dist, 0.0, 1.0)
+            if cov > 0.005 {
+                let nx0 = clamp_f64(dx * inv_rad, -1.0, 1.0)
+                let ny0 = clamp_f64(dy * inv_rad, -1.0, 1.0)
+                let nz2 = 1.0 - nx0 * nx0 - ny0 * ny0
+                let nz0 = if nz2 > 0.0 { nz2.sqrt() } else { 0.0 }
+                let ninv = 1.0 / (nx0 * nx0 + ny0 * ny0 + nz0 * nz0 + 1.0e-9).sqrt()
+                let nx = nx0 * ninv
+                let ny = ny0 * ninv
+                let nz = nz0 * ninv
+
+                let diff = clamp_f64(nx * lx + ny * ly + nz * lz, 0.0, 1.0)
+                let nh = clamp_f64(nx * hx + ny * hy + nz * hz, 0.0, 1.0)
+                let nh2 = nh * nh
+                let nh4 = nh2 * nh2
+                let spec_p = nh4 * nh4
+                let rim = (1.0 - nz) * (1.0 - nz) * clamp_f64(diff * 1.4 + 0.25, 0.0, 1.0)
+
+                let mut ar: f64 = 180.0
+                let mut ag: f64 = 180.0
+                let mut ab: f64 = 180.0
+                let mut rim_r: f64 = 0.0
+                let mut rim_g: f64 = 0.0
+                let mut rim_b: f64 = 0.0
+                let mut spec_s: f64 = 0.15
+
+                if style == 1 {
+                    let pat = ((nx * 4.2 + ny * 3.1).sin() * (ny * 5.0 - nz * 2.5).cos()) * 0.5 + 0.5
+                    ar = lerp_f64(184.0, 248.0, pat)
+                    ag = lerp_f64(82.0, 146.0, pat)
+                    ab = lerp_f64(44.0, 74.0, pat)
+                    rim_r = 255.0
+                    rim_g = 152.0
+                    rim_b = 72.0
+                    spec_s = 0.20
+                } else if style == 2 {
+                    let cont = (nx * 3.6 + 0.4).sin() * (ny * 3.2 - 0.3).cos() + (nx * 6.5 - ny * 4.8).sin() * 0.35
+                    let cloud = smoothstep(0.55, 0.92, (ny * 7.2 + nx * 3.8 + 1.1).sin())
+                    if cont > 0.16 {
+                        ar = 48.0
+                        ag = 168.0
+                        ab = 92.0
+                        spec_s = 0.10
+                    } else {
+                        ar = 26.0
+                        ag = 114.0
+                        ab = 234.0
+                        spec_s = 0.65
+                    }
+                    ar = lerp_f64(ar, 244.0, cloud * 0.68)
+                    ag = lerp_f64(ag, 250.0, cloud * 0.68)
+                    ab = lerp_f64(ab, 255.0, cloud * 0.72)
+                    rim_r = 84.0
+                    rim_g = 216.0
+                    rim_b = 255.0
+                } else if style == 3 {
+                    let lat = ny * 0.92 - nx * 0.34
+                    let band = (lat * 11.5).sin() * 0.5 + 0.5
+                    let storm = (lat * 23.0 + nx * 3.5).cos() * 0.5 + 0.5
+                    ar = lerp_f64(204.0, 252.0, band) + storm * 10.0
+                    ag = lerp_f64(148.0, 218.0, band) + storm * 8.0
+                    ab = lerp_f64(82.0, 152.0, band)
+                    rim_r = 255.0
+                    rim_g = 220.0
+                    rim_b = 138.0
+                    spec_s = 0.18
+                } else if style == 4 {
+                    let lat = ny * 0.85 + nx * 0.42
+                    let band = (lat * 7.0).sin() * 0.5 + 0.5
+                    ar = lerp_f64(54.0, 132.0, band)
+                    ag = lerp_f64(172.0, 236.0, band)
+                    ab = lerp_f64(232.0, 255.0, band)
+                    rim_r = 148.0
+                    rim_g = 248.0
+                    rim_b = 255.0
+                    spec_s = 0.36
+                } else {
+                    ar = 208.0
+                    ag = 216.0
+                    ab = 230.0
+                    rim_r = 190.0
+                    rim_g = 212.0
+                    rim_b = 242.0
+                    spec_s = 0.12
+                }
+
+                let lit = 0.12 + 0.96 * diff
+                let rr = clamp_f64(ar * lit + spec_p * spec_s * 245.0 + rim * rim_r * 0.72, 0.0, 255.0)
+                let gg = clamp_f64(ag * lit + spec_p * spec_s * 238.0 + rim * rim_g * 0.72, 0.0, 255.0)
+                let bb = clamp_f64(ab * (lit + 0.06) + spec_p * spec_s * 218.0 + rim * rim_b * 0.78, 0.0, 255.0)
+
+                fb.blend_pixel(px, py, rr.round().to_i64(), gg.round().to_i64(), bb.round().to_i64(), cov)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn draw_planet_rings(mut fb: Canvas, cx: f64, cy: f64, r_in: f64, r_out: f64, front_half: bool) -> () {
+    let tilt_a = -0.34
+    let ct = tilt_a.cos()
+    let st = tilt_a.sin()
+    let inv_aspect = 1.0 / 0.34
+    let pad = r_out + 4.0
+    let bx0 = clamp_i64((cx - pad).floor().to_i64(), 0, fb.width - 1)
+    let bx1 = clamp_i64((cx + pad).ceil().to_i64(), 0, fb.width - 1)
+    let by0 = clamp_i64((cy - pad).floor().to_i64(), 0, fb.height - 1)
+    let by1 = clamp_i64((cy + pad).ceil().to_i64(), 0, fb.height - 1)
+    let inv_span = 1.0 / (r_out - r_in)
+
+    let mut py: i64 = by0 + 0
+    while py <= by1 {
+        let dy = (py.to_f64() + 0.5) - cy
+        let mut px: i64 = bx0 + 0
+        while px <= bx1 {
+            let dx = (px.to_f64() + 0.5) - cx
+            let rx = dx * ct - dy * st
+            let ry_screen = dx * st + dy * ct
+            let is_front = ry_screen >= 0.0
+            if is_front == front_half {
+                let ry = ry_screen * inv_aspect
+                let rad = (rx * rx + ry * ry).sqrt()
+                if rad >= r_in && rad <= r_out {
+                    let u = (rad - r_in) * inv_span
+                    let gap = if u > 0.56 && u < 0.65 { 0.16 } else { 1.0 }
+                    let band = 0.72 + 0.28 * (u * 22.0).sin()
+                    let edge = smoothstep(0.0, 0.10, u) * (1.0 - smoothstep(0.88, 1.0, u))
+                    let alpha = clamp_f64(0.76 * gap * edge, 0.0, 0.85)
+                    fb.blend_pixel(
+                        px,
+                        py,
+                        (242.0 * band).round().to_i64(),
+                        (204.0 * band).round().to_i64(),
+                        (146.0 * band).round().to_i64(),
+                        alpha,
+                    )
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+fn draw_orbit_ellipse(
+    mut fb: Canvas,
+    star_x: f64, star_y: f64,
+    inc_y: f64,
+    a: f64, e: f64, omega: f64,
+    r: i64, g: i64, b: i64,
+    alpha: f64,
+    dashed: bool,
+) -> () {
+    let segs: i64 = 152
+    let p = a * (1.0 - e * e)
+    let inv_s = TWO_PI / segs.to_f64()
+    let mut i: i64 = 0
+    while i < segs {
+        if !dashed || ((i & 3) < 2) {
+            let th0 = i.to_f64() * inv_s
+            let th1 = (i + 1).to_f64() * inv_s
+            let r0 = p / (1.0 + e * (th0 - omega).cos())
+            let r1 = p / (1.0 + e * (th1 - omega).cos())
+            fb.draw_aa_line(
+                star_x + r0 * th0.cos(), star_y + r0 * th0.sin() * inc_y,
+                star_x + r1 * th1.cos(), star_y + r1 * th1.sin() * inc_y,
+                1.05, r, g, b, alpha,
+            )
+        }
+        i += 1
+    }
+}
+
+pub fn render_orbital_2d(mut fb: Canvas) -> OrbitalStats {
+    let w = fb.width
+    let h = fb.height
+    let star_x = 304.0
+    let star_y = 172.0
+    let inc_y = 0.54
+    let mu = 24000.0
+
+    // 1. Deep space cosmic navy-indigo backdrop with subtle galactic nebula dust clouds
+    let mut y: i64 = 0
+    while y < h {
+        let yf = y.to_f64()
+        let dy = (yf - star_y) / 230.0
+        let dy2 = dy * dy
+        let row_off = y * w * 3
+        let mut x: i64 = 0
+        while x < w {
+            let xf = x.to_f64()
+            let dx = (xf - star_x) / 360.0
+            let base_l = clamp_f64(1.0 - (dx * dx + dy2) * 0.55, 0.0, 1.0)
+
+            let n_band = (xf * 0.0085 + yf * 0.011).sin() * (xf * 0.006 - yf * 0.009).cos()
+            let neb = smoothstep(0.15, 0.92, n_band) * 0.55
+            let neb2 = smoothstep(0.25, 0.95, (xf * 0.014 - yf * 0.012 + 2.1).cos()) * 0.35
+
+            let pidx = row_off + x * 3
+            fb.pixels.set(pidx.to_u64(), clamp_u8((6.0 + base_l * 10.0 + neb * 14.0 + neb2 * 18.0).round().to_i64()))
+            fb.pixels.set((pidx + 1).to_u64(), clamp_u8((11.0 + base_l * 18.0 + neb * 26.0 + neb2 * 12.0).round().to_i64()))
+            fb.pixels.set((pidx + 2).to_u64(), clamp_u8((24.0 + base_l * 34.0 + neb * 46.0 + neb2 * 36.0).round().to_i64()))
+            x += 1
+        }
+        y += 1
+    }
+
+    // 2. Crisp Aerospace Coordinate Reticle Grid (dot-matrix + polar range rings + outer degree ticks; ZERO crosses!)
+    let mut gy: i64 = 38
+    while gy < 330 {
+        let mut gx: i64 = 32
+        while gx < w - 24 {
+            fb.blend_pixel(gx, gy, 58, 122, 174, 0.36)
+            fb.blend_pixel(gx + 1, gy, 58, 122, 174, 0.16)
+            fb.blend_pixel(gx, gy + 1, 58, 122, 174, 0.16)
+            gx += 36
+        }
+        gy += 36
+    }
+
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, 92.0, 0.0, 0.0, 44, 110, 158, 0.24, true)
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, 166.0, 0.0, 0.0, 44, 110, 158, 0.22, true)
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, 240.0, 0.0, 0.0, 44, 110, 158, 0.20, true)
+
+    let mut deg_i: i64 = 0
+    while deg_i < 24 {
+        let a = (deg_i.to_f64() / 24.0) * TWO_PI
+        let r_in = if (deg_i % 3) == 0 { 234.0 } else { 237.0 }
+        let r_out = 244.0
+        fb.draw_aa_line(
+            star_x + r_in * a.cos(), star_y + r_in * a.sin() * inc_y,
+            star_x + r_out * a.cos(), star_y + r_out * a.sin() * inc_y,
+            1.0, 76, 166, 218, 0.44,
+        )
+        deg_i += 1
+    }
+
+    // 3. Multi-scale deep-space starfield (soft circular stars, no cross spikes)
+    let mut seed: i64 = 2718281
+    let mut si: i64 = 0
+    while si < 240 {
+        seed = lcg_next(seed)
+        let sx = seed % w
+        seed = lcg_next(seed)
+        let sy = seed % 334
+        seed = lcg_next(seed)
+        let br = 115 + (seed % 140)
+        seed = lcg_next(seed)
+        let tint = seed % 4
+
+        let sr = if tint == 0 { br } else if tint == 1 { clamp_u8(br + 24) } else if tint == 2 { clamp_u8(br - 26) } else { br }
+        let sg = if tint == 0 { br } else if tint == 1 { clamp_u8(br + 12) } else if tint == 2 { clamp_u8(br - 6) } else { clamp_u8(br - 8) }
+        let sb = if tint == 0 { br } else if tint == 1 { clamp_u8(br - 28) } else if tint == 2 { clamp_u8(br + 30) } else { clamp_u8(br + 22) }
+
+        if br > 228 {
+            fb.draw_aa_disk(sx.to_f64(), sy.to_f64(), 1.35, sr, sg, sb, 0.92)
+            fb.add_glow(sx.to_f64(), sy.to_f64(), 4.2, sr.to_f64(), sg.to_f64(), sb.to_f64(), 0.22)
+        } else {
+            fb.blend_pixel(sx, sy, sr, sg, sb, 0.85)
+        }
+        si += 1
+    }
+
+    // 4. Four Keplerian Orbital Ellipses
+    let a1 = 68.0
+    let e1 = 0.13
+    let w1 = 0.45
+
+    let a2 = 128.0
+    let e2 = 0.06
+    let w2 = -0.35
+
+    let a3 = 198.0
+    let e3 = 0.08
+    let w3 = 0.48
+
+    let a4 = 262.0
+    let e4 = 0.10
+    let w4 = -0.28
+
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, a1, e1, w1, 248, 146, 84, 0.34, false)
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, a2, e2, w2, 72, 186, 255, 0.38, false)
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, a3, e3, w3, 252, 206, 108, 0.36, false)
+    draw_orbit_ellipse(mut fb, star_x, star_y, inc_y, a4, e4, w4, 118, 232, 248, 0.34, false)
+
+    // 5. Real RK4 Newtonian Gravitational Integration for all 4 bodies
+    let mut max_err_ppm: f64 = 0.0
+    let mut total_rk4_steps: i64 = 0
+
+    let mut p1_x = 0.0
+    let mut p1_y = 0.0
+    let mut p2_x = 0.0
+    let mut p2_y = 0.0
+    let mut p3_x = 0.0
+    let mut p3_y = 0.0
+    let mut p4_x = 0.0
+    let mut p4_y = 0.0
+
+    let mut b_idx: i64 = 0
+    while b_idx < 4 {
+        let ba = if b_idx == 0 { a1 } else if b_idx == 1 { a2 } else if b_idx == 2 { a3 } else { a4 }
+        let be = if b_idx == 0 { e1 } else if b_idx == 1 { e2 } else if b_idx == 2 { e3 } else { e4 }
+        let bw = if b_idx == 0 { w1 } else if b_idx == 1 { w2 } else if b_idx == 2 { w3 } else { w4 }
+        // Balanced orbital epochs placing all 4 planets gracefully across all quadrants (zero header overlap!)
+        let steps_run: i64 = if b_idx == 0 { 215 } else if b_idx == 1 { 265 } else if b_idx == 2 { 340 } else { 225 }
+        let dt: f64 = if b_idx == 0 { 0.078 } else if b_idx == 1 { 0.142 } else if b_idx == 2 { 0.178 } else { 0.165 }
+
+        let tr_r: i64 = if b_idx == 0 { 255 } else if b_idx == 1 { 68 } else if b_idx == 2 { 255 } else { 112 }
+        let tr_g: i64 = if b_idx == 0 { 154 } else if b_idx == 1 { 212 } else if b_idx == 2 { 214 } else { 242 }
+        let tr_b: i64 = if b_idx == 0 { 76 } else if b_idx == 1 { 255 } else if b_idx == 2 { 112 } else { 255 }
+
+        let mut st = init_kepler_periapsis(ba, be, bw, mu)
+        let e0 = orbital_energy(st, mu)
+
+        let trail_len: i64 = 85
+        let trail_start = steps_run - trail_len
+        let mut prev_sx = star_x + st.x
+        let mut prev_sy = star_y + st.y * inc_y
+
+        let mut k: i64 = 0
+        while k < steps_run {
+            st = rk4_step(st, mu, dt)
+            total_rk4_steps += 1
+            let sx = star_x + st.x
+            let sy = star_y + st.y * inc_y
+            if k >= trail_start {
+                let frac = (k - trail_start).to_f64() / trail_len.to_f64()
+                let alpha = frac * frac * 0.88
+                let thick = 0.8 + frac * 2.1
+                fb.draw_aa_line(prev_sx, prev_sy, sx, sy, thick, tr_r, tr_g, tr_b, alpha)
+            }
+            prev_sx = sx
+            prev_sy = sy
+            k += 1
+        }
+
+        let e1_val = orbital_energy(st, mu)
+        let rel_err_ppm = ((e1_val - e0).abs() / e0.abs()) * 1000000.0
+        if rel_err_ppm > max_err_ppm {
+            max_err_ppm = rel_err_ppm
+        }
+
+        let final_sx = star_x + st.x
+        let final_sy = star_y + st.y * inc_y
+        if b_idx == 0 {
+            p1_x = final_sx
+            p1_y = final_sy
+        } else if b_idx == 1 {
+            p2_x = final_sx
+            p2_y = final_sy
+        } else if b_idx == 2 {
+            p3_x = final_sx
+            p3_y = final_sy
+        } else {
+            p4_x = final_sx
+            p4_y = final_sy
+        }
+
+        let vmag = (st.vx * st.vx + st.vy * st.vy).sqrt()
+        let vscale = 18.0 / vmag
+        fb.draw_aa_line(
+            final_sx, final_sy,
+            final_sx + st.vx * vscale, final_sy + st.vy * vscale * inc_y,
+            1.1, tr_r, tr_g, tr_b, 0.72,
+        )
+
+        b_idx += 1
+    }
+
+    // 6. Hohmann Transfer Orbit Arc (from TERRA-NOVA orbit r_p=126 to AURELIA orbit r_a=206)
+    let h_rp = 126.0
+    let h_ra = 206.0
+    let h_a = 0.5 * (h_rp + h_ra)
+    let h_e = (h_ra - h_rp) / (h_ra + h_rp)
+    let h_w = 2.52
+    let h_p = h_a * (1.0 - h_e * h_e)
+
+    let h_segs: i64 = 72
+    let mut hi: i64 = 0
+    let mut probe_x = star_x
+    let mut probe_y = star_y
+    while hi < h_segs {
+        let th0 = h_w + (hi.to_f64() / h_segs.to_f64()) * PI
+        let th1 = h_w + ((hi + 1).to_f64() / h_segs.to_f64()) * PI
+        let r0 = h_p / (1.0 + h_e * (th0 - h_w).cos())
+        let r1 = h_p / (1.0 + h_e * (th1 - h_w).cos())
+        let hx0 = star_x + r0 * th0.cos()
+        let hy0 = star_y + r0 * th0.sin() * inc_y
+        let hx1 = star_x + r1 * th1.cos()
+        let hy1 = star_y + r1 * th1.sin() * inc_y
+
+        if hi < 45 {
+            let f = hi.to_f64() / 45.0
+            fb.draw_aa_line(hx0, hy0, hx1, hy1, 1.5 + f * 1.1, 68, 250, 186, 0.48 + f * 0.48)
+        } else if (hi % 3) < 2 {
+            fb.draw_aa_line(hx0, hy0, hx1, hy1, 1.3, 128, 255, 206, 0.58)
+        }
+        if hi == 45 {
+            probe_x = hx0
+            probe_y = hy0
+        }
+        hi += 1
+    }
+
+    let dep_x = star_x + h_rp * h_w.cos()
+    let dep_y = star_y + h_rp * h_w.sin() * inc_y
+    let arr_x = star_x + h_ra * (h_w + PI).cos()
+    let arr_y = star_y + h_ra * (h_w + PI).sin() * inc_y
+    fb.draw_aa_circle_outline(dep_x, dep_y, 5.5, 1.4, 82, 255, 192, 0.92)
+    fb.draw_aa_disk(dep_x, dep_y, 2.0, 224, 255, 240, 0.95)
+    fb.draw_aa_circle_outline(arr_x, arr_y, 5.5, 1.4, 255, 218, 94, 0.92)
+    fb.draw_aa_disk(arr_x, arr_y, 2.0, 255, 246, 198, 0.95)
+    draw_text(mut fb, dep_x.round().to_i64() - 28, dep_y.round().to_i64() + 9, "DV1 BURN", 104, 252, 198, 0.94)
+    draw_text(mut fb, arr_x.round().to_i64() + 10, arr_y.round().to_i64() - 4, "DV2 CAPTURE", 255, 224, 118, 0.94)
+
+    // Glowing Hohmann Transfer Probe diamond icon cleanly labeled above arc
+    fb.add_glow(probe_x, probe_y, 16.0, 72.0, 255.0, 198.0, 0.56)
+    fb.draw_aa_line(probe_x, probe_y - 4.5, probe_x + 4.5, probe_y, 1.5, 232, 255, 244, 0.98)
+    fb.draw_aa_line(probe_x + 4.5, probe_y, probe_x, probe_y + 4.5, 1.5, 232, 255, 244, 0.98)
+    fb.draw_aa_line(probe_x, probe_y + 4.5, probe_x - 4.5, probe_y, 1.5, 232, 255, 244, 0.98)
+    fb.draw_aa_line(probe_x - 4.5, probe_y, probe_x, probe_y - 4.5, 1.5, 232, 255, 244, 0.98)
+    fb.draw_aa_disk(probe_x, probe_y, 2.2, 255, 255, 255, 1.0)
+    draw_text(mut fb, probe_x.round().to_i64() + 6, probe_y.round().to_i64() - 15, "PROBE-01", 174, 255, 228, 0.96)
+
+    // 7. Sunlit Golden Central Star with Multi-Layer Radial Corona Glow
+    fb.add_glow(star_x, star_y, 82.0, 255.0, 146.0, 38.0, 0.44)
+    fb.add_glow(star_x, star_y, 48.0, 255.0, 198.0, 76.0, 0.62)
+    fb.add_glow(star_x, star_y, 28.0, 255.0, 238.0, 168.0, 0.72)
+
+    let sun_r = 19.5
+    let sx0 = clamp_i64((star_x - sun_r - 2.0).floor().to_i64(), 0, w - 1)
+    let sx1 = clamp_i64((star_x + sun_r + 2.0).ceil().to_i64(), 0, w - 1)
+    let sy0 = clamp_i64((star_y - sun_r - 2.0).floor().to_i64(), 0, h - 1)
+    let sy1 = clamp_i64((star_y + sun_r + 2.0).ceil().to_i64(), 0, h - 1)
+    let mut py: i64 = sy0 + 0
+    while py <= sy1 {
+        let dy = (py.to_f64() + 0.5) - star_y
+        let mut px: i64 = sx0 + 0
+        while px <= sx1 {
+            let dx = (px.to_f64() + 0.5) - star_x
+            let dist = (dx * dx + dy * dy).sqrt()
+            let cov = clamp_f64(sun_r + 0.8 - dist, 0.0, 1.0)
+            if cov > 0.005 {
+                let u = clamp_f64(dist / sun_r, 0.0, 1.0)
+                let limb = (1.0 - u * u).sqrt()
+                let gran = ((dx * 0.55).sin() * (dy * 0.55).cos() + (dx * 0.9 - dy * 0.7).sin() * 0.5) * 14.0
+                let sg = clamp_f64(152.0 + limb * 102.0 + gran * 0.6, 0.0, 255.0)
+                let sb = clamp_f64(48.0 + limb * limb * 188.0 + gran * 0.3, 0.0, 255.0)
+                fb.blend_pixel(px, py, 255, sg.round().to_i64(), sb.round().to_i64(), cov)
+            }
+            px += 1
+        }
+        py += 1
+    }
+
+    // 8. Shaded 2D Planetary Spheres, Tilted Rings & Orbiting Lunar Satellite
+    fb.add_glow(p1_x, p1_y, 14.0, 255.0, 138.0, 62.0, 0.28)
+    draw_shaded_planet(mut fb, p1_x, p1_y, 7.2, star_x, star_y, 1)
+
+    let moon_a = 21.0
+    draw_orbit_ellipse(mut fb, p2_x, p2_y, 0.62, moon_a, 0.0, 0.0, 148, 206, 245, 0.38, false)
+    fb.add_glow(p2_x, p2_y, 20.0, 64.0, 192.0, 255.0, 0.30)
+    draw_shaded_planet(mut fb, p2_x, p2_y, 12.0, star_x, star_y, 2)
+    let moon_x = p2_x + moon_a * (0.72).cos()
+    let moon_y = p2_y + moon_a * (0.72).sin() * 0.62
+    draw_shaded_planet(mut fb, moon_x, moon_y, 3.2, star_x, star_y, 5)
+
+    fb.add_glow(p3_x, p3_y, 26.0, 255.0, 202.0, 102.0, 0.26)
+    draw_planet_rings(mut fb, p3_x, p3_y, 20.5, 33.5, false)
+    draw_shaded_planet(mut fb, p3_x, p3_y, 15.2, star_x, star_y, 3)
+    draw_planet_rings(mut fb, p3_x, p3_y, 20.5, 33.5, true)
+
+    fb.add_glow(p4_x, p4_y, 20.0, 102.0, 236.0, 255.0, 0.30)
+    draw_shaded_planet(mut fb, p4_x, p4_y, 11.2, star_x, star_y, 4)
+
+    // Crisp unobstructed planetary callout labels
+    draw_text(mut fb, p1_x.round().to_i64() + 12, p1_y.round().to_i64() - 4, "HELIOS-I", 255, 184, 124, 0.92)
+    draw_text(mut fb, p2_x.round().to_i64() + 16, p2_y.round().to_i64() - 14, "TERRA-N", 136, 224, 255, 0.95)
+    draw_text(mut fb, p3_x.round().to_i64() - 22, p3_y.round().to_i64() - 24, "AURELIA", 255, 226, 146, 0.95)
+    draw_text(mut fb, p4_x.round().to_i64() + 15, p4_y.round().to_i64() - 4, "BOREALIS", 156, 244, 255, 0.95)
+
+    // 9. Clean Aerospace Header Badges (top-left & top-right, zero collisions!)
+    fb.fill_rect_alpha(12, 10, 206, 20, 10, 18, 34, 0.82)
+    fb.draw_rect_border(12, 10, 206, 20, 62, 168, 224, 0.76)
+    fb.draw_aa_disk(22.0, 20.0, 3.0, 255, 206, 86, 1.0)
+    draw_text(mut fb, 31, 17, "PETRA ORBITAL 2D  RK4 ENGINE", 224, 242, 255, 0.96)
+
+    fb.fill_rect_alpha(426, 10, 202, 20, 10, 18, 34, 0.82)
+    fb.draw_rect_border(426, 10, 202, 20, 62, 168, 224, 0.76)
+    fb.draw_aa_disk(436.0, 20.0, 3.0, 68, 248, 184, 1.0)
+    draw_text(mut fb, 445, 17, "MET 142.8D  4 BODIES  HOHMANN", 174, 248, 224, 0.96)
+
+    // 10. Crisp Bottom Aerospace Telemetry Console (4 gauge cards with tick-marked progress bars)
+    let bar_y: i64 = 338
+    let bar_h: i64 = 52
+    fb.fill_rect_alpha(12, bar_y, 616, bar_h, 9, 16, 30, 0.88)
+    fb.draw_rect_border(12, bar_y, 616, bar_h, 58, 148, 204, 0.80)
+
+    fb.draw_aa_line(166.0, 342.0, 166.0, 386.0, 1.0, 48, 114, 164, 0.55)
+    fb.draw_aa_line(320.0, 342.0, 320.0, 386.0, 1.0, 48, 114, 164, 0.55)
+    fb.draw_aa_line(474.0, 342.0, 474.0, 386.0, 1.0, 48, 114, 164, 0.55)
+
+    // Card 1: HELIOS-I
+    fb.draw_aa_disk(25.0, 350.0, 3.4, 255, 148, 76, 1.0)
+    draw_text(mut fb, 34, 347, "HELIOS-I  42.8 KM/S", 242, 238, 232, 0.96)
+    draw_text(mut fb, 22, 360, "A:0.39 AU  E:0.13", 156, 186, 214, 0.88)
+    fb.fill_rect_alpha(22, 373, 134, 8, 22, 38, 58, 0.95)
+    fb.fill_rect_alpha(22, 373, 112, 8, 255, 146, 72, 0.95)
+    fb.fill_rect_alpha(22, 373, 112, 2, 255, 208, 142, 0.65)
+
+    // Card 2: TERRA-NOVA
+    fb.draw_aa_disk(179.0, 350.0, 3.4, 68, 198, 255, 1.0)
+    draw_text(mut fb, 188, 347, "TERRA-N   29.7 KM/S", 242, 238, 232, 0.96)
+    draw_text(mut fb, 176, 360, "A:1.00 AU  E:0.06", 156, 186, 214, 0.88)
+    fb.fill_rect_alpha(176, 373, 134, 8, 22, 38, 58, 0.95)
+    fb.fill_rect_alpha(176, 373, 86, 8, 64, 194, 255, 0.95)
+    fb.fill_rect_alpha(176, 373, 86, 2, 162, 232, 255, 0.65)
+
+    // Card 3: AURELIA
+    fb.draw_aa_disk(333.0, 350.0, 3.4, 255, 208, 102, 1.0)
+    draw_text(mut fb, 342, 347, "AURELIA   21.4 KM/S", 242, 238, 232, 0.96)
+    draw_text(mut fb, 330, 360, "A:2.18 AU  E:0.08", 156, 186, 214, 0.88)
+    fb.fill_rect_alpha(330, 373, 134, 8, 22, 38, 58, 0.95)
+    fb.fill_rect_alpha(330, 373, 68, 8, 252, 206, 98, 0.95)
+    fb.fill_rect_alpha(330, 373, 68, 2, 255, 238, 172, 0.65)
+
+    // Card 4: HOHMANN TRANSFER
+    fb.draw_aa_disk(487.0, 350.0, 3.4, 72, 252, 188, 1.0)
+    draw_text(mut fb, 496, 347, "HOHMANN   62% TRANS", 156, 255, 218, 0.96)
+    draw_text(mut fb, 484, 360, "DV:3.84  BOREALIS OK", 156, 186, 214, 0.88)
+    fb.fill_rect_alpha(484, 373, 134, 8, 22, 38, 58, 0.95)
+    fb.fill_rect_alpha(484, 373, 84, 8, 68, 248, 184, 0.95)
+    fb.fill_rect_alpha(484, 373, 84, 2, 174, 255, 224, 0.65)
+
+    OrbitalStats {
+        bodies: 4,
+        rk4_steps: total_rk4_steps,
+        max_energy_err_ppm: max_err_ppm,
+    }
+}
+
+// ============================================================================
+// SECTION 5: Native Orchestrator & Authentic Timing Harness
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { Host } {
+        let out_dir = "/tmp"
+        Stdio.println("========================================================================")
+        Stdio.println("  PETRA SHOWCASE SUITE — Pure Native Zero-GC Stone Software Renderer")
+        Stdio.println("  Resolution: 640x400 RGB | Zero External Graphics Libraries")
+        Stdio.println("========================================================================")
+
+        // 1. 3D Z-Buffered Phong Alpine Archipelago
+        let mut fb1 = Canvas.new(W, H)
+        let t1_0 = Clock.now_ns()
+        let st1 = render_terrain_3d(mut fb1)
+        let t1_1 = Clock.now_ns()
+        let ms1 = (t1_1 - t1_0).to_f64() / 1000000.0
+        let fps1 = if ms1 > 0.001 { 1000.0 / ms1 } else { 0.0 }
+        let path1 = "${out_dir}/petra_terrain_3d.ppm"
+        Fs.write_ppm(path1, fb1.width, fb1.height, fb1.pixels)
+        Stdio.println("[1/3] petra_terrain_3d.ppm  | ${st1.tris_total} tris (${st1.tris_drawn} drawn) | ${st1.pixels_shaded} Z-px | ${ms1} ms (${fps1} FPS)")
+
+        // 2. 2.5D DDA Sandstone & Basalt Architectural Labyrinth (measure live FPS -> HUD!)
+        let mut fb2 = Canvas.new(W, H)
+        let t2_0 = Clock.now_ns()
+        let _warm2 = render_raycast_25d(mut fb2, 0)
+        let t2_1 = Clock.now_ns()
+        let ms2 = (t2_1 - t2_0).to_f64() / 1000000.0
+        let fps2_f = if ms2 > 0.001 { 1000.0 / ms2 } else { 0.0 }
+        let fps2_i = fps2_f.round().to_i64()
+        let st2 = render_raycast_25d(mut fb2, fps2_i)
+        let path2 = "${out_dir}/petra_raycast_25d.ppm"
+        Fs.write_ppm(path2, fb2.width, fb2.height, fb2.pixels)
+        Stdio.println("[2/3] petra_raycast_25d.ppm | ${st2.rays_cast} DDA rays | wall=${st2.wall_pixels} px floor=${st2.floor_pixels} px | ${ms2} ms (${fps2_i} FPS)")
+
+        // 3. 2D RK4 Multi-Body Orbital Mechanics & Aerospace Telemetry
+        let mut fb3 = Canvas.new(W, H)
+        let t3_0 = Clock.now_ns()
+        let st3 = render_orbital_2d(mut fb3)
+        let t3_1 = Clock.now_ns()
+        let ms3 = (t3_1 - t3_0).to_f64() / 1000000.0
+        let fps3 = if ms3 > 0.001 { 1000.0 / ms3 } else { 0.0 }
+        let path3 = "${out_dir}/petra_orbital_2d.ppm"
+        Fs.write_ppm(path3, fb3.width, fb3.height, fb3.pixels)
+        Stdio.println("[3/3] petra_orbital_2d.ppm  | ${st3.bodies} bodies | ${st3.rk4_steps} RK4 steps | dE/E=${st3.max_energy_err_ppm} ppm | ${ms3} ms (${fps3} FPS)")
+
+        let total_ms = ms1 + ms2 + ms3
+        Stdio.println("------------------------------------------------------------------------")
+        Stdio.println("  All 3 640x400 showcases rendered natively in ${total_ms} ms total")
+        Stdio.println("========================================================================")
+    }
+    0
+}

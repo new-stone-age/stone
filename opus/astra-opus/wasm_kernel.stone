@@ -1,0 +1,960 @@
+/// FIRST LIGHT  /  A study of an alpine morning
+///
+/// One optical model for the print room and the interactive instrument.
+/// The camera looks across a lake. Positions are slopes on its image plane.
+/// Each mountain range has its own projected height above the water.
+/// All functions here are scalar and pure, including the detector.
+
+pub const HORIZON: f64 = -0.165
+pub const SOLAR_RADIUS: f64 = 0.047
+pub const TICKS: i64 = 1440
+
+@sanctuary
+pub fn channel(n: i64) -> i64
+    ensures { k => k >= 0 && k <= 255 }
+{
+    if n < 0 { 0 } else if n > 255 { 255 } else { n }
+}
+
+@sanctuary
+pub fn rgb24(r: i64, g: i64, b: i64) -> i64
+    requires { r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 }
+    ensures { p => p >= 0 && p <= 16777215 }
+{
+    65536 * r + 256 * g + b
+}
+
+@sanctuary
+pub fn red_byte(p: i64) -> i64
+    requires { p >= 0 && p <= 16777215 }
+    ensures { v => v >= 0 && v <= 255 }
+{
+    p / 65536
+}
+
+@sanctuary
+pub fn green_byte(p: i64) -> i64
+    requires { p >= 0 && p <= 16777215 }
+    ensures { v => v >= 0 && v <= 255 }
+{
+    (p / 256) % 256
+}
+
+@sanctuary
+pub fn blue_byte(p: i64) -> i64
+    requires { p >= 0 && p <= 16777215 }
+    ensures { v => v >= 0 && v <= 255 }
+{
+    p % 256
+}
+
+@export
+@sanctuary
+pub fn shutter(tick: i64) -> i64
+    ensures { k => k >= 0 && k <= 1440 }
+{
+    if tick < 0 { 0 } else if tick > 1440 { 1440 } else { tick }
+}
+
+/// Working in tenths of a minute makes the division into film frames exact.
+@export
+@sanctuary
+pub fn clock_minutes(tick: i64) -> i64
+    requires { tick >= 0 && tick <= 1440 }
+    ensures { m => m >= 270 && m <= 414 }
+{
+    270 + tick / 10
+}
+
+@sanctuary
+pub fn clamp(x: f64, a: f64, b: f64) -> f64 {
+    if x < a { a } else if x > b { b } else { x }
+}
+
+@sanctuary
+pub fn sat(x: f64) -> f64 { clamp(x, 0.0, 1.0) }
+
+@sanctuary
+pub fn min2(x: f64, y: f64) -> f64 { if x < y { x } else { y } }
+
+@sanctuary
+pub fn max2(x: f64, y: f64) -> f64 { if x > y { x } else { y } }
+
+@sanctuary
+pub fn sq(x: f64) -> f64 { x * x }
+
+@sanctuary
+pub fn mix(x: f64, y: f64, t: f64) -> f64 { x + (y - x) * t }
+
+@sanctuary
+pub fn fract(x: f64) -> f64 { x - x.floor() }
+
+@sanctuary
+pub fn smooth(x: f64) -> f64 { x * x * (3.0 - 2.0 * x) }
+
+@sanctuary
+pub fn step(a: f64, b: f64, t: f64) -> f64 {
+    smooth(sat((t - a) / (b - a)))
+}
+
+/// A scalar approximation to exp(-x) after range reduction.
+@sanctuary
+pub fn fade(x: f64) -> f64 {
+    let u = clamp(x, 0.0, 24.0) * 0.0625
+    let r = 1.0 / (1.0 + u * (1.0 + u * (0.5 + u * (0.16666666667 + u * 0.04166666667))))
+    sq(sq(sq(sq(r))))
+}
+
+// ── A deterministic noise field with no texture assets ────────────────
+
+@sanctuary
+pub fn seed(x: f64, y: f64) -> f64 {
+    let i = fract(x * 0.11369 + y * 0.01927)
+    let j = fract(y * 0.17331 - x * 0.02831)
+    let k = fract(x * 0.09177 + y * 0.12213)
+    let n = i * (j + 29.3) + j * (k + 29.3) + k * (i + 29.3)
+    fract((i + j + 2.0 * n) * (n + k))
+}
+
+@sanctuary
+pub fn noise(x: f64, y: f64) -> f64 {
+    let a = x.floor()
+    let b = y.floor()
+    let i = smooth(x - a)
+    let j = smooth(y - b)
+    let m = mix(seed(a, b), seed(a + 1.0, b), i)
+    let n = mix(seed(a, b + 1.0), seed(a + 1.0, b + 1.0), i)
+    mix(m, n, j)
+}
+
+/// Rotated octaves keep lattice directions out of the sky and the snow.
+@sanctuary
+pub fn fbm(x: f64, y: f64) -> f64 {
+    let a = 1.63 * x - 1.27 * y + 8.0
+    let b = 1.27 * x + 1.63 * y
+    let c = 1.63 * a - 1.27 * b + 8.0
+    let d = 1.27 * a + 1.63 * b
+    let e = 1.63 * c - 1.27 * d + 8.0
+    let f = 1.27 * c + 1.63 * d
+    0.52 * noise(x, y) + 0.26 * noise(a, b) + 0.14 * noise(c, d) + 0.08 * noise(e, f)
+}
+
+/// Piecewise linear erosion gives the skyline a broken, rocky silhouette.
+@sanctuary
+pub fn crag(x: f64) -> f64 {
+    let i = x.floor()
+    mix(seed(i, 17.0), seed(i + 1.0, 17.0), x - i) - 0.5
+}
+
+@sanctuary
+pub fn spire(x: f64, center: f64, top: f64, west: f64, east: f64) -> f64 {
+    if x < center { top + (x - center) * west } else { top - (x - center) * east }
+}
+
+// ── Topography, from the far divide to the viewer ─────────────────────
+
+/// Projected eye height at each distance. Subtract this from a range's
+/// crest to see it directly, add it for the virtual eye below the lake.
+@sanctuary
+pub fn level(i: i64) -> f64 {
+    if i == 0 { 0.007 }
+    else if i == 1 { 0.014 }
+    else if i == 2 { 0.024 }
+    else if i == 3 { 0.043 }
+    else if i == 4 { 0.073 }
+    else if i == 5 { 0.124 }
+    else { 0.226 }
+}
+
+@sanctuary
+pub fn massif(x: f64, i: i64) -> f64 {
+    if i == 0 {
+        let a = max2(spire(x, -0.703, 0.347, 0.69, 0.606), spire(x, -0.032, 0.373, 0.58, 0.85))
+        let b = max2(spire(x, -0.24, 0.222, 1.35, 0.53), spire(x, 0.405, 0.47, 0.65, 0.86))
+        max2(max2(a, b), 0.148)
+    } else if i == 1 {
+        let a = max2(spire(x, -0.965, 0.618, 0.64, 0.823), spire(x, -0.74, 0.422, 1.04, 0.77))
+        let b = max2(spire(x, 0.325, 0.566, 0.73, 1.35), spire(x, 0.106, 0.397, 0.88, 0.45))
+        let c = max2(spire(x, -1.748, 0.64, 0.54, 0.466), spire(x, 1.339, 0.696, 0.52, 0.46))
+        max2(max2(a, b), max2(c, 0.077))
+    } else if i == 2 {
+        let a = max2(spire(x, 0.734, 1.046, 1.098, 1.73), spire(x, 0.512, 0.704, 1.24, 0.58))
+        let b = max2(spire(x, 0.959, 0.728, 1.52, 0.727), spire(x, 1.16, 0.543, 1.3, 0.53))
+        let c = max2(spire(x, 0.272, 0.452, 0.82, 0.51), spire(x, 1.53, 0.734, 0.83, 0.75))
+        max2(max2(a, b), c)
+    } else if i == 3 {
+        let a = max2(spire(x, -1.335, 0.786, 0.69, 1.05), spire(x, -1.15, 0.608, 1.13, 0.716))
+        let b = max2(spire(x, -0.773, 0.312, 0.67, 0.63), spire(x, -1.744, 0.64, 0.56, 0.293))
+        max2(a, b)
+    } else if i == 4 {
+        let a = max2(0.045 + (x - 0.07) * 0.267, 0.146 - (x + 0.87) * 0.21)
+        max2(a, spire(x, 1.038, 0.393, 0.47, 0.6))
+    } else if i == 5 {
+        max2((-x - 0.69) * 0.36 + 0.176, (x - 0.72) * 0.295 + 0.154)
+    } else {
+        max2((-x - 1.052) * 0.49 + 0.128, (x - 1.30) * 0.32 + 0.055)
+    }
+}
+
+@sanctuary
+pub fn ridge(x: f64, i: i64) -> f64 {
+    let u = x + 11.645 * i.to_f64() + 17.47
+    let shape = massif(x, i)
+    let relief = if i == 0 { 0.55 } else if i <= 3 { 1.0 } else { 0.56 }
+    let rock = crag(u * 5.8) * 0.132 + crag(u * 14.57) * 0.086 + crag(u * 37.19) * 0.047
+    let scree = crag(u * 87.74) * 0.024 + crag(u * 173.13) * 0.012 + crag(u * 443.57) * 0.005
+    shape + (rock + scree) * relief
+}
+
+@export
+@sanctuary
+pub fn skyline(x: f64) -> f64 {
+    let mut i: i64 = 0
+    let mut crest = 0.0
+    while i < 7 {
+        crest = max2(crest, ridge(x, i) - level(i))
+        i += 1
+    }
+    crest
+}
+
+
+// ── Field photometer ─────────────────────────────────────────────────
+
+/// A local, fictional solar track over a 144-minute exposure. The time
+/// parameter is one at 06:54. It is independent of the film's frame rate.
+@export
+@sanctuary
+pub fn sun_x(time: f64) -> f64 { -0.607 + time * (0.468 + 0.086 * time) }
+
+@export
+@sanctuary
+pub fn sun_y(time: f64) -> f64 { -0.195 + time * (1.13 - 0.105 * time) }
+
+@sanctuary
+pub fn basis_points(n: i64) -> i64
+    ensures { k => k >= 0 && k <= 10000 }
+{
+    if n < 0 { 0 } else if n > 10000 { 10000 } else { n }
+}
+
+@export
+@sanctuary
+pub fn blocked(light: i64) -> i64
+    requires { light >= 0 && light <= 10000 }
+    ensures { shade => shade >= 0 && shade <= 10000 }
+{
+    10000 - light
+}
+
+/// Midpoint integration across the disc. Each vertical chord contributes
+/// exactly the length above the ridge. Terrain only, independent of clouds.
+@export
+@sanctuary
+pub fn meter(tick: i64) -> i64
+    ensures { v => v >= 0 && v <= 10000 }
+{
+    let time = shutter(tick).to_f64() / 1440.0
+    let a = sun_x(time)
+    let b = sun_y(time)
+    let mut full = 0.0
+    let mut lit = 0.0
+    let mut i: i64 = 0
+    while i < 48 {
+        let dx = SOLAR_RADIUS * (i.to_f64() - 23.5) / 24.0
+        let half = (sq(SOLAR_RADIUS) - sq(dx)).sqrt()
+        let crest = skyline(a + dx)
+        full = full + 2.0 * half
+        lit = lit + clamp(b + half - crest, 0.0, 2.0 * half)
+        i += 1
+    }
+    basis_points((lit * 10000.0 / full + 0.5).floor().to_i64())
+}
+
+/// Search in chronological order. An irregular skyline can expose a sliver
+/// of the disc, then hide it again, so this intentionally avoids bisection.
+@export
+@sanctuary
+pub fn first_light(limit: i64) -> i64
+    requires { limit >= 1 && limit <= 10000 }
+    ensures { t => t >= 0 && t <= 1440 }
+{
+    let mut t: i64 = 0
+    while t < 1440 {
+        if meter(t) >= limit { return shutter(t) }
+        t += 1
+    }
+    1440
+}
+
+// ── Geometry ──────────────────────────────────────────────────────────
+
+@sanctuary
+pub fn timber(i: i64) -> f64 {
+    if i == 4 { 0.022 } else if i == 5 { 0.064 } else { 0.245 }
+}
+
+/// A line of firs rooted on the mountain, with an irregular outline and
+/// tiered branches. Two staggered rows break up the regular spacing.
+@sanctuary
+pub fn fir(x: f64, y: f64, i: i64, scale: f64, offset: f64) -> bool {
+    let spacing = scale * 0.319
+    let row = x / spacing + offset
+    let id = row.floor()
+    let center = id + 0.36 + 0.28 * seed(id, offset)
+    let root = ridge((center - offset) * spacing, i)
+    if root <= 0.0 { return false }
+    let height = scale * (0.24 + 0.94 * sq(seed(id + 49.0, offset + 8.0)))
+    let a = (y - root) / height
+    if a > 1.0 || a < -0.28 { return false }
+    let w = (row - center) * spacing / height
+    let ring = fract(a * 13.0 + noise(row * 21.0, a * 40.0) * 0.55)
+    let edge = (1.0 - a) * (0.078 + 0.116 * sq(1.0 - ring))
+    let slope = w + a * 0.036 * (seed(id, 74.0) - 0.5)
+    slope.abs() < 0.008 + edge
+}
+
+@sanctuary
+pub fn forest(x: f64, y: f64, i: i64) -> bool {
+    let h = timber(i)
+    fir(x, y, i, h, 6.7) || fir(x, y, i, h * 0.61, 9.1)
+}
+
+/// 'mirror' changes the sign of the projected camera height. Reflected
+/// rays therefore see the physically correct shoreline for each range.
+@export
+@sanctuary
+pub fn range_at(x: f64, y: f64, mirror: f64) -> i64
+    ensures { layer => layer >= -1 && layer <= 6 }
+{
+    let mut i: i64 = 6
+    while i >= 0 {
+        let local = y + level(i) * mirror
+        if local >= 0.0 {
+            let top = massif(x, i)
+            let trees = if i >= 4 { timber(i) * 1.42 } else { 0.0 }
+            if local < top + 0.17 + trees && top > -0.17 {
+                let crest = ridge(x, i)
+                if local < crest { return i }
+                if i >= 4 && local < crest + trees && forest(x, local, i) { return i }
+            }
+        }
+        i -= 1
+    }
+    -1
+}
+
+/// A folded relief map on the exposed side of each mountain. Coarse
+/// drainage channels bend finer ridges. Derivatives resolve light-facing
+/// facets and snow holds preferentially on shelves.
+@sanctuary
+pub fn relief(x: f64, y: f64, i: i64) -> f64 {
+    let u = x + 3.73 * i.to_f64()
+    let center = if i == 2 { 0.733 } else if i == 3 { -1.33 } else { -0.764 }
+    let fan = (x - center) / (1.0 + sq((x - center) * 2.2)).sqrt()
+    let a = noise(u * 4.4 - y * 1.97, y * 4.17 + u * 1.83) - 0.5
+    let b = noise(u * 13.7 + y * 6.4, y * 13.48 - u * 5.8) - 0.5
+    let dx = a * 0.097 + b * 0.031
+    let v = u + dx + (y - 0.697) * fan * 1.18
+    let near = 1.0 - (noise(v * 8.6 + y * 1.38, y * 6.2) * 2.0 - 1.0).abs()
+    let fine = 1.0 - (noise(21.78 * v + a - 7.1 * y, y * 15.79 + b + v * 4.61) * 2.0 - 1.0).abs()
+    let line = 1.0 - (noise(47.87 * v + b + 22.1 * y, y * 36.431 + a - v * 19.0) * 2.0 - 1.0).abs()
+    let seam = noise(103.0 * v + a - 57.1 * y, y * 85.0 + 67.1 * v)
+    let wall = massif(x + dx + fan * (y - 0.63) * 0.68, i)
+    wall + 0.164 * a + 0.058 * b + near * 0.094 + fine * 0.031 + line * 0.012 + seam * 0.011 - y
+}
+
+/// Lake slopes. Short waves are compressed close to the far shore.
+/// Samples near the viewer displace the reflected ray by a wider angle.
+@sanctuary
+pub fn current(x: f64, distance: f64, time: f64) -> f64 {
+    let shore = 1.0 / (distance + 0.37)
+    let a = x * shore
+    let b = 65.0 * shore
+    let long = noise(a * 5.1 + time * 3.7, b + time * 6.0)
+    let mid = noise(a * 18.7 - 7.0 * time, 1.93 * b + long * 1.67)
+    let spray = noise(a * 34.5 + time * 13.0, 4.4 * b + mid * 0.81 - time * 4.5)
+    (long - 0.5) * 0.9 + (mid - 0.5) * 0.66 + (spray - 0.5) * 0.42
+}
+
+
+// ── Atmosphere and colour ─────────────────────────────────────────────
+
+/// Compress the brightest highlights of the virtual film. Inputs are in
+/// display-light units. Dither is shared by the three channels.
+@sanctuary
+pub fn print_channel(x: f64, dither: f64) -> i64
+    ensures { value => value >= 0 && value <= 255 }
+{
+    let r = if x < 0.84 { x } else { 1.0 - 0.16 / (1.0 + 6.25 * (x - 0.84)) }
+    channel((r * 255.0 + dither + 0.5).floor().to_i64())
+}
+
+@sanctuary
+pub fn stars(x: f64, y: f64, aperture: f64) -> f64 {
+    let u = x * 29.0
+    let v = y * 29.0
+    let a = u.floor()
+    let b = v.floor()
+    let w = seed(a, b)
+    if w < 0.86 { return 0.0 }
+    let dx = fract(u) - 0.16 - 0.68 * seed(a + 78.0, b)
+    let dy = fract(v) - 0.16 - 0.68 * seed(a, b - 68.0)
+    let r = dx * dx + dy * dy
+    let radius = 0.0007 + sq(aperture * 13.0)
+    sq((w - 0.86) * 7.1) * sq(0.00082 / (radius + r))
+}
+
+/// Horizon perspective compresses the cloud field. Rolling the small
+/// vortices along a second direction keeps a time lapse from looking rigid.
+@sanctuary
+pub fn vapor(x: f64, y: f64, t: f64) -> f64 {
+    let f = 1.0 / (0.43 + y)
+    let u = x * f + t * 0.92
+    let v = 3.1 * f + 0.18 * t
+    let a = fbm(u * 1.86, v * 2.23)
+    let b = fbm(u * 7.47 - 1.2 * t + 1.54 * a, v * 9.49 + 2.1 * a)
+    let c = noise(u * 37.3 + b * 4.42, v * 43.4 + a * 3.42)
+    let salt = noise(u * 103.4 + c * 1.82, v * 98.4 + b * 1.47)
+    0.668 * a + 0.234 * b + 0.071 * c + 0.027 * salt
+}
+
+/// The last aurora of the night. A folded band is integrated in nine
+/// thin, luminous sheets. Sightlines fan out toward the zenith. Violet
+/// light persists above the shorter green rays.
+@sanctuary
+pub fn curtains(x: f64, y: f64, time: f64, high: f64) -> f64 {
+    let u = (x - 0.13) * (1.0 - 0.23 * y) + 0.38 * time
+    let mut out = 0.0
+    let mut i: i64 = 0
+    while i < 9 {
+        let z = i.to_f64() * 0.125
+        let q = u + 0.228 * z + 0.067 * noise(u * 2.7 + z, 7.0 + time)
+        let curve = noise(q * 1.63 + 0.69, 1.1 + z * 0.48 + 1.31 * time)
+        let fold = noise(q * 5.03 + curve, 3.4 - 0.68 * z + 0.87 * time)
+        let arch = 0.366 + 0.58 * curve + 0.196 * fold + 0.218 * (x - 0.17) * (z - 0.31)
+        let d = y - arch - high + 0.049 * (noise(q * 9.0 + 1.5 * fold, time * 2.41 + z) - 0.5)
+        let grain_a = noise(q * 54.0 + z * 0.49, 7.0 + time * 8.1)
+        let grain_b = noise(q * 194.0 + z * 0.33, 6.0 + time * 11.0)
+        let power = 0.092 + 0.87 * sq(grain_a) + 0.34 * grain_b
+        let width = 2.96 + 4.71 * noise(q * 4.06, 12.14 + z)
+        let weight = step(-0.056, 0.034, d) * fade(width * max2(0.0, d))
+        out = out + power * weight * (0.62 + 0.74 * fold)
+        i += 1
+    }
+    out * 0.212
+}
+
+/// Project a direction into the valley. Wind, cloud amount and snow cover are dimensionless in [0,1].
+@sanctuary
+pub fn shade(
+    u: f64, v: f64, aperture: f64, time: f64, wind: f64, clouds: f64, snow: f64,
+    slope_x: f64, slope_y: f64, glint: f64
+) -> i64
+    ensures { p => p >= 0 && p <= 16777215 }
+{
+    let t = sat(time)
+    let morning = step(0.018, 0.376, t)
+    let noon = step(0.433, 0.92, t)
+    let amber = step(0.143, 0.408, t) * (1.0 - noon)
+    let sun = sun_x(t)
+    let elevation = sun_y(t)
+    let mut x: f64 = u
+    let mut y = v - HORIZON
+    let mut i = range_at(x, y, 1.0)
+    let water = i < 0 && y < 0.0
+    let distance = max2(-y, 0.0)
+    let mut mirror = 1.0
+    let mut wave = 0.0
+    if water {
+        mirror = -1.0
+        wave = current(x, distance, t)
+        let amount = sat(wind) * distance * (0.095 + 0.58 * distance)
+        y = max2(0.0001, distance + wave * amount + slope_y)
+        x = u + slope_x + (noise(12.0 * u + t, 183.0 * distance - t * 4.2) - 0.5) * 0.21 * amount
+        i = range_at(x, y, mirror)
+    }
+    let dx = x - sun
+    let dy = y - elevation
+    let rr = sq(dx) + sq(dy)
+    let radial = rr.sqrt()
+    let penumbra = fade(radial * 2.71)
+    let disc = step(SOLAR_RADIUS + aperture, SOLAR_RADIUS - aperture, radial)
+    let mut red = 0.0
+    let mut green = 0.0
+    let mut blue = 0.0
+
+    if i < 0 {
+        // Sky radiance and optically thin high clouds.
+        let height = sat((y - 0.073) * 0.918)
+        let a = 1.0 - sq(1.0 - height)
+        let crown = sq(height)
+        let glow = fade(sq(dy * 2.78) + sq(dx * 0.69))
+        let zenith_r = 0.012 + 0.089 * morning + 0.054 * noon
+        let zenith_g = 0.043 + 0.233 * morning + 0.212 * noon
+        let zenith_b = 0.115 + 0.324 * morning + 0.197 * noon
+        red = mix(0.23 + 0.851 * morning - 0.41 * noon, zenith_r, a)
+        green = mix(0.34 + 0.376 * morning + 0.112 * noon, zenith_g, a)
+        blue = mix(0.537 - 0.204 * morning + 0.536 * noon, zenith_b, a)
+        red = red + amber * (0.279 * glow + 0.084 * (1.0 - crown))
+        green = green + amber * (0.091 * glow + 0.051 * (1.0 - crown))
+        blue = blue + 0.059 * glow + 0.054 * amber * a
+
+        let cloud = vapor(x, y, t)
+        let coverage = step(0.699 - clouds * 0.389, 0.805 - clouds * 0.374, cloud)
+        let high = step(0.48, 0.64, cloud)
+        let shadow = step(0.57, 0.79, cloud)
+        let body = (0.17 + 0.45 * morning + 0.448 * noon) * (1.0 - 0.42 * shadow)
+        let fringe = (1.0 - high + 0.51 * shadow) * amber
+        let cr = 0.075 + body * 0.94 + 0.243 * fringe + 0.237 * glow * amber
+        let cg = 0.105 + body * (0.71 + 0.24 * noon) + 0.074 * fringe
+        let cb = 0.211 + body * (0.5 + 0.26 * noon)
+        red = mix(red, cr, coverage * 0.92)
+        green = mix(green, cg, coverage * 0.92)
+        blue = mix(blue, cb, coverage * 0.92)
+
+        let night = 1.0 - step(0.025, 0.261, t)
+        if night > 0.0 {
+            let sky = night * (1.0 - 0.917 * coverage)
+            let green_arc = curtains(x, y, t, 0.0) * sky
+            let high_arc = curtains(x, y, t, 0.163) * sky
+            let veil = step(0.34, 0.71, fbm(4.2 * x + 7.1, 4.8 * y - 5.6))
+            let dust = fade(4.2 * sq(y + 0.63 * x - 0.53)) * veil * sky
+            red = red + 0.055 * green_arc + 0.391 * high_arc + 0.071 * dust
+            green = green + 0.982 * green_arc + 0.103 * high_arc + 0.097 * dust
+            blue = blue + 0.724 * green_arc + 0.427 * high_arc + 0.124 * dust
+        }
+        let starlight = if morning < 1.0 {
+            let points = stars(x, y, aperture) + 0.52 * stars(1.85 * x, 1.85 * y, aperture * 1.85)
+            1.89 * points * (1.0 - morning) * (1.0 - coverage) * a
+        } else { 0.0 }
+        let scatter = (0.33 * penumbra + 0.66 * fade(radial * 11.0)) * (1.0 - coverage * 0.33)
+        let inner = fade(radial * 22.0) * 1.61
+        let light = 0.62 * morning + 0.46 * amber
+        let solar = (disc * 3.2 + inner) * (1.0 - 0.72 * coverage)
+        red = red + starlight + scatter * light * 1.31 + solar
+        green = green + starlight + scatter * light * 0.886 + solar * 0.83
+        blue = blue + starlight + scatter * light * 0.334 + solar * 0.6
+    } else {
+        let local = y + mirror * level(i)
+        let layer = i.to_f64()
+        let height = sat(local)
+        let mist = fade(sq(local * 5.7))
+        let haze = sat(0.761 - layer * 0.143 - 0.277 * height + 0.164 * mist)
+        let distance_fog = (0.361 + 0.626 * morning) * (1.0 - 0.25 * noon)
+        let haze_r = (0.382 + 0.176 * morning + 0.291 * amber) * distance_fog
+        let haze_g = (0.561 + 0.09 * morning + 0.036 * amber) * distance_fog
+        let haze_b = (0.818 - 0.074 * morning - 0.187 * amber) * distance_fog
+        let wax = 0.408 + 0.451 * morning + 0.164 * noon
+
+        if i <= 3 {
+            let e = max2(0.00071, aperture * 0.67)
+            let center = relief(x, local, i)
+            let gx = (center - relief(x + e, local, i)) / e
+            let gy = (center - relief(x, local + e, i)) / e
+            let mag = 1.0 / (gx * gx + gy * gy + 1.14).sqrt()
+            let strata = noise(x * 218.9 + local * 91.7, local * 113.4 - x * 55.0) - 0.5
+            let nx = gx * mag + strata * 0.263
+            let ny = gy * mag
+            let nz = mag
+            let noise_a = fbm(x * 34.1 + layer, local * 18.63)
+            let stone = noise(x * 244.0, local * 355.0)
+            let grit = (stone - 0.5) * 0.083 + (noise_a - 0.5) * 0.294
+            let altitude = local + (3.0 - layer) * 0.079
+            let accumulation = altitude + ny * 0.306 + 0.167 * nz + grit * 1.49
+            let ice = step(1.122 - snow * 0.696, 1.289 - snow * 0.763, accumulation)
+            let sunlit = sat(-nx * (0.91 - 0.36 * noon) + ny * (0.14 + 0.46 * noon) - nz * (0.087 - 0.15 * noon))
+            let boundary = 1.079 - 1.471 * t + noise_a * 0.112 + 0.054 * x
+            let morning_line = step(boundary - 0.092, boundary + 0.127, altitude)
+            let direct = morning_line * sunlit * step(0.081, 0.373, t)
+            let glow = 1.0 - step(0.41, 0.79, t)
+            let light = direct * (0.419 + 0.512 * ice)
+            let northern = (1.0 - morning) * (0.12 * ice + 0.016) * sat(0.6 * ny - nx * 0.75)
+            let base = (0.129 + 0.063 * ny + 0.087 * nz + grit + 0.319 * ice) * wax + northern
+            red = base * 0.56 + light * (1.11 + 0.36 * glow)
+            green = base * 0.86 + light * (0.997 - 0.326 * glow)
+            blue = base * 1.33 + light * (0.944 - 0.653 * glow)
+        } else {
+            // The nearer slopes are cooled by the sky above the snowline.
+            let fir_mass = fbm(21.0 * x + layer, local * 17.0)
+            let leaves = noise(x * 247.0, 66.0 * local + 1.4 * fir_mass)
+            let dusk = (0.083 - 0.022 * (layer - 4.0)) * wax
+            let base = dusk * (0.471 + 0.51 * leaves + 0.79 * fir_mass)
+            let frost = step(0.75, 1.0, snow) * step(0.506, 0.9, 0.72 * fir_mass + 0.314 * leaves) * wax * 0.32
+            red = base * 0.619 + frost * 0.18
+            green = base * 1.267 + frost * 0.237
+            blue = base * 1.523 + frost * 0.299
+        }
+        red = mix(red, haze_r, haze)
+        green = mix(green, haze_g, haze)
+        blue = mix(blue, haze_b, haze)
+        // Valley haze lies between the ridges. Light spills over the crest.
+        let corona = fade(6.8 * radial)
+        let air = (0.105 + 0.724 * amber + 0.298 * noon) * (0.98 - layer * 0.117)
+        let halo = (0.52 * penumbra + 0.67 * corona) * air
+        let plume = fbm(x * 4.28 + 2.4 * t + layer, local * 32.0 + 1.9 * t)
+        let fog = step(0.367, 0.789, plume) * fade(sq((local - 0.063) * 8.1)) * (0.34 - 0.046 * layer)
+        let fog_lum = fog * (0.42 + 0.55 * morning)
+        red = red + halo * 0.874 + fog_lum * (0.73 + 0.12 * amber)
+        green = green + halo * 0.486 + fog_lum * 0.741
+        blue = blue + halo * 0.151 + fog_lum * 0.764
+    }
+
+    if water {
+        let deep = step(0.0, 1.18, distance)
+        let fresnel = 0.872 - 0.398 * deep + wave * 0.18 * wind
+        let shimmer = step(0.315, 0.67, wave) * wind
+        let shine = fade(sq(dx / (0.029 + 0.29 * distance)) + sq(dy * 2.8))
+        let glitter = shine * (shimmer * 0.7 + 0.081) * step(0.32, 0.48, t)
+        let tint = (0.041 + 0.092 * morning + 0.087 * noon) * (1.0 - fresnel)
+        red = red * fresnel * 0.906 + tint * 0.184 + glitter * 1.28 + glint * (0.476 + morning * 0.498)
+        green = green * fresnel * 0.997 + tint * 1.078 + glitter * 0.94 + glint * (0.621 + morning * 0.287)
+        blue = blue * fresnel * 1.047 + tint * 1.457 + glitter * 0.454 + glint * 0.706
+    }
+    let vignette = 1.0 - 0.139 * step(0.7, 2.37, (u * u + v * v).sqrt())
+    let dither = (seed((u * 3817.0).floor(), (v * 3817.0).floor()) - 0.5) * 2.6
+    let r = print_channel(red * vignette, dither)
+    let g = print_channel(green * vignette, dither)
+    let b = print_channel(blue * vignette, dither)
+    rgb24(r, g, b)
+}
+
+
+@export
+@sanctuary
+pub fn radiance(
+    u: f64, v: f64, aperture: f64, time: f64, wind: f64, clouds: f64, snow: f64
+) -> i64
+    ensures { p => p >= 0 && p <= 16777215 }
+{
+    shade(u, v, aperture, time, wind, clouds, snow, 0.0, 0.0, 0.0)
+}
+
+/// A box filter on the developed samples. Keeping the channels separate
+/// prevents carry between bytes when bright snow touches a dark branch.
+@sanctuary
+pub fn mean4(a: i64, b: i64, c: i64, d: i64) -> i64
+    requires { a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255 }
+    ensures { value => value >= 0 && value <= 255 }
+{
+    (a + b + c + d + 2) / 4
+}
+
+@export
+@sanctuary
+pub fn develop(x: f64, y: f64, px: f64, t: f64, wind: f64, clouds: f64, snow: f64) -> i64
+    ensures { color => color >= 0 && color <= 16777215 }
+{
+    let r = px * 0.25
+    let h = px * 0.5
+    let a = radiance(x - r, y + r, h, t, wind, clouds, snow)
+    let b = radiance(x + r, y + r, h, t, wind, clouds, snow)
+    let c = radiance(x - r, y - r, h, t, wind, clouds, snow)
+    let d = radiance(x + r, y - r, h, t, wind, clouds, snow)
+    rgb24(
+        mean4(red_byte(a), red_byte(b), red_byte(c), red_byte(d)),
+        mean4(green_byte(a), green_byte(b), green_byte(c), green_byte(d)),
+        mean4(blue_byte(a), blue_byte(b), blue_byte(c), blue_byte(d))
+    )
+}
+
+
+// ── Skip a stone ───────────────────────────────────────────────────────
+
+/// The impact schedule is exact in milliseconds and millimetres. Three
+/// flights last 580, 410 and 290 ms at 5.1, 4.1 and 3.3 m/s horizontally.
+/// A fresh throw replaces the previous one. The fourth impact sinks.
+@export
+@sanctuary
+pub fn impact_ms(k: i64) -> i64
+    requires { k >= 0 && k <= 3 }
+    ensures { t => t >= 0 && t <= 1280 }
+{
+    if k == 0 { 0 } else if k == 1 { 580 } else if k == 2 { 990 } else { 1280 }
+}
+
+@export
+@sanctuary
+pub fn travel_mm(k: i64) -> i64
+    requires { k >= 0 && k <= 3 }
+    ensures { d => d >= 0 && d <= 5596 }
+{
+    if k == 0 { 0 } else if k == 1 { 2958 } else if k == 2 { 4639 } else { 5596 }
+}
+
+@export
+@sanctuary
+pub fn energy(k: i64) -> i64
+    requires { k >= 0 && k <= 3 }
+    ensures { e => e >= 1 && e <= 8 }
+{
+    if k == 0 { 8 } else if k == 1 { 4 } else if k == 2 { 2 } else { 1 }
+}
+
+/// Peak height of the flight follows from the two contact times.
+@export
+@sanctuary
+pub fn flight(age: f64, period: f64) -> f64 {
+    max2(0.0, 4.905 * age * (period - age))
+}
+
+@sanctuary
+pub fn cycle(t: f64) -> f64 {
+    let a = 2.0 * fract(t + 0.5) - 1.0
+    let p = 4.0 * a * (1.0 - a.abs())
+    p * (0.775 + 0.225 * p.abs())
+}
+
+/// The packet centre and phase advance at different speeds. The packet
+/// widens and loses energy with both age and distance from the contact.
+@export
+@sanctuary
+pub fn swell(radius: f64, age: f64) -> f64 {
+    if age <= 0.0 || age >= 3.6 { return 0.0 }
+    let q = (radius - age * 0.89 - 0.049) / (0.103 + 0.138 * age)
+    if q.abs() > 2.21 { return 0.0 }
+    let a = cycle(radius * 5.37 - age * 6.99 + sq(q) * 0.062)
+    let packet = fade(q * q + age * 0.618) * step(3.6, 2.51, age)
+    a * packet / (1.0 + 0.35 * radius)
+}
+
+/// A short dry strike and a tail of spray for the optional interactive
+/// sound. The sample is generated from scratch, so the host only needs a
+/// mono buffer and a scheduler. The native film adds wind and bird calls.
+@export
+@sanctuary
+pub fn droplet(seconds: f64) -> f64 {
+    if seconds < 0.0 || seconds > 0.48 { return 0.0 }
+    let t = seconds
+    let pressure = cycle(t * (139.0 + 730.0 * t)) * fade(t * 37.0)
+    let bubbles = cycle(t * (282.0 + 3217.0 * t)) * fade(t * 31.0)
+    let spray_a = (noise(t * 3250.0, 11.0) - 0.5) * fade(t * 18.0)
+    let spray_b = (noise(t * 8717.0, 71.0) - 0.5) * fade(t * 24.0)
+    let tail = fade(9.0 * t) * sq(cycle(22.0 * t)) * (noise(t * 1733.0, 7.2) - 0.5)
+    let attack = step(0.0, 0.003, t)
+    clamp(attack * (0.35 * pressure + 0.24 * bubbles + 0.31 * spray_a + 0.18 * spray_b + 0.26 * tail), -0.85, 0.85)
+}
+
+/// Positions are projected onto a horizontal plane, with the lens 1.42 m
+/// above it. The second coordinate is distance BELOW the image horizon.
+pub const EYE_M: f64 = 1.42
+pub const FOCAL: f64 = 2.18
+
+@export
+@sanctuary
+pub fn can_skip(u: f64, v: f64) -> bool {
+    HORIZON - v > 0.114 && range_at(u, v - HORIZON, 1.0) < 0
+}
+
+@sanctuary
+pub fn direction(hit_u: f64) -> f64 {
+    clamp(0.225 - 0.41 * hit_u, -0.749, 0.749)
+}
+
+/// Backlit spray particles. Each droplet follows its own small
+/// parabola from the impact point, then disappears under the surface.
+@sanctuary
+pub fn spray(dx: f64, dy: f64, age: f64, radius: f64, strength: f64) -> f64 {
+    if age < 0.0 || age > 0.57 || dx.abs() > 0.64 || dy.abs() > 0.47 { return 0.0 }
+    let mut bright = 0.0
+    let mut j: i64 = 0
+    while j < 22 {
+        let n = j.to_f64()
+        let vx = (seed(n + 6.0, 71.5) - 0.31) * 3.05 * strength
+        let vy = (0.53 + seed(n, 61.0) * 2.072) * strength
+        let off_x = (vx + 0.117) * age
+        let off_y = (vy - 4.905 * age) * age
+        if off_y >= 0.0 {
+            let dist = sq(dx - off_x) + sq(dy - off_y)
+            let w = radius + 0.004 + 0.009 * seed(n, 19.0)
+            bright = max2(bright, fade(2.1 * dist / sq(w)))
+        }
+        j += 1
+    }
+    bright
+}
+
+/// Return -1 for an untouched pixel. The studio can retain the underlying
+/// photograph and redraw only the changing rays, even on a large monitor.
+@export
+@sanctuary
+pub fn disturb(
+    u: f64, v: f64, px: f64, time: f64, wind: f64, clouds: f64, snow: f64,
+    hit_u: f64, hit_v: f64, clock: f64
+) -> i64
+    ensures { p => p >= -1 && p <= 16777215 }
+{
+    let d = HORIZON - v
+    let origin = HORIZON - hit_v
+    if d <= 0.019 || origin <= 0.1 || clock < 0.0 || clock >= 4.88 { return -1 }
+    let x = EYE_M * u / d
+    let z = EYE_M * FOCAL / d
+    let start_x = EYE_M * hit_u / origin
+    let start_z = EYE_M * FOCAL / origin
+    if z < start_z - 4.6 || z > start_z + 10.3 { return -1 }
+    let ax = direction(hit_u)
+    let az = (1.0 - sq(ax)).sqrt()
+    let mut gx = 0.0
+    let mut gy = 0.0
+    let mut shine = 0.0
+    let mut mist = 0.0
+    let mut rock = 0.0
+    let mut k: i64 = 0
+    while k < 4 {
+        let age = clock - impact_ms(k).to_f64() * 0.001
+        if age < 0.0 { break }
+        let run = travel_mm(k).to_f64() * 0.001
+        let cx = start_x + ax * run
+        let cz = start_z + az * run
+        let dx = x - cx
+        let dz = z - cz
+        let r = (dx * dx + dz * dz).sqrt()
+        let strength = (energy(k).to_f64() * 0.125).sqrt()
+        let slope = swell(r, age) * strength
+        let radial = slope / (r + 0.014)
+        gx = gx + dx * radial
+        gy = gy + dz * radial
+        shine = shine + sq(slope)
+        if age < 0.57 {
+            let local_x = u * cz / FOCAL - cx
+            let local_y = EYE_M - d * cz / FOCAL
+            let drop = spray(local_x, local_y, age, px * cz / FOCAL, strength)
+            mist = max2(mist, drop)
+        }
+        if k < 3 {
+            let period = (impact_ms(k + 1) - impact_ms(k)).to_f64() * 0.001
+            if age < period {
+                let length = (travel_mm(k + 1) - travel_mm(k)).to_f64() * 0.001
+                let along = age * length / period
+                let fx = cx + ax * along
+                let fz = cz + az * along
+                let a = u * fz / FOCAL - fx
+                let b = EYE_M - d * fz / FOCAL - flight(age, period)
+                rock = step(0.034 + px, 0.021, (a * a + b * b * 2.34).sqrt())
+            }
+        }
+        k += 1
+    }
+    if gx.abs() + gy.abs() + mist + rock < 0.002 { return -1 }
+    if range_at(u, -d, 1.0) >= 0 { return -1 }
+    let glint = shine * 0.63 + mist * 0.89 - rock * 1.56
+    shade(u, v, px, time, wind, clouds, snow, 0.103 * gx, 0.231 * gy, glint)
+}
+
+
+// ── The four views shared by the gallery and the studio ───────────────
+
+/// 0 time, 1 wind, 2 clouds, 3 snow, 4 half-height, 5 pan, 6 tilt.
+/// A smaller half-height gives a tighter composition.
+@export
+@sanctuary
+pub fn view_setting(view_id: i64, field: i64) -> f64 {
+    if view_id == 1 {
+        if field == 0 { 30.0 } else if field == 1 { 0.122 } else if field == 2 { 0.125 }
+        else if field == 3 { 0.87 } else if field == 4 { 1.0 } else { 0.0 }
+    } else if view_id == 2 {
+        if field == 0 { 630.0 } else if field == 1 { 0.101 } else if field == 2 { 0.47 }
+        else if field == 3 { 0.72 } else if field == 4 { 0.852 } else if field == 5 { -0.18 } else { 0.042 }
+    } else if view_id == 3 {
+        if field == 0 { 1136.0 } else if field == 1 { 0.44 } else if field == 2 { 0.24 }
+        else if field == 3 { 0.81 } else if field == 4 { 0.677 } else if field == 5 { 0.401 } else { 0.266 }
+    } else {
+        if field == 0 { 772.0 } else if field == 1 { 0.175 } else if field == 2 { 0.435 }
+        else if field == 3 { 0.63 } else if field == 4 { 1.0 } else { 0.0 }
+    }
+}
+
+// ── Executable checks, also run in Stone's reference interpreter ──────
+
+test "the field clock is bounded from 04:30 to 06:54" {
+    assert shutter(-31) == 0
+    assert shutter(5000) == 1440
+    assert clock_minutes(0) == 270
+    assert clock_minutes(630) == 333
+    assert clock_minutes(1440) == 414
+}
+
+test "a complete RGB word survives packing and film averaging" {
+    let word = rgb24(225, 57, 32)
+    assert red_byte(word) == 225
+    assert green_byte(word) == 57
+    assert blue_byte(word) == 32
+    assert mean4(0, 0, 255, 255) == 128
+    assert mean4(255, 255, 255, 255) == 255
+    assert channel(-3) == 0 && channel(400) == 255
+}
+
+test "the first visible sliver arrives at tick 545" {
+    assert meter(544) == 0
+    assert meter(545) > 0
+}
+
+test "the whole disc clears the pass at tick 714" {
+    let a = meter(629)
+    let b = meter(630)
+    assert a < 5000 && b >= 5000
+    assert a + blocked(a) == 10000
+    assert meter(713) < 10000
+    assert meter(714) == 10000
+}
+
+test "the water camera reflects around each distinct shoreline" {
+    let a = 0.73
+    let y = 0.77
+    let mirror_y = y + 2.0 * level(2)
+    assert range_at(a, y, 1.0) == 2
+    assert range_at(a, mirror_y, -1.0) == 2
+    assert range_at(-1.33, 0.47, 1.0) == 3
+    assert range_at(-0.57, -0.645, 1.0) == -1
+}
+
+test "the firs and sky cannot be used as water" {
+    assert !can_skip(-1.46, -0.33)
+    assert !can_skip(0.09, 0.92)
+    assert can_skip(-0.57, -0.84)
+}
+
+test "impact distance, clock and energy change together" {
+    assert impact_ms(0) == 0 && travel_mm(0) == 0
+    assert travel_mm(3) == 5596 && impact_ms(3) == 1280
+    let mut i: i64 = 1
+    while i <= 3 {
+        assert impact_ms(i) > impact_ms(i - 1)
+        assert travel_mm(i) > travel_mm(i - 1)
+        assert energy(i) * 2 == energy(i - 1)
+        i += 1
+    }
+}
+
+test "ballistic endpoints and a finite wake" {
+    assert flight(0.0, 0.58) == 0.0
+    assert flight(0.58, 0.58) == 0.0
+    assert flight(0.29, 0.58) > 0.41
+    assert swell(0.49, 0.5) > 0.45
+    assert swell(0.0, -1.0) == 0.0
+    assert swell(0.49, 3.6) == 0.0
+}
+
+test "a skip only replaces affected rays" {
+    let spot = disturb(-0.57, -0.84, 0.003, 0.54, 0.19, 0.42, 0.76, -0.57, -0.84, 0.08)
+    assert spot > 0
+    assert disturb(0.05, 0.71, 0.003, 0.54, 0.19, 0.42, 0.76, -0.57, -0.84, 0.3) == -1
+    assert disturb(-0.57, -0.84, 0.003, 0.54, 0.19, 0.42, 0.76, -0.57, -0.84, 5.0) == -1
+}
+
+test "daylight and the predawn sky have distinct, deterministic samples" {
+    let a = radiance(-0.35, 0.82, 0.002, 0.015, 0.12, 0.1, 0.86)
+    let b = radiance(-0.35, 0.82, 0.002, 0.88, 0.12, 0.1, 0.86)
+    assert a > 0 && b > 0 && a != b
+    assert a == radiance(-0.35, 0.82, 0.002, 0.015, 0.12, 0.1, 0.86)
+    let c = develop(0.733, 0.742, 0.002, 0.55, 0.34, 0.12, 0.53)
+    assert c > 0 && c <= 16777215
+}
+
+
+test "the interactive splash starts and ends in silence" {
+    assert droplet(0.0) == 0.0
+    assert droplet(0.014).abs() > 0.055
+    assert droplet(0.49) == 0.0
+}
+

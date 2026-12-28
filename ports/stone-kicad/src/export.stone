@@ -1,0 +1,1438 @@
+/// Stone-KiCad Manufacturing & Visualization Export Engine (`export`)
+///
+/// 100% `@sanctuary` pure (`use geom`, `use pcb`), zero IO, zero FFI.
+/// - Zero-allocation direct-append numeric formatting via fused
+///   `out.push_str(table.slice_bytes(a, b))`, `view` POD slices, and
+///   contention-free multi-core `@sanctuary` `Parallel.chunk_collect`
+///   (thread-local digit lookup tables = zero atomic RC cache-line bouncing!).
+/// - RS-274X Gerber layer exporter (`export_gerber_layer`, `export_gerbers_fb_parallel`)
+/// - Excellon NC drill exporter (`export_excellon_drill`)
+/// - Multi-layer SVG 1.1 visual renderer (`export_pcb_svg`, `export_pcb_svg_layers`)
+///   supporting full-board and `--layers <csv>` filtered export.
+
+use geom
+use pcb
+use zones
+
+// ============================================================================
+// Pure Deterministic Zero-Allocation Direct-Append Numeric Formatting Helpers
+// ============================================================================
+
+const EXP_DIG1: str = "0123456789"
+const EXP_DIG2: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+/// Builds a 3000-byte lookup table `"000001002...999"` for zero-allocation 1..3-digit appends.
+@sanctuary
+fn exp_build_dig3() -> str {
+    let mut s = ""
+    let mut h: i64 = 0
+    while h < 10 {
+        let mut lo: i64 = 0
+        while lo < 100 {
+            s.push_str(EXP_DIG1.slice_bytes(h, h + 1))
+            let off: i64 = lo * 2
+            s.push_str(EXP_DIG2.slice_bytes(off, off + 2))
+            lo += 1
+        }
+        h += 1
+    }
+    s
+}
+
+/// Builds a 4000-byte lookup table `".000.001.002...999"` for single-memcpy `.ddd` fractional appends.
+@sanctuary
+fn exp_build_dot3() -> str {
+    let mut s = ""
+    let mut h: i64 = 0
+    while h < 10 {
+        let mut lo: i64 = 0
+        while lo < 100 {
+            s.push_str(".")
+            s.push_str(EXP_DIG1.slice_bytes(h, h + 1))
+            let off: i64 = lo * 2
+            s.push_str(EXP_DIG2.slice_bytes(off, off + 2))
+            lo += 1
+        }
+        h += 1
+    }
+    s
+}
+
+/// Appends a non-negative `i64` directly to `out` with ZERO `.to_str()` / heap allocations.
+@inline
+@sanctuary
+fn exp_push_u64_fast(mut out: str, mag_in: i64, dig3: str) -> () {
+    let mut mag: i64 = mag_in
+    if mag < 1000 {
+        let off: i64 = mag * 3
+        if mag < 10 {
+            out.push_str(dig3.slice_bytes(off + 2, off + 3))
+        } else if mag < 100 {
+            out.push_str(dig3.slice_bytes(off + 1, off + 3))
+        } else {
+            out.push_str(dig3.slice_bytes(off, off + 3))
+        }
+        return ()
+    }
+    if mag < 1000000 {
+        let hi: i64 = mag / 1000
+        let lo: i64 = mag - hi * 1000
+        let hoff: i64 = hi * 3
+        if hi < 10 {
+            out.push_str(dig3.slice_bytes(hoff + 2, hoff + 3))
+        } else if hi < 100 {
+            out.push_str(dig3.slice_bytes(hoff + 1, hoff + 3))
+        } else {
+            out.push_str(dig3.slice_bytes(hoff, hoff + 3))
+        }
+        let loff: i64 = lo * 3
+        out.push_str(dig3.slice_bytes(loff, loff + 3))
+        return ()
+    }
+    if mag < 1000000000 {
+        let hi: i64 = mag / 1000000
+        let rem: i64 = mag - hi * 1000000
+        let mid: i64 = rem / 1000
+        let lo: i64 = rem - mid * 1000
+        let hoff: i64 = hi * 3
+        if hi < 10 {
+            out.push_str(dig3.slice_bytes(hoff + 2, hoff + 3))
+        } else if hi < 100 {
+            out.push_str(dig3.slice_bytes(hoff + 1, hoff + 3))
+        } else {
+            out.push_str(dig3.slice_bytes(hoff, hoff + 3))
+        }
+        let moff: i64 = mid * 3
+        out.push_str(dig3.slice_bytes(moff, moff + 3))
+        let loff: i64 = lo * 3
+        out.push_str(dig3.slice_bytes(loff, loff + 3))
+        return ()
+    }
+    // Very large non-negative integers (>= 10^9) without `.to_str()` allocation
+    let mut div: i64 = 1000000000
+    while mag / div >= 1000 {
+        div = div * 1000
+    }
+    let top: i64 = mag / div
+    let toff: i64 = top * 3
+    if top < 10 {
+        out.push_str(dig3.slice_bytes(toff + 2, toff + 3))
+    } else if top < 100 {
+        out.push_str(dig3.slice_bytes(toff + 1, toff + 3))
+    } else {
+        out.push_str(dig3.slice_bytes(toff, toff + 3))
+    }
+    mag = mag - top * div
+    while div >= 1000 {
+        div = div / 1000
+        let grp: i64 = mag / div
+        mag = mag - grp * div
+        let goff: i64 = grp * 3
+        out.push_str(dig3.slice_bytes(goff, goff + 3))
+    }
+}
+
+/// Appends a signed `i64` directly to `out` with ZERO `.to_str()` / heap allocations.
+@inline
+@sanctuary
+fn exp_push_i64_fast(mut out: str, v: i64, dig3: str) -> () {
+    if v < 0 {
+        out.push_str("-")
+        if v == -9223372036854775807 - 1 {
+            out.push_str("9223372036854775808")
+            return ()
+        }
+        exp_push_u64_fast(mut out, 0 - v, dig3)
+    } else {
+        exp_push_u64_fast(mut out, v, dig3)
+    }
+}
+
+/// Appends a finite `f64` formatted to 3 decimal places (`0.000`, never `-0.000`) directly to `out`.
+/// Fast inline path handles `[0, 999.999]` without nested calls and with ZERO heap allocations!
+@inline
+@sanctuary
+fn exp_push_fixed3_fast(mut out: str, v: f64, dig3: str, dot3: str) -> () {
+    if !v.is_finite() {
+        out.push_str("0.000")
+        return ()
+    }
+    let clamped: f64 = if v > 1.0e11 {
+        1.0e11
+    } else if v < -1.0e11 {
+        -1.0e11
+    } else {
+        v
+    }
+    let scaled: i64 = (clamped * 1000.0).round().to_i64()
+    if scaled == 0 {
+        out.push_str("0.000")
+        return ()
+    }
+    let mut mag: i64 = scaled
+    if scaled < 0 {
+        out.push_str("-")
+        mag = 0 - scaled
+    }
+    let whole: i64 = mag / 1000
+    let frac: i64 = mag - whole * 1000
+    if whole < 1000 {
+        let woff: i64 = whole * 3
+        if whole < 10 {
+            out.push_str(dig3.slice_bytes(woff + 2, woff + 3))
+        } else if whole < 100 {
+            out.push_str(dig3.slice_bytes(woff + 1, woff + 3))
+        } else {
+            out.push_str(dig3.slice_bytes(woff, woff + 3))
+        }
+    } else {
+        exp_push_u64_fast(mut out, whole, dig3)
+    }
+    let foff: i64 = frac * 4
+    out.push_str(dot3.slice_bytes(foff, foff + 4))
+}
+
+/// Appends a finite `f64` formatted to 4 decimal places (`0.0000`, never `-0.0000`) directly to `out`.
+@inline
+@sanctuary
+fn exp_push_fixed4_fast(mut out: str, v: f64, dig3: str) -> () {
+    if !v.is_finite() {
+        out.push_str("0.0000")
+        return ()
+    }
+    let clamped: f64 = if v > 1.0e11 {
+        1.0e11
+    } else if v < -1.0e11 {
+        -1.0e11
+    } else {
+        v
+    }
+    let scaled: i64 = (clamped * 10000.0).round().to_i64()
+    if scaled == 0 {
+        out.push_str("0.0000")
+        return ()
+    }
+    let mut mag: i64 = scaled
+    if scaled < 0 {
+        out.push_str("-")
+        mag = 0 - scaled
+    }
+    let whole: i64 = mag / 10000
+    let frac: i64 = mag - whole * 10000
+    exp_push_u64_fast(mut out, whole, dig3)
+    out.push_str(".")
+    let hi2: i64 = frac / 100
+    let lo2: i64 = frac - hi2 * 100
+    let hoff: i64 = hi2 * 2
+    let loff: i64 = lo2 * 2
+    out.push_str(EXP_DIG2.slice_bytes(hoff, hoff + 2))
+    out.push_str(EXP_DIG2.slice_bytes(loff, loff + 2))
+}
+
+/// Converts a millimeter coordinate to integer `10^-6 mm` (nanometer) Gerber units.
+@inline
+@sanctuary
+fn mm_to_gerber_nm(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0
+    }
+    (v * 1000000.0).round().to_i64()
+}
+
+/// Appends a Gerber `X<nx>Y<ny>D0<cmd>*\n` command directly into `out` with zero allocations.
+@inline
+@sanctuary
+fn exp_push_gerber_xy(mut out: str, x: f64, y: f64, suffix: str, dig3: str) -> () {
+    out.push_str("X")
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(x), dig3)
+    out.push_str("Y")
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(y), dig3)
+    out.push_str(suffix)
+}
+
+/// Packs an aperture specification into a collision-free 64-bit integer key.
+/// `kind == 0` -> circle `(diam)`, `kind == 1` -> rectangle `(w, h)` quantized to `0.0001 mm`.
+@inline
+@sanctuary
+fn aperture_key(kind: i64, w: f64, h: f64) -> i64 {
+    let mut qw: i64 = (w * 10000.0).round().to_i64()
+    if qw < 1 { qw = 1 }
+    let mut qh: i64 = (h * 10000.0).round().to_i64()
+    if qh < 1 { qh = 1 }
+    let ku: u64 = (kind & 3).to_u64()
+    let wu: u64 = (qw & 16777215).to_u64()
+    let hu: u64 = (qh & 16777215).to_u64()
+    ((ku << 48u64) | (wu << 24u64) | hu).to_i64()
+}
+
+/// Parses a comma-separated `--layers` list (e.g. `"F.Cu,B.Cu,Edge.Cuts"`) into an `LSET` bitmask.
+/// Returns `0u64` if `layers_csv` is empty (meaning export all layers).
+@sanctuary
+pub fn parse_layer_list_mask(layers_csv: str) -> u64 {
+    if layers_csv.is_empty() {
+        return 0u64
+    }
+    let parts: Vec<str> = layers_csv.split(",")
+    let n: i64 = parts.len().to_i64()
+    let mut mask: u64 = 0u64
+    let mut i: i64 = 0
+    while i < n {
+        let name = parts[i].trim()
+        if !name.is_empty() {
+            mask = mask | layer_name_to_mask(name)
+        }
+        i += 1
+    }
+    mask
+}
+
+/// Maps a copper/profile layer bitmask to its Gerber X2 `%TF.FileFunction,...*%` attribute.
+@sanctuary
+fn gerber_file_function(layer_mask: u64, layer_name: str, has_inner: bool) -> str {
+    if (layer_mask & LAYER_F_CU) != 0u64 {
+        "Copper,L1,Top"
+    } else if (layer_mask & LAYER_IN1_CU) != 0u64 {
+        "Copper,L2,Inr"
+    } else if (layer_mask & LAYER_IN2_CU) != 0u64 {
+        "Copper,L3,Inr"
+    } else if (layer_mask & LAYER_IN3_CU) != 0u64 {
+        "Copper,L4,Inr"
+    } else if (layer_mask & LAYER_IN4_CU) != 0u64 {
+        "Copper,L5,Inr"
+    } else if (layer_mask & LAYER_B_CU) != 0u64 {
+        if has_inner {
+            "Copper,L6,Bot"
+        } else {
+            "Copper,L2,Bot"
+        }
+    } else if (layer_mask & LAYER_EDGE_CUTS) != 0u64 {
+        "Profile,NP"
+    } else {
+        "Copper," + layer_name
+    }
+}
+
+// ============================================================================
+// 1. RS-274X Gerber Layer Exporter
+// ============================================================================
+
+/// Exports a single copper or technical layer of `board` to valid RS-274X Gerber format.
+@sanctuary
+pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) -> str {
+    let eff_name = if layer_name.is_empty() {
+        layer_mask_to_name(layer_mask)
+    } else {
+        layer_name.clone()
+    }
+    let track_cnt: i64 = board.tracks.len().to_i64()
+    let via_cnt: i64 = board.vias.len().to_i64()
+    let pad_cnt: i64 = board.pads.len().to_i64()
+    let zone_cnt: i64 = board.zones.len().to_i64()
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+
+    let dig3 = exp_build_dig3()
+
+    let inner_mask: u64 = LAYER_IN1_CU | LAYER_IN2_CU | LAYER_IN3_CU | LAYER_IN4_CU
+    let mut has_inner: bool = false
+    let mut ti: i64 = 0
+    while ti < track_cnt {
+        if (tracks_v[ti].layer_mask & inner_mask) != 0u64 {
+            has_inner = true
+            break
+        }
+        ti += 1
+    }
+
+    let mut ap_map: Map<i64, i64> = Map.new()
+    let mut ap_kind: Vec<i64> = Vec.with_capacity(16)
+    let mut ap_w: Vec<f64> = Vec.with_capacity(16)
+    let mut ap_h: Vec<f64> = Vec.with_capacity(16)
+
+    let mut match_track_idx: Vec<i64> = Vec.with_capacity(track_cnt / 2 + 16)
+    let mut match_track_ap: Vec<i64> = Vec.with_capacity(track_cnt / 2 + 16)
+    ti = 0
+    while ti < track_cnt {
+        if (tracks_v[ti].layer_mask & layer_mask) != 0u64 {
+            let tw: f64 = tracks_v[ti].width
+            let w: f64 = if tw > 0.0 { tw } else { 0.15 }
+            let key: i64 = aperture_key(0, w, w)
+            let mut dcode: i64 = ap_map.get_or(key, -1)
+            if dcode < 0 {
+                dcode = 10 + ap_kind.len().to_i64()
+                let _ = ap_map.insert(key, dcode)
+                ap_kind.push(0)
+                ap_w.push(w)
+                ap_h.push(w)
+            }
+            match_track_idx.push(ti)
+            match_track_ap.push(dcode)
+        }
+        ti += 1
+    }
+
+    let mut match_via_idx: Vec<i64> = Vec.with_capacity(via_cnt)
+    let mut match_via_ap: Vec<i64> = Vec.with_capacity(via_cnt)
+    let mut vi: i64 = 0
+    while vi < via_cnt {
+        if (vias_v[vi].layer_mask & layer_mask) != 0u64 {
+            let vsz: f64 = vias_v[vi].size
+            let sz: f64 = if vsz > 0.0 { vsz } else { 0.6 }
+            let key: i64 = aperture_key(0, sz, sz)
+            let mut dcode: i64 = ap_map.get_or(key, -1)
+            if dcode < 0 {
+                dcode = 10 + ap_kind.len().to_i64()
+                let _ = ap_map.insert(key, dcode)
+                ap_kind.push(0)
+                ap_w.push(sz)
+                ap_h.push(sz)
+            }
+            match_via_idx.push(vi)
+            match_via_ap.push(dcode)
+        }
+        vi += 1
+    }
+
+    let mut match_pad_idx: Vec<i64> = Vec.with_capacity(pad_cnt)
+    let mut match_pad_ap: Vec<i64> = Vec.with_capacity(pad_cnt)
+    let mut pi: i64 = 0
+    while pi < pad_cnt {
+        let pkind: i64 = pads_v[pi].pad_kind
+        if pkind != 2 && (pads_v[pi].layer_mask & layer_mask) != 0u64 {
+            let raw_sx: f64 = pads_v[pi].sx
+            let raw_sy: f64 = pads_v[pi].sy
+            let sx: f64 = if raw_sx > 0.0 { raw_sx } else { 0.5 }
+            let sy: f64 = if raw_sy > 0.0 { raw_sy } else { 0.5 }
+            let is_circle: bool = pkind == 1 && (sx - sy).abs() < 1.0e-5
+            let kind: i64 = if is_circle { 0 } else { 1 }
+            let key: i64 = aperture_key(kind, sx, sy)
+            let mut dcode: i64 = ap_map.get_or(key, -1)
+            if dcode < 0 {
+                dcode = 10 + ap_kind.len().to_i64()
+                let _ = ap_map.insert(key, dcode)
+                ap_kind.push(kind)
+                ap_w.push(sx)
+                ap_h.push(sy)
+            }
+            match_pad_idx.push(pi)
+            match_pad_ap.push(dcode)
+        }
+        pi += 1
+    }
+
+    let mut out = "G04 Stone-KiCad 0.2.0 RS-274X Gerber ("
+    out.push_str(eff_name)
+    out.push_str(")*\n%FSLAX46Y46*%\n%MOMM*%\n%TF.GenerationSoftware,Stone-KiCad,0.2.0*%\n%TF.FileFunction,")
+    out.push_str(gerber_file_function(layer_mask, eff_name, has_inner))
+    out.push_str("*%\n%LPD*%\n")
+
+    let ap_cnt: i64 = ap_kind.len().to_i64()
+    let mut ai: i64 = 0
+    while ai < ap_cnt {
+        let dcode: i64 = 10 + ai
+        out.push_str("%ADD")
+        exp_push_u64_fast(mut out, dcode, dig3)
+        if ap_kind[ai] == 0 {
+            out.push_str("C,")
+            exp_push_fixed4_fast(mut out, ap_w[ai], dig3)
+            out.push_str("*%\n")
+        } else {
+            out.push_str("R,")
+            exp_push_fixed4_fast(mut out, ap_w[ai], dig3)
+            out.push_str("X")
+            exp_push_fixed4_fast(mut out, ap_h[ai], dig3)
+            out.push_str("*%\n")
+        }
+        ai += 1
+    }
+
+    out.push_str("G01*\n")
+
+    let mut zi: i64 = 0
+    while zi < zone_cnt {
+        let nf: i64 = board.zones[zi].fill_layer_masks.len().to_i64()
+        if nf > 0 {
+            let mut fi: i64 = 0
+            while fi < nf {
+                if (board.zones[zi].fill_layer_masks[fi] & layer_mask) != 0u64 {
+                    let s: i64 = board.zones[zi].fill_starts[fi]
+                    let e: i64 = board.zones[zi].fill_starts[fi + 1]
+                    if e - s >= 3 {
+                        out.push_str("G36*\n")
+                        let z0x: f64 = board.zones[zi].fill_pts_x[s]
+                        let z0y: f64 = board.zones[zi].fill_pts_y[s]
+                        exp_push_gerber_xy(mut out, z0x, z0y, "D02*\n", dig3)
+                        let mut k: i64 = s + 1
+                        while k < e {
+                            exp_push_gerber_xy(mut out, board.zones[zi].fill_pts_x[k], board.zones[zi].fill_pts_y[k], "D01*\n", dig3)
+                            k += 1
+                        }
+                        exp_push_gerber_xy(mut out, z0x, z0y, "D01*\n", dig3)
+                        out.push_str("G37*\n")
+                    }
+                }
+                fi += 1
+            }
+        } else if (board.zones[zi].layer_mask & layer_mask) != 0u64 && zone_export_poly_count(board.zones[zi]) > 0 {
+            let pcnt: i64 = board.zones[zi].pts_x.len().to_i64()
+            if pcnt >= 3 && board.zones[zi].pts_y.len().to_i64() == pcnt {
+                out.push_str("G36*\n")
+                let z0x: f64 = board.zones[zi].pts_x[0]
+                let z0y: f64 = board.zones[zi].pts_y[0]
+                exp_push_gerber_xy(mut out, z0x, z0y, "D02*\n", dig3)
+                let mut k: i64 = 1
+                while k < pcnt {
+                    exp_push_gerber_xy(mut out, board.zones[zi].pts_x[k], board.zones[zi].pts_y[k], "D01*\n", dig3)
+                    k += 1
+                }
+                exp_push_gerber_xy(mut out, z0x, z0y, "D01*\n", dig3)
+                out.push_str("G37*\n")
+            }
+        }
+        zi += 1
+    }
+
+    let mt_idx_v: view Vec<i64> = view match_track_idx
+    let mt_ap_v: view Vec<i64> = view match_track_ap
+    let mut active_ap: i64 = -1
+    let mt_cnt: i64 = match_track_idx.len().to_i64()
+    let mut mti: i64 = 0
+    while mti < mt_cnt {
+        let dc: i64 = mt_ap_v[mti]
+        if dc != active_ap {
+            out.push_str("D")
+            exp_push_u64_fast(mut out, dc, dig3)
+            out.push_str("*\n")
+            active_ap = dc
+        }
+        let idx: i64 = mt_idx_v[mti]
+        exp_push_gerber_xy(mut out, tracks_v[idx].x1, tracks_v[idx].y1, "D02*\n", dig3)
+        exp_push_gerber_xy(mut out, tracks_v[idx].x2, tracks_v[idx].y2, "D01*\n", dig3)
+        mti += 1
+    }
+
+    let mv_idx_v: view Vec<i64> = view match_via_idx
+    let mv_ap_v: view Vec<i64> = view match_via_ap
+    let mv_cnt: i64 = match_via_idx.len().to_i64()
+    let mut mvi: i64 = 0
+    while mvi < mv_cnt {
+        let dc: i64 = mv_ap_v[mvi]
+        if dc != active_ap {
+            out.push_str("D")
+            exp_push_u64_fast(mut out, dc, dig3)
+            out.push_str("*\n")
+            active_ap = dc
+        }
+        let idx: i64 = mv_idx_v[mvi]
+        exp_push_gerber_xy(mut out, vias_v[idx].x, vias_v[idx].y, "D03*\n", dig3)
+        mvi += 1
+    }
+
+    let mp_idx_v: view Vec<i64> = view match_pad_idx
+    let mp_ap_v: view Vec<i64> = view match_pad_ap
+    let mp_cnt: i64 = match_pad_idx.len().to_i64()
+    let mut mpi: i64 = 0
+    while mpi < mp_cnt {
+        let dc: i64 = mp_ap_v[mpi]
+        if dc != active_ap {
+            out.push_str("D")
+            exp_push_u64_fast(mut out, dc, dig3)
+            out.push_str("*\n")
+            active_ap = dc
+        }
+        let idx: i64 = mp_idx_v[mpi]
+        exp_push_gerber_xy(mut out, pads_v[idx].x, pads_v[idx].y, "D03*\n", dig3)
+        mpi += 1
+    }
+
+    out.push_str("M02*\n")
+    out
+}
+
+/// Exports `F.Cu` and `B.Cu` Gerber layers in parallel across 2 threads (each thread owns its own `dig3`).
+@sanctuary
+pub fn export_gerbers_fb_parallel(board: PcbBoard) -> Vec<str> {
+    Parallel.chunk_collect(
+        2,
+        2,
+        |lo: i64, hi: i64| -> Vec<str> {
+            let mut out: Vec<str> = Vec.with_capacity(hi - lo)
+            let mut k: i64 = lo
+            while k < hi {
+                if k == 0 {
+                    out.push(export_gerber_layer(board, LAYER_F_CU, "F.Cu"))
+                } else {
+                    out.push(export_gerber_layer(board, LAYER_B_CU, "B.Cu"))
+                }
+                k += 1
+            }
+            out
+        },
+    )
+}
+
+// ============================================================================
+// 2. Excellon NC Drill Exporter
+// ============================================================================
+
+/// Exports all via and through-hole pad drill hits from `board` to valid Excellon NC Drill format.
+@sanctuary
+pub fn export_excellon_drill(board: PcbBoard) -> str {
+    let via_cnt: i64 = board.vias.len().to_i64()
+    let pad_cnt: i64 = board.pads.len().to_i64()
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+
+    let dig3 = exp_build_dig3()
+    let dot3 = exp_build_dot3()
+
+    let mut tool_map: Map<i64, i64> = Map.new()
+    let mut tool_diams: Vec<f64> = Vec.with_capacity(16)
+    let mut tool_counts: Vec<i64> = Vec.with_capacity(16)
+
+    let mut hit_tool: Vec<i64> = Vec.with_capacity(via_cnt + 16)
+    let mut hit_x: Vec<f64> = Vec.with_capacity(via_cnt + 16)
+    let mut hit_y: Vec<f64> = Vec.with_capacity(via_cnt + 16)
+
+    let mut vi: i64 = 0
+    while vi < via_cnt {
+        let d: f64 = vias_v[vi].drill
+        if d > 0.0 {
+            let mut q: i64 = (d * 1000.0).round().to_i64()
+            if q < 1 { q = 1 }
+            let mut tidx: i64 = tool_map.get_or(q, -1)
+            if tidx < 0 {
+                tidx = tool_diams.len().to_i64()
+                let _ = tool_map.insert(q, tidx)
+                tool_diams.push(d)
+                tool_counts.push(0)
+            }
+            tool_counts.set(tidx, tool_counts[tidx] + 1)
+            hit_tool.push(tidx)
+            hit_x.push(vias_v[vi].x)
+            hit_y.push(vias_v[vi].y)
+        }
+        vi += 1
+    }
+
+    let mut pi: i64 = 0
+    while pi < pad_cnt {
+        let d: f64 = pads_v[pi].drill
+        let pkind: i64 = pads_v[pi].pad_kind
+        if d > 0.0 && pkind != 0 {
+            let mut q: i64 = (d * 1000.0).round().to_i64()
+            if q < 1 { q = 1 }
+            let mut tidx: i64 = tool_map.get_or(q, -1)
+            if tidx < 0 {
+                tidx = tool_diams.len().to_i64()
+                let _ = tool_map.insert(q, tidx)
+                tool_diams.push(d)
+                tool_counts.push(0)
+            }
+            tool_counts.set(tidx, tool_counts[tidx] + 1)
+            hit_tool.push(tidx)
+            hit_x.push(pads_v[pi].x)
+            hit_y.push(pads_v[pi].y)
+        }
+        pi += 1
+    }
+
+    let num_tools: i64 = tool_diams.len().to_i64()
+    let num_hits: i64 = hit_tool.len().to_i64()
+
+    let mut offsets: Vec<i64> = Vec.with_capacity(num_tools + 1)
+    let mut running: i64 = 0
+    let mut ti: i64 = 0
+    while ti < num_tools {
+        offsets.push(running)
+        running += tool_counts[ti]
+        ti += 1
+    }
+    offsets.push(running)
+
+    let mut cursors: Vec<i64> = Vec.with_capacity(num_tools)
+    ti = 0
+    while ti < num_tools {
+        cursors.push(offsets[ti])
+        ti += 1
+    }
+
+    let mut grouped_idx: Vec<i64> = Vec.new()
+    grouped_idx.resize(num_hits, 0)
+    let hit_tool_v: view Vec<i64> = view hit_tool
+    let mut hi: i64 = 0
+    while hi < num_hits {
+        let t: i64 = hit_tool_v[hi]
+        let pos: i64 = cursors[t]
+        grouped_idx.set(pos, hi)
+        cursors.set(t, pos + 1)
+        hi += 1
+    }
+
+    let mut out = "M48\n; DRILL file {Stone-KiCad 0.2.0}\nFMAT,2\nMETRIC,TZ\n"
+    ti = 0
+    while ti < num_tools {
+        out.push_str("T")
+        exp_push_u64_fast(mut out, ti + 1, dig3)
+        out.push_str("C")
+        exp_push_fixed3_fast(mut out, tool_diams[ti], dig3, dot3)
+        out.push_str("\n")
+        ti += 1
+    }
+
+    out.push_str("%\nG90\nG05\n")
+
+    let grouped_v: view Vec<i64> = view grouped_idx
+    let hit_x_v: view Vec<f64> = view hit_x
+    let hit_y_v: view Vec<f64> = view hit_y
+    ti = 0
+    while ti < num_tools {
+        let s: i64 = offsets[ti]
+        let e: i64 = offsets[ti + 1]
+        if e > s {
+            out.push_str("T")
+            exp_push_u64_fast(mut out, ti + 1, dig3)
+            out.push_str("\n")
+            let mut k: i64 = s
+            while k < e {
+                let idx: i64 = grouped_v[k]
+                out.push_str("X")
+                exp_push_fixed3_fast(mut out, hit_x_v[idx], dig3, dot3)
+                out.push_str("Y")
+                exp_push_fixed3_fast(mut out, hit_y_v[idx], dig3, dot3)
+                out.push_str("\n")
+                k += 1
+            }
+        }
+        ti += 1
+    }
+
+    out.push_str("T0\nM30\n")
+    out
+}
+
+// ============================================================================
+// 3. Multi-Layer SVG 1.1 Visual Board Exporter (Contention-Free Parallel!)
+// ============================================================================
+
+@sanctuary
+fn svg_layer_color(layer_mask: u64) -> str {
+    if (layer_mask & LAYER_F_CU) != 0u64 {
+        "#ef4444"
+    } else if (layer_mask & LAYER_B_CU) != 0u64 {
+        "#3b82f6"
+    } else if (layer_mask & (LAYER_IN1_CU | LAYER_IN3_CU)) != 0u64 {
+        "#a855f7"
+    } else if (layer_mask & (LAYER_IN2_CU | LAYER_IN4_CU)) != 0u64 {
+        "#eab308"
+    } else {
+        "#94a3b8"
+    }
+}
+
+/// Formats SVG `<line .../>` elements for `idxs_v[lo..hi)` into a local string buffer.
+@sanctuary
+fn exp_format_svg_tracks_slice(
+    tracks_v: view Vec<TrackSeg>,
+    idxs_v: view Vec<i64>,
+    lo: i64,
+    hi: i64,
+    dig3: str,
+    dot3: str,
+) -> str {
+    let mut out = ""
+    let mut k: i64 = lo
+    while k < hi {
+        let ti: i64 = idxs_v[k]
+        let tw: f64 = tracks_v[ti].width
+        let w: f64 = if tw > 0.0 { tw } else { 0.15 }
+        out.push_str("    <line x1=\"")
+        exp_push_fixed3_fast(mut out, tracks_v[ti].x1, dig3, dot3)
+        out.push_str("\" y1=\"")
+        exp_push_fixed3_fast(mut out, tracks_v[ti].y1, dig3, dot3)
+        out.push_str("\" x2=\"")
+        exp_push_fixed3_fast(mut out, tracks_v[ti].x2, dig3, dot3)
+        out.push_str("\" y2=\"")
+        exp_push_fixed3_fast(mut out, tracks_v[ti].y2, dig3, dot3)
+        if w == 0.25 {
+            out.push_str("\" stroke-width=\"0.250\"/>\n")
+        } else {
+            out.push_str("\" stroke-width=\"")
+            exp_push_fixed3_fast(mut out, w, dig3, dot3)
+            out.push_str("\"/>\n")
+        }
+        k += 1
+    }
+    out
+}
+
+/// Contention-free parallel worker: builds thread-local `dig3`/`dot3` (zero shared RC atomics!).
+@sanctuary
+fn exp_svg_parallel_worker(
+    board: PcbBoard,
+    all_idxs: Vec<i64>,
+    task_lo: Vec<i64>,
+    task_hi: Vec<i64>,
+    t_lo: i64,
+    t_hi: i64,
+) -> Vec<str> {
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let idxs_v: view Vec<i64> = view all_idxs
+    let dig3 = exp_build_dig3()
+    let dot3 = exp_build_dot3()
+    let mut res: Vec<str> = Vec.with_capacity(t_hi - t_lo)
+    let mut t: i64 = t_lo
+    while t < t_hi {
+        res.push(exp_format_svg_tracks_slice(tracks_v, idxs_v, task_lo[t], task_hi[t], dig3, dot3))
+        t += 1
+    }
+    res
+}
+
+@sanctuary
+fn exp_append_svg_layer_header(mut out: str, group_id: str, color: str) -> () {
+    out.push_str("  <g id=\"")
+    out.push_str(group_id)
+    out.push_str("\" stroke=\"")
+    out.push_str(color)
+    out.push_str("\" stroke-linecap=\"round\">\n")
+}
+
+/// Exports `board` as a clean multi-layer SVG 1.1 drawing, optionally filtered to `layer_filter`
+/// (`layer_filter == 0u64` exports all layers).
+@sanctuary
+pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
+    let all_layers: bool = layer_filter == 0u64
+    let eff_mask: u64 = if all_layers {
+        LAYER_ALL_CU | LAYER_F_CRTYD | LAYER_B_CRTYD | LAYER_EDGE_CUTS | LAYER_F_SILK | LAYER_B_SILK
+    } else {
+        layer_filter
+    }
+
+    let en_b: bool = (eff_mask & LAYER_B_CU) != 0u64
+    let en_in4: bool = (eff_mask & LAYER_IN4_CU) != 0u64
+    let en_in3: bool = (eff_mask & LAYER_IN3_CU) != 0u64
+    let en_in2: bool = (eff_mask & LAYER_IN2_CU) != 0u64
+    let en_in1: bool = (eff_mask & LAYER_IN1_CU) != 0u64
+    let en_f: bool = (eff_mask & LAYER_F_CU) != 0u64
+    let en_edge: bool = (eff_mask & LAYER_EDGE_CUTS) != 0u64
+    let en_crtyd: bool = all_layers || (eff_mask & (LAYER_F_CRTYD | LAYER_B_CRTYD)) != 0u64
+
+    let track_cnt: i64 = board.tracks.len().to_i64()
+    let via_cnt: i64 = board.vias.len().to_i64()
+    let pad_cnt: i64 = board.pads.len().to_i64()
+    let fp_cnt: i64 = board.footprints.len().to_i64()
+    let zone_cnt: i64 = board.zones.len().to_i64()
+
+    let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let vias_v: view Vec<BoardVia> = view board.vias
+    let pads_v: view Vec<BoardPad> = view board.pads
+    let fps_v: view Vec<BoardFootprint> = view board.footprints
+
+    let dig3 = exp_build_dig3()
+    let dot3 = exp_build_dot3()
+
+    let mut has_bounds: bool = false
+    let mut min_x: f64 = 0.0
+    let mut min_y: f64 = 0.0
+    let mut max_x: f64 = 100.0
+    let mut max_y: f64 = 100.0
+
+    // Single pass over all tracks: compute board bounds AND bucket enabled copper layers!
+    let mut b_idx: Vec<i64> = Vec.with_capacity(if en_b { track_cnt / 4 + 16 } else { 0 })
+    let mut in4_idx: Vec<i64> = Vec.with_capacity(if en_in4 { track_cnt / 6 + 8 } else { 0 })
+    let mut in3_idx: Vec<i64> = Vec.with_capacity(if en_in3 { track_cnt / 6 + 8 } else { 0 })
+    let mut in2_idx: Vec<i64> = Vec.with_capacity(if en_in2 { track_cnt / 4 + 8 } else { 0 })
+    let mut in1_idx: Vec<i64> = Vec.with_capacity(if en_in1 { track_cnt / 4 + 8 } else { 0 })
+    let mut f_idx: Vec<i64> = Vec.with_capacity(if en_f { track_cnt / 4 + 16 } else { 0 })
+    let mut edge_idx: Vec<i64> = Vec.new()
+
+    let mut i: i64 = 0
+    while i < track_cnt {
+        let tx1: f64 = tracks_v[i].x1
+        let tx2: f64 = tracks_v[i].x2
+        let ty1: f64 = tracks_v[i].y1
+        let ty2: f64 = tracks_v[i].y2
+        let hw: f64 = tracks_v[i].width * 0.5
+        let lo_x: f64 = (if tx1 < tx2 { tx1 } else { tx2 }) - hw
+        let hi_x: f64 = (if tx1 > tx2 { tx1 } else { tx2 }) + hw
+        let lo_y: f64 = (if ty1 < ty2 { ty1 } else { ty2 }) - hw
+        let hi_y: f64 = (if ty1 > ty2 { ty1 } else { ty2 }) + hw
+        if !has_bounds {
+            min_x = lo_x
+            max_x = hi_x
+            min_y = lo_y
+            max_y = hi_y
+            has_bounds = true
+        } else {
+            if lo_x < min_x { min_x = lo_x }
+            if hi_x > max_x { max_x = hi_x }
+            if lo_y < min_y { min_y = lo_y }
+            if hi_y > max_y { max_y = hi_y }
+        }
+        let lm: u64 = tracks_v[i].layer_mask
+        if (lm & eff_mask) != 0u64 {
+            if en_f && (lm & LAYER_F_CU) != 0u64 { f_idx.push(i) }
+            if en_b && (lm & LAYER_B_CU) != 0u64 { b_idx.push(i) }
+            if en_in1 && (lm & LAYER_IN1_CU) != 0u64 { in1_idx.push(i) }
+            if en_in2 && (lm & LAYER_IN2_CU) != 0u64 { in2_idx.push(i) }
+            if en_in3 && (lm & LAYER_IN3_CU) != 0u64 { in3_idx.push(i) }
+            if en_in4 && (lm & LAYER_IN4_CU) != 0u64 { in4_idx.push(i) }
+            if en_edge && (lm & LAYER_EDGE_CUTS) != 0u64 { edge_idx.push(i) }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < via_cnt {
+        let r: f64 = vias_v[i].size * 0.5
+        let vx_p: f64 = vias_v[i].x
+        let vy_p: f64 = vias_v[i].y
+        let lo_x: f64 = vx_p - r
+        let hi_x: f64 = vx_p + r
+        let lo_y: f64 = vy_p - r
+        let hi_y: f64 = vy_p + r
+        if !has_bounds {
+            min_x = lo_x
+            max_x = hi_x
+            min_y = lo_y
+            max_y = hi_y
+            has_bounds = true
+        } else {
+            if lo_x < min_x { min_x = lo_x }
+            if hi_x > max_x { max_x = hi_x }
+            if lo_y < min_y { min_y = lo_y }
+            if hi_y > max_y { max_y = hi_y }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < pad_cnt {
+        let hx: f64 = pads_v[i].sx * 0.5
+        let hy: f64 = pads_v[i].sy * 0.5
+        let px_p: f64 = pads_v[i].x
+        let py_p: f64 = pads_v[i].y
+        let lo_x: f64 = px_p - hx
+        let hi_x: f64 = px_p + hx
+        let lo_y: f64 = py_p - hy
+        let hi_y: f64 = py_p + hy
+        if !has_bounds {
+            min_x = lo_x
+            max_x = hi_x
+            min_y = lo_y
+            max_y = hi_y
+            has_bounds = true
+        } else {
+            if lo_x < min_x { min_x = lo_x }
+            if hi_x > max_x { max_x = hi_x }
+            if lo_y < min_y { min_y = lo_y }
+            if hi_y > max_y { max_y = hi_y }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < fp_cnt {
+        if fps_v[i].has_crtyd {
+            let lo_x: f64 = fps_v[i].crtyd_min_x
+            let hi_x: f64 = fps_v[i].crtyd_max_x
+            let lo_y: f64 = fps_v[i].crtyd_min_y
+            let hi_y: f64 = fps_v[i].crtyd_max_y
+            if !has_bounds {
+                min_x = lo_x
+                max_x = hi_x
+                min_y = lo_y
+                max_y = hi_y
+                has_bounds = true
+            } else {
+                if lo_x < min_x { min_x = lo_x }
+                if hi_x > max_x { max_x = hi_x }
+                if lo_y < min_y { min_y = lo_y }
+                if hi_y > max_y { max_y = hi_y }
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < zone_cnt {
+        let pcnt: i64 = board.zones[i].pts_x.len().to_i64()
+        let mut k: i64 = 0
+        while k < pcnt {
+            let px: f64 = board.zones[i].pts_x[k]
+            let py: f64 = board.zones[i].pts_y[k]
+            if !has_bounds {
+                min_x = px
+                max_x = px
+                min_y = py
+                max_y = py
+                has_bounds = true
+            } else {
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+            }
+            k += 1
+        }
+        i += 1
+    }
+
+    let pad_margin: f64 = 5.0
+    let vx: f64 = min_x - pad_margin
+    let vy: f64 = min_y - pad_margin
+    let mut vw: f64 = (max_x - min_x) + pad_margin * 2.0
+    let mut vh: f64 = (max_y - min_y) + pad_margin * 2.0
+    if vw < 10.0 { vw = 10.0 }
+    if vh < 10.0 { vh = 10.0 }
+
+    let mut out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\""
+    exp_push_fixed3_fast(mut out, vw, dig3, dot3)
+    out.push_str("mm\" height=\"")
+    exp_push_fixed3_fast(mut out, vh, dig3, dot3)
+    out.push_str("mm\" viewBox=\"")
+    exp_push_fixed3_fast(mut out, vx, dig3, dot3)
+    out.push_str(" ")
+    exp_push_fixed3_fast(mut out, vy, dig3, dot3)
+    out.push_str(" ")
+    exp_push_fixed3_fast(mut out, vw, dig3, dot3)
+    out.push_str(" ")
+    exp_push_fixed3_fast(mut out, vh, dig3, dot3)
+    out.push_str("\">\n  <rect x=\"")
+    exp_push_fixed3_fast(mut out, vx, dig3, dot3)
+    out.push_str("\" y=\"")
+    exp_push_fixed3_fast(mut out, vy, dig3, dot3)
+    out.push_str("\" width=\"")
+    exp_push_fixed3_fast(mut out, vw, dig3, dot3)
+    out.push_str("\" height=\"")
+    exp_push_fixed3_fast(mut out, vh, dig3, dot3)
+    out.push_str("\" fill=\"#0d1b1e\"/>\n")
+
+    // Copper zones (real filled polygons when present, else zone outline fills)
+    out.push_str("  <g id=\"zones\">\n")
+    i = 0
+    while i < zone_cnt {
+        let nf: i64 = board.zones[i].fill_layer_masks.len().to_i64()
+        if nf > 0 {
+            let mut fi: i64 = 0
+            while fi < nf {
+                let fm: u64 = board.zones[i].fill_layer_masks[fi]
+                if all_layers || (fm & eff_mask) != 0u64 {
+                    let s: i64 = board.zones[i].fill_starts[fi]
+                    let e: i64 = board.zones[i].fill_starts[fi + 1]
+                    if e - s >= 3 {
+                        let zcol = svg_layer_color(fm)
+                        out.push_str("    <polygon points=\"")
+                        let mut k: i64 = s
+                        while k < e {
+                            if k > s { out.push_str(" ") }
+                            exp_push_fixed3_fast(mut out, board.zones[i].fill_pts_x[k], dig3, dot3)
+                            out.push_str(",")
+                            exp_push_fixed3_fast(mut out, board.zones[i].fill_pts_y[k], dig3, dot3)
+                            k += 1
+                        }
+                        out.push_str("\" fill=\"")
+                        out.push_str(zcol)
+                        out.push_str("\" fill-opacity=\"0.28\" stroke=\"")
+                        out.push_str(zcol)
+                        out.push_str("\" stroke-width=\"0.08\" stroke-opacity=\"0.65\"/>\n")
+                    }
+                }
+                fi += 1
+            }
+        } else {
+            let zm: u64 = board.zones[i].layer_mask
+            if all_layers || (zm & eff_mask) != 0u64 {
+                let pcnt: i64 = board.zones[i].pts_x.len().to_i64()
+                if pcnt >= 3 && board.zones[i].pts_y.len().to_i64() == pcnt {
+                    let zcol = svg_layer_color(zm)
+                    out.push_str("    <polygon points=\"")
+                    let mut k: i64 = 0
+                    while k < pcnt {
+                        if k > 0 { out.push_str(" ") }
+                        exp_push_fixed3_fast(mut out, board.zones[i].pts_x[k], dig3, dot3)
+                        out.push_str(",")
+                        exp_push_fixed3_fast(mut out, board.zones[i].pts_y[k], dig3, dot3)
+                        k += 1
+                    }
+                    out.push_str("\" fill=\"")
+                    out.push_str(zcol)
+                    out.push_str("\" fill-opacity=\"0.22\" stroke=\"")
+                    out.push_str(zcol)
+                    out.push_str("\" stroke-width=\"0.08\" stroke-opacity=\"0.55\"/>\n")
+                }
+            }
+        }
+        i += 1
+    }
+    out.push_str("  </g>\n")
+
+    // Copper tracks in painter's order: B.Cu -> In4/In3/In2/In1 -> F.Cu
+    // Use at most 8 balanced contention-free parallel chunks (thread-local dig3/dot3).
+    let total_en_tracks: i64 = b_idx.len().to_i64()
+        + in4_idx.len().to_i64()
+        + in3_idx.len().to_i64()
+        + in2_idx.len().to_i64()
+        + in1_idx.len().to_i64()
+        + f_idx.len().to_i64()
+
+    if total_en_tracks >= 2048 {
+        let mut all_idxs: Vec<i64> = Vec.with_capacity(total_en_tracks)
+        let mut l_lo: Vec<i64> = Vec.with_capacity(6)
+        let mut l_hi: Vec<i64> = Vec.with_capacity(6)
+
+        l_lo.push(all_idxs.len().to_i64())
+        all_idxs.extend(b_idx)
+        l_hi.push(all_idxs.len().to_i64())
+
+        l_lo.push(all_idxs.len().to_i64())
+        all_idxs.extend(in4_idx)
+        l_hi.push(all_idxs.len().to_i64())
+
+        l_lo.push(all_idxs.len().to_i64())
+        all_idxs.extend(in3_idx)
+        l_hi.push(all_idxs.len().to_i64())
+
+        l_lo.push(all_idxs.len().to_i64())
+        all_idxs.extend(in2_idx)
+        l_hi.push(all_idxs.len().to_i64())
+
+        l_lo.push(all_idxs.len().to_i64())
+        all_idxs.extend(in1_idx)
+        l_hi.push(all_idxs.len().to_i64())
+
+        l_lo.push(all_idxs.len().to_i64())
+        all_idxs.extend(f_idx)
+        l_hi.push(all_idxs.len().to_i64())
+
+        // Split non-empty layers into 4 balanced tasks on medium boards (single 4-core CCX!)
+        // or up to 8 tasks on large boards (avoids excess pthread spawn & cross-CCX stalls).
+        let max_workers: i64 = if total_en_tracks >= 32768 { 8 } else { 4 }
+        let mut task_lo: Vec<i64> = Vec.with_capacity(12)
+        let mut task_hi: Vec<i64> = Vec.with_capacity(12)
+        let mut l_tstart: Vec<i64> = Vec.with_capacity(6)
+        let mut l_tend: Vec<i64> = Vec.with_capacity(6)
+        let mut chunk_sz: i64 = total_en_tracks / max_workers
+        if chunk_sz < 2048 { chunk_sz = 2048 }
+
+        let mut li: i64 = 0
+        while li < 6 {
+            l_tstart.push(task_lo.len().to_i64())
+            let mut cur: i64 = l_lo[li]
+            let end_l: i64 = l_hi[li]
+            while cur < end_l {
+                let mut nxt: i64 = cur + chunk_sz
+                if end_l - nxt < chunk_sz / 3 { nxt = end_l }
+                if nxt > end_l { nxt = end_l }
+                task_lo.push(cur)
+                task_hi.push(nxt)
+                cur = nxt
+            }
+            l_tend.push(task_lo.len().to_i64())
+            li += 1
+        }
+
+        let n_tasks: i64 = task_lo.len().to_i64()
+        let n_workers: i64 = if n_tasks > max_workers { max_workers } else { n_tasks }
+        let chunks: Vec<str> = Parallel.chunk_collect(
+            n_tasks,
+            n_workers,
+            |t_lo: i64, t_hi: i64| -> Vec<str> {
+                exp_svg_parallel_worker(board, all_idxs, task_lo, task_hi, t_lo, t_hi)
+            },
+        )
+
+        if en_b {
+            exp_append_svg_layer_header(mut out, "layer-B_Cu", "#3b82f6")
+            let mut t = l_tstart[0]
+            while t < l_tend[0] { out.push_str(chunks[t]); t += 1 }
+            out.push_str("  </g>\n")
+        }
+        if en_in4 {
+            exp_append_svg_layer_header(mut out, "layer-In4_Cu", "#eab308")
+            let mut t = l_tstart[1]
+            while t < l_tend[1] { out.push_str(chunks[t]); t += 1 }
+            out.push_str("  </g>\n")
+        }
+        if en_in3 {
+            exp_append_svg_layer_header(mut out, "layer-In3_Cu", "#a855f7")
+            let mut t = l_tstart[2]
+            while t < l_tend[2] { out.push_str(chunks[t]); t += 1 }
+            out.push_str("  </g>\n")
+        }
+        if en_in2 {
+            exp_append_svg_layer_header(mut out, "layer-In2_Cu", "#eab308")
+            let mut t = l_tstart[3]
+            while t < l_tend[3] { out.push_str(chunks[t]); t += 1 }
+            out.push_str("  </g>\n")
+        }
+        if en_in1 {
+            exp_append_svg_layer_header(mut out, "layer-In1_Cu", "#a855f7")
+            let mut t = l_tstart[4]
+            while t < l_tend[4] { out.push_str(chunks[t]); t += 1 }
+            out.push_str("  </g>\n")
+        }
+        if en_f {
+            exp_append_svg_layer_header(mut out, "layer-F_Cu", "#ef4444")
+            let mut t = l_tstart[5]
+            while t < l_tend[5] { out.push_str(chunks[t]); t += 1 }
+            out.push_str("  </g>\n")
+        }
+    } else {
+        if en_b {
+            exp_append_svg_layer_header(mut out, "layer-B_Cu", "#3b82f6")
+            let v: view Vec<i64> = view b_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, b_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        }
+        if en_in4 {
+            exp_append_svg_layer_header(mut out, "layer-In4_Cu", "#eab308")
+            let v: view Vec<i64> = view in4_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, in4_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        }
+        if en_in3 {
+            exp_append_svg_layer_header(mut out, "layer-In3_Cu", "#a855f7")
+            let v: view Vec<i64> = view in3_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, in3_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        }
+        if en_in2 {
+            exp_append_svg_layer_header(mut out, "layer-In2_Cu", "#eab308")
+            let v: view Vec<i64> = view in2_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, in2_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        }
+        if en_in1 {
+            exp_append_svg_layer_header(mut out, "layer-In1_Cu", "#a855f7")
+            let v: view Vec<i64> = view in1_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, in1_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        }
+        if en_f {
+            exp_append_svg_layer_header(mut out, "layer-F_Cu", "#ef4444")
+            let v: view Vec<i64> = view f_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, f_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        }
+    }
+
+    // Gold pads (`#f59e0b`) + thru-hole drill cutouts
+    out.push_str("  <g id=\"pads\">\n")
+    i = 0
+    while i < pad_cnt {
+        let kind: i64 = pads_v[i].pad_kind
+        let pmask: u64 = pads_v[i].layer_mask
+        if all_layers || (pmask & eff_mask) != 0u64 || (kind == 2 && en_edge) {
+            let px: f64 = pads_v[i].x
+            let py: f64 = pads_v[i].y
+            let raw_sx: f64 = pads_v[i].sx
+            let raw_sy: f64 = pads_v[i].sy
+            let sx: f64 = if raw_sx > 0.0 { raw_sx } else { 0.5 }
+            let sy: f64 = if raw_sy > 0.0 { raw_sy } else { 0.5 }
+            let dr: f64 = pads_v[i].drill
+            if kind == 2 {
+                let r: f64 = if dr > 0.0 { dr * 0.5 } else { sx * 0.5 }
+                out.push_str("    <circle cx=\"")
+                exp_push_fixed3_fast(mut out, px, dig3, dot3)
+                out.push_str("\" cy=\"")
+                exp_push_fixed3_fast(mut out, py, dig3, dot3)
+                out.push_str("\" r=\"")
+                exp_push_fixed3_fast(mut out, r, dig3, dot3)
+                out.push_str("\" fill=\"#0d1b1e\" stroke=\"#94a3b8\" stroke-width=\"0.06\"/>\n")
+            } else {
+                let rx: f64 = if sx < sy { sx * 0.18 } else { sy * 0.18 }
+                out.push_str("    <rect x=\"")
+                exp_push_fixed3_fast(mut out, px - sx * 0.5, dig3, dot3)
+                out.push_str("\" y=\"")
+                exp_push_fixed3_fast(mut out, py - sy * 0.5, dig3, dot3)
+                out.push_str("\" width=\"")
+                exp_push_fixed3_fast(mut out, sx, dig3, dot3)
+                out.push_str("\" height=\"")
+                exp_push_fixed3_fast(mut out, sy, dig3, dot3)
+                out.push_str("\" rx=\"")
+                exp_push_fixed3_fast(mut out, rx, dig3, dot3)
+                out.push_str("\" fill=\"#f59e0b\" fill-opacity=\"0.92\"/>\n")
+                if dr > 0.0 {
+                    out.push_str("    <circle cx=\"")
+                    exp_push_fixed3_fast(mut out, px, dig3, dot3)
+                    out.push_str("\" cy=\"")
+                    exp_push_fixed3_fast(mut out, py, dig3, dot3)
+                    out.push_str("\" r=\"")
+                    exp_push_fixed3_fast(mut out, dr * 0.5, dig3, dot3)
+                    out.push_str("\" fill=\"#0d1b1e\"/>\n")
+                }
+            }
+        }
+        i += 1
+    }
+    out.push_str("  </g>\n")
+
+    // Plated vias with annular ring and dark drill hole
+    out.push_str("  <g id=\"vias\">\n")
+    i = 0
+    while i < via_cnt {
+        if all_layers || (vias_v[i].layer_mask & eff_mask) != 0u64 {
+            let vx_p: f64 = vias_v[i].x
+            let vy_p: f64 = vias_v[i].y
+            let vsz: f64 = vias_v[i].size
+            let vdr: f64 = vias_v[i].drill
+            let vr: f64 = if vsz > 0.0 { vsz * 0.5 } else { 0.3 }
+            let dr: f64 = if vdr > 0.0 { vdr * 0.5 } else { 0.15 }
+            out.push_str("    <circle cx=\"")
+            exp_push_fixed3_fast(mut out, vx_p, dig3, dot3)
+            out.push_str("\" cy=\"")
+            exp_push_fixed3_fast(mut out, vy_p, dig3, dot3)
+            out.push_str("\" r=\"")
+            exp_push_fixed3_fast(mut out, vr, dig3, dot3)
+            out.push_str("\" fill=\"#e2e8f0\" stroke=\"#94a3b8\" stroke-width=\"0.04\"/>\n    <circle cx=\"")
+            exp_push_fixed3_fast(mut out, vx_p, dig3, dot3)
+            out.push_str("\" cy=\"")
+            exp_push_fixed3_fast(mut out, vy_p, dig3, dot3)
+            out.push_str("\" r=\"")
+            exp_push_fixed3_fast(mut out, dr, dig3, dot3)
+            out.push_str("\" fill=\"#0d1b1e\"/>\n")
+        }
+        i += 1
+    }
+    out.push_str("  </g>\n")
+
+    // Footprint courtyard outlines
+    if en_crtyd {
+        out.push_str("  <g id=\"courtyards\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"0.08\" stroke-dasharray=\"0.3 0.2\" stroke-opacity=\"0.7\">\n")
+        i = 0
+        while i < fp_cnt {
+            if fps_v[i].has_crtyd {
+                let cw: f64 = fps_v[i].crtyd_max_x - fps_v[i].crtyd_min_x
+                let ch: f64 = fps_v[i].crtyd_max_y - fps_v[i].crtyd_min_y
+                if cw > 0.0 && ch > 0.0 {
+                    out.push_str("    <rect x=\"")
+                    exp_push_fixed3_fast(mut out, fps_v[i].crtyd_min_x, dig3, dot3)
+                    out.push_str("\" y=\"")
+                    exp_push_fixed3_fast(mut out, fps_v[i].crtyd_min_y, dig3, dot3)
+                    out.push_str("\" width=\"")
+                    exp_push_fixed3_fast(mut out, cw, dig3, dot3)
+                    out.push_str("\" height=\"")
+                    exp_push_fixed3_fast(mut out, ch, dig3, dot3)
+                    out.push_str("\"/>\n")
+                }
+            }
+            i += 1
+        }
+        out.push_str("  </g>\n")
+    }
+
+    // Board outline (`Edge.Cuts`) when explicitly requested via `--layers`
+    if !all_layers && en_edge {
+        if !edge_idx.is_empty() {
+            exp_append_svg_layer_header(mut out, "layer-Edge_Cuts", "#f8fafc")
+            let ev: view Vec<i64> = view edge_idx
+            out.push_str(exp_format_svg_tracks_slice(tracks_v, ev, 0, edge_idx.len().to_i64(), dig3, dot3))
+            out.push_str("  </g>\n")
+        } else {
+            out.push_str("  <g id=\"layer-Edge_Cuts\" fill=\"none\" stroke=\"#f8fafc\" stroke-width=\"0.15\">\n    <rect x=\"")
+            exp_push_fixed3_fast(mut out, min_x, dig3, dot3)
+            out.push_str("\" y=\"")
+            exp_push_fixed3_fast(mut out, min_y, dig3, dot3)
+            out.push_str("\" width=\"")
+            exp_push_fixed3_fast(mut out, if max_x > min_x { max_x - min_x } else { 10.0 }, dig3, dot3)
+            out.push_str("\" height=\"")
+            exp_push_fixed3_fast(mut out, if max_y > min_y { max_y - min_y } else { 10.0 }, dig3, dot3)
+            out.push_str("\"/>\n  </g>\n")
+        }
+    }
+
+    out.push_str("</svg>\n")
+    out
+}
+
+/// Exports `board` as a clean full-board multi-layer SVG 1.1 drawing suitable for direct visual inspection.
+@sanctuary
+pub fn export_pcb_svg(board: PcbBoard) -> str {
+    export_pcb_svg_layers(board, 0u64)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "export gerber, excellon drill, and svg outputs are well-formed" {
+    let mut src = "(kicad_pcb\n"
+    src.push_str("  (version 20241229)\n")
+    src.push_str("  (generator \"pcbnew\")\n")
+    src.push_str("  (net 0 \"\")\n")
+    src.push_str("  (net 1 \"GND\")\n")
+    src.push_str("  (segment (start 10 20) (end 30 20) (width 0.25) (layer \"F.Cu\") (net 1))\n")
+    src.push_str("  (segment (start 10 25) (end 30 25) (width 0.3) (layer \"B.Cu\") (net 1))\n")
+    src.push_str("  (via (at 30 20) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 1))\n")
+    src.push_str("  (footprint \"R_0603\"\n")
+    src.push_str("    (layer \"F.Cu\")\n")
+    src.push_str("    (at 40 20 0)\n")
+    src.push_str("    (property \"Reference\" \"R1\")\n")
+    src.push_str("    (fp_rect (start -1 -0.5) (end 1 0.5) (layer \"F.CrtYd\"))\n")
+    src.push_str("    (pad \"1\" smd rect (at -0.8 0) (size 0.9 0.8) (layers \"F.Cu\") (net 1 \"GND\"))\n")
+    src.push_str("    (pad \"2\" thru_hole circle (at 0.8 0) (size 1.2 1.2) (drill 0.6) (layers \"*.Cu\") (net 1 \"GND\"))\n")
+    src.push_str("  )\n")
+    src.push_str("  (zone (net 1) (layer \"B.Cu\") (min_thickness 0.2)\n")
+    src.push_str("    (polygon (pts (xy 0 0) (xy 50 0) (xy 50 40) (xy 0 40)))\n")
+    src.push_str("  )\n")
+    src.push_str(")")
+
+    let mut ok = false
+    match parse_kicad_pcb(src) {
+        Result.Ok(board) => {
+            ok = true
+            let g_f = export_gerber_layer(board, LAYER_F_CU, "F.Cu")
+            assert g_f.contains("%FSLAX46Y46*%")
+            assert g_f.contains("%MOMM*%")
+            assert g_f.contains("%TF.GenerationSoftware,Stone-KiCad,0.2.0*%")
+            assert g_f.contains("%TF.FileFunction,Copper,L1,Top*%")
+            assert g_f.contains("%LPD*%")
+            assert g_f.contains("%ADD10C,0.2500*%")
+            assert g_f.contains("G01*")
+            assert g_f.contains("X10000000Y20000000D02*")
+            assert g_f.contains("X30000000Y20000000D01*")
+            assert g_f.contains("X30000000Y20000000D03*")
+            assert g_f.contains("M02*")
+
+            let g_b = export_gerber_layer(board, LAYER_B_CU, "B.Cu")
+            assert g_b.contains("%TF.FileFunction,Copper,L2,Bot*%")
+            assert g_b.contains("G36*")
+            assert g_b.contains("G37*")
+            assert g_b.contains("M02*")
+
+            let drl = export_excellon_drill(board)
+            assert drl.contains("M48")
+            assert drl.contains("FMAT,2")
+            assert drl.contains("METRIC,TZ")
+            assert drl.contains("T1C0.300")
+            assert drl.contains("T2C0.600")
+            assert drl.contains("G90")
+            assert drl.contains("G05")
+            assert drl.contains("X30.000Y20.000")
+            assert drl.contains("T0")
+            assert drl.contains("M30")
+
+            let svg = export_pcb_svg(board)
+            assert svg.contains("<svg ")
+            assert svg.contains("#0d1b1e")
+            assert svg.contains("#ef4444")
+            assert svg.contains("#3b82f6")
+            assert svg.contains("#f59e0b")
+            assert svg.contains("</svg>")
+
+            let lmask = parse_layer_list_mask("F.Cu,B.Cu,Edge.Cuts")
+            assert lmask == (LAYER_F_CU | LAYER_B_CU | LAYER_EDGE_CUTS)
+            let svg3 = export_pcb_svg_layers(board, lmask)
+            assert svg3.contains("layer-F_Cu")
+            assert svg3.contains("layer-B_Cu")
+            assert svg3.contains("layer-Edge_Cuts")
+            assert !svg3.contains("layer-In1_Cu")
+        }
+        Result.Err(_) => {}
+    }
+    assert ok
+}

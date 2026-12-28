@@ -1,0 +1,1209 @@
+/// Stone First-Party Package — PNG, BMP, PPM & TGA Image Codec + Image Processing (`pkg.image`)
+///
+/// Pure Stone lossless binary image codecs and pixel-processing filters:
+/// - **PNG Encoder & Decoder**: exact `\x89PNG\r\n\x1a\n` signature, `IHDR`, RFC 1950/1951
+///   Zlib-stored `IDAT` with Adler32 + IEEE 802.3 CRC32 chunk verification, `IEND` (`0xAE426082`),
+///   and full PNG scanline unfiltering (None, Sub, Up, Average, Paeth) for RGB & RGBA images.
+/// - **24-bit BMP Encoder & Decoder**: `BITMAPFILEHEADER` (`BM`) + `BITMAPINFOHEADER`,
+///   bottom-up BGR scanlines with exact 4-byte row padding and lossless roundtrip.
+/// - **PPM P6 Encoder & Decoder**: binary Netpbm RGB with comment-aware header parser.
+/// - **TGA Encoder**: uncompressed 32-bit BGRA Type-2 Targa image encoder.
+/// - **Image Processing**: bilinear resize, 2D box blur, 3x3 Sobel edge detection,
+///   BT.709 grayscale, and sepia tone filters.
+
+// ============================================================================
+// Constants & Demonstratio-Verified Helpers
+// ============================================================================
+
+const MASK32: i64 = 0xFFFFFFFF
+const CRC32_POLY: i64 = 0xEDB88320
+const ADLER_MOD: i64 = 65521
+const PNG_IEND_CRC: i64 = 0xAE426082
+
+@sanctuary
+pub fn clamp_u8(v: i64) -> i64
+    ensures { r => r >= 0 && r <= 255 }
+{
+    if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+@sanctuary
+pub fn bmp_row_stride(width: i64) -> i64
+    requires { width >= 1 }
+    ensures { s => s >= 4 }
+{
+    let raw = width * 3
+    let rem = raw % 4
+    if rem == 0 { raw } else { raw + (4 - rem) }
+}
+
+@sanctuary
+pub fn image_rgba_len(width: i64, height: i64) -> i64
+    requires { width >= 1, height >= 1 }
+    ensures { n => n >= 4 }
+{
+    width * height * 4
+}
+
+fn push_u32_be(mut out: Bytes, v: i64) {
+    let w = v & MASK32
+    out.push(((w >> 24) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push((w & 0xFF).to_u8())
+}
+
+fn push_u32_le(mut out: Bytes, v: i64) {
+    let w = v & MASK32
+    out.push((w & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 24) & 0xFF).to_u8())
+}
+
+fn push_u16_le(mut out: Bytes, v: i64) {
+    let w = v & 0xFFFF
+    out.push((w & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+}
+
+@sanctuary
+fn read_u32_be(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & MASK32
+}
+
+@sanctuary
+fn read_u32_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & MASK32
+}
+
+@sanctuary
+fn read_u16_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    (b0 | (b1 << 8)) & 0xFFFF
+}
+
+// ============================================================================
+// RGBA Image Buffer
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct Image {
+    pub width: i64,
+    pub height: i64,
+    pub pixels: Vec<i64>,
+}
+
+impl Image {
+    @sanctuary
+    pub fn new(width: i64, height: i64) -> Image {
+        let w = if width < 1 { 1 } else { width }
+        let h = if height < 1 { 1 } else { height }
+        let total = image_rgba_len(w, h)
+        let mut pixels: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < total invariant { i >= 0 && i <= total } {
+            if (i % 4) == 3 {
+                pixels.push(255)
+            } else {
+                pixels.push(0)
+            }
+            i += 1
+        }
+        Image { width: w, height: h, pixels: pixels }
+    }
+
+    pub fn set_rgba(mut self, x: i64, y: i64, r: i64, g: i64, b: i64, a: i64) {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height {
+            return
+        }
+        let off = (y * self.width + x) * 4
+        self.pixels.set(off.to_u64(), clamp_u8(r))
+        self.pixels.set((off + 1).to_u64(), clamp_u8(g))
+        self.pixels.set((off + 2).to_u64(), clamp_u8(b))
+        self.pixels.set((off + 3).to_u64(), clamp_u8(a))
+    }
+
+    @sanctuary
+    pub fn get_r(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height { return 0 }
+        self.pixels[(y * self.width + x) * 4]
+    }
+
+    @sanctuary
+    pub fn get_g(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height { return 0 }
+        self.pixels[(y * self.width + x) * 4 + 1]
+    }
+
+    @sanctuary
+    pub fn get_b(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height { return 0 }
+        self.pixels[(y * self.width + x) * 4 + 2]
+    }
+
+    @sanctuary
+    pub fn get_a(self, x: i64, y: i64) -> i64 {
+        if x < 0 || x >= self.width || y < 0 || y >= self.height { return 0 }
+        self.pixels[(y * self.width + x) * 4 + 3]
+    }
+
+    @sanctuary
+    pub fn equals_rgba(self, other: Image) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return false
+        }
+        let n = self.pixels.len().to_i64()
+        if n != other.pixels.len().to_i64() {
+            return false
+        }
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if self.pixels[i] != other.pixels[i] {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    @sanctuary
+    pub fn equals_rgb(self, other: Image) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return false
+        }
+        let npx = self.width * self.height
+        let mut i = 0
+        while i < npx invariant { i >= 0 } {
+            let off = i * 4
+            if self.pixels[off] != other.pixels[off]
+                || self.pixels[off + 1] != other.pixels[off + 1]
+                || self.pixels[off + 2] != other.pixels[off + 2]
+            {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+}
+
+// ============================================================================
+// IEEE 802.3 CRC32, RFC 1950 Adler32 & Zlib Stored-Block Framing
+// ============================================================================
+
+/// IEEE 802.3 CRC32 checksum (`0xEDB88320`, check value `"123456789" -> 0xCBF43926`).
+@sanctuary
+pub fn crc32(data: Bytes) -> i64 {
+    let n = data.len().to_i64()
+    let mut crc: i64 = MASK32
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = data[i].to_i64() & 0xFF
+        crc = (crc ^ b) & MASK32
+        let mut bit = 0
+        while bit < 8 invariant { bit >= 0 && bit <= 8 } {
+            if (crc & 1) != 0 {
+                crc = ((crc >> 1) ^ CRC32_POLY) & MASK32
+            } else {
+                crc = (crc >> 1) & MASK32
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    (crc ^ MASK32) & MASK32
+}
+
+/// RFC 1950 Adler-32 checksum (check value `"Wikipedia" -> 0x11E60398`).
+@sanctuary
+pub fn adler32(data: Bytes) -> i64 {
+    let n = data.len().to_i64()
+    let mut s1: i64 = 1
+    let mut s2: i64 = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && s1 >= 0 && s2 >= 0 } {
+        let b = data[i].to_i64() & 0xFF
+        s1 = (s1 + b) % ADLER_MOD
+        s2 = (s2 + s1) % ADLER_MOD
+        i += 1
+    }
+    ((s2 << 16) | s1) & MASK32
+}
+
+/// Wraps `raw` in RFC 1950 Zlib framing (`0x78 0x01`) + RFC 1951 stored DEFLATE blocks + Adler32.
+@sanctuary
+pub fn zlib_stored_encode(raw: Bytes) -> Bytes {
+    let mut out = Bytes.new()
+    // CMF = 0x78 (DEFLATE, 32K window), FLG = 0x01 ((0x78*256 + 0x01) % 31 == 0)
+    out.push(0x78u8)
+    out.push(0x01u8)
+
+    let n = raw.len().to_i64()
+    if n == 0 {
+        out.push(0x01u8) // BFINAL=1, BTYPE=00
+        push_u16_le(mut out, 0)
+        push_u16_le(mut out, 0xFFFF)
+    } else {
+        let mut pos = 0
+        while pos < n invariant { pos >= 0 && pos <= n } {
+            let rem = n - pos
+            let chunk_len = if rem > 65535 { 65535 } else { rem }
+            let is_final = pos + chunk_len >= n
+            out.push((if is_final { 1 } else { 0 }).to_u8())
+            push_u16_le(mut out, chunk_len)
+            push_u16_le(mut out, (chunk_len ^ 0xFFFF) & 0xFFFF)
+            let mut k = 0
+            while k < chunk_len invariant { k >= 0 && k <= chunk_len } {
+                out.push(raw[pos + k])
+                k += 1
+            }
+            pos += chunk_len
+        }
+    }
+
+    push_u32_be(mut out, adler32(raw))
+    out
+}
+
+/// Decodes RFC 1950 Zlib-framed RFC 1951 stored DEFLATE blocks and verifies Adler32.
+@sanctuary
+pub fn zlib_stored_decode(z: Bytes) -> Result<Bytes, str> {
+    let n = z.len().to_i64()
+    if n < 6 {
+        return .Err("zlib: stream shorter than minimum 6 bytes")
+    }
+    let cmf = z[0].to_i64() & 0xFF
+    let flg = z[1].to_i64() & 0xFF
+    if (cmf & 0x0F) != 8 {
+        return .Err("zlib: unsupported compression method (expected DEFLATE=8)")
+    }
+    if ((cmf * 256 + flg) % 31) != 0 {
+        return .Err("zlib: invalid FCHECK header checksum")
+    }
+    if (flg & 0x20) != 0 {
+        return .Err("zlib: preset dictionary not supported")
+    }
+
+    let mut out = Bytes.new()
+    let mut pos: i64 = 2
+    let end_payload = n - 4
+    let mut done = false
+
+    while !done {
+        if pos >= end_payload {
+            return .Err("zlib: truncated deflate block header")
+        }
+        let hdr = z[pos].to_i64() & 0xFF
+        pos += 1
+        let bfinal = hdr & 1
+        let btype = (hdr >> 1) & 3
+        if btype != 0 {
+            return .Err("zlib: only stored DEFLATE blocks (BTYPE=00) supported")
+        }
+        if pos + 4 > end_payload {
+            return .Err("zlib: truncated stored block LEN/NLEN")
+        }
+        let blen = read_u16_le(z.clone(), pos)
+        let nlen = read_u16_le(z.clone(), pos + 2)
+        pos += 4
+        if ((blen ^ 0xFFFF) & 0xFFFF) != nlen {
+            return .Err("zlib: stored block NLEN mismatch")
+        }
+        if pos + blen > end_payload {
+            return .Err("zlib: stored block extends past Adler32 trailer")
+        }
+        let mut k = 0
+        while k < blen invariant { k >= 0 && k <= blen } {
+            out.push(z[pos + k])
+            k += 1
+        }
+        pos += blen
+        if bfinal == 1 {
+            done = true
+        }
+    }
+
+    let expected_adler = read_u32_be(z, n - 4)
+    let actual_adler = adler32(out.clone())
+    if actual_adler != expected_adler {
+        return .Err("zlib: Adler32 checksum mismatch")
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Real PNG Encoder & Decoder (\x89PNG\r\n\x1a\n)
+// ============================================================================
+
+fn append_png_chunk(mut out: Bytes, ctype: str, payload: Bytes) {
+    let plen = payload.len().to_i64()
+    push_u32_be(mut out, plen)
+    let type_bytes = Bytes.from_str(ctype)
+    let mut crc_buf = Bytes.new()
+    let mut ti = 0
+    while ti < 4 invariant { ti >= 0 && ti <= 4 } {
+        let tb = type_bytes[ti]
+        out.push(tb)
+        crc_buf.push(tb)
+        ti += 1
+    }
+    let mut pi = 0
+    while pi < plen invariant { pi >= 0 && pi <= plen } {
+        let pb = payload[pi]
+        out.push(pb)
+        crc_buf.push(pb)
+        pi += 1
+    }
+    push_u32_be(mut out, crc32(crc_buf))
+}
+
+@sanctuary
+fn paeth_predictor(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Encodes an RGBA `Image` into a standards-compliant PNG binary (`Bytes`):
+/// 8-byte PNG signature + `IHDR` + Zlib-stored `IDAT` (Adler32 + CRC32) + `IEND`.
+@sanctuary
+pub fn encode_png(img: Image) -> Bytes {
+    let mut out = Bytes.new()
+    // Exact 8-byte PNG signature: \x89PNG\r\n\x1a\n
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+
+    // IHDR chunk (13 bytes): width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filt=0, interlace=0
+    let mut ihdr = Bytes.new()
+    push_u32_be(mut ihdr, img.width)
+    push_u32_be(mut ihdr, img.height)
+    ihdr.push(8u8)
+    ihdr.push(6u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    ihdr.push(0u8)
+    append_png_chunk(mut out, "IHDR", ihdr)
+
+    // Raw filtered scanlines: filter_type=0 (None) followed by RGBA bytes for each row
+    let mut scanlines = Bytes.new()
+    let mut y = 0
+    while y < img.height invariant { y >= 0 } {
+        scanlines.push(0u8)
+        let mut x = 0
+        while x < img.width invariant { x >= 0 } {
+            let off = (y * img.width + x) * 4
+            scanlines.push(clamp_u8(img.pixels[off]).to_u8())
+            scanlines.push(clamp_u8(img.pixels[off + 1]).to_u8())
+            scanlines.push(clamp_u8(img.pixels[off + 2]).to_u8())
+            scanlines.push(clamp_u8(img.pixels[off + 3]).to_u8())
+            x += 1
+        }
+        y += 1
+    }
+
+    let zdata = zlib_stored_encode(scanlines)
+    append_png_chunk(mut out, "IDAT", zdata)
+    append_png_chunk(mut out, "IEND", Bytes.new())
+    out
+}
+
+/// Decodes a PNG binary (`Bytes`) into an RGBA `Image`, verifying the 8-byte PNG signature,
+/// every chunk's IEEE CRC32, `IHDR`, Zlib framing + Adler32, scanline unfiltering
+/// (None/Sub/Up/Average/Paeth), and `IEND`.
+@sanctuary
+pub fn decode_png(data: Bytes) -> Result<Image, str> {
+    let n = data.len().to_i64()
+    if n < 33 {
+        return .Err("png: stream too short")
+    }
+    // Verify exact 8-byte PNG signature
+    if data[0] != 137u8 || data[1] != 80u8 || data[2] != 78u8 || data[3] != 71u8
+        || data[4] != 13u8 || data[5] != 10u8 || data[6] != 26u8 || data[7] != 10u8
+    {
+        return .Err("png: invalid 8-byte PNG signature")
+    }
+
+    let mut pos: i64 = 8
+    let mut width: i64 = 0
+    let mut height: i64 = 0
+    let mut color_type: i64 = 0
+    let mut seen_ihdr = false
+    let mut seen_iend = false
+    let mut idat_all = Bytes.new()
+
+    while pos + 12 <= n && !seen_iend {
+        let clen = read_u32_be(data.clone(), pos)
+        if clen < 0 || pos + 12 + clen > n {
+            return .Err("png: truncated chunk")
+        }
+        let t0 = data[pos + 4].to_i64() & 0xFF
+        let t1 = data[pos + 5].to_i64() & 0xFF
+        let t2 = data[pos + 6].to_i64() & 0xFF
+        let t3 = data[pos + 7].to_i64() & 0xFF
+
+        // Verify chunk CRC32 over type + payload
+        let mut crc_in = Bytes.new()
+        let mut ci = 0
+        while ci < clen + 4 invariant { ci >= 0 } {
+            crc_in.push(data[pos + 4 + ci])
+            ci += 1
+        }
+        let stored_crc = read_u32_be(data.clone(), pos + 8 + clen)
+        if crc32(crc_in) != stored_crc {
+            return .Err("png: chunk CRC32 mismatch")
+        }
+
+        let pstart = pos + 8
+        // "IHDR" = 73 72 68 82
+        if t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82 {
+            if clen != 13 {
+                return .Err("png: IHDR length must be 13")
+            }
+            width = read_u32_be(data.clone(), pstart)
+            height = read_u32_be(data.clone(), pstart + 4)
+            let bit_depth = data[pstart + 8].to_i64() & 0xFF
+            color_type = data[pstart + 9].to_i64() & 0xFF
+            let comp = data[pstart + 10].to_i64() & 0xFF
+            let filt = data[pstart + 11].to_i64() & 0xFF
+            let inter = data[pstart + 12].to_i64() & 0xFF
+            if width <= 0 || height <= 0 {
+                return .Err("png: invalid dimensions")
+            }
+            if bit_depth != 8 || (color_type != 6 && color_type != 2) || comp != 0 || filt != 0 || inter != 0 {
+                return .Err("png: only 8-bit non-interlaced RGB/RGBA supported")
+            }
+            seen_ihdr = true
+        } else if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+            // "IDAT" = 73 68 65 84
+            let mut k = 0
+            while k < clen invariant { k >= 0 } {
+                idat_all.push(data[pstart + k])
+                k += 1
+            }
+        } else if t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 {
+            // "IEND" = 73 69 78 68
+            seen_iend = true
+        }
+        pos += 12 + clen
+    }
+
+    if !seen_ihdr || !seen_iend || width < 1 || height < 1 {
+        return .Err("png: missing IHDR/IEND chunk or invalid dimensions")
+    }
+
+    let raw = zlib_stored_decode(idat_all)?
+    let bpp = if color_type == 6 { 4 } else { 3 }
+    let stride = width * bpp
+    if raw.len().to_i64() != height * (1 + stride) {
+        return .Err("png: decompressed scanline length mismatch")
+    }
+
+    let mut img = Image.new(width, height)
+    let mut prev_row: Vec<i64> = Vec.new()
+    let mut pi = 0
+    while pi < stride invariant { pi >= 0 } {
+        prev_row.push(0)
+        pi += 1
+    }
+
+    let mut y = 0
+    while y < height invariant { y >= 0 } {
+        let row_start = y * (1 + stride)
+        let ftype = raw[row_start].to_i64() & 0xFF
+        let mut cur_row: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < stride invariant { i >= 0 } {
+            let x_byte = raw[row_start + 1 + i].to_i64() & 0xFF
+            let a = if i >= bpp { cur_row[i - bpp] } else { 0 }
+            let b = prev_row[i]
+            let c = if i >= bpp { prev_row[i - bpp] } else { 0 }
+            let recon = if ftype == 0 {
+                x_byte
+            } else if ftype == 1 {
+                (x_byte + a) & 0xFF
+            } else if ftype == 2 {
+                (x_byte + b) & 0xFF
+            } else if ftype == 3 {
+                (x_byte + ((a + b) / 2)) & 0xFF
+            } else if ftype == 4 {
+                (x_byte + paeth_predictor(a, b, c)) & 0xFF
+            } else {
+                return .Err("png: unknown scanline filter type")
+            }
+            cur_row.push(recon)
+            i += 1
+        }
+
+        let mut x = 0
+        while x < width invariant { x >= 0 } {
+            let src = x * bpp
+            let r = cur_row[src]
+            let g = cur_row[src + 1]
+            let b = cur_row[src + 2]
+            let a = if bpp == 4 { cur_row[src + 3] } else { 255 }
+            img.set_rgba(x, y, r, g, b, a)
+            x += 1
+        }
+        prev_row = cur_row
+        y += 1
+    }
+
+    .Ok(img)
+}
+
+// ============================================================================
+// Real 24-bit BMP Encoder & Decoder
+// ============================================================================
+
+/// Encodes `img` into an uncompressed 24-bit Windows BMP (`BM`, bottom-up BGR, 4-byte padded).
+@sanctuary
+pub fn encode_bmp(img: Image) -> Bytes {
+    let w = if img.width < 1 { 1 } else { img.width }
+    let h = if img.height < 1 { 1 } else { img.height }
+    let stride = bmp_row_stride(w)
+    let pixel_bytes = stride * h
+    let file_size = 54 + pixel_bytes
+
+    let mut out = Bytes.new()
+    // BITMAPFILEHEADER (14 bytes)
+    out.push(66u8) // 'B'
+    out.push(77u8) // 'M'
+    push_u32_le(mut out, file_size)
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 0)
+    push_u32_le(mut out, 54)
+
+    // BITMAPINFOHEADER (40 bytes)
+    push_u32_le(mut out, 40)
+    push_u32_le(mut out, w)
+    push_u32_le(mut out, h)
+    push_u16_le(mut out, 1)  // planes
+    push_u16_le(mut out, 24) // bpp
+    push_u32_le(mut out, 0)  // BI_RGB uncompressed
+    push_u32_le(mut out, pixel_bytes)
+    push_u32_le(mut out, 2835) // 72 DPI
+    push_u32_le(mut out, 2835)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+
+    let pad = stride - w * 3
+    let mut row = h - 1
+    while row >= 0 {
+        let mut x = 0
+        while x < w invariant { x >= 0 } {
+            let off = (row * w + x) * 4
+            out.push(clamp_u8(img.pixels[off + 2]).to_u8()) // B
+            out.push(clamp_u8(img.pixels[off + 1]).to_u8()) // G
+            out.push(clamp_u8(img.pixels[off]).to_u8())     // R
+            x += 1
+        }
+        let mut p = 0
+        while p < pad invariant { p >= 0 } {
+            out.push(0u8)
+            p += 1
+        }
+        row -= 1
+    }
+    out
+}
+
+/// Decodes an uncompressed 24-bit BMP (`Bytes`) into an RGBA `Image` (alpha = 255).
+@sanctuary
+pub fn decode_bmp(data: Bytes) -> Result<Image, str> {
+    let n = data.len().to_i64()
+    if n < 54 {
+        return .Err("bmp: file shorter than 54-byte header")
+    }
+    if data[0] != 66u8 || data[1] != 77u8 {
+        return .Err("bmp: missing 'BM' magic header")
+    }
+    let pix_off = read_u32_le(data.clone(), 10)
+    let dib_size = read_u32_le(data.clone(), 14)
+    if dib_size < 40 {
+        return .Err("bmp: unsupported DIB header size")
+    }
+    let width = read_u32_le(data.clone(), 18)
+    let raw_h = read_u32_le(data.clone(), 22)
+    let bpp = read_u16_le(data.clone(), 28)
+    let comp = read_u32_le(data.clone(), 30)
+    if bpp != 24 || comp != 0 {
+        return .Err("bmp: only uncompressed 24-bit RGB BMP supported")
+    }
+    if width <= 0 || raw_h <= 0 || raw_h > 65535 {
+        return .Err("bmp: invalid dimensions")
+    }
+    let stride = bmp_row_stride(width)
+    if pix_off + stride * raw_h > n {
+        return .Err("bmp: truncated pixel array")
+    }
+
+    let mut img = Image.new(width, raw_h)
+    let mut row = 0
+    while row < raw_h invariant { row >= 0 } {
+        let src_row = pix_off + (raw_h - 1 - row) * stride
+        let mut x = 0
+        while x < width invariant { x >= 0 } {
+            let p = src_row + x * 3
+            let b = data[p].to_i64() & 0xFF
+            let g = data[p + 1].to_i64() & 0xFF
+            let r = data[p + 2].to_i64() & 0xFF
+            img.set_rgba(x, row, r, g, b, 255)
+            x += 1
+        }
+        row += 1
+    }
+    .Ok(img)
+}
+
+// ============================================================================
+// Real PPM (P6) Encoder & Decoder + TGA (Type 2 BGRA) Encoder
+// ============================================================================
+
+/// Encodes `img` into binary Netpbm PPM (P6) `Bytes`.
+@sanctuary
+pub fn encode_ppm(img: Image) -> Bytes {
+    let hdr = "P6\n${img.width} ${img.height}\n255\n"
+    let mut out = Bytes.from_str(hdr)
+    let npx = img.width * img.height
+    let mut i = 0
+    while i < npx invariant { i >= 0 } {
+        let off = i * 4
+        out.push(clamp_u8(img.pixels[off]).to_u8())
+        out.push(clamp_u8(img.pixels[off + 1]).to_u8())
+        out.push(clamp_u8(img.pixels[off + 2]).to_u8())
+        i += 1
+    }
+    out
+}
+
+@derive(Copy, Clone, Eq, Show)
+struct PpmIntRes {
+    val: i64,
+    next_pos: i64,
+}
+
+@sanctuary
+fn ppm_read_int(data: Bytes, start: i64) -> Result<PpmIntRes, str> {
+    let n = data.len().to_i64()
+    let mut pos = start + 0
+    // Skip whitespace & '#' comment lines
+    while pos < n {
+        let b = data[pos].to_i64() & 0xFF
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos += 1
+        } else if b == 35 {
+            while pos < n && (data[pos].to_i64() & 0xFF) != 10 {
+                pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    if pos >= n {
+        return .Err("ppm: unexpected EOF reading header integer")
+    }
+    let mut v: i64 = 0
+    let mut digits = 0
+    while pos < n {
+        let b = data[pos].to_i64() & 0xFF
+        if b >= 48 && b <= 57 {
+            v = v * 10 + (b - 48)
+            digits += 1
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return .Err("ppm: expected integer in header")
+    }
+    .Ok(PpmIntRes { val: v, next_pos: pos })
+}
+
+/// Decodes a binary PPM (P6) byte stream into an RGBA `Image`.
+@sanctuary
+pub fn decode_ppm(data: Bytes) -> Result<Image, str> {
+    let n = data.len().to_i64()
+    if n < 11 {
+        return .Err("ppm: stream too short")
+    }
+    if data[0] != 80u8 || data[1] != 54u8 {
+        return .Err("ppm: expected 'P6' magic")
+    }
+    let r_w = ppm_read_int(data.clone(), 2)?
+    let r_h = ppm_read_int(data.clone(), r_w.next_pos)?
+    let r_max = ppm_read_int(data.clone(), r_h.next_pos)?
+    if r_w.val <= 0 || r_h.val <= 0 || r_max.val != 255 {
+        return .Err("ppm: unsupported dimensions or maxval")
+    }
+    // Exactly one whitespace byte separates maxval from raw RGB payload
+    let pix_start = r_max.next_pos + 1
+    let needed = r_w.val * r_h.val * 3
+    if pix_start + needed > n {
+        return .Err("ppm: truncated RGB payload")
+    }
+    let mut img = Image.new(r_w.val, r_h.val)
+    let mut y = 0
+    while y < r_h.val invariant { y >= 0 } {
+        let mut x = 0
+        while x < r_w.val invariant { x >= 0 } {
+            let p = pix_start + (y * r_w.val + x) * 3
+            let r = data[p].to_i64() & 0xFF
+            let g = data[p + 1].to_i64() & 0xFF
+            let b = data[p + 2].to_i64() & 0xFF
+            img.set_rgba(x, y, r, g, b, 255)
+            x += 1
+        }
+        y += 1
+    }
+    .Ok(img)
+}
+
+/// Encodes `img` into uncompressed Truecolor 32-bit BGRA TGA (Type 2, top-left origin).
+@sanctuary
+pub fn encode_tga(img: Image) -> Bytes {
+    let mut out = Bytes.new()
+    out.push(0u8)  // ID length
+    out.push(0u8)  // Color map type
+    out.push(2u8)  // Image type 2: uncompressed truecolor
+    push_u16_le(mut out, 0)
+    push_u16_le(mut out, 0)
+    out.push(0u8)
+    push_u16_le(mut out, 0) // X origin
+    push_u16_le(mut out, 0) // Y origin
+    push_u16_le(mut out, img.width)
+    push_u16_le(mut out, img.height)
+    out.push(32u8)   // 32 bits per pixel (BGRA)
+    out.push(0x28u8) // top-left origin (bit 5) + 8-bit alpha (bits 0..3 = 8)
+
+    let npx = img.width * img.height
+    let mut i = 0
+    while i < npx invariant { i >= 0 } {
+        let off = i * 4
+        out.push(clamp_u8(img.pixels[off + 2]).to_u8()) // B
+        out.push(clamp_u8(img.pixels[off + 1]).to_u8()) // G
+        out.push(clamp_u8(img.pixels[off]).to_u8())     // R
+        out.push(clamp_u8(img.pixels[off + 3]).to_u8()) // A
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Image Processing Filters (Bilinear Resize, Box Blur, Sobel, Grayscale, Sepia)
+// ============================================================================
+
+/// Resizes `img` to `(new_w, new_h)` using bilinear interpolation across all 4 RGBA channels.
+@sanctuary
+pub fn resize_bilinear(img: Image, new_w: i64, new_h: i64) -> Image
+    requires { new_w >= 1, new_h >= 1 }
+{
+    let mut out = Image.new(new_w, new_h)
+    let sw = img.width
+    let sh = img.height
+    let x_scale = if new_w > 1 { (sw - 1).to_f64() / (new_w - 1).to_f64() } else { 0.0 }
+    let y_scale = if new_h > 1 { (sh - 1).to_f64() / (new_h - 1).to_f64() } else { 0.0 }
+
+    let mut y = 0
+    while y < new_h invariant { y >= 0 } {
+        let sy = y.to_f64() * y_scale
+        let y0 = sy.floor().to_i64()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { sh - 1 }
+        let fy = sy - y0.to_f64()
+
+        let mut x = 0
+        while x < new_w invariant { x >= 0 } {
+            let sx = x.to_f64() * x_scale
+            let x0 = sx.floor().to_i64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { sw - 1 }
+            let fx = sx - x0.to_f64()
+
+            let o00 = (y0 * sw + x0) * 4
+            let o10 = (y0 * sw + x1) * 4
+            let o01 = (y1 * sw + x0) * 4
+            let o11 = (y1 * sw + x1) * 4
+
+            let w00 = (1.0 - fx) * (1.0 - fy)
+            let w10 = fx * (1.0 - fy)
+            let w01 = (1.0 - fx) * fy
+            let w11 = fx * fy
+
+            let r = (img.pixels[o00].to_f64() * w00 + img.pixels[o10].to_f64() * w10 + img.pixels[o01].to_f64() * w01 + img.pixels[o11].to_f64() * w11).round().to_i64()
+            let g = (img.pixels[o00 + 1].to_f64() * w00 + img.pixels[o10 + 1].to_f64() * w10 + img.pixels[o01 + 1].to_f64() * w01 + img.pixels[o11 + 1].to_f64() * w11).round().to_i64()
+            let b = (img.pixels[o00 + 2].to_f64() * w00 + img.pixels[o10 + 2].to_f64() * w10 + img.pixels[o01 + 2].to_f64() * w01 + img.pixels[o11 + 2].to_f64() * w11).round().to_i64()
+            let a = (img.pixels[o00 + 3].to_f64() * w00 + img.pixels[o10 + 3].to_f64() * w10 + img.pixels[o01 + 3].to_f64() * w01 + img.pixels[o11 + 3].to_f64() * w11).round().to_i64()
+            out.set_rgba(x, y, r, g, b, a)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// Applies a 2D box blur with kernel `(2*radius + 1) x (2*radius + 1)`.
+@sanctuary
+pub fn box_blur(img: Image, radius: i64) -> Image
+    requires { radius >= 1 }
+{
+    let w = img.width
+    let h = img.height
+    let mut out = Image.new(w, h)
+    let mut y = 0
+    while y < h invariant { y >= 0 } {
+        let mut x = 0
+        while x < w invariant { x >= 0 } {
+            let mut sr = 0
+            let mut sg = 0
+            let mut sb = 0
+            let mut sa = 0
+            let mut cnt = 0
+            let mut dy = -radius
+            while dy <= radius {
+                let ny = y + dy
+                if ny >= 0 && ny < h {
+                    let mut dx = -radius
+                    while dx <= radius {
+                        let nx = x + dx
+                        if nx >= 0 && nx < w {
+                            let off = (ny * w + nx) * 4
+                            sr += img.pixels[off]
+                            sg += img.pixels[off + 1]
+                            sb += img.pixels[off + 2]
+                            sa += img.pixels[off + 3]
+                            cnt += 1
+                        }
+                        dx += 1
+                    }
+                }
+                dy += 1
+            }
+            if cnt > 0 {
+                out.set_rgba(x, y, sr / cnt, sg / cnt, sb / cnt, sa / cnt)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// Converts `img` to ITU-R BT.709 luminance grayscale while preserving alpha.
+@sanctuary
+pub fn to_grayscale(img: Image) -> Image {
+    let w = img.width
+    let h = img.height
+    let mut out = Image.new(w, h)
+    let mut y = 0
+    while y < h invariant { y >= 0 } {
+        let mut x = 0
+        while x < w invariant { x >= 0 } {
+            let off = (y * w + x) * 4
+            let r = img.pixels[off].to_f64()
+            let g = img.pixels[off + 1].to_f64()
+            let b = img.pixels[off + 2].to_f64()
+            let a = img.pixels[off + 3]
+            let lum = clamp_u8((0.2126 * r + 0.7152 * g + 0.0722 * b).round().to_i64())
+            out.set_rgba(x, y, lum, lum, lum, a)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// Applies a classic warm sepia tone color transform while preserving alpha.
+@sanctuary
+pub fn to_sepia(img: Image) -> Image {
+    let w = img.width
+    let h = img.height
+    let mut out = Image.new(w, h)
+    let mut y = 0
+    while y < h invariant { y >= 0 } {
+        let mut x = 0
+        while x < w invariant { x >= 0 } {
+            let off = (y * w + x) * 4
+            let r = img.pixels[off].to_f64()
+            let g = img.pixels[off + 1].to_f64()
+            let b = img.pixels[off + 2].to_f64()
+            let a = img.pixels[off + 3]
+            let nr = clamp_u8((0.393 * r + 0.769 * g + 0.189 * b).round().to_i64())
+            let ng = clamp_u8((0.349 * r + 0.686 * g + 0.168 * b).round().to_i64())
+            let nb = clamp_u8((0.272 * r + 0.534 * g + 0.131 * b).round().to_i64())
+            out.set_rgba(x, y, nr, ng, nb, a)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// 3x3 Sobel edge detector returning gradient magnitude `[0..255]` on RGB channels.
+@sanctuary
+pub fn sobel_edges(img: Image) -> Image {
+    let gray = to_grayscale(img)
+    let w = gray.width
+    let h = gray.height
+    let mut out = Image.new(w, h)
+    let mut y = 1
+    while y < h - 1 invariant { y >= 1 } {
+        let mut x = 1
+        while x < w - 1 invariant { x >= 1 } {
+            let p00 = gray.get_r(x - 1, y - 1)
+            let p10 = gray.get_r(x,     y - 1)
+            let p20 = gray.get_r(x + 1, y - 1)
+            let p01 = gray.get_r(x - 1, y)
+            let p21 = gray.get_r(x + 1, y)
+            let p02 = gray.get_r(x - 1, y + 1)
+            let p12 = gray.get_r(x,     y + 1)
+            let p22 = gray.get_r(x + 1, y + 1)
+
+            let gx = -p00 + p20 - 2 * p01 + 2 * p21 - p02 + p22
+            let gy = -p00 - 2 * p10 - p20 + p02 + 2 * p12 + p22
+            let mag = clamp_u8(((gx * gx + gy * gy).to_f64()).sqrt().round().to_i64())
+            out.set_rgba(x, y, mag, mag, mag, 255)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+// ============================================================================
+// Standalone Entry Point for Native `-O3` Verification
+// ============================================================================
+
+pub fn main() -> i64 {
+    let mut img = Image.new(16, 12)
+    let mut y = 0
+    while y < 12 invariant { y >= 0 } {
+        let mut x = 0
+        while x < 16 invariant { x >= 0 } {
+            img.set_rgba(x, y, (x * 16) % 256, (y * 20) % 256, ((x + y) * 11) % 256, 200 + (x % 55))
+            x += 1
+        }
+        y += 1
+    }
+    let png = encode_png(img.clone())
+    let dec_png = match decode_png(png) {
+        .Ok(d) => d,
+        .Err(_) => { return 1 }
+    }
+    if !img.equals_rgba(dec_png) {
+        return 2
+    }
+    let bmp = encode_bmp(img.clone())
+    let dec_bmp = match decode_bmp(bmp) {
+        .Ok(d) => d,
+        .Err(_) => { return 3 }
+    }
+    if !img.equals_rgb(dec_bmp) {
+        return 4
+    }
+    let ppm = encode_ppm(img.clone())
+    let dec_ppm = match decode_ppm(ppm) {
+        .Ok(d) => d,
+        .Err(_) => { return 5 }
+    }
+    if !img.equals_rgb(dec_ppm) {
+        return 6
+    }
+    let tga = encode_tga(img.clone())
+    if tga.len().to_i64() != 18 + 16 * 12 * 4 {
+        return 7
+    }
+    let resized = resize_bilinear(img, 32, 24)
+    if resized.width != 32 || resized.height != 24 {
+        return 8
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "png exact signature ihdr idat iend crc32 adler32 and lossless rgba roundtrip" {
+    // Standard CRC32 & Adler32 RFC check vectors
+    assert crc32(Bytes.from_str("123456789")) == 0xCBF43926
+    assert adler32(Bytes.from_str("Wikipedia")) == 0x11E60398
+    assert crc32(Bytes.from_str("IEND")) == PNG_IEND_CRC
+
+    let mut img = Image.new(9, 7)
+    let mut y = 0
+    while y < 7 invariant { y >= 0 } {
+        let mut x = 0
+        while x < 9 invariant { x >= 0 } {
+            img.set_rgba(x, y, x * 28, y * 36, (x + y) * 15, 128 + x * 12)
+            x += 1
+        }
+        y += 1
+    }
+
+    let png = encode_png(img.clone())
+    // Exact 8-byte PNG signature: 89 50 4E 47 0D 0A 1A 0A
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    assert png[4] == 13u8 && png[5] == 10u8 && png[6] == 26u8 && png[7] == 10u8
+    // IHDR chunk length=13 and type="IHDR"
+    assert read_u32_be(png.clone(), 8) == 13
+    assert png[12] == 73u8 && png[13] == 72u8 && png[14] == 68u8 && png[15] == 82u8
+    // Final 4 bytes == exact IEND CRC32 (0xAE426082)
+    let plen = png.len().to_i64()
+    assert read_u32_be(png.clone(), plen - 4) == PNG_IEND_CRC
+
+    // Lossless RGBA roundtrip
+    let dec = decode_png(png.clone()).unwrap()
+    assert img.equals_rgba(dec)
+
+    // Corrupted byte in IDAT triggers CRC32 rejection
+    let mut bad = Bytes.new()
+    let mut i = 0
+    while i < plen invariant { i >= 0 && i <= plen } {
+        if i == 40 {
+            bad.push(((png[i].to_i64() ^ 0xFF) & 0xFF).to_u8())
+        } else {
+            bad.push(png[i])
+        }
+        i += 1
+    }
+    assert decode_png(bad).is_err()
+}
+
+test "bmp 24-bit padded stride ppm p6 and tga lossless codecs" {
+    // Width = 5 -> raw row 15 bytes -> 4-byte padded stride 16 bytes!
+    assert bmp_row_stride(5) == 16
+    assert bmp_row_stride(4) == 12
+
+    let mut img = Image.new(5, 4)
+    let mut y = 0
+    while y < 4 invariant { y >= 0 } {
+        let mut x = 0
+        while x < 5 invariant { x >= 0 } {
+            img.set_rgba(x, y, 20 + x * 45, 30 + y * 50, 200 - x * 30, 255)
+            x += 1
+        }
+        y += 1
+    }
+
+    // 24-bit BMP roundtrip
+    let bmp = encode_bmp(img.clone())
+    assert bmp[0] == 66u8 && bmp[1] == 77u8
+    assert bmp.len().to_i64() == 54 + 16 * 4
+    let bmp_dec = decode_bmp(bmp).unwrap()
+    assert img.equals_rgb(bmp_dec)
+
+    // PPM P6 roundtrip
+    let ppm = encode_ppm(img.clone())
+    assert ppm[0] == 80u8 && ppm[1] == 54u8
+    let ppm_dec = decode_ppm(ppm).unwrap()
+    assert img.equals_rgb(ppm_dec)
+
+    // TGA Type-2 32-bit BGRA header & payload check
+    let tga = encode_tga(img.clone())
+    assert tga[2] == 2u8 && tga[16] == 32u8 && tga[17] == 0x28u8
+    assert tga.len().to_i64() == 18 + 5 * 4 * 4
+    // Pixel (0, 0) is BGRA: B=200, G=30, R=20, A=255
+    assert tga[18] == 200u8 && tga[19] == 30u8 && tga[20] == 20u8 && tga[21] == 255u8
+}
+
+test "image filters: bilinear resize box blur sobel edges grayscale and sepia" {
+    // High-contrast vertical step edge (left half black, right half white)
+    let mut step = Image.new(8, 8)
+    let mut y = 0
+    while y < 8 invariant { y >= 0 } {
+        let mut x = 0
+        while x < 8 invariant { x >= 0 } {
+            if x >= 4 {
+                step.set_rgba(x, y, 240, 240, 240, 255)
+            } else {
+                step.set_rgba(x, y, 10, 10, 10, 255)
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    // Sobel detects strong edge at x=3..4 and 0 in flat regions (x=1, x=6)
+    let edges = sobel_edges(step.clone())
+    assert edges.get_r(3, 4) > 200
+    assert edges.get_r(1, 4) == 0
+    assert edges.get_r(6, 4) == 0
+
+    // Box blur smooths the hard edge at x=4 into an intermediate luminance
+    let blurred = box_blur(step.clone(), 1)
+    assert blurred.get_r(4, 4) > 100 && blurred.get_r(4, 4) < 220
+
+    // Bilinear resize doubles dimensions cleanly
+    let up = resize_bilinear(step.clone(), 16, 16)
+    assert up.width == 16 && up.height == 16
+    assert up.get_r(0, 0) == 10 && up.get_r(15, 15) == 240
+
+    // Grayscale & sepia preserve dimensions and produce expected channel ordering
+    let mut rgb = Image.new(2, 2)
+    rgb.set_rgba(0, 0, 200, 100, 50, 180)
+    let g = to_grayscale(rgb.clone())
+    assert g.get_r(0, 0) == g.get_g(0, 0) && g.get_g(0, 0) == g.get_b(0, 0)
+    assert g.get_a(0, 0) == 180
+    let s = to_sepia(rgb)
+    assert s.get_r(0, 0) >= s.get_g(0, 0) && s.get_g(0, 0) >= s.get_b(0, 0)
+    assert s.get_a(0, 0) == 180
+
+    assert main() == 0
+}
+
+test "prop: png bmp and ppm codecs roundtrip arbitrary images losslessly" (seed: u64, mut rng: Tape) {
+    let w = rng.range(1, 8)
+    let h = rng.range(1, 7)
+    let mut img = Image.new(w, h)
+    let mut y = 0
+    while y < h invariant { y >= 0 && y <= h } {
+        let mut x = 0
+        while x < w invariant { x >= 0 && x <= w } {
+            let r = rng.range(0, 256)
+            let g = rng.range(0, 256)
+            let b = rng.range(0, 256)
+            let a = rng.range(0, 256)
+            img.set_rgba(x, y, r, g, b, a)
+            x += 1
+        }
+        y += 1
+    }
+
+    let png_ok = decode_png(encode_png(img.clone())).unwrap()
+    assert img.equals_rgba(png_ok)
+
+    let bmp_ok = decode_bmp(encode_bmp(img.clone())).unwrap()
+    assert img.equals_rgb(bmp_ok)
+
+    let ppm_ok = decode_ppm(encode_ppm(img.clone())).unwrap()
+    assert img.equals_rgb(ppm_ok)
+}

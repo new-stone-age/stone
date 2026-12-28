@@ -1,0 +1,353 @@
+/// Petra Game Engine — Procedural 16-bit PCM WAV Synthesizer
+/// ("Cantate Domino canticum novum" — Sing to the Lord a new song)
+///
+/// `@sanctuary` additive bronze bell harmonic synthesis, Gregorian Dorian fifth
+/// pipe-organ/choral synthesis, multi-tap stone-vault cathedral reverb, peak
+/// normalization, Demonstratio-verified PCM16 bounds, and native RIFF WAV export
+/// via `Fs.write_wav(path, 22050, samples)`.
+
+// ============================================================================
+// Constants & Demonstratio-Verified Audio Math Helpers
+// ============================================================================
+
+pub const SAMPLE_RATE: i64 = 22050
+pub const TWO_PI: f64 = 6.28318530717958647692
+
+// Liturgical Dorian pitches (D Dorian — Mode I)
+pub const NOTE_D3: f64 = 146.832
+pub const NOTE_A3: f64 = 220.000
+pub const NOTE_D4: f64 = 293.665
+pub const NOTE_F4: f64 = 349.228
+pub const NOTE_A4: f64 = 440.000
+
+@sanctuary
+pub fn clamp_sample(s: f64) -> f64 {
+    if s < -1.0 {
+        -1.0
+    } else if s > 1.0 {
+        1.0
+    } else {
+        s
+    }
+}
+
+@sanctuary
+pub fn f64_to_pcm16(s: f64) -> i64
+    ensures { r => r >= -32768 && r <= 32767 }
+{
+    let c: f64 = clamp_sample(s)
+    let v: i64 = (c * 32767.0).round().to_i64()
+    if v < -32768 {
+        -32768
+    } else if v > 32767 {
+        32767
+    } else {
+        v
+    }
+}
+
+@sanctuary
+pub fn sample_count_for_ms(sample_rate: i64, duration_ms: i64) -> i64
+    requires { sample_rate >= 8000, sample_rate <= 96000, duration_ms >= 1, duration_ms <= 60000 }
+    ensures { r => r >= 0 }
+{
+    (sample_rate * duration_ms) / 1000
+}
+
+/// Evaluates a single European cathedral bronze bell waveform at elapsed time `t >= 0`
+/// using authentic inharmonic bell partials: hum (0.5x), prime (1.0x), minor-third
+/// tierce (1.189x), fifth quint (1.498x), nominal octave (2.0x), superquint (2.997x),
+/// and bright strike shimmer (4.0x) with partial-specific exponential decay.
+@sanctuary
+pub fn bronze_bell_sample(t: f64, fundamental_hz: f64) -> f64 {
+    if t < 0.0 {
+        return 0.0
+    }
+    // Crisp bronze clapper attack transient
+    let attack: f64 = 1.0 - (-t * 145.0).exp()
+    let w: f64 = TWO_PI * fundamental_hz * t
+
+    // Hum tone (octave below prime — longest bronze resonance)
+    let p_hum: f64 = 0.42 * (w * 0.5).sin() * (-t * 0.85).exp()
+    // Prime tone with gentle twin-mode beating
+    let p_prime: f64 = 0.56 * (w * 1.0).sin() * (-t * 1.35).exp()
+    let p_beat: f64 = 0.14 * (w * 1.003).sin() * (-t * 1.45).exp()
+    // Minor-third tierce (classic Gothic cathedral bell color)
+    let p_tierce: f64 = 0.24 * (w * 1.189).sin() * (-t * 2.10).exp()
+    // Fifth quint
+    let p_quint: f64 = 0.19 * (w * 1.498).sin() * (-t * 2.75).exp()
+    // Nominal octave
+    let p_nom: f64 = 0.30 * (w * 2.0).sin() * (-t * 3.30).exp()
+    // Superquint & strike shimmer (rapid metallic decay)
+    let p_sq: f64 = 0.12 * (w * 2.997).sin() * (-t * 5.20).exp()
+    let p_hi: f64 = 0.08 * (w * 4.01).sin() * (-t * 7.80).exp()
+
+    attack * (p_hum + p_prime + p_beat + p_tierce + p_quint + p_nom + p_sq + p_hi)
+}
+
+/// Evaluates a warm pipe-organ / monastic choral drone voice with gentle breathing
+/// vibrato and smooth attack/release envelope.
+@sanctuary
+pub fn gregorian_voice_sample(t: f64, duration: f64, freq_hz: f64) -> f64 {
+    if t < 0.0 || t > duration || duration <= 0.0 {
+        return 0.0
+    }
+    let atk_len: f64 = if duration * 0.22 < 0.35 { duration * 0.22 } else { 0.35 }
+    let rel_len: f64 = if duration * 0.30 < 0.65 { duration * 0.30 } else { 0.65 }
+    let atk: f64 = if atk_len > 0.0 && t < atk_len { t / atk_len } else { 1.0 }
+    let rem: f64 = duration - t
+    let rel: f64 = if rel_len > 0.0 && rem < rel_len { rem / rel_len } else { 1.0 }
+    let env: f64 = atk * rel
+
+    // Subtle liturgical vibrato (4.8 Hz)
+    let vib: f64 = 0.0025 * (TWO_PI * 4.8 * t).sin()
+    let phase: f64 = TWO_PI * freq_hz * t + vib * TWO_PI
+    let h1: f64 = 0.62 * phase.sin()
+    let h2: f64 = 0.24 * (phase * 2.0).sin()
+    let h3: f64 = 0.10 * (phase * 3.0).sin()
+    let h4: f64 = 0.04 * (phase * 4.0).sin()
+    env * (h1 + h2 + h3 + h4)
+}
+
+// ============================================================================
+// Procedural Audio Buffer & Mixer
+// ============================================================================
+
+pub struct AudioBuffer {
+    pub sample_rate: i64,
+    pub samples: Vec<f64>,
+}
+
+impl AudioBuffer {
+    @sanctuary
+    pub fn new(sample_rate: i64, num_samples: i64) -> AudioBuffer
+        requires { sample_rate >= 8000, num_samples >= 1 }
+    {
+        let mut samples: Vec<f64> = Vec.new()
+        let mut i = 0
+        while i < num_samples invariant { i >= 0 } {
+            samples.push(0.0)
+            i += 1
+        }
+        AudioBuffer {
+            sample_rate: sample_rate,
+            samples: samples,
+        }
+    }
+
+    @sanctuary
+    pub fn len(self) -> i64 {
+        self.samples.len().to_i64()
+    }
+
+    @sanctuary
+    pub fn duration_secs(self) -> f64 {
+        if self.sample_rate <= 0 {
+            0.0
+        } else {
+            self.samples.len().to_i64().to_f64() / self.sample_rate.to_f64()
+        }
+    }
+
+    @sanctuary
+    pub fn peak_amplitude(self) -> f64 {
+        let n: i64 = self.samples.len().to_i64()
+        let mut peak: f64 = 0.0
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let v: f64 = self.samples[i.to_u64()].abs()
+            if v > peak {
+                peak = v
+            }
+            i += 1
+        }
+        peak
+    }
+
+    @sanctuary
+    pub fn rms_amplitude(self) -> f64 {
+        let n: i64 = self.samples.len().to_i64()
+        if n <= 0 {
+            return 0.0
+        }
+        let mut acc: f64 = 0.0
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let v: f64 = self.samples[i.to_u64()]
+            acc = acc + v * v
+            i += 1
+        }
+        (acc / n.to_f64()).sqrt()
+    }
+
+    /// Mixes a resonant cathedral bronze bell strike into the buffer.
+    pub fn mix_bronze_bell(
+        mut self,
+        start_sec: f64,
+        duration_sec: f64,
+        fundamental_hz: f64,
+        gain: f64,
+    ) -> () {
+        let n: i64 = self.samples.len().to_i64()
+        let sr: f64 = self.sample_rate.to_f64()
+        let start_i: i64 = (start_sec * sr).round().to_i64()
+        let end_i_raw: i64 = ((start_sec + duration_sec) * sr).round().to_i64()
+        let s0: i64 = if start_i < 0 { 0 } else { start_i }
+        let s1: i64 = if end_i_raw > n { n } else { end_i_raw }
+
+        let mut i = s0
+        while i < s1 invariant { i >= 0 } {
+            let t: f64 = (i - start_i).to_f64() / sr
+            let val: f64 = bronze_bell_sample(t, fundamental_hz) * gain
+            let ui = i.to_u64()
+            self.samples.set(ui, self.samples[ui] + val)
+            i += 1
+        }
+    }
+
+    /// Mixes a sustained Gregorian organ/choral voice into the buffer.
+    pub fn mix_gregorian_voice(
+        mut self,
+        start_sec: f64,
+        duration_sec: f64,
+        freq_hz: f64,
+        gain: f64,
+    ) -> () {
+        let n: i64 = self.samples.len().to_i64()
+        let sr: f64 = self.sample_rate.to_f64()
+        let start_i: i64 = (start_sec * sr).round().to_i64()
+        let end_i_raw: i64 = ((start_sec + duration_sec) * sr).round().to_i64()
+        let s0: i64 = if start_i < 0 { 0 } else { start_i }
+        let s1: i64 = if end_i_raw > n { n } else { end_i_raw }
+
+        let mut i = s0
+        while i < s1 invariant { i >= 0 } {
+            let t: f64 = (i - start_i).to_f64() / sr
+            let val: f64 = gregorian_voice_sample(t, duration_sec, freq_hz) * gain
+            let ui = i.to_u64()
+            self.samples.set(ui, self.samples[ui] + val)
+            i += 1
+        }
+    }
+
+    /// Applies multi-tap stone-vault cathedral reflections (53 ms, 89 ms, 137 ms, 199 ms).
+    pub fn apply_cathedral_reverb(mut self, wet: f64) -> () {
+        let n: i64 = self.samples.len().to_i64()
+        let d1: i64 = (self.sample_rate * 53) / 1000
+        let d2: i64 = (self.sample_rate * 89) / 1000
+        let d3: i64 = (self.sample_rate * 137) / 1000
+        let d4: i64 = (self.sample_rate * 199) / 1000
+
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let ui = i.to_u64()
+            let mut echo: f64 = 0.0
+            if i >= d1 {
+                echo = echo + self.samples[(i - d1).to_u64()] * 0.42
+            }
+            if i >= d2 {
+                echo = echo + self.samples[(i - d2).to_u64()] * 0.28
+            }
+            if i >= d3 {
+                echo = echo + self.samples[(i - d3).to_u64()] * 0.18
+            }
+            if i >= d4 {
+                echo = echo + self.samples[(i - d4).to_u64()] * 0.11
+            }
+            self.samples.set(ui, self.samples[ui] + echo * wet)
+            i += 1
+        }
+    }
+
+    /// Peak-normalizes the buffer cleanly to `target_peak` in `(0.0, 1.0]` with clamping.
+    pub fn normalize(mut self, target_peak: f64) -> () {
+        let pk: f64 = self.peak_amplitude()
+        if pk <= 1.0e-9 {
+            return ()
+        }
+        let tp: f64 = if target_peak > 1.0 { 1.0 } else if target_peak < 0.05 { 0.05 } else { target_peak }
+        let scale: f64 = tp / pk
+        let n: i64 = self.samples.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 } {
+            let ui = i.to_u64()
+            self.samples.set(ui, clamp_sample(self.samples[ui] * scale))
+            i += 1
+        }
+    }
+
+    /// Exports 16-bit signed PCM mono RIFF WAV via `Fs.write_wav`.
+    pub fn export_wav(self, path: str) -> () needs { Fs } {
+        Fs.write_wav(path, self.sample_rate, self.samples)
+    }
+}
+
+/// Synthesizes the signature **Lapis Cathedral Consecration Chime**:
+/// three ascending bronze bell strikes (D3 Bourdon -> A3 Angelus Fifth -> D4 Sanctuary Octave)
+/// blooming into a resonant Gregorian Dorian Fifth pipe-organ chord with stone-vault reverb.
+@sanctuary
+pub fn synthesize_cathedral_chime(duration_ms: i64) -> AudioBuffer
+    requires { duration_ms >= 200, duration_ms <= 10000 }
+{
+    let total: i64 = sample_count_for_ms(SAMPLE_RATE, duration_ms)
+    let safe_total: i64 = if total < 1 { 1 } else { total }
+    let mut buf = AudioBuffer.new(SAMPLE_RATE, safe_total)
+    let dur_s: f64 = duration_ms.to_f64() / 1000.0
+
+    // 1. Great Bourdon bronze bell (D3 — 146.83 Hz)
+    buf.mix_bronze_bell(0.04, dur_s - 0.04, NOTE_D3, 0.52)
+    // 2. Angelus bronze bell (A3 — 220.00 Hz, perfect fifth)
+    if dur_s > 0.55 {
+        buf.mix_bronze_bell(0.48, dur_s - 0.48, NOTE_A3, 0.40)
+    }
+    // 3. Sanctuary high bronze bell (D4 — 293.66 Hz, octave)
+    if dur_s > 1.00 {
+        buf.mix_bronze_bell(0.92, dur_s - 0.92, NOTE_D4, 0.34)
+    }
+
+    // 4. Gregorian Dorian Fifth Chord (D3 + A3 + D4 + gentle F4 + A4)
+    let chord_start: f64 = if dur_s > 0.60 { 0.35 } else { 0.02 }
+    let chord_len: f64 = dur_s - chord_start - 0.05
+    if chord_len > 0.10 {
+        buf.mix_gregorian_voice(chord_start, chord_len, NOTE_D3, 0.24)
+        buf.mix_gregorian_voice(chord_start, chord_len, NOTE_A3, 0.22)
+        buf.mix_gregorian_voice(chord_start + 0.08, chord_len - 0.08, NOTE_D4, 0.16)
+        buf.mix_gregorian_voice(chord_start + 0.16, chord_len - 0.16, NOTE_F4, 0.07)
+        buf.mix_gregorian_voice(chord_start + 0.12, chord_len - 0.12, NOTE_A4, 0.09)
+    }
+
+    buf.apply_cathedral_reverb(0.38)
+    buf.normalize(0.88)
+    buf
+}
+
+// ============================================================================
+// Unit Tests & Property Tests
+// ============================================================================
+
+test "bronze bell and gregorian dorian fifth synthesis with wav export" {
+    // Compact 220 ms render for fast bytecode VM test execution
+    let buf = synthesize_cathedral_chime(220)
+    assert buf.sample_rate == SAMPLE_RATE
+    assert buf.len() == sample_count_for_ms(SAMPLE_RATE, 220)
+    assert buf.peak_amplitude() <= 0.90
+    assert buf.peak_amplitude() >= 0.80
+    assert buf.rms_amplitude() > 0.05
+
+    entrust { MemFs } {
+        buf.export_wav("test/chime.wav")
+        assert Fs.exists("test/chime.wav")
+        let raw = Fs.read_bytes("test/chime.wav")
+        // 44-byte RIFF/WAVE header + 2 bytes per PCM16 sample
+        assert raw.len().to_i64() == 44 + buf.len() * 2
+    }
+}
+
+test "prop: pcm16 conversion and sample clamping never overflow" (seed: u64, mut rng: Tape) {
+    let raw_i = rng.range(-3000, 3000)
+    let x: f64 = raw_i.to_f64() / 1000.0
+    let c: f64 = clamp_sample(x)
+    assert c >= -1.0 && c <= 1.0
+    let p: i64 = f64_to_pcm16(x)
+    assert p >= -32768 && p <= 32767
+}

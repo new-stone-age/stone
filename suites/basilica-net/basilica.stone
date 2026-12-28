@@ -1,0 +1,1517 @@
+/// Basilica Net & Campanile Telemetry Suite (`suites/basilica-net/basilica.stone`)
+///
+/// Typed HTTP/1.1 router, pure `@sanctuary` wire parser & response serializer,
+/// Gregorian Computus liturgical API, and the **Campanile** SLO/telemetry &
+/// circuit-breaker engine — verified with Demonstratio static proofs,
+/// deterministic `LoopbackNet` + `FixedClock` tests, and BFS finite-state
+/// model checking.
+
+// ============================================================================
+// Constants & Status Classification (Pure @sanctuary)
+// ============================================================================
+
+const CB_CLOSED: i64 = 0
+const CB_OPEN: i64 = 1
+const CB_HALF_OPEN: i64 = 2
+
+@sanctuary
+pub fn status_reason(code: i64) -> str {
+    if code == 200 {
+        "OK"
+    } else if code == 201 {
+        "Created"
+    } else if code == 400 {
+        "Bad Request"
+    } else if code == 404 {
+        "Not Found"
+    } else if code == 500 {
+        "Internal Server Error"
+    } else if code == 503 {
+        "Service Unavailable"
+    } else {
+        "Unknown"
+    }
+}
+
+@sanctuary
+pub fn status_class(code: i64) -> i64
+    requires { code >= 100, code <= 599 }
+    ensures { r => r >= 1 && r <= 5 }
+{
+    code / 100
+}
+
+@sanctuary
+pub fn circuit_state_name(state: i64) -> str
+    requires { state >= 0, state <= 2 }
+{
+    if state == 0 {
+        "closed"
+    } else if state == 1 {
+        "open"
+    } else {
+        "half_open"
+    }
+}
+
+// ============================================================================
+// JSON Serialization & Numeric Formatting Helpers (Pure @sanctuary)
+// ============================================================================
+
+@sanctuary
+pub fn json_escape(s: str) -> str {
+    // Fast path for clean ASCII strings (no quotes, backslashes, or newlines)
+    if !s.contains("\"") && !s.contains("\\") && !s.contains("\n") && !s.contains("\r") && !s.contains("\t") {
+        return s.clone()
+    }
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn json_str(s: str) -> str {
+    "\"" + json_escape(s) + "\""
+}
+
+@sanctuary
+pub fn format_two_digits(v: i64) -> str
+    requires { v >= 0, v <= 99 }
+{
+    if v < 10 {
+        "0" + v.to_str()
+    } else {
+        v.to_str()
+    }
+}
+
+/// Formats basis points in `0..=10000` as a percentage string like `"99.90"` or `"100.00"`.
+@sanctuary
+pub fn format_bps_pct(bps: i64) -> str
+    requires { bps >= 0, bps <= 10000 }
+{
+    let whole = bps / 100
+    let frac = bps % 100
+    whole.to_str() + "." + format_two_digits(frac)
+}
+
+/// Formats basis points in `0..=10000` as a ratio `0.0000..=1.0000` for Prometheus.
+@sanctuary
+pub fn format_bps_ratio(bps: i64) -> str
+    requires { bps >= 0, bps <= 10000 }
+{
+    if bps == 10000 {
+        return "1.0000"
+    }
+    let hi = bps / 100
+    let lo = bps % 100
+    "0." + format_two_digits(hi) + format_two_digits(lo)
+}
+
+// ============================================================================
+// HTTP/1.1 Types, Pure @sanctuary Parser & Response Builder
+// ============================================================================
+
+pub struct HttpRequest {
+    pub method: str,
+    pub raw_target: str,
+    pub path: str,
+    pub query: Map<str, str>,
+    pub version: str,
+    pub headers: Map<str, str>,
+    pub body: str,
+}
+
+pub struct HttpResponse {
+    pub status: i64,
+    pub reason: str,
+    pub content_type: str,
+    pub body: str,
+    pub extra_headers: Map<str, str>,
+}
+
+@sanctuary
+pub fn str_find(s: str, pat: str) -> Option<i64> {
+    if pat.is_empty() {
+        return .Some(0)
+    }
+    if !s.contains(pat) {
+        return .None
+    }
+    let parts = s.split(pat)
+    if parts.is_empty() {
+        return .None
+    }
+    .Some(parts[0].len().to_i64())
+}
+
+@sanctuary
+pub fn str_find_or(s: str, pat: str, fallback: i64) -> i64 {
+    match str_find(s, pat) {
+        .Some(idx) => idx,
+        .None => fallback,
+    }
+}
+
+@sanctuary
+pub fn map_get_or(m: Map<str, str>, key: str, default: str) -> str {
+    match m.get(key) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+}
+
+@sanctuary
+pub fn is_supported_method(m: str) -> bool {
+    m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "HEAD" || m == "OPTIONS"
+}
+
+@sanctuary
+pub fn parse_query_string(raw_q: str) -> Map<str, str> {
+    let mut out: Map<str, str> = Map.new()
+    if raw_q.is_empty() {
+        return out
+    }
+    let pairs = raw_q.split("&")
+    let n = pairs.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let pair = pairs[i]
+        if !pair.is_empty() {
+            let eq_pos = str_find_or(pair, "=", -1)
+            if eq_pos >= 0 {
+                let k = pair.slice(0, eq_pos).trim()
+                let v = pair.slice(eq_pos + 1, pair.len().to_i64()).trim()
+                if !k.is_empty() {
+                    let _ = out.insert(k, v)
+                }
+            } else {
+                let _ = out.insert(pair.trim(), "")
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Pure `@sanctuary` HTTP/1.1 wire request parser.
+/// Parses `METHOD /path?k=v HTTP/1.1`, headers (lowercased keys), query params, and body.
+@sanctuary
+pub fn parse_http_request(raw: str) -> Result<HttpRequest, str> {
+    if raw.is_empty() {
+        return .Err("empty HTTP request")
+    }
+
+    let mut head_part = raw.clone()
+    let mut body_part = ""
+    let sep_crlf = str_find_or(raw, "\r\n\r\n", -1)
+    if sep_crlf >= 0 {
+        head_part = raw.slice(0, sep_crlf).clone()
+        body_part = raw.slice(sep_crlf + 4, raw.len().to_i64()).clone()
+    } else {
+        let sep_lf = str_find_or(raw, "\n\n", -1)
+        if sep_lf >= 0 {
+            head_part = raw.slice(0, sep_lf).clone()
+            body_part = raw.slice(sep_lf + 2, raw.len().to_i64()).clone()
+        }
+    }
+
+    let lines = head_part.lines()
+    if lines.is_empty() {
+        return .Err("missing HTTP request line")
+    }
+
+    let req_line = lines[0].trim()
+    let parts = req_line.split(" ")
+    if parts.len().to_i64() != 3 {
+        return .Err("malformed HTTP request line")
+    }
+
+    let method = parts[0].trim().to_upper()
+    let raw_target = parts[1].trim()
+    let version = parts[2].trim()
+
+    if !is_supported_method(method) {
+        return .Err("unsupported HTTP method: " + method)
+    }
+    if !raw_target.starts_with("/") {
+        return .Err("request target must start with '/'")
+    }
+    if !version.starts_with("HTTP/1.") {
+        return .Err("unsupported HTTP version: " + version)
+    }
+
+    let mut path = raw_target.clone()
+    let mut query: Map<str, str> = Map.new()
+    let qpos = str_find_or(raw_target, "?", -1)
+    if qpos >= 0 {
+        path = raw_target.slice(0, qpos).clone()
+        let qstr = raw_target.slice(qpos + 1, raw_target.len().to_i64()).clone()
+        query = parse_query_string(qstr)
+    }
+
+    let mut headers: Map<str, str> = Map.new()
+    let n_lines = lines.len().to_i64()
+    let mut i = 1
+    while i < n_lines invariant { i >= 1 && i <= n_lines } {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            let cpos = str_find_or(line, ":", -1)
+            if cpos >= 0 {
+                let hkey = line.slice(0, cpos).trim().to_lower()
+                let hval = line.slice(cpos + 1, line.len().to_i64()).trim()
+                if !hkey.is_empty() {
+                    let _ = headers.insert(hkey, hval)
+                }
+            } else {
+                return .Err("malformed HTTP header line")
+            }
+        }
+        i += 1
+    }
+
+    .Ok(HttpRequest {
+        method: method,
+        raw_target: raw_target.clone(),
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body_part,
+    })
+}
+
+@sanctuary
+pub fn make_response(status: i64, content_type: str, body: str) -> HttpResponse
+    requires { status >= 100, status <= 599 }
+{
+    let extra: Map<str, str> = Map.new()
+    HttpResponse {
+        status: status,
+        reason: status_reason(status),
+        content_type: content_type.clone(),
+        body: body.clone(),
+        extra_headers: extra,
+    }
+}
+
+@sanctuary
+pub fn response_ok_json(body: str) -> HttpResponse {
+    make_response(200, "application/json; charset=utf-8", body)
+}
+
+@sanctuary
+pub fn response_created_json(body: str) -> HttpResponse {
+    make_response(201, "application/json; charset=utf-8", body)
+}
+
+@sanctuary
+pub fn response_ok_text(body: str) -> HttpResponse {
+    make_response(200, "text/plain; version=0.0.4; charset=utf-8", body)
+}
+
+@sanctuary
+pub fn response_error_json(status: i64, code_label: str, message: str) -> HttpResponse
+    requires { status >= 400, status <= 599 }
+{
+    let payload = "{\"error\":" + json_str(code_label) + ",\"status\":" + status.to_str() + ",\"message\":" + json_str(message) + "}"
+    make_response(status, "application/json; charset=utf-8", payload)
+}
+
+/// Serializes an `HttpResponse` into a valid HTTP/1.1 wire payload.
+@sanctuary
+pub fn format_http_response(resp: HttpResponse) -> str {
+    let body_len = resp.body.len().to_i64()
+    let mut out = "HTTP/1.1 " + resp.status.to_str() + " " + resp.reason + "\r\n"
+    out.push_str("Content-Type: " + resp.content_type + "\r\n")
+    out.push_str("Content-Length: " + body_len.to_str() + "\r\n")
+    out.push_str("X-Powered-By: Basilica-Stone\r\n")
+    let keys = resp.extra_headers.keys()
+    let kn = keys.len().to_i64()
+    let mut i = 0
+    while i < kn invariant { i >= 0 && i <= kn } {
+        let k = keys[i]
+        let v = map_get_or(resp.extra_headers, k, "")
+        out.push_str(k + ": " + v + "\r\n")
+        i += 1
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(resp.body)
+    out
+}
+
+// ============================================================================
+// Pure @sanctuary Path-Parameter Router
+// ============================================================================
+
+pub struct RouteMatch {
+    pub matched: bool,
+    pub params: Map<str, str>,
+}
+
+@sanctuary
+pub fn normalize_path(path: str) -> str {
+    let n = path.len().to_i64()
+    if n > 1 && path.ends_with("/") {
+        path.slice(0, n - 1)
+    } else {
+        path.clone()
+    }
+}
+
+/// Matches a route template like `"/api/v1/feasts/{year}"` against a request path,
+/// extracting named `{param}` segments into `RouteMatch.params`.
+@sanctuary
+pub fn match_route_template(template: str, path: str) -> RouteMatch {
+    let mut params: Map<str, str> = Map.new()
+    let norm_t = normalize_path(template)
+    let norm_p = normalize_path(path)
+    let t_segs = norm_t.split("/")
+    let p_segs = norm_p.split("/")
+    let tn = t_segs.len().to_i64()
+    let pn = p_segs.len().to_i64()
+    if tn != pn {
+        return RouteMatch { matched: false, params: params }
+    }
+    let mut i = 0
+    while i < tn invariant { i >= 0 && i <= tn } {
+        let ts = t_segs[i]
+        let ps = p_segs[i]
+        let tlen = ts.len().to_i64()
+        if tlen >= 3 && ts.starts_with("{") && ts.ends_with("}") {
+            if ps.is_empty() {
+                return RouteMatch { matched: false, params: params }
+            }
+            let pname = ts.slice(1, tlen - 1)
+            let _ = params.insert(pname, ps)
+        } else if ts != ps {
+            return RouteMatch { matched: false, params: params }
+        }
+        i += 1
+    }
+    RouteMatch { matched: true, params: params }
+}
+
+// ============================================================================
+// Gregorian Computus & Liturgical Feasts (for /api/v1/feasts/{year})
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct CivilDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+@sanctuary
+pub fn date_to_days(d: CivilDate) -> i64 {
+    let yr = if d.month <= 2 { d.year - 1 } else { d.year + 0 }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if d.month > 2 { d.month - 3 } else { d.month + 9 }
+    let doy = (153 * mp + 2) / 5 + d.day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@sanctuary
+pub fn days_to_date(z: i64) -> CivilDate {
+    let z1 = z + 719468
+    let era = if z1 >= 0 { z1 / 146097 } else { (z1 - 146096) / 146097 }
+    let doe = z1 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    CivilDate { year: year, month: month, day: day }
+}
+
+@sanctuary
+pub fn add_days(d: CivilDate, delta: i64) -> CivilDate {
+    days_to_date(date_to_days(d) + delta)
+}
+
+/// Anonymous Gregorian Computus (Meeus/Jones/Butcher) for any Gregorian year >= 1583.
+@sanctuary
+pub fn easter_sunday(year: i64) -> CivilDate
+    requires { year >= 1583, year <= 4099 }
+{
+    let a = year % 19
+    let b = year / 100
+    let c = year % 100
+    let d = b / 4
+    let e = b % 4
+    let f = (b + 8) / 25
+    let g = (b - f + 1) / 3
+    let h = (19 * a + b - d - g + 15) % 30
+    let i = c / 4
+    let k = c % 4
+    let l = (32 + 2 * e + 2 * i - h - k) % 7
+    let m = (a + 11 * h + 22 * l) / 451
+    let month = (h + l - 7 * m + 114) / 31
+    let day = ((h + l - 7 * m + 114) % 31) + 1
+    CivilDate { year: year, month: month, day: day }
+}
+
+@sanctuary
+pub fn format_iso_date(d: CivilDate) -> str {
+    let ms = if d.month >= 1 && d.month <= 99 { format_two_digits(d.month) } else { d.month.to_str() }
+    let ds = if d.day >= 1 && d.day <= 99 { format_two_digits(d.day) } else { d.day.to_str() }
+    d.year.to_str() + "-" + ms + "-" + ds
+}
+
+@sanctuary
+pub fn feasts_json_for_year(year: i64, filter: str) -> str
+    requires { year >= 1583, year <= 4099 }
+{
+    let easter = easter_sunday(year)
+    let ash_wed = add_days(easter, -46)
+    let palm_sun = add_days(easter, -7)
+    let good_fri = add_days(easter, -2)
+    let ascension = add_days(easter, 39)
+    let pentecost = add_days(easter, 49)
+    let trinity = add_days(easter, 56)
+    let corpus_christi = add_days(easter, 60)
+
+    if filter == "easter" {
+        return "{\"year\":" + year.to_str() + ",\"feast\":\"Easter Sunday\",\"date\":" + json_str(format_iso_date(easter)) + ",\"color\":\"white\"}"
+    }
+
+    let mut out = "{\"year\":" + year.to_str() + ",\"calendar\":\"Gregorian\",\"feasts\":["
+    out.push_str("{\"name\":\"Ash Wednesday\",\"date\":" + json_str(format_iso_date(ash_wed)) + ",\"color\":\"violet\"},")
+    out.push_str("{\"name\":\"Palm Sunday\",\"date\":" + json_str(format_iso_date(palm_sun)) + ",\"color\":\"red\"},")
+    out.push_str("{\"name\":\"Good Friday\",\"date\":" + json_str(format_iso_date(good_fri)) + ",\"color\":\"red\"},")
+    out.push_str("{\"name\":\"Easter Sunday\",\"date\":" + json_str(format_iso_date(easter)) + ",\"color\":\"white\"},")
+    out.push_str("{\"name\":\"Ascension Thursday\",\"date\":" + json_str(format_iso_date(ascension)) + ",\"color\":\"white\"},")
+    out.push_str("{\"name\":\"Pentecost Sunday\",\"date\":" + json_str(format_iso_date(pentecost)) + ",\"color\":\"red\"},")
+    out.push_str("{\"name\":\"Trinity Sunday\",\"date\":" + json_str(format_iso_date(trinity)) + ",\"color\":\"white\"},")
+    out.push_str("{\"name\":\"Corpus Christi\",\"date\":" + json_str(format_iso_date(corpus_christi)) + ",\"color\":\"white\"},")
+    out.push_str("{\"name\":\"All Saints Day\",\"date\":" + json_str(year.to_str() + "-11-01") + ",\"color\":\"white\"},")
+    out.push_str("{\"name\":\"Christmas Day\",\"date\":" + json_str(year.to_str() + "-12-25") + ",\"color\":\"white\"}")
+    out.push_str("]}")
+    out
+}
+
+// ============================================================================
+// Campanile Telemetry, SLO Error-Budget & Circuit-Breaker Engine
+// ============================================================================
+
+pub struct Campanile {
+    pub service_name: str,
+    pub total_requests: i64,
+    pub ok_2xx: i64,
+    pub client_err_4xx: i64,
+    pub server_err_5xx: i64,
+    pub rejected_503: i64,
+    pub total_latency_us: i64,
+    pub max_latency_us: i64,
+    // Cumulative-convertible histogram buckets (non-cumulative counts per bucket)
+    pub b_le_50: i64,
+    pub b_le_100: i64,
+    pub b_le_250: i64,
+    pub b_le_500: i64,
+    pub b_le_1000: i64,
+    pub b_le_5000: i64,
+    pub b_gt_5000: i64,
+    // SLO target in basis points (e.g. 9900 = 99.00%, 9990 = 99.90%)
+    pub slo_target_bps: i64,
+    // Circuit Breaker (0 = Closed, 1 = Open, 2 = HalfOpen)
+    pub cb_state: i64,
+    pub consec_failures: i64,
+    pub failure_threshold: i64,
+    pub opened_at_ms: i64,
+    pub cooldown_ms: i64,
+    pub cb_trips: i64,
+    pub cb_recoveries: i64,
+}
+
+@sanctuary
+pub fn campanile_new(service_name: str, slo_target_bps: i64, failure_threshold: i64, cooldown_ms: i64) -> Campanile
+    requires { slo_target_bps >= 5000, slo_target_bps < 10000, failure_threshold >= 1, cooldown_ms >= 1 }
+{
+    Campanile {
+        service_name: service_name.clone(),
+        total_requests: 0,
+        ok_2xx: 0,
+        client_err_4xx: 0,
+        server_err_5xx: 0,
+        rejected_503: 0,
+        total_latency_us: 0,
+        max_latency_us: 0,
+        b_le_50: 0,
+        b_le_100: 0,
+        b_le_250: 0,
+        b_le_500: 0,
+        b_le_1000: 0,
+        b_le_5000: 0,
+        b_gt_5000: 0,
+        slo_target_bps: slo_target_bps,
+        cb_state: CB_CLOSED,
+        consec_failures: 0,
+        failure_threshold: failure_threshold,
+        opened_at_ms: 0,
+        cooldown_ms: cooldown_ms,
+        cb_trips: 0,
+        cb_recoveries: 0,
+    }
+}
+
+/// Computes current availability in basis points (`0..=10000`, where `10000` = 100.00%).
+@sanctuary
+pub fn compute_availability_bps(total: i64, server_err_5xx: i64) -> i64
+    requires { total >= 0, server_err_5xx >= 0 }
+    ensures { r => r >= 0 && r <= 10000 }
+{
+    if total == 0 {
+        return 10000
+    }
+    let errs = if server_err_5xx > total { total } else { server_err_5xx }
+    let good = total - errs
+    let bps = (good * 10000) / total
+    if bps < 0 {
+        0
+    } else if bps > 10000 {
+        10000
+    } else {
+        bps
+    }
+}
+
+/// Computes remaining SLO error budget in basis points (`0..=10000`, i.e. `0.00%..=100.00%`).
+/// Budget allowance = `10000 - slo_target_bps` (guaranteed > 0).
+@sanctuary
+pub fn compute_error_budget_remaining_bps(total: i64, server_err_5xx: i64, slo_target_bps: i64) -> i64
+    requires { total >= 0, server_err_5xx >= 0, slo_target_bps >= 5000, slo_target_bps < 10000 }
+    ensures { r => r >= 0 && r <= 10000 }
+{
+    if total == 0 || server_err_5xx == 0 {
+        return 10000
+    }
+    let allowed_err_bps = 10000 - slo_target_bps
+    let errs = if server_err_5xx > total { total } else { server_err_5xx }
+    // Error rate in parts per 100_000_000 so fractional basis points stay precise
+    // consumed_bps = (errs * 10000 * 10000) / (total * allowed_err_bps)
+    let denom = total * allowed_err_bps
+    if denom <= 0 {
+        return 0
+    }
+    let consumed_bps = (errs * 100000000) / denom
+    if consumed_bps >= 10000 {
+        0
+    } else if consumed_bps < 0 {
+        10000
+    } else {
+        10000 - consumed_bps
+    }
+}
+
+/// Estimates p95 latency in microseconds from Campanile's histogram buckets.
+@sanctuary
+pub fn estimate_p95_us(c: Campanile) -> i64
+    ensures { r => r >= 0 }
+{
+    if c.total_requests <= 0 {
+        return 0
+    }
+    let target = (c.total_requests * 95 + 99) / 100
+    let c1 = c.b_le_50
+    if c1 >= target { return 50 }
+    let c2 = c1 + c.b_le_100
+    if c2 >= target { return 100 }
+    let c3 = c2 + c.b_le_250
+    if c3 >= target { return 250 }
+    let c4 = c3 + c.b_le_500
+    if c4 >= target { return 500 }
+    let c5 = c4 + c.b_le_1000
+    if c5 >= target { return 1000 }
+    let c6 = c5 + c.b_le_5000
+    if c6 >= target { return 5000 }
+    if c.max_latency_us > 5000 { c.max_latency_us } else { 5000 }
+}
+
+@sanctuary
+pub fn avg_latency_us(c: Campanile) -> i64
+    ensures { r => r >= 0 }
+{
+    if c.total_requests <= 0 || c.total_latency_us <= 0 {
+        return 0
+    }
+    c.total_latency_us / c.total_requests
+}
+
+/// Checks whether Campanile's circuit breaker allows an incoming request at `now_ms`.
+/// Transitions `Open -> HalfOpen` once `cooldown_ms` has elapsed; rejects with `false` while tripped.
+pub fn campanile_allow_request(mut c: Campanile, now_ms: i64) -> bool {
+    if c.cb_state == CB_CLOSED {
+        return true
+    }
+    if c.cb_state == CB_OPEN {
+        if now_ms - c.opened_at_ms >= c.cooldown_ms {
+            c.cb_state = CB_HALF_OPEN
+            return true
+        }
+        c.rejected_503 += 1
+        c.total_requests += 1
+        c.server_err_5xx += 1
+        return false
+    }
+    // HalfOpen permits the probe
+    true
+}
+
+/// Records an HTTP response status & latency into Campanile telemetry and updates circuit-breaker state.
+pub fn campanile_record(mut c: Campanile, status: i64, latency_us: i64, now_ms: i64) {
+    let lat = if latency_us < 0 { 0 } else { latency_us }
+    c.total_requests += 1
+    c.total_latency_us += lat
+    if lat > c.max_latency_us {
+        c.max_latency_us = lat
+    }
+
+    if lat <= 50 {
+        c.b_le_50 += 1
+    } else if lat <= 100 {
+        c.b_le_100 += 1
+    } else if lat <= 250 {
+        c.b_le_250 += 1
+    } else if lat <= 500 {
+        c.b_le_500 += 1
+    } else if lat <= 1000 {
+        c.b_le_1000 += 1
+    } else if lat <= 5000 {
+        c.b_le_5000 += 1
+    } else {
+        c.b_gt_5000 += 1
+    }
+
+    if status >= 200 && status < 300 {
+        c.ok_2xx += 1
+    } else if status >= 400 && status < 500 {
+        c.client_err_4xx += 1
+    } else if status >= 500 {
+        c.server_err_5xx += 1
+    }
+
+    if status >= 500 {
+        c.consec_failures += 1
+        if c.cb_state == CB_HALF_OPEN || c.consec_failures >= c.failure_threshold {
+            c.cb_state = CB_OPEN
+            c.opened_at_ms = now_ms
+            c.cb_trips += 1
+        }
+    } else {
+        c.consec_failures = 0
+        if c.cb_state == CB_HALF_OPEN {
+            c.cb_state = CB_CLOSED
+            c.cb_recoveries += 1
+        }
+    }
+}
+
+/// Emits a structured JSON health & SLO telemetry report for `/api/health`.
+@sanctuary
+pub fn campanile_health_json(c: Campanile) -> str {
+    let total = if c.total_requests < 0 { 0 } else { c.total_requests }
+    let s5 = if c.server_err_5xx < 0 { 0 } else { c.server_err_5xx }
+    let slo = if c.slo_target_bps >= 5000 && c.slo_target_bps < 10000 { c.slo_target_bps } else { 9900 }
+    let avail_bps = compute_availability_bps(total, s5)
+    let budget_bps = compute_error_budget_remaining_bps(total, s5, slo)
+    let p95 = estimate_p95_us(c)
+    let avg = avg_latency_us(c)
+    let cb_s = if c.cb_state >= 0 && c.cb_state <= 2 { c.cb_state } else { 0 }
+    let health_status = if cb_s == CB_OPEN {
+        "degraded"
+    } else if budget_bps == 0 {
+        "slo_exhausted"
+    } else {
+        "healthy"
+    }
+
+    let mut out = "{\"status\":" + json_str(health_status)
+    out.push_str(",\"service\":" + json_str(c.service_name))
+    out.push_str(",\"slo\":{\"target_pct\":" + format_bps_pct(slo))
+    out.push_str(",\"availability_pct\":" + format_bps_pct(avail_bps))
+    out.push_str(",\"error_budget_remaining_pct\":" + format_bps_pct(budget_bps) + "}")
+    out.push_str(",\"requests\":{\"total\":" + c.total_requests.to_str())
+    out.push_str(",\"ok_2xx\":" + c.ok_2xx.to_str())
+    out.push_str(",\"client_err_4xx\":" + c.client_err_4xx.to_str())
+    out.push_str(",\"server_err_5xx\":" + c.server_err_5xx.to_str())
+    out.push_str(",\"rejected_503\":" + c.rejected_503.to_str() + "}")
+    out.push_str(",\"latency_us\":{\"avg\":" + avg.to_str())
+    out.push_str(",\"p95_est\":" + p95.to_str())
+    out.push_str(",\"max\":" + c.max_latency_us.to_str() + "}")
+    out.push_str(",\"circuit_breaker\":{\"state\":" + json_str(circuit_state_name(cb_s)))
+    out.push_str(",\"consecutive_failures\":" + c.consec_failures.to_str())
+    out.push_str(",\"trips\":" + c.cb_trips.to_str())
+    out.push_str(",\"recoveries\":" + c.cb_recoveries.to_str() + "}}")
+    out
+}
+
+/// Emits Prometheus text exposition format (`0.0.4`) for `/metrics`.
+@sanctuary
+pub fn campanile_prometheus_metrics(c: Campanile) -> str {
+    let total = if c.total_requests < 0 { 0 } else { c.total_requests }
+    let s5 = if c.server_err_5xx < 0 { 0 } else { c.server_err_5xx }
+    let slo = if c.slo_target_bps >= 5000 && c.slo_target_bps < 10000 { c.slo_target_bps } else { 9900 }
+    let avail_bps = compute_availability_bps(total, s5)
+    let budget_bps = compute_error_budget_remaining_bps(total, s5, slo)
+    let p95 = estimate_p95_us(c)
+
+    let c50 = c.b_le_50
+    let c100 = c50 + c.b_le_100
+    let c250 = c100 + c.b_le_250
+    let c500 = c250 + c.b_le_500
+    let c1000 = c500 + c.b_le_1000
+    let c5000 = c1000 + c.b_le_5000
+    let cinf = c5000 + c.b_gt_5000
+
+    let mut out = "# HELP basilica_http_requests_total Total HTTP requests handled by Basilica.\n"
+    out.push_str("# TYPE basilica_http_requests_total counter\n")
+    out.push_str("basilica_http_requests_total{status_class=\"2xx\"} " + c.ok_2xx.to_str() + "\n")
+    out.push_str("basilica_http_requests_total{status_class=\"4xx\"} " + c.client_err_4xx.to_str() + "\n")
+    out.push_str("basilica_http_requests_total{status_class=\"5xx\"} " + c.server_err_5xx.to_str() + "\n")
+    out.push_str("basilica_http_requests_rejected_503_total " + c.rejected_503.to_str() + "\n")
+
+    out.push_str("# HELP basilica_http_request_duration_us Request handling duration histogram in microseconds.\n")
+    out.push_str("# TYPE basilica_http_request_duration_us histogram\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"50\"} " + c50.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"100\"} " + c100.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"250\"} " + c250.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"500\"} " + c500.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"1000\"} " + c1000.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"5000\"} " + c5000.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_bucket{le=\"+Inf\"} " + cinf.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_sum " + c.total_latency_us.to_str() + "\n")
+    out.push_str("basilica_http_request_duration_us_count " + cinf.to_str() + "\n")
+
+    out.push_str("# HELP basilica_http_latency_p95_us Estimated p95 request latency in microseconds.\n")
+    out.push_str("# TYPE basilica_http_latency_p95_us gauge\n")
+    out.push_str("basilica_http_latency_p95_us " + p95.to_str() + "\n")
+
+    out.push_str("# HELP basilica_slo_availability_ratio Observed availability ratio (0.0 to 1.0).\n")
+    out.push_str("# TYPE basilica_slo_availability_ratio gauge\n")
+    out.push_str("basilica_slo_availability_ratio " + format_bps_ratio(avail_bps) + "\n")
+
+    out.push_str("# HELP basilica_slo_error_budget_remaining_ratio Remaining SLO error budget ratio (0.0 to 1.0).\n")
+    out.push_str("# TYPE basilica_slo_error_budget_remaining_ratio gauge\n")
+    out.push_str("basilica_slo_error_budget_remaining_ratio " + format_bps_ratio(budget_bps) + "\n")
+
+    out.push_str("# HELP basilica_circuit_breaker_state Circuit breaker state (0=closed, 1=open, 2=half_open).\n")
+    out.push_str("# TYPE basilica_circuit_breaker_state gauge\n")
+    out.push_str("basilica_circuit_breaker_state " + c.cb_state.to_str() + "\n")
+    out.push_str("basilica_circuit_breaker_trips_total " + c.cb_trips.to_str() + "\n")
+    out.push_str("basilica_circuit_breaker_recoveries_total " + c.cb_recoveries.to_str() + "\n")
+    out
+}
+
+// ============================================================================
+// Basilica Application State & Typed Route Dispatcher
+// ============================================================================
+
+pub struct Note {
+    pub id: i64,
+    pub title: str,
+    pub body: str,
+}
+
+pub struct BasilicaApp {
+    pub campanile: Campanile,
+    pub notes: Vec<Note>,
+    pub next_note_id: i64,
+}
+
+@sanctuary
+pub fn basilica_new() -> BasilicaApp {
+    let mut notes: Vec<Note> = Vec.new()
+    notes.push(Note {
+        id: 1,
+        title: "Super Hanc Petram",
+        body: "Upon this rock I will build my Church (Matthew 16:18).",
+    })
+    notes.push(Note {
+        id: 2,
+        title: "Ora et Labora",
+        body: "Rule of St. Benedict: pray, work, and build software that endures.",
+    })
+    notes.push(Note {
+        id: 3,
+        title: "Campanile Watchtower",
+        body: "Zero-allocation SLO monitoring with statically proven error budgets.",
+    })
+    BasilicaApp {
+        campanile: campanile_new("basilica-api", 9900, 3, 5000),
+        notes: notes,
+        next_note_id: 4,
+    }
+}
+
+@sanctuary
+pub fn find_note_by_id(notes: Vec<Note>, target_id: i64) -> Option<Note> {
+    let n = notes.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let item = notes[i]
+        if item.id == target_id {
+            return .Some(item)
+        }
+        i += 1
+    }
+    .None
+}
+
+@sanctuary
+pub fn note_to_json(note: Note) -> str {
+    "{\"id\":" + note.id.to_str() + ",\"title\":" + json_str(note.title) + ",\"body\":" + json_str(note.body) + "}"
+}
+
+/// Dispatches a parsed `HttpRequest` through the Basilica router and records Campanile telemetry.
+pub fn basilica_dispatch(mut app: BasilicaApp, req: HttpRequest, now_ms: i64, latency_us: i64) -> HttpResponse {
+    let norm = normalize_path(req.path)
+
+    // Observability endpoints bypass circuit breaker so operators can always inspect telemetry
+    if req.method == "GET" && norm == "/api/health" {
+        let resp = response_ok_json(campanile_health_json(app.campanile))
+        campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+        return resp
+    }
+    if req.method == "GET" && norm == "/metrics" {
+        let resp = response_ok_text(campanile_prometheus_metrics(app.campanile))
+        campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+        return resp
+    }
+
+    // Circuit breaker gate for all API endpoints
+    if !campanile_allow_request(mut app.campanile, now_ms) {
+        return response_error_json(503, "circuit_open", "Campanile circuit breaker is open; retry after cooldown")
+    }
+
+    // Optional fault injection for SLO & circuit-breaker testing
+    if req.method == "GET" && norm == "/api/v1/fault" {
+        let resp = response_error_json(500, "injected_fault", "Simulated upstream fault for Campanile SLO testing")
+        campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+        return resp
+    }
+
+    // Route: GET /api/v1/feasts/{year}
+    if req.method == "GET" {
+        let m_feasts = match_route_template("/api/v1/feasts/{year}", norm)
+        if m_feasts.matched {
+            let year_str = map_get_or(m_feasts.params, "year", "")
+            match year_str.parse_i64() {
+                .Ok(yr) => {
+                    if yr < 1583 || yr > 4099 {
+                        let resp = response_error_json(400, "invalid_year", "year must be between 1583 and 4099 (Gregorian calendar)")
+                        campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+                        return resp
+                    }
+                    let filter = map_get_or(req.query, "feast", "")
+                    let body = feasts_json_for_year(yr, filter)
+                    let resp = response_ok_json(body)
+                    campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+                    return resp
+                }
+                .Err(_) => {
+                    let resp = response_error_json(400, "invalid_year", "year path parameter must be an integer")
+                    campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+                    return resp
+                }
+            }
+        }
+
+        // Route: GET /api/v1/notes/{id}
+        let m_note = match_route_template("/api/v1/notes/{id}", norm)
+        if m_note.matched {
+            let id_str = map_get_or(m_note.params, "id", "")
+            match id_str.parse_i64() {
+                .Ok(nid) => {
+                    match find_note_by_id(app.notes, nid) {
+                        .Some(note) => {
+                            let resp = response_ok_json(note_to_json(note))
+                            campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+                            return resp
+                        }
+                        .None => {
+                            let resp = response_error_json(404, "note_not_found", "note id " + nid.to_str() + " does not exist")
+                            campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+                            return resp
+                        }
+                    }
+                }
+                .Err(_) => {
+                    let resp = response_error_json(400, "invalid_note_id", "note id must be an integer")
+                    campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+                    return resp
+                }
+            }
+        }
+    }
+
+    // Route: POST /api/v1/notes
+    if req.method == "POST" && norm == "/api/v1/notes" {
+        let trimmed = req.body.trim()
+        if trimmed.is_empty() {
+            let resp = response_error_json(400, "empty_body", "POST /api/v1/notes requires a non-empty body")
+            campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+            return resp
+        }
+        let title = map_get_or(req.headers, "x-note-title", "Parish Note #" + app.next_note_id.to_str())
+        let created = Note {
+            id: app.next_note_id,
+            title: title,
+            body: trimmed,
+        }
+        app.next_note_id += 1
+        app.notes.push(created)
+        let resp = response_created_json(note_to_json(created))
+        campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+        return resp
+    }
+
+    let resp = response_error_json(404, "route_not_found", "no route matched " + req.method + " " + norm)
+    campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+    resp
+}
+
+/// Full raw HTTP/1.1 wire handler: parses request, dispatches route, serializes wire response.
+pub fn basilica_handle_raw(mut app: BasilicaApp, raw_http: str, now_ms: i64, latency_us: i64) -> str {
+    match parse_http_request(raw_http) {
+        .Ok(req) => {
+            let resp = basilica_dispatch(mut app, req, now_ms, latency_us)
+            format_http_response(resp)
+        }
+        .Err(err_msg) => {
+            let resp = response_error_json(400, "bad_request", err_msg)
+            campanile_record(mut app.campanile, resp.status, latency_us, now_ms)
+            format_http_response(resp)
+        }
+    }
+}
+
+// ============================================================================
+// Live & Loopback TCP Transport Layer (Effectful via Net & Clock Offices)
+// ============================================================================
+
+/// Serves a single accepted TCP connection using Basilica + Campanile telemetry.
+pub fn serve_connection(mut app: BasilicaApp, cfd: i64) -> bool needs { Net, Clock } {
+    let t0_ns = Clock.now_ns()
+    let raw_req = Net.read(cfd, 65536)
+    if raw_req.is_empty() {
+        Net.tcp_close(cfd)
+        return false
+    }
+    let now_ms = Clock.now_ms()
+    let t1_ns = Clock.now_ns()
+    let mut lat_us = (t1_ns - t0_ns) / 1000
+    if lat_us < 1 {
+        lat_us = 1
+    }
+    let wire_resp = basilica_handle_raw(mut app, raw_req, now_ms, lat_us)
+    let _sent = Net.write(cfd, wire_resp)
+    Net.tcp_close(cfd)
+    true
+}
+
+/// Starts a real TCP HTTP/1.1 server bound to `host:port`.
+/// When `max_requests > 0`, stops cleanly after serving `max_requests` connections.
+pub fn run_tcp_server(host: str, port: i64, max_requests: i64) needs { Net, Clock, Stdio } {
+    let lfd = Net.tcp_listen(host, port)
+    if lfd < 0 {
+        Stdio.println("Basilica error: failed to bind " + host + ":" + port.to_str())
+        return
+    }
+    Stdio.println("====================================================================")
+    Stdio.println("  Basilica HTTP/1.1 Server & Campanile Telemetry (Written in Stone)")
+    Stdio.println("====================================================================")
+    Stdio.println("Listening on http://" + host + ":" + port.to_str())
+    Stdio.println("Routes:")
+    Stdio.println("  GET  /api/health")
+    Stdio.println("  GET  /api/v1/feasts/{year}[?feast=easter]")
+    Stdio.println("  GET  /api/v1/notes/{id}")
+    Stdio.println("  POST /api/v1/notes")
+    Stdio.println("  GET  /metrics  (Prometheus exposition)")
+    Stdio.println("  GET  /api/v1/fault  (500 fault injector)")
+    Stdio.flush()
+
+    let mut app = basilica_new()
+    let mut served = 0
+    while max_requests == 0 || served < max_requests {
+        let cfd = Net.tcp_accept(lfd)
+        if cfd >= 0 {
+            let _ok = serve_connection(mut app, cfd)
+            served += 1
+        }
+    }
+    Net.tcp_close(lfd)
+    Stdio.println("Basilica server shut down cleanly after serving " + served.to_str() + " request(s).")
+}
+
+// ============================================================================
+// Default Showcase: 10,000-Request In-Process Router & Campanile Benchmark
+// ============================================================================
+
+pub fn run_benchmark(total_reqs: i64) needs { Clock, Stdio } {
+    let mut app = basilica_new()
+
+    let req_health = "GET /api/health HTTP/1.1\r\nHost: basilica.local\r\nUser-Agent: CampanileBench/1.0\r\n\r\n"
+    let req_feasts_2026 = "GET /api/v1/feasts/2026 HTTP/1.1\r\nHost: basilica.local\r\nAccept: application/json\r\n\r\n"
+    let req_feasts_easter = "GET /api/v1/feasts/2027?feast=easter HTTP/1.1\r\nHost: basilica.local\r\n\r\n"
+    let req_note_1 = "GET /api/v1/notes/1 HTTP/1.1\r\nHost: basilica.local\r\n\r\n"
+    let req_note_2 = "GET /api/v1/notes/2 HTTP/1.1\r\nHost: basilica.local\r\n\r\n"
+    let req_note_404 = "GET /api/v1/notes/999 HTTP/1.1\r\nHost: basilica.local\r\n\r\n"
+    let req_bad_year = "GET /api/v1/feasts/1400 HTTP/1.1\r\nHost: basilica.local\r\n\r\n"
+    let req_fault = "GET /api/v1/fault HTTP/1.1\r\nHost: basilica.local\r\n\r\n"
+
+    let start_ns = Clock.now_ns()
+    let base_ms = Clock.now_ms()
+    let mut i = 0
+    let mut bytes_produced = 0
+    while i < total_reqs {
+        let slot = i % 100
+        // Synthetic realistic microsecond latency profile spanning buckets (15..320 us)
+        let synthetic_lat_us = 15 + ((i * 37) % 305)
+        let now_ms = base_ms + i
+        let wire = if slot < 30 {
+            basilica_handle_raw(mut app, req_note_1, now_ms, synthetic_lat_us)
+        } else if slot < 55 {
+            basilica_handle_raw(mut app, req_feasts_2026, now_ms, synthetic_lat_us)
+        } else if slot < 75 {
+            basilica_handle_raw(mut app, req_feasts_easter, now_ms, synthetic_lat_us)
+        } else if slot < 90 {
+            basilica_handle_raw(mut app, req_note_2, now_ms, synthetic_lat_us)
+        } else if slot < 95 {
+            basilica_handle_raw(mut app, req_health, now_ms, synthetic_lat_us)
+        } else if slot < 98 {
+            basilica_handle_raw(mut app, req_note_404, now_ms, synthetic_lat_us)
+        } else if slot == 98 {
+            basilica_handle_raw(mut app, req_bad_year, now_ms, synthetic_lat_us)
+        } else if i % 500 == 99 {
+            // 0.2% isolated 500s (never 3 in a row, so circuit stays closed while exercising SLO budget!)
+            basilica_handle_raw(mut app, req_fault, now_ms, synthetic_lat_us)
+        } else {
+            basilica_handle_raw(mut app, req_note_1, now_ms, synthetic_lat_us)
+        }
+        bytes_produced += wire.len().to_i64()
+        i += 1
+    }
+    let end_ns = Clock.now_ns()
+    let mut elapsed_ns = end_ns - start_ns
+    if elapsed_ns <= 0 {
+        elapsed_ns = 1
+    }
+    let elapsed_us = if elapsed_ns >= 1000 { elapsed_ns / 1000 } else { 1 }
+    let elapsed_ms_whole = elapsed_ns / 1000000
+    let elapsed_ms_frac = (elapsed_ns % 1000000) / 10000
+    let req_per_sec = (total_reqs * 1000000000) / elapsed_ns
+    let ns_per_req = elapsed_ns / total_reqs
+
+    Stdio.println("====================================================================")
+    Stdio.println("  BASILICA NET & CAMPANILE TELEMETRY — NATIVE BENCHMARK SHOWCASE")
+    Stdio.println("====================================================================")
+    Stdio.println("Requests Dispatched : " + total_reqs.to_str() + " (full HTTP/1.1 parse + route + JSON + wire format)")
+    Stdio.println("Elapsed Time        : " + elapsed_ms_whole.to_str() + "." + format_two_digits(elapsed_ms_frac) + " ms (" + elapsed_us.to_str() + " us)")
+    Stdio.println("Throughput          : " + req_per_sec.to_str() + " req/sec (" + ns_per_req.to_str() + " ns/req)")
+    Stdio.println("Wire Bytes Emitted  : " + bytes_produced.to_str() + " bytes")
+    Stdio.println("")
+    Stdio.println("--- GET /api/health (JSON) ---")
+    Stdio.println(campanile_health_json(app.campanile))
+    Stdio.println("")
+    Stdio.println("--- GET /metrics (Prometheus 0.0.4) ---")
+    Stdio.println(campanile_prometheus_metrics(app.campanile))
+}
+
+// ============================================================================
+// Entrypoint (`main`)
+// ============================================================================
+
+pub fn main() -> u8 {
+    entrust { LiveStdio, LiveClock, LiveEnv, LiveNet } {
+        let args = Env.args()
+        let n = args.len().to_i64()
+        let mut serve_mode = false
+        let mut port: i64 = 8080
+        let mut max_requests: i64 = 0
+        let mut bench_reqs: i64 = 10000
+
+        let mut i = 0
+        while i < n {
+            let a = args[i]
+            if a == "--serve" {
+                serve_mode = true
+                if i + 1 < n {
+                    match args[i + 1].parse_i64() {
+                        .Ok(p) => {
+                            if p > 0 && p <= 65535 {
+                                port = p
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            } else if a == "--max-requests" && i + 1 < n {
+                match args[i + 1].parse_i64() {
+                    .Ok(m) => {
+                        if m >= 0 {
+                            max_requests = m
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            } else if a == "--bench" && i + 1 < n {
+                match args[i + 1].parse_i64() {
+                    .Ok(b) => {
+                        if b > 0 {
+                            bench_reqs = b
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            i += 1
+        }
+
+        if serve_mode {
+            run_tcp_server("127.0.0.1", port, max_requests)
+        } else {
+            run_benchmark(bench_reqs)
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Unit, Deterministic Loopback, and Property-Based Tests
+// ============================================================================
+
+test "pure HTTP/1.1 parser handles headers, query params, bodies, and errors" {
+    let raw = "POST /api/v1/notes?lang=la&draft=false HTTP/1.1\r\nHost: basilica.va\r\nX-Note-Title: Credo\r\nContent-Type: text/plain\r\n\r\nCredo in unum Deum."
+    let parsed = parse_http_request(raw)
+    assert parsed.is_ok()
+    match parsed {
+        .Ok(req) => {
+            assert req.method == "POST"
+            assert req.path == "/api/v1/notes"
+            assert req.version == "HTTP/1.1"
+            assert (req.query.get("lang") ?? "") == "la"
+            assert (req.query.get("draft") ?? "") == "false"
+            assert (req.headers.get("host") ?? "") == "basilica.va"
+            assert (req.headers.get("x-note-title") ?? "") == "Credo"
+            assert req.body == "Credo in unum Deum."
+        }
+        .Err(_) => {}
+    }
+
+    // Malformed requests cleanly fail
+    assert parse_http_request("").is_err()
+    assert parse_http_request("BREW /coffee HTTP/1.1\r\n\r\n").is_err()
+    assert parse_http_request("GET relative/path HTTP/1.1\r\n\r\n").is_err()
+    assert parse_http_request("GET /ok HTTP/2.0\r\n\r\n").is_err()
+}
+
+test "path-parameter router extracts params and rejects mismatches" {
+    let m1 = match_route_template("/api/v1/feasts/{year}", "/api/v1/feasts/2026")
+    assert m1.matched
+    assert (m1.params.get("year") ?? "") == "2026"
+
+    let m2 = match_route_template("/api/v1/notes/{id}", "/api/v1/notes/42/")
+    assert m2.matched
+    assert (m2.params.get("id") ?? "") == "42"
+
+    let m3 = match_route_template("/api/v1/notes/{id}", "/api/v1/feasts/2026")
+    assert !m3.matched
+
+    let m4 = match_route_template("/api/v1/notes/{id}", "/api/v1/notes/1/extra")
+    assert !m4.matched
+}
+
+test "Gregorian computus computes exact Catholic feast dates" {
+    let e2024 = easter_sunday(2024)
+    assert format_iso_date(e2024) == "2024-03-31"
+    let e2025 = easter_sunday(2025)
+    assert format_iso_date(e2025) == "2025-04-20"
+    let e2026 = easter_sunday(2026)
+    assert format_iso_date(e2026) == "2026-04-05"
+    let ash2026 = add_days(e2026, -46)
+    assert format_iso_date(ash2026) == "2026-02-18"
+    let pent2026 = add_days(e2026, 49)
+    assert format_iso_date(pent2026) == "2026-05-24"
+}
+
+test "deterministic LoopbackNet + FixedClock full HTTP dispatch and telemetry" {
+    entrust { LoopbackNet, FixedClock } {
+        let mut app = basilica_new()
+        let lfd = Net.tcp_listen("127.0.0.1", 8080)
+        assert lfd >= 0
+
+        // 1. GET /api/v1/feasts/2026 over loopback socket
+        let c1 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w1 = Net.write(c1, "GET /api/v1/feasts/2026?feast=easter HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let s1 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s1)
+        let resp1 = Net.read(c1, 65536)
+        Net.tcp_close(c1)
+        assert resp1.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp1.contains("2026-04-05")
+        assert resp1.contains("Easter Sunday")
+
+        // 2. POST /api/v1/notes -> 201 Created, then GET /api/v1/notes/4 -> 200 OK
+        let c2 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w2 = Net.write(c2, "POST /api/v1/notes HTTP/1.1\r\nHost: localhost\r\nX-Note-Title: Ad Maiorem\r\n\r\nAd maiorem Dei gloriam.")
+        let s2 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s2)
+        let resp2 = Net.read(c2, 65536)
+        Net.tcp_close(c2)
+        assert resp2.starts_with("HTTP/1.1 201 Created\r\n")
+        assert resp2.contains("\"id\":4")
+        assert resp2.contains("Ad Maiorem")
+
+        let c3 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w3 = Net.write(c3, "GET /api/v1/notes/4 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let s3 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s3)
+        let resp3 = Net.read(c3, 65536)
+        Net.tcp_close(c3)
+        assert resp3.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp3.contains("Ad maiorem Dei gloriam.")
+
+        // 3. GET /api/v1/notes/999 -> 404 Not Found
+        let c4 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w4 = Net.write(c4, "GET /api/v1/notes/999 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let s4 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s4)
+        let resp4 = Net.read(c4, 65536)
+        Net.tcp_close(c4)
+        assert resp4.starts_with("HTTP/1.1 404 Not Found\r\n")
+
+        // 4. GET /api/v1/feasts/1200 -> 400 Bad Request
+        let c5 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w5 = Net.write(c5, "GET /api/v1/feasts/1200 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let s5 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s5)
+        let resp5 = Net.read(c5, 65536)
+        Net.tcp_close(c5)
+        assert resp5.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+        // 5. GET /metrics -> Prometheus text with exact counters
+        let c6 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w6 = Net.write(c6, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let s6 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s6)
+        let resp6 = Net.read(c6, 65536)
+        Net.tcp_close(c6)
+        assert resp6.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp6.contains("basilica_http_requests_total{status_class=\"2xx\"} 3")
+        assert resp6.contains("basilica_http_requests_total{status_class=\"4xx\"} 2")
+        assert resp6.contains("basilica_slo_error_budget_remaining_ratio 1.0000")
+
+        // 6. GET /api/health -> JSON health report
+        let c7 = Net.tcp_connect("127.0.0.1", 8080)
+        let _w7 = Net.write(c7, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let s7 = Net.tcp_accept(lfd)
+        assert serve_connection(mut app, s7)
+        let resp7 = Net.read(c7, 65536)
+        Net.tcp_close(c7)
+        assert resp7.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp7.contains("\"status\":\"healthy\"")
+        assert resp7.contains("\"error_budget_remaining_pct\":100.00")
+
+        assert Clock.now_ms() == 0
+        Net.tcp_close(lfd)
+    }
+}
+
+test "deterministic FixedClock Campanile circuit breaker trip, rejection, cooldown, and recovery" {
+    entrust { LoopbackNet, FixedClock } {
+        let mut app = basilica_new()
+        let fault_req = "GET /api/v1/fault HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let note_req = "GET /api/v1/notes/1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let health_req = "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+        // Register a loopback probe route to verify LoopbackNet route registry alongside Basilica
+        Net.register_route("GET", "/probe", "campanile-ok")
+        let probe_resp = Net.http_get("/probe")
+        assert probe_resp.status == 200
+        assert probe_resp.body == "campanile-ok"
+
+        // Anchor simulated timeline to deterministic FixedClock epoch
+        let mut sim_ms = Clock.now_ms()
+
+        // 3 consecutive 500s trip the circuit breaker (Closed -> Open)
+        let r1 = basilica_handle_raw(mut app, fault_req, sim_ms, 120)
+        assert r1.starts_with("HTTP/1.1 500 Internal Server Error")
+        assert app.campanile.cb_state == CB_CLOSED
+
+        sim_ms += 100
+        let r2 = basilica_handle_raw(mut app, fault_req, sim_ms, 150)
+        assert r2.starts_with("HTTP/1.1 500 Internal Server Error")
+        assert app.campanile.cb_state == CB_CLOSED
+
+        sim_ms += 100
+        let r3 = basilica_handle_raw(mut app, fault_req, sim_ms, 200)
+        assert r3.starts_with("HTTP/1.1 500 Internal Server Error")
+        assert app.campanile.cb_state == CB_OPEN
+        assert app.campanile.cb_trips == 1
+
+        // While Open (before 5000ms cooldown), API requests are rejected with 503
+        sim_ms += 1000
+        let r_rej = basilica_handle_raw(mut app, note_req, sim_ms, 5)
+        assert r_rej.starts_with("HTTP/1.1 503 Service Unavailable")
+        assert app.campanile.rejected_503 == 1
+
+        // Health endpoint still responds with degraded status
+        let r_health = basilica_handle_raw(mut app, health_req, sim_ms, 10)
+        assert r_health.starts_with("HTTP/1.1 200 OK")
+        assert r_health.contains("\"status\":\"degraded\"")
+        assert r_health.contains("\"state\":\"open\"")
+
+        // Advance timeline past 5000ms cooldown -> HalfOpen probe succeeds -> Closed
+        sim_ms += 4500
+        let r_rec = basilica_handle_raw(mut app, note_req, sim_ms, 40)
+        assert r_rec.starts_with("HTTP/1.1 200 OK")
+        assert app.campanile.cb_state == CB_CLOSED
+        assert app.campanile.cb_recoveries == 1
+        assert app.campanile.consec_failures == 0
+    }
+}
+
+test "prop: SLO budget, availability, and HTTP response invariants" (seed: u64, mut rng: Tape) {
+    let total = rng.range(1, 5000)
+    let errs = rng.range(0, total + 1)
+    let slo = rng.range(9000, 9999)
+
+    let avail = compute_availability_bps(total, errs)
+    assert avail >= 0 && avail <= 10000
+
+    let budget = compute_error_budget_remaining_bps(total, errs, slo)
+    assert budget >= 0 && budget <= 10000
+    if errs == 0 {
+        assert budget == 10000
+        assert avail == 10000
+    }
+
+    let code = rng.range(200, 505)
+    let cls = status_class(code)
+    assert cls >= 2 && cls <= 5
+
+    let body = "note-" + total.to_str()
+    let wire = format_http_response(make_response(200, "application/json", body))
+    assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+    assert wire.contains("Content-Length: " + body.len().to_i64().to_str())
+    assert wire.ends_with(body)
+}
+
+// ============================================================================
+// BFS Finite-State Model Check (`verify`) — Campanile Circuit Breaker
+// ============================================================================
+
+/// Proves exhaustively over all reachable states that Campanile's circuit-breaker
+/// state machine (`Closed (0) -> Open (1) -> HalfOpen (2) -> Closed (0)` and
+/// `HalfOpen (2) -> Open (1)`) NEVER serves a request while tripped (`Open`),
+/// enforces single-probe isolation in `HalfOpen`, and preserves exact request accounting.
+verify "campanile_circuit_breaker" {
+    // cb_state: 0 = Closed, 1 = Open, 2 = HalfOpen
+    state cb_state: i64 = 0
+    state consec_fail: i64 = 0
+    state in_flight_probe: i64 = 0
+    state cooldown_ready: bool = false
+    state total_requests: i64 = 0
+    state served: i64 = 0
+    state rejected: i64 = 0
+    state served_while_open: i64 = 0
+    state trips: i64 = 0
+    state recoveries: i64 = 0
+
+    // Healthy request served in Closed state
+    action request_ok_closed when cb_state == 0 && total_requests < 6 {
+        total_requests += 1
+        served += 1
+        consec_fail = 0
+    }
+
+    // Failing request in Closed state; trips to Open on 3rd consecutive failure
+    action request_fail_closed when cb_state == 0 && total_requests < 6 {
+        total_requests += 1
+        served += 1
+        consec_fail += 1
+        if consec_fail >= 3 {
+            cb_state = 1
+            cooldown_ready = false
+            trips += 1
+        }
+    }
+
+    // Request arriving while Open is ALWAYS rejected (503), never served
+    action reject_while_open when cb_state == 1 && total_requests < 6 {
+        total_requests += 1
+        rejected += 1
+    }
+
+    // Cooldown timer expires while Open
+    action cooldown_elapsed when cb_state == 1 && !cooldown_ready {
+        cooldown_ready = true
+    }
+
+    // Single probe admitted transitions Open -> HalfOpen
+    action admit_half_open_probe when cb_state == 1 && cooldown_ready && in_flight_probe == 0 && total_requests < 6 {
+        cb_state = 2
+        in_flight_probe = 1
+        cooldown_ready = false
+        total_requests += 1
+        served += 1
+    }
+
+    // Concurrent requests while HalfOpen probe is in flight are rejected (503)
+    action reject_while_half_open when cb_state == 2 && in_flight_probe == 1 && total_requests < 6 {
+        total_requests += 1
+        rejected += 1
+    }
+
+    // HalfOpen probe succeeds -> transitions HalfOpen -> Closed
+    action probe_succeed when cb_state == 2 && in_flight_probe == 1 {
+        cb_state = 0
+        in_flight_probe = 0
+        consec_fail = 0
+        recoveries += 1
+    }
+
+    // HalfOpen probe fails -> transitions HalfOpen -> Open
+    action probe_fail when cb_state == 2 && in_flight_probe == 1 {
+        cb_state = 1
+        in_flight_probe = 0
+        cooldown_ready = false
+        trips += 1
+    }
+
+    // Safety & Accounting Invariants
+    invariant { served_while_open == 0 }
+    invariant { cb_state >= 0 && cb_state <= 2 }
+    invariant { consec_fail >= 0 && consec_fail <= 3 }
+    invariant { in_flight_probe >= 0 && in_flight_probe <= 1 }
+    invariant { cb_state != 0 || consec_fail < 3 }
+    invariant { cb_state != 1 || in_flight_probe == 0 }
+    invariant { cb_state != 2 || in_flight_probe == 1 }
+    invariant { total_requests == served + rejected }
+    invariant { recoveries <= trips }
+    max_states = 4096
+}

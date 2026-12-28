@@ -1,0 +1,2064 @@
+/// Stone-KiCad Schematic Parser (`sch.stone`)
+///
+/// 100% `@sanctuary` pure KiCad 10 `.kicad_sch` zero-AST streaming byte scanner.
+/// Scans `src.byte(pos)` in a single linear pass with zero `SNode` allocations:
+/// extracts library symbol pin templates, placed symbols with rotated/translated
+/// pins, wires, junctions, no-connects, local/global/hierarchical labels,
+/// external `(sheet (property "Sheetfile" "..."))` links, and inline `sheet_block`
+/// containers without recursion.
+
+pub const PIN_INPUT: i64 = 0
+pub const PIN_OUTPUT: i64 = 1
+pub const PIN_BIDIR: i64 = 2
+pub const PIN_TRISTATE: i64 = 3
+pub const PIN_PASSIVE: i64 = 4
+pub const PIN_POWER_IN: i64 = 5
+pub const PIN_POWER_OUT: i64 = 6
+pub const PIN_NO_CONNECT: i64 = 7
+pub const PIN_UNSPECIFIED: i64 = 8
+
+pub struct SchPin {
+    pub id: i64,
+    pub sym_idx: i64,
+    pub x: f64,
+    pub y: f64,
+    pub etype: i64,
+    pub num: str,
+    pub name: str,
+}
+
+pub struct SchSymbol {
+    pub id: i64,
+    pub refdes: str,
+    pub lib_id: str,
+    pub x: f64,
+    pub y: f64,
+    pub is_power: bool,
+    pub has_lib_def: bool,
+    pub sheet_idx: i64,
+}
+
+@derive(Copy, Clone)
+pub struct SchWire {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub sheet_idx: i64,
+}
+
+pub struct SchLabel {
+    pub text: str,
+    pub x: f64,
+    pub y: f64,
+    pub is_global: bool,
+    pub is_hierarchical: bool,
+    pub sheet_idx: i64,
+}
+
+@derive(Copy, Clone)
+pub struct SchPoint {
+    pub x: f64,
+    pub y: f64,
+    pub sheet_idx: i64,
+}
+
+pub struct SchSheetPin {
+    pub name: str,
+    pub etype: i64,
+    pub x: f64,
+    pub y: f64,
+    pub sheet_idx: i64,
+}
+
+pub struct SchDoc {
+    pub version: i64,
+    pub sheet_count: i64,
+    pub symbols: Vec<SchSymbol>,
+    pub pins: Vec<SchPin>,
+    pub wires: Vec<SchWire>,
+    pub labels: Vec<SchLabel>,
+    pub junctions: Vec<SchPoint>,
+    pub no_connects: Vec<SchPoint>,
+    pub sheet_files: Vec<str>,
+    pub sheet_pins: Vec<SchSheetPin>,
+}
+
+struct LibPinStore {
+    lib_head: Map<str, i64>,
+    lib_tail: Map<str, i64>,
+    lib_defined: Map<str, i64>,
+    next_tpl: Vec<i64>,
+    px: Vec<f64>,
+    py: Vec<f64>,
+    etype: Vec<i64>,
+    num: Vec<str>,
+    name: Vec<str>,
+}
+
+struct PendingSymbol {
+    sym_idx: i64,
+    lib_id: str,
+    sx: f64,
+    sy: f64,
+    srot: f64,
+    mirror_x: bool,
+    mirror_y: bool,
+}
+
+struct SchChunkRes {
+    symbols: Vec<SchSymbol>,
+    pins: Vec<SchPin>,
+    wires: Vec<SchWire>,
+    labels: Vec<SchLabel>,
+    junctions: Vec<SchPoint>,
+    no_connects: Vec<SchPoint>,
+    sheet_files: Vec<str>,
+    sheet_pins: Vec<SchSheetPin>,
+    sheet_refs: i64,
+    end_pos: i64,
+    ok: bool,
+}
+
+// ============================================================================
+// Zero-Allocation Streaming Byte Helpers
+// ============================================================================
+
+@inline
+@sanctuary
+fn sch_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@inline
+@sanctuary
+fn sch_is_delim(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 40u8 || c == 41u8 || c == 34u8
+}
+
+@inline
+@sanctuary
+fn sch_skip_ws(src: str, n: i64, start: i64) -> i64 {
+    let mut pos: i64 = start
+    while pos < n {
+        while pos < n && sch_is_ws(src.byte(pos)) {
+            pos += 1
+        }
+        if pos < n && (src.byte(pos) == 59u8 || src.byte(pos) == 35u8) {
+            pos += 1
+            while pos < n && src.byte(pos) != 10u8 {
+                pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+@inline
+@sanctuary
+fn sch_scan_tok_end(src: str, n: i64, start: i64) -> i64 {
+    if start < 0 || start >= n {
+        return -1
+    }
+    if src.byte(start) == 34u8 {
+        let mut pos: i64 = start + 1
+        while pos < n {
+            let c = src.byte(pos)
+            if c == 34u8 {
+                return pos + 1
+            }
+            if c == 92u8 {
+                if pos + 1 >= n {
+                    return -1
+                }
+                pos += 2
+            } else {
+                pos += 1
+            }
+        }
+        return -1
+    }
+    let mut pos: i64 = start
+    while pos < n && !sch_is_delim(src.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+/// Tight zero-call S-expr skipper with inlined quoted-string scan.
+@inline
+@sanctuary
+fn sch_skip_list_rest(src: str, n: i64, start: i64) -> i64 {
+    let mut pos: i64 = start
+    let mut depth: i64 = 1
+    while pos < n && depth > 0 {
+        let c = src.byte(pos)
+        if c == 41u8 {
+            depth -= 1
+            pos += 1
+        } else if c == 40u8 {
+            depth += 1
+            pos += 1
+        } else if c == 34u8 {
+            pos += 1
+            let mut closed = false
+            while pos < n {
+                let qc = src.byte(pos)
+                if qc == 34u8 {
+                    pos += 1
+                    closed = true
+                    break
+                }
+                if qc == 92u8 {
+                    if pos + 1 >= n { return -1 }
+                    pos += 2
+                } else {
+                    pos += 1
+                }
+            }
+            if !closed { return -1 }
+        } else if c == 59u8 || c == 35u8 {
+            pos += 1
+            while pos < n && src.byte(pos) != 10u8 {
+                pos += 1
+            }
+        } else {
+            pos += 1
+        }
+    }
+    if depth == 0 { pos } else { -1 }
+}
+
+@inline
+@sanctuary
+fn sch_bytes_eq(src: str, s: i64, e: i64, lit: str) -> bool {
+    let len: i64 = e - s
+    if len != lit.len().to_i64() || s < 0 {
+        return false
+    }
+    let mut k: i64 = 0
+    while k < len {
+        if src.byte(s + k) != lit.byte(k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+@inline
+@sanctuary
+fn sch_unquoted_eq(src: str, s_in: i64, e_in: i64, lit: str) -> bool {
+    let mut s = s_in
+    let mut e = e_in
+    if e - s >= 2 && src.byte(s) == 34u8 && src.byte(e - 1) == 34u8 {
+        s += 1
+        e -= 1
+    }
+    sch_bytes_eq(src, s, e, lit)
+}
+
+@sanctuary
+fn sch_unescape_range(src: str, cs: i64, ce: i64) -> str {
+    let mut out = ""
+    let mut chunk_start: i64 = cs
+    let mut i: i64 = cs
+    while i < ce {
+        if src.byte(i) == 92u8 && i + 1 < ce {
+            if i > chunk_start {
+                out.push_str(src.slice_bytes(chunk_start, i))
+            }
+            let esc = src.byte(i + 1)
+            if esc == 110u8 {
+                out.push_str("\n")
+            } else if esc == 114u8 {
+                out.push_str("\r")
+            } else if esc == 116u8 {
+                out.push_str("\t")
+            } else if esc == 34u8 {
+                out.push_str("\"")
+            } else if esc == 92u8 {
+                out.push_str("\\")
+            } else {
+                out.push_str(src.slice_bytes(i + 1, i + 2))
+            }
+            i += 2
+            chunk_start = i
+        } else {
+            i += 1
+        }
+    }
+    if chunk_start < ce {
+        out.push_str(src.slice_bytes(chunk_start, ce))
+    }
+    out
+}
+
+@inline
+@sanctuary
+fn sch_extract_atom(src: str, tok_s: i64, tok_e: i64) -> str {
+    if tok_e <= tok_s || tok_s < 0 {
+        return ""
+    }
+    if tok_e - tok_s >= 2 && src.byte(tok_s) == 34u8 && src.byte(tok_e - 1) == 34u8 {
+        let cs: i64 = tok_s + 1
+        let ce: i64 = tok_e - 1
+        let mut has_esc = false
+        let mut k: i64 = cs
+        while k < ce {
+            if src.byte(k) == 92u8 {
+                has_esc = true
+                break
+            }
+            k += 1
+        }
+        if !has_esc {
+            return src.slice_bytes(cs, ce)
+        }
+        return sch_unescape_range(src, cs, ce)
+    }
+    src.slice_bytes(tok_s, tok_e)
+}
+
+@inline
+@sanctuary
+fn sch_pow10(exp: i64) -> f64 {
+    if exp <= 0 { return 1.0 }
+    if exp == 1 { return 10.0 }
+    if exp == 2 { return 100.0 }
+    if exp == 3 { return 1000.0 }
+    if exp == 4 { return 10000.0 }
+    if exp == 5 { return 100000.0 }
+    if exp == 6 { return 1000000.0 }
+    let mut res = 1.0
+    let mut base = 10.0
+    let mut e: i64 = exp
+    while e > 0 {
+        if (e & 1) != 0 {
+            res = res * base
+        }
+        e = e >> 1
+        if e > 0 {
+            base = base * base
+        }
+    }
+    res
+}
+
+@inline
+@sanctuary
+fn sch_inv_pow10(exp: i64) -> f64 {
+    if exp <= 0 { return 1.0 }
+    if exp == 1 { return 1.0e-1 }
+    if exp == 2 { return 1.0e-2 }
+    if exp == 3 { return 1.0e-3 }
+    if exp == 4 { return 1.0e-4 }
+    if exp == 5 { return 1.0e-5 }
+    if exp == 6 { return 1.0e-6 }
+    if exp == 7 { return 1.0e-7 }
+    if exp == 8 { return 1.0e-8 }
+    if exp == 9 { return 1.0e-9 }
+    1.0 / sch_pow10(exp)
+}
+
+@inline
+@sanctuary
+fn sch_parse_i64_bytes(src: str, start: i64, end: i64, fallback: i64) -> i64 {
+    let mut i: i64 = start
+    let mut lim: i64 = end
+    if lim - i >= 2 && src.byte(i) == 34u8 && src.byte(lim - 1) == 34u8 {
+        i += 1
+        lim -= 1
+    }
+    if i >= lim {
+        return fallback
+    }
+    let mut neg = false
+    let c0 = src.byte(i)
+    if c0 == 45u8 {
+        neg = true
+        i += 1
+    } else if c0 == 43u8 {
+        i += 1
+    }
+    let mut has_digit = false
+    let mut acc: i64 = 0
+    while i < lim {
+        let ch = src.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            has_digit = true
+            let d: i64 = (ch - 48u8).to_i64()
+            if neg {
+                if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
+                    return fallback
+                }
+                acc = acc * 10 - d
+            } else {
+                if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+                    return fallback
+                }
+                acc = acc * 10 + d
+            }
+            i += 1
+        } else {
+            return fallback
+        }
+    }
+    if has_digit { acc } else { fallback }
+}
+
+@sanctuary
+fn sch_parse_f64_slow(src: str, start: i64, end: i64, fallback: f64) -> f64 {
+    let mut i: i64 = start
+    let mut lim: i64 = end
+    if lim - i >= 2 && src.byte(i) == 34u8 && src.byte(lim - 1) == 34u8 {
+        i += 1
+        lim -= 1
+    }
+    if i >= lim { return fallback }
+    let mut neg = false
+    if src.byte(i) == 45u8 {
+        neg = true
+        i += 1
+    } else if src.byte(i) == 43u8 {
+        i += 1
+    }
+    let mut has_digit = false
+    let mut mant: i64 = 0
+    let mut sig_digits: i64 = 0
+    let mut exp10: i64 = 0
+    while i < lim {
+        let ch = src.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            has_digit = true
+            let d: i64 = (ch - 48u8).to_i64()
+            if sig_digits > 0 || d != 0 {
+                if sig_digits < 18 {
+                    mant = mant * 10 + d
+                    sig_digits += 1
+                } else {
+                    exp10 += 1
+                }
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i < lim && src.byte(i) == 46u8 {
+        i += 1
+        while i < lim {
+            let ch = src.byte(i)
+            if ch >= 48u8 && ch <= 57u8 {
+                has_digit = true
+                let d: i64 = (ch - 48u8).to_i64()
+                if sig_digits == 0 && d == 0 {
+                    exp10 -= 1
+                } else if sig_digits < 18 {
+                    mant = mant * 10 + d
+                    sig_digits += 1
+                    exp10 -= 1
+                }
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    if !has_digit { return fallback }
+    if i < lim && (src.byte(i) == 101u8 || src.byte(i) == 69u8) {
+        i += 1
+        let mut exp_neg = false
+        if i < lim && src.byte(i) == 45u8 {
+            exp_neg = true
+            i += 1
+        } else if i < lim && src.byte(i) == 43u8 {
+            i += 1
+        }
+        let mut has_exp = false
+        let mut eval: i64 = 0
+        while i < lim {
+            let ch = src.byte(i)
+            if ch >= 48u8 && ch <= 57u8 {
+                has_exp = true
+                if eval < 10000 {
+                    eval = eval * 10 + (ch - 48u8).to_i64()
+                }
+                i += 1
+            } else {
+                break
+            }
+        }
+        if !has_exp { return fallback }
+        if exp_neg { exp10 -= eval } else { exp10 += eval }
+    }
+    if i != lim { return fallback }
+    if mant == 0 { return 0.0 }
+    let mut v: f64 = mant.to_f64()
+    if exp10 > 308 { return fallback }
+    if exp10 < -324 { return 0.0 }
+    if exp10 > 0 {
+        v = v * sch_pow10(exp10)
+    } else if exp10 < 0 {
+        v = v / sch_pow10(0 - exp10)
+    }
+    if !v.is_finite() { return fallback }
+    if neg { 0.0 - v } else { v }
+}
+
+@inline
+@sanctuary
+fn sch_parse_f64_bytes(src: str, start: i64, end: i64, fallback: f64) -> f64 {
+    let mut i: i64 = start
+    let mut lim: i64 = end
+    if lim - i >= 2 && src.byte(i) == 34u8 && src.byte(lim - 1) == 34u8 {
+        i += 1
+        lim -= 1
+    }
+    if i >= lim { return fallback }
+    let mut neg = false
+    let c0 = src.byte(i)
+    if c0 == 45u8 {
+        neg = true
+        i += 1
+    } else if c0 == 43u8 {
+        i += 1
+    }
+    let mut int_part: i64 = 0
+    let mut idigits: i64 = 0
+    while i < lim {
+        let ch = src.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            if idigits < 15 {
+                int_part = int_part * 10 + (ch - 48u8).to_i64()
+            }
+            idigits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == lim && idigits > 0 && idigits <= 15 {
+        let v = int_part.to_f64()
+        return if neg { 0.0 - v } else { v }
+    }
+    if i < lim && src.byte(i) == 46u8 && idigits <= 15 {
+        i += 1
+        let mut frac_part: i64 = 0
+        let mut fdigits: i64 = 0
+        while i < lim {
+            let ch = src.byte(i)
+            if ch >= 48u8 && ch <= 57u8 {
+                if fdigits < 9 {
+                    frac_part = frac_part * 10 + (ch - 48u8).to_i64()
+                    fdigits += 1
+                }
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == lim && (idigits + fdigits) > 0 {
+            let v = int_part.to_f64() + frac_part.to_f64() * sch_inv_pow10(fdigits)
+            return if neg { 0.0 - v } else { v }
+        }
+    }
+    sch_parse_f64_slow(src, start, end, fallback)
+}
+
+@sanctuary
+pub fn pin_type_from_str(s: str) -> i64 {
+    if s == "input" { return PIN_INPUT }
+    if s == "output" { return PIN_OUTPUT }
+    if s == "bidirectional" { return PIN_BIDIR }
+    if s == "tri_state" { return PIN_TRISTATE }
+    if s == "passive" { return PIN_PASSIVE }
+    if s == "power_in" { return PIN_POWER_IN }
+    if s == "power_out" { return PIN_POWER_OUT }
+    if s == "no_connect" { return PIN_NO_CONNECT }
+    if s == "unspecified" { return PIN_UNSPECIFIED }
+    PIN_UNSPECIFIED
+}
+
+@inline
+@sanctuary
+fn pin_type_from_bytes(src: str, s: i64, e: i64) -> i64 {
+    if e <= s { return PIN_UNSPECIFIED }
+    let c0 = src.byte(s)
+    if c0 == 105u8 && sch_unquoted_eq(src, s, e, "input") { return PIN_INPUT }
+    if c0 == 111u8 && sch_unquoted_eq(src, s, e, "output") { return PIN_OUTPUT }
+    if c0 == 98u8 && sch_unquoted_eq(src, s, e, "bidirectional") { return PIN_BIDIR }
+    if c0 == 116u8 && sch_unquoted_eq(src, s, e, "tri_state") { return PIN_TRISTATE }
+    if c0 == 112u8 {
+        if sch_unquoted_eq(src, s, e, "passive") { return PIN_PASSIVE }
+        if sch_unquoted_eq(src, s, e, "power_in") { return PIN_POWER_IN }
+        if sch_unquoted_eq(src, s, e, "power_out") { return PIN_POWER_OUT }
+    }
+    if c0 == 110u8 && sch_unquoted_eq(src, s, e, "no_connect") { return PIN_NO_CONNECT }
+    if c0 == 34u8 {
+        if sch_unquoted_eq(src, s, e, "input") { return PIN_INPUT }
+        if sch_unquoted_eq(src, s, e, "output") { return PIN_OUTPUT }
+        if sch_unquoted_eq(src, s, e, "bidirectional") { return PIN_BIDIR }
+        if sch_unquoted_eq(src, s, e, "tri_state") { return PIN_TRISTATE }
+        if sch_unquoted_eq(src, s, e, "passive") { return PIN_PASSIVE }
+        if sch_unquoted_eq(src, s, e, "power_in") { return PIN_POWER_IN }
+        if sch_unquoted_eq(src, s, e, "power_out") { return PIN_POWER_OUT }
+        if sch_unquoted_eq(src, s, e, "no_connect") { return PIN_NO_CONNECT }
+    }
+    PIN_UNSPECIFIED
+}
+
+@inline
+@sanctuary
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+@sanctuary
+fn lib_store_empty() -> LibPinStore {
+    LibPinStore {
+        lib_head: Map.new(),
+        lib_tail: Map.new(),
+        lib_defined: Map.new(),
+        next_tpl: Vec.new(),
+        px: Vec.new(),
+        py: Vec.new(),
+        etype: Vec.new(),
+        num: Vec.new(),
+        name: Vec.new(),
+    }
+}
+
+@sanctuary
+fn lib_store_new() -> LibPinStore {
+    LibPinStore {
+        lib_head: Map.new(),
+        lib_tail: Map.new(),
+        lib_defined: Map.new(),
+        next_tpl: Vec.with_capacity(64),
+        px: Vec.with_capacity(64),
+        py: Vec.with_capacity(64),
+        etype: Vec.with_capacity(64),
+        num: Vec.with_capacity(64),
+        name: Vec.with_capacity(64),
+    }
+}
+
+@sanctuary
+fn lib_store_add_pin(
+    mut store: LibPinStore,
+    lib_id: str,
+    px: f64,
+    py: f64,
+    etype: i64,
+    num: str,
+    name: str,
+) -> () {
+    let idx = store.next_tpl.len().to_i64()
+    store.next_tpl.push(-1)
+    store.px.push(px)
+    store.py.push(py)
+    store.etype.push(etype)
+    store.num.push(num)
+    store.name.push(name)
+
+    let tail = store.lib_tail.get_or(lib_id.clone(), -1)
+    if tail >= 0 {
+        store.next_tpl.set(tail, idx)
+        let _ = store.lib_tail.insert(lib_id, idx)
+    } else {
+        let _ = store.lib_head.insert(lib_id.clone(), idx)
+        let _ = store.lib_tail.insert(lib_id, idx)
+    }
+}
+
+@sanctuary
+fn sch_rot_cos(rot_deg: f64) -> f64 {
+    let r = rot_deg % 360.0
+    let rn = if r < 0.0 { r + 360.0 } else { r }
+    if rn.abs() < 1.0e-6 || (rn - 360.0).abs() < 1.0e-6 { return 1.0 }
+    if (rn - 90.0).abs() < 1.0e-6 { return 0.0 }
+    if (rn - 180.0).abs() < 1.0e-6 { return -1.0 }
+    if (rn - 270.0).abs() < 1.0e-6 { return 0.0 }
+    (rn * 0.017453292519943295).cos()
+}
+
+@sanctuary
+fn sch_rot_sin(rot_deg: f64) -> f64 {
+    let r = rot_deg % 360.0
+    let rn = if r < 0.0 { r + 360.0 } else { r }
+    if rn.abs() < 1.0e-6 || (rn - 360.0).abs() < 1.0e-6 { return 0.0 }
+    if (rn - 90.0).abs() < 1.0e-6 { return 1.0 }
+    if (rn - 180.0).abs() < 1.0e-6 { return 0.0 }
+    if (rn - 270.0).abs() < 1.0e-6 { return -1.0 }
+    (rn * 0.017453292519943295).sin()
+}
+
+// ============================================================================
+// Focused Streaming Element Parsers (Small Functions -> Full LLVM Inlining!)
+// ============================================================================
+
+@sanctuary
+fn sch_parse_wire_into(src: str, n: i64, pos_in: i64, cur_sheet: i64, mut wires: Vec<SchWire>) -> i64 {
+    let mut pos: i64 = pos_in
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let wc = src.byte(pos)
+        if wc == 41u8 { return pos + 1 }
+        if wc != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let wts = pos
+        let wte = sch_scan_tok_end(src, n, wts)
+        if wte < 0 { return -1 }
+        pos = wte
+        if src.byte(wts) == 112u8 && sch_bytes_eq(src, wts, wte, "pts") {
+            let mut has_prev = false
+            let mut prev_x = 0.0
+            let mut prev_y = 0.0
+            while pos < n {
+                pos = sch_skip_ws(src, n, pos)
+                if pos >= n { return -1 }
+                let pc = src.byte(pos)
+                if pc == 41u8 { pos += 1; break }
+                if pc != 40u8 {
+                    pos = sch_scan_tok_end(src, n, pos)
+                    if pos < 0 { return -1 }
+                    continue
+                }
+                pos = sch_skip_ws(src, n, pos + 1)
+                if pos >= n { return -1 }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let xts = pos
+                let xte = sch_scan_tok_end(src, n, xts)
+                if xte < 0 { return -1 }
+                pos = xte
+                if src.byte(xts) == 120u8 && sch_bytes_eq(src, xts, xte, "xy") {
+                    pos = sch_skip_ws(src, n, pos)
+                    let a1_s = pos
+                    let a1_e = sch_scan_tok_end(src, n, a1_s)
+                    let mut wx = 0.0
+                    let mut wy = 0.0
+                    if a1_e > a1_s {
+                        wx = finite_or_zero(sch_parse_f64_bytes(src, a1_s, a1_e, 0.0))
+                        pos = sch_skip_ws(src, n, a1_e)
+                        let a2_s = pos
+                        let a2_e = sch_scan_tok_end(src, n, a2_s)
+                        if a2_e > a2_s {
+                            wy = finite_or_zero(sch_parse_f64_bytes(src, a2_s, a2_e, 0.0))
+                            pos = a2_e
+                        }
+                    }
+                    if has_prev {
+                        wires.push(SchWire {
+                            x1: prev_x,
+                            y1: prev_y,
+                            x2: wx,
+                            y2: wy,
+                            sheet_idx: cur_sheet,
+                        })
+                    }
+                    prev_x = wx
+                    prev_y = wy
+                    has_prev = true
+                }
+                pos = sch_skip_list_rest(src, n, pos)
+                if pos < 0 { return -1 }
+            }
+            // Fast jump past trailing `(stroke ...)` and `(uuid ...)` in one single skip!
+            return sch_skip_list_rest(src, n, pos)
+        }
+        pos = sch_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+@sanctuary
+fn sch_parse_point_into(src: str, n: i64, pos_in: i64, cur_sheet: i64, mut pts: Vec<SchPoint>) -> i64 {
+    let mut pos: i64 = pos_in
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let pc = src.byte(pos)
+        if pc == 41u8 { return pos + 1 }
+        if pc != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts = pos
+        let te = sch_scan_tok_end(src, n, ts)
+        if te < 0 { return -1 }
+        pos = te
+        if src.byte(ts) == 97u8 && sch_bytes_eq(src, ts, te, "at") {
+            pos = sch_skip_ws(src, n, pos)
+            let a1_s = pos
+            let a1_e = sch_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                let px = finite_or_zero(sch_parse_f64_bytes(src, a1_s, a1_e, 0.0))
+                pos = sch_skip_ws(src, n, a1_e)
+                let a2_s = pos
+                let a2_e = sch_scan_tok_end(src, n, a2_s)
+                let py = if a2_e > a2_s {
+                    pos = a2_e
+                    finite_or_zero(sch_parse_f64_bytes(src, a2_s, a2_e, 0.0))
+                } else {
+                    0.0
+                }
+                pts.push(SchPoint { x: px, y: py, sheet_idx: cur_sheet })
+            }
+            pos = sch_skip_list_rest(src, n, pos)
+            if pos < 0 { return -1 }
+            // Fast jump past `(diameter ...)`, `(color ...)`, `(uuid ...)`!
+            return sch_skip_list_rest(src, n, pos)
+        }
+        pos = sch_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+@sanctuary
+fn sch_parse_label_into(
+    src: str,
+    n: i64,
+    pos_in: i64,
+    cur_sheet: i64,
+    is_glob: bool,
+    is_hier: bool,
+    mut labels: Vec<SchLabel>,
+) -> i64 {
+    let mut pos: i64 = sch_skip_ws(src, n, pos_in)
+    if pos >= n { return -1 }
+    let mut txt_s: i64 = -1
+    let mut txt_e: i64 = -1
+    if src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+        txt_s = pos
+        txt_e = sch_scan_tok_end(src, n, pos)
+        if txt_e < 0 { return -1 }
+        pos = txt_e
+    }
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let lc = src.byte(pos)
+        if lc == 41u8 { return pos + 1 }
+        if lc != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let lts = pos
+        let lte = sch_scan_tok_end(src, n, lts)
+        if lte < 0 { return -1 }
+        pos = lte
+        if src.byte(lts) == 97u8 && sch_bytes_eq(src, lts, lte, "at") {
+            pos = sch_skip_ws(src, n, pos)
+            let a1_s = pos
+            let a1_e = sch_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                let lx = finite_or_zero(sch_parse_f64_bytes(src, a1_s, a1_e, 0.0))
+                pos = sch_skip_ws(src, n, a1_e)
+                let a2_s = pos
+                let a2_e = sch_scan_tok_end(src, n, a2_s)
+                let ly = if a2_e > a2_s {
+                    pos = a2_e
+                    finite_or_zero(sch_parse_f64_bytes(src, a2_s, a2_e, 0.0))
+                } else {
+                    0.0
+                }
+                let ltext = if txt_s >= 0 { sch_extract_atom(src, txt_s, txt_e) } else { "" }
+                labels.push(SchLabel {
+                    text: ltext,
+                    x: lx,
+                    y: ly,
+                    is_global: is_glob,
+                    is_hierarchical: is_hier,
+                    sheet_idx: cur_sheet,
+                })
+            }
+            pos = sch_skip_list_rest(src, n, pos)
+            if pos < 0 { return -1 }
+            // Fast jump past `(effects ...)` and `(uuid ...)`!
+            return sch_skip_list_rest(src, n, pos)
+        }
+        pos = sch_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+@sanctuary
+fn sch_parse_lib_pin(src: str, n: i64, pos_in: i64, lib_id: str, mut store: LibPinStore) -> i64 {
+    let mut pos: i64 = sch_skip_ws(src, n, pos_in)
+    if pos >= n { return -1 }
+
+    let mut etype: i64 = PIN_UNSPECIFIED
+    if src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+        let et_e: i64 = sch_scan_tok_end(src, n, pos)
+        if et_e < 0 { return -1 }
+        etype = pin_type_from_bytes(src, pos, et_e)
+        pos = et_e
+    }
+
+    let mut px = 0.0
+    let mut py = 0.0
+    let mut pname = ""
+    let mut pnum = ""
+
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let c = src.byte(pos)
+        if c == 41u8 {
+            pos += 1
+            lib_store_add_pin(mut store, lib_id, px, py, etype, pnum, pname)
+            return pos
+        }
+        if c != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts: i64 = pos
+        let te: i64 = sch_scan_tok_end(src, n, ts)
+        if te < 0 { return -1 }
+        pos = te
+        let c0 = src.byte(ts)
+        if c0 == 97u8 && sch_bytes_eq(src, ts, te, "at") {
+            pos = sch_skip_ws(src, n, pos)
+            let a1_s = pos
+            let a1_e = sch_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                px = finite_or_zero(sch_parse_f64_bytes(src, a1_s, a1_e, 0.0))
+                pos = sch_skip_ws(src, n, a1_e)
+                let a2_s = pos
+                let a2_e = sch_scan_tok_end(src, n, a2_s)
+                if a2_e > a2_s {
+                    py = finite_or_zero(sch_parse_f64_bytes(src, a2_s, a2_e, 0.0))
+                    pos = a2_e
+                }
+            }
+        } else if c0 == 110u8 && sch_bytes_eq(src, ts, te, "name") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ne = sch_scan_tok_end(src, n, pos)
+                if ne < 0 { return -1 }
+                pname = sch_extract_atom(src, pos, ne)
+                pos = ne
+            }
+        } else if c0 == 110u8 && sch_bytes_eq(src, ts, te, "number") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ne = sch_scan_tok_end(src, n, pos)
+                if ne < 0 { return -1 }
+                pnum = sch_extract_atom(src, pos, ne)
+                pos = ne
+            }
+        }
+        pos = sch_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+@sanctuary
+fn sch_parse_lib_symbols(src: str, n: i64, pos_in: i64, mut store: LibPinStore) -> i64 {
+    let mut pos: i64 = pos_in
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let c = src.byte(pos)
+        if c == 41u8 { return pos + 1 }
+        if c != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts = pos
+        let te = sch_scan_tok_end(src, n, ts)
+        if te < 0 { return -1 }
+        pos = te
+        if src.byte(ts) == 115u8 && sch_bytes_eq(src, ts, te, "symbol") {
+            pos = sch_skip_ws(src, n, pos)
+            let mut lib_id = ""
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let id_e = sch_scan_tok_end(src, n, pos)
+                if id_e < 0 { return -1 }
+                lib_id = sch_extract_atom(src, pos, id_e)
+                pos = id_e
+            }
+            if lib_id.is_empty() {
+                pos = sch_skip_list_rest(src, n, pos)
+                if pos < 0 { return -1 }
+                continue
+            }
+            let _ = store.lib_defined.insert(lib_id.clone(), 1)
+            while pos < n {
+                pos = sch_skip_ws(src, n, pos)
+                if pos >= n { return -1 }
+                let sc = src.byte(pos)
+                if sc == 41u8 { pos += 1; break }
+                if sc != 40u8 {
+                    pos = sch_scan_tok_end(src, n, pos)
+                    if pos < 0 { return -1 }
+                    continue
+                }
+                pos = sch_skip_ws(src, n, pos + 1)
+                if pos >= n { return -1 }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let cts = pos
+                let cte = sch_scan_tok_end(src, n, cts)
+                if cte < 0 { return -1 }
+                pos = cte
+                let cc0 = src.byte(cts)
+                if cc0 == 112u8 && sch_bytes_eq(src, cts, cte, "pin") {
+                    pos = sch_parse_lib_pin(src, n, pos, lib_id.clone(), mut store)
+                    if pos < 0 { return -1 }
+                } else if cc0 == 115u8 && sch_bytes_eq(src, cts, cte, "symbol") {
+                    while pos < n {
+                        pos = sch_skip_ws(src, n, pos)
+                        if pos >= n { return -1 }
+                        let uc = src.byte(pos)
+                        if uc == 41u8 { pos += 1; break }
+                        if uc != 40u8 {
+                            pos = sch_scan_tok_end(src, n, pos)
+                            if pos < 0 { return -1 }
+                            continue
+                        }
+                        pos = sch_skip_ws(src, n, pos + 1)
+                        if pos >= n { return -1 }
+                        if src.byte(pos) == 41u8 { pos += 1; continue }
+                        let uts = pos
+                        let ute = sch_scan_tok_end(src, n, uts)
+                        if ute < 0 { return -1 }
+                        pos = ute
+                        if src.byte(uts) == 112u8 && sch_bytes_eq(src, uts, ute, "pin") {
+                            pos = sch_parse_lib_pin(src, n, pos, lib_id.clone(), mut store)
+                            if pos < 0 { return -1 }
+                        } else {
+                            pos = sch_skip_list_rest(src, n, pos)
+                            if pos < 0 { return -1 }
+                        }
+                    }
+                } else {
+                    pos = sch_skip_list_rest(src, n, pos)
+                    if pos < 0 { return -1 }
+                }
+            }
+        } else {
+            pos = sch_skip_list_rest(src, n, pos)
+            if pos < 0 { return -1 }
+        }
+    }
+    -1
+}
+
+@sanctuary
+fn sch_instantiate_symbol_pins(
+    lib_store: LibPinStore,
+    sym_idx: i64,
+    lib_id: str,
+    sx: f64,
+    sy: f64,
+    srot: f64,
+    mirror_x: bool,
+    mirror_y: bool,
+    mut pins: Vec<SchPin>,
+) -> () {
+    let mut tpl: i64 = lib_store.lib_head.get_or(lib_id, -1)
+    if tpl < 0 { return () }
+    let cos_r = sch_rot_cos(srot)
+    let sin_r = sch_rot_sin(srot)
+    while tpl >= 0 {
+        let raw_x = lib_store.px[tpl]
+        let raw_y = lib_store.py[tpl]
+        let lx = if mirror_y { 0.0 - raw_x } else { raw_x }
+        let ly = if mirror_x { 0.0 - raw_y } else { raw_y }
+        let wx = sx + (lx * cos_r - ly * sin_r)
+        let wy = sy + (lx * sin_r + ly * cos_r)
+        let pid = pins.len().to_i64()
+        pins.push(SchPin {
+            id: pid,
+            sym_idx: sym_idx,
+            x: wx,
+            y: wy,
+            etype: lib_store.etype[tpl],
+            num: lib_store.num[tpl].clone(),
+            name: lib_store.name[tpl].clone(),
+        })
+        tpl = lib_store.next_tpl[tpl]
+    }
+}
+
+@sanctuary
+fn sch_parse_symbol_into(
+    src: str,
+    n: i64,
+    pos_in: i64,
+    cur_sheet: i64,
+    lib_store: LibPinStore,
+    mut symbols: Vec<SchSymbol>,
+    mut pins: Vec<SchPin>,
+    mut pending: Vec<PendingSymbol>,
+) -> i64 {
+    let mut pos: i64 = pos_in
+    let mut lib_id = ""
+    let mut sx = 0.0
+    let mut sy = 0.0
+    let mut srot = 0.0
+    let mut mirror_x = false
+    let mut mirror_y = false
+    let mut refdes = ""
+
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let sc = src.byte(pos)
+        if sc == 41u8 { pos += 1; break }
+        if sc != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let sts = pos
+        let ste = sch_scan_tok_end(src, n, sts)
+        if ste < 0 { return -1 }
+        pos = ste
+        let sc0 = src.byte(sts)
+
+        if sc0 == 108u8 && sch_bytes_eq(src, sts, ste, "lib_id") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ie = sch_scan_tok_end(src, n, pos)
+                if ie < 0 { return -1 }
+                lib_id = sch_extract_atom(src, pos, ie)
+                pos = ie
+            }
+        } else if sc0 == 97u8 && sch_bytes_eq(src, sts, ste, "at") {
+            pos = sch_skip_ws(src, n, pos)
+            let a1_s = pos
+            let a1_e = sch_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                sx = finite_or_zero(sch_parse_f64_bytes(src, a1_s, a1_e, 0.0))
+                pos = sch_skip_ws(src, n, a1_e)
+                let a2_s = pos
+                let a2_e = sch_scan_tok_end(src, n, a2_s)
+                if a2_e > a2_s {
+                    sy = finite_or_zero(sch_parse_f64_bytes(src, a2_s, a2_e, 0.0))
+                    pos = sch_skip_ws(src, n, a2_e)
+                    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                        let a3_s = pos
+                        let a3_e = sch_scan_tok_end(src, n, a3_s)
+                        if a3_e > a3_s {
+                            srot = finite_or_zero(sch_parse_f64_bytes(src, a3_s, a3_e, 0.0))
+                            pos = a3_e
+                        }
+                    }
+                }
+            }
+        } else if sc0 == 109u8 && sch_bytes_eq(src, sts, ste, "mirror") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let me = sch_scan_tok_end(src, n, pos)
+                if me < 0 { return -1 }
+                if sch_unquoted_eq(src, pos, me, "x") {
+                    mirror_x = true
+                } else if sch_unquoted_eq(src, pos, me, "y") {
+                    mirror_y = true
+                }
+                pos = me
+            }
+        } else if sc0 == 112u8 && refdes.is_empty() && sch_bytes_eq(src, sts, ste, "property") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ks = pos
+                let ke = sch_scan_tok_end(src, n, ks)
+                if ke < 0 { return -1 }
+                pos = ke
+                if sch_unquoted_eq(src, ks, ke, "Reference") {
+                    pos = sch_skip_ws(src, n, pos)
+                    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                        let vs = pos
+                        let ve = sch_scan_tok_end(src, n, vs)
+                        if ve < 0 { return -1 }
+                        refdes = sch_extract_atom(src, vs, ve)
+                        pos = ve
+                    }
+                }
+            }
+        }
+        pos = sch_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+
+    let is_power = refdes.starts_with("#PWR") || refdes.starts_with("#FLG")
+    let sym_idx = symbols.len().to_i64()
+    let has_def = !lib_id.is_empty() && lib_store.lib_defined.get_or(lib_id.clone(), 0) != 0
+    symbols.push(SchSymbol {
+        id: sym_idx,
+        refdes: refdes,
+        lib_id: lib_id.clone(),
+        x: sx,
+        y: sy,
+        is_power: is_power,
+        has_lib_def: has_def,
+        sheet_idx: cur_sheet,
+    })
+
+    if has_def {
+        sch_instantiate_symbol_pins(lib_store, sym_idx, lib_id, sx, sy, srot, mirror_x, mirror_y, mut pins)
+    } else if !lib_id.is_empty() {
+        pending.push(PendingSymbol {
+            sym_idx: sym_idx,
+            lib_id: lib_id,
+            sx: sx,
+            sy: sy,
+            srot: srot,
+            mirror_x: mirror_x,
+            mirror_y: mirror_y,
+        })
+    }
+    pos
+}
+
+@sanctuary
+fn sch_parse_sheet_into(
+    src: str,
+    n: i64,
+    pos_in: i64,
+    cur_sheet: i64,
+    mut sheet_files: Vec<str>,
+    mut sheet_pins: Vec<SchSheetPin>,
+) -> i64 {
+    let mut pos: i64 = pos_in
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let sc = src.byte(pos)
+        if sc == 41u8 { return pos + 1 }
+        if sc != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let sts = pos
+        let ste = sch_scan_tok_end(src, n, sts)
+        if ste < 0 { return -1 }
+        pos = ste
+        let c0 = src.byte(sts)
+        if c0 == 112u8 && sch_bytes_eq(src, sts, ste, "property") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ks = pos
+                let ke = sch_scan_tok_end(src, n, ks)
+                if ke < 0 { return -1 }
+                pos = ke
+                if sch_unquoted_eq(src, ks, ke, "Sheetfile") {
+                    pos = sch_skip_ws(src, n, pos)
+                    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                        let vs = pos
+                        let ve = sch_scan_tok_end(src, n, vs)
+                        if ve < 0 { return -1 }
+                        let sf = sch_extract_atom(src, vs, ve)
+                        if !sf.is_empty() {
+                            sheet_files.push(sf)
+                        }
+                        pos = ve
+                    }
+                }
+            }
+        } else if c0 == 112u8 && sch_bytes_eq(src, sts, ste, "pin") {
+            // (pin "<name>" <dir> (at <x> <y> [rot]) ...)
+            pos = sch_skip_ws(src, n, pos)
+            let mut sp_name = ""
+            let mut sp_etype: i64 = PIN_UNSPECIFIED
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ns = pos
+                let ne = sch_scan_tok_end(src, n, ns)
+                if ne < 0 { return -1 }
+                sp_name = sch_extract_atom(src, ns, ne)
+                pos = sch_skip_ws(src, n, ne)
+            }
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ds = pos
+                let de = sch_scan_tok_end(src, n, ds)
+                if de < 0 { return -1 }
+                sp_etype = pin_type_from_bytes(src, ds, de)
+                pos = de
+            }
+            let mut sp_x = 0.0
+            let mut sp_y = 0.0
+            let mut has_at = false
+            while pos < n {
+                pos = sch_skip_ws(src, n, pos)
+                if pos >= n || src.byte(pos) == 41u8 { break }
+                if src.byte(pos) != 40u8 {
+                    pos = sch_scan_tok_end(src, n, pos)
+                    if pos < 0 { return -1 }
+                    continue
+                }
+                pos = sch_skip_ws(src, n, pos + 1)
+                if pos >= n { return -1 }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let pts = pos
+                let pte = sch_scan_tok_end(src, n, pts)
+                if pte < 0 { return -1 }
+                pos = pte
+                if src.byte(pts) == 97u8 && sch_bytes_eq(src, pts, pte, "at") {
+                    pos = sch_skip_ws(src, n, pos)
+                    let a1_s = pos
+                    let a1_e = sch_scan_tok_end(src, n, a1_s)
+                    if a1_e > a1_s {
+                        sp_x = finite_or_zero(sch_parse_f64_bytes(src, a1_s, a1_e, 0.0))
+                        pos = sch_skip_ws(src, n, a1_e)
+                        let a2_s = pos
+                        let a2_e = sch_scan_tok_end(src, n, a2_s)
+                        if a2_e > a2_s {
+                            sp_y = finite_or_zero(sch_parse_f64_bytes(src, a2_s, a2_e, 0.0))
+                            has_at = true
+                            pos = a2_e
+                        }
+                    }
+                }
+                pos = sch_skip_list_rest(src, n, pos)
+                if pos < 0 { return -1 }
+            }
+            if has_at {
+                sheet_pins.push(SchSheetPin {
+                    name: sp_name,
+                    etype: sp_etype,
+                    x: sp_x,
+                    y: sp_y,
+                    sheet_idx: cur_sheet,
+                })
+            }
+        }
+        pos = sch_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+/// Checks if `src[q..)` begins a top-level schematic body tag suitable as a parallel cut point.
+@inline
+@sanctuary
+fn sch_is_cut_tag(src: str, n: i64, q: i64) -> bool {
+    if q + 6 >= n || src.byte(q) != 40u8 {
+        return false
+    }
+    let c1 = src.byte(q + 1)
+    if c1 == 119u8 && q + 6 < n && sch_bytes_eq(src, q + 1, q + 5, "wire") && sch_is_delim(src.byte(q + 5)) {
+        return true
+    }
+    if c1 == 115u8 && q + 8 < n && sch_bytes_eq(src, q + 1, q + 7, "symbol") && sch_is_delim(src.byte(q + 7)) {
+        return true
+    }
+    if c1 == 108u8 && q + 7 < n && sch_bytes_eq(src, q + 1, q + 6, "label") && sch_is_delim(src.byte(q + 6)) {
+        return true
+    }
+    if c1 == 103u8 && q + 14 < n && sch_bytes_eq(src, q + 1, q + 13, "global_label") && sch_is_delim(src.byte(q + 13)) {
+        return true
+    }
+    if c1 == 106u8 && q + 10 < n && sch_bytes_eq(src, q + 1, q + 9, "junction") && sch_is_delim(src.byte(q + 9)) {
+        return true
+    }
+    false
+}
+
+/// O(C) speculative boundary finder for large schematics after `(lib_symbols ...)`.
+@sanctuary
+fn sch_find_fast_cuts(src: str, n: i64, first_start: i64, n_chunks: i64) -> Vec<i64> {
+    let mut cuts: Vec<i64> = Vec.with_capacity(n_chunks + 2)
+    cuts.push(first_start)
+    let span: i64 = n - first_start
+    let step: i64 = span / n_chunks
+    let mut c: i64 = 1
+    while c < n_chunks {
+        let guess: i64 = first_start + c * step
+        let mut p: i64 = guess
+        let mut lim: i64 = guess + 16384
+        if lim > n - 12 { lim = n - 12 }
+        while p < lim {
+            if src.byte(p) == 10u8 {
+                let mut q: i64 = p + 1
+                if q < lim && (src.byte(q) == 9u8 || src.byte(q) == 32u8) {
+                    // Only single-indent top-level items (`\t(` or `  (`)
+                    if src.byte(q) == 9u8 {
+                        q += 1
+                    } else {
+                        while q < lim && src.byte(q) == 32u8 { q += 1 }
+                    }
+                    if sch_is_cut_tag(src, n, q) {
+                        if q > cuts[cuts.len().to_i64() - 1] {
+                            cuts.push(q)
+                        }
+                        break
+                    }
+                }
+            }
+            p += 1
+        }
+        c += 1
+    }
+    cuts.push(n)
+    cuts
+}
+
+/// Inductively verified parallel chunk scanner over top-level schematic items in `[start_pos, limit)`.
+@sanctuary
+fn sch_parse_chunk_verified(
+    src: str,
+    n: i64,
+    start_pos: i64,
+    limit: i64,
+    is_last: bool,
+    lib_store: LibPinStore,
+) -> SchChunkRes {
+    let est_w: i64 = (limit - start_pos) / 260 + 16
+    let mut symbols: Vec<SchSymbol> = Vec.with_capacity(est_w / 4 + 8)
+    let mut pins: Vec<SchPin> = Vec.with_capacity(est_w + 16)
+    let mut pending: Vec<PendingSymbol> = Vec.new()
+    let mut wires: Vec<SchWire> = Vec.with_capacity(est_w)
+    let mut labels: Vec<SchLabel> = Vec.with_capacity(est_w / 2 + 8)
+    let mut junctions: Vec<SchPoint> = Vec.with_capacity(est_w / 8 + 8)
+    let mut no_connects: Vec<SchPoint> = Vec.with_capacity(8)
+    let mut sheet_files: Vec<str> = Vec.new()
+    let mut sheet_pins: Vec<SchSheetPin> = Vec.new()
+    let mut sheet_refs: i64 = 0
+
+    let mut pos: i64 = start_pos
+    while true {
+        let ws_pos: i64 = sch_skip_ws(src, n, pos)
+        if !is_last && ws_pos == limit {
+            return SchChunkRes {
+                symbols: move symbols,
+                pins: move pins,
+                wires: move wires,
+                labels: move labels,
+                junctions: move junctions,
+                no_connects: move no_connects,
+                sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins,
+                sheet_refs: sheet_refs,
+                end_pos: ws_pos,
+                ok: true,
+            }
+        }
+        if ws_pos >= limit {
+            return SchChunkRes {
+                symbols: move symbols,
+                pins: move pins,
+                wires: move wires,
+                labels: move labels,
+                junctions: move junctions,
+                no_connects: move no_connects,
+                sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins,
+                sheet_refs: sheet_refs,
+                end_pos: -1,
+                ok: false,
+            }
+        }
+        let c = src.byte(ws_pos)
+        if c == 41u8 {
+            return SchChunkRes {
+                symbols: move symbols,
+                pins: move pins,
+                wires: move wires,
+                labels: move labels,
+                junctions: move junctions,
+                no_connects: move no_connects,
+                sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins,
+                sheet_refs: sheet_refs,
+                end_pos: ws_pos + 1,
+                ok: is_last,
+            }
+        }
+        if c != 40u8 {
+            let te = sch_scan_tok_end(src, n, ws_pos)
+            if te < 0 || te > limit {
+                return SchChunkRes {
+                    symbols: move symbols, pins: move pins, wires: move wires, labels: move labels,
+                    junctions: move junctions, no_connects: move no_connects, sheet_files: move sheet_files,
+                    sheet_pins: move sheet_pins, sheet_refs: sheet_refs, end_pos: -1, ok: false,
+                }
+            }
+            pos = te
+            continue
+        }
+        let ts = sch_skip_ws(src, n, ws_pos + 1)
+        if ts >= limit {
+            return SchChunkRes {
+                symbols: move symbols, pins: move pins, wires: move wires, labels: move labels,
+                junctions: move junctions, no_connects: move no_connects, sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins, sheet_refs: sheet_refs, end_pos: -1, ok: false,
+            }
+        }
+        if src.byte(ts) == 41u8 {
+            pos = ts + 1
+            continue
+        }
+        let te = sch_scan_tok_end(src, n, ts)
+        if te < 0 || te > limit {
+            return SchChunkRes {
+                symbols: move symbols, pins: move pins, wires: move wires, labels: move labels,
+                junctions: move junctions, no_connects: move no_connects, sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins, sheet_refs: sheet_refs, end_pos: -1, ok: false,
+            }
+        }
+        let c0 = src.byte(ts)
+        let mut next_p: i64 = -1
+        if c0 == 119u8 && sch_bytes_eq(src, ts, te, "wire") {
+            next_p = sch_parse_wire_into(src, n, te, 0, mut wires)
+        } else if c0 == 108u8 && sch_bytes_eq(src, ts, te, "label") {
+            next_p = sch_parse_label_into(src, n, te, 0, false, false, mut labels)
+        } else if c0 == 103u8 && sch_bytes_eq(src, ts, te, "global_label") {
+            next_p = sch_parse_label_into(src, n, te, 0, true, false, mut labels)
+        } else if c0 == 104u8 && sch_bytes_eq(src, ts, te, "hierarchical_label") {
+            next_p = sch_parse_label_into(src, n, te, 0, false, true, mut labels)
+        } else if c0 == 115u8 && sch_bytes_eq(src, ts, te, "symbol") {
+            next_p = sch_parse_symbol_into(src, n, te, 0, lib_store, mut symbols, mut pins, mut pending)
+        } else if c0 == 106u8 && sch_bytes_eq(src, ts, te, "junction") {
+            next_p = sch_parse_point_into(src, n, te, 0, mut junctions)
+        } else if c0 == 110u8 && sch_bytes_eq(src, ts, te, "no_connect") {
+            next_p = sch_parse_point_into(src, n, te, 0, mut no_connects)
+        } else if c0 == 115u8 && sch_bytes_eq(src, ts, te, "sheet") {
+            sheet_refs += 1
+            next_p = sch_parse_sheet_into(src, n, te, 0, mut sheet_files, mut sheet_pins)
+        } else if (c0 == 108u8 && sch_bytes_eq(src, ts, te, "lib_symbols"))
+            || (c0 == 115u8 && sch_bytes_eq(src, ts, te, "sheet_block"))
+        {
+            // Fall back to sequential parser when late lib_symbols or sheet_block appears
+            return SchChunkRes {
+                symbols: move symbols, pins: move pins, wires: move wires, labels: move labels,
+                junctions: move junctions, no_connects: move no_connects, sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins, sheet_refs: sheet_refs, end_pos: -1, ok: false,
+            }
+        } else {
+            next_p = sch_skip_list_rest(src, n, te)
+        }
+        if next_p < 0 || next_p > limit {
+            return SchChunkRes {
+                symbols: move symbols, pins: move pins, wires: move wires, labels: move labels,
+                junctions: move junctions, no_connects: move no_connects, sheet_files: move sheet_files,
+                sheet_pins: move sheet_pins, sheet_refs: sheet_refs, end_pos: -1, ok: false,
+            }
+        }
+        pos = next_p
+    }
+    SchChunkRes {
+        symbols: move symbols, pins: move pins, wires: move wires, labels: move labels,
+        junctions: move junctions, no_connects: move no_connects, sheet_files: move sheet_files,
+        sheet_pins: move sheet_pins, sheet_refs: sheet_refs, end_pos: -1, ok: false,
+    }
+}
+
+/// Core lean outer dispatcher over `src[start_pos..n)` until matching `')'`.
+/// Zero string or struct allocations in the outer loop!
+@sanctuary
+fn sch_stream_container(
+    src: str,
+    n: i64,
+    start_pos: i64,
+    cur_sheet: i64,
+    is_root: bool,
+    mut lib_store: LibPinStore,
+    mut version_box: Vec<i64>,
+    mut sheet_meta: Vec<i64>,
+    mut symbols: Vec<SchSymbol>,
+    mut pins: Vec<SchPin>,
+    mut pending: Vec<PendingSymbol>,
+    mut wires: Vec<SchWire>,
+    mut labels: Vec<SchLabel>,
+    mut junctions: Vec<SchPoint>,
+    mut no_connects: Vec<SchPoint>,
+    mut sheet_files: Vec<str>,
+    mut sheet_pins: Vec<SchSheetPin>,
+    mut block_starts: Vec<i64>,
+    mut block_sheets: Vec<i64>,
+) -> i64 {
+    let mut pos: i64 = start_pos
+    while pos < n {
+        pos = sch_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let c = src.byte(pos)
+        if c == 41u8 { return pos + 1 }
+        if c != 40u8 {
+            pos = sch_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = sch_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts = pos
+        let te = sch_scan_tok_end(src, n, ts)
+        if te < 0 { return -1 }
+        pos = te
+        let c0 = src.byte(ts)
+
+        if c0 == 119u8 && sch_bytes_eq(src, ts, te, "wire") {
+            pos = sch_parse_wire_into(src, n, pos, cur_sheet, mut wires)
+        } else if c0 == 108u8 && sch_bytes_eq(src, ts, te, "label") {
+            pos = sch_parse_label_into(src, n, pos, cur_sheet, false, false, mut labels)
+        } else if c0 == 103u8 && sch_bytes_eq(src, ts, te, "global_label") {
+            pos = sch_parse_label_into(src, n, pos, cur_sheet, true, false, mut labels)
+        } else if c0 == 104u8 && sch_bytes_eq(src, ts, te, "hierarchical_label") {
+            pos = sch_parse_label_into(src, n, pos, cur_sheet, false, true, mut labels)
+        } else if c0 == 115u8 && sch_bytes_eq(src, ts, te, "symbol") {
+            pos = sch_parse_symbol_into(src, n, pos, cur_sheet, lib_store, mut symbols, mut pins, mut pending)
+        } else if c0 == 106u8 && sch_bytes_eq(src, ts, te, "junction") {
+            pos = sch_parse_point_into(src, n, pos, cur_sheet, mut junctions)
+        } else if c0 == 110u8 && sch_bytes_eq(src, ts, te, "no_connect") {
+            pos = sch_parse_point_into(src, n, pos, cur_sheet, mut no_connects)
+        } else if c0 == 108u8 && sch_bytes_eq(src, ts, te, "lib_symbols") {
+            pos = sch_parse_lib_symbols(src, n, pos, mut lib_store)
+            if pos < 0 { return -1 }
+            // Inductive 4-core parallel fast path for large schematics after `(lib_symbols ...)`!
+            if is_root && cur_sheet == 0 && n - pos >= 131072 {
+                let first_item = sch_skip_ws(src, n, pos)
+                if first_item < n && src.byte(first_item) == 40u8 {
+                    let cuts = sch_find_fast_cuts(src, n, first_item, 4)
+                    let nc: i64 = cuts.len().to_i64() - 1
+                    if nc >= 2 {
+                        let chunk_res: Vec<SchChunkRes> = Parallel.chunk_collect(
+                            nc,
+                            nc,
+                            |c_lo: i64, c_hi: i64| -> Vec<SchChunkRes> {
+                                let mut rv: Vec<SchChunkRes> = Vec.with_capacity(c_hi - c_lo)
+                                let mut ci: i64 = c_lo
+                                while ci < c_hi {
+                                    rv.push(sch_parse_chunk_verified(
+                                        src,
+                                        n,
+                                        cuts[ci],
+                                        cuts[ci + 1],
+                                        ci + 1 == nc,
+                                        lib_store,
+                                    ))
+                                    ci += 1
+                                }
+                                rv
+                            },
+                        )
+                        let mut all_ok = chunk_res.len().to_i64() == nc
+                        let mut ci: i64 = 0
+                        while all_ok && ci < nc {
+                            if !chunk_res[ci].ok {
+                                all_ok = false
+                            } else if ci + 1 < nc && chunk_res[ci].end_pos != cuts[ci + 1] {
+                                all_ok = false
+                            } else if ci + 1 == nc && chunk_res[ci].end_pos <= cuts[ci] {
+                                all_ok = false
+                            }
+                            ci += 1
+                        }
+                        if all_ok {
+                            ci = 0
+                            while ci < nc {
+                                let sym_off: i64 = symbols.len().to_i64()
+                                let ns: i64 = chunk_res[ci].symbols.len().to_i64()
+                                let mut si: i64 = 0
+                                while si < ns {
+                                    let s = chunk_res[ci].symbols[si]
+                                    symbols.push(SchSymbol {
+                                        id: sym_off + si,
+                                        refdes: s.refdes,
+                                        lib_id: s.lib_id,
+                                        x: s.x,
+                                        y: s.y,
+                                        is_power: s.is_power,
+                                        has_lib_def: s.has_lib_def,
+                                        sheet_idx: s.sheet_idx,
+                                    })
+                                    si += 1
+                                }
+                                let np: i64 = chunk_res[ci].pins.len().to_i64()
+                                let mut pi: i64 = 0
+                                while pi < np {
+                                    let p = chunk_res[ci].pins[pi]
+                                    pins.push(SchPin {
+                                        id: pins.len().to_i64(),
+                                        sym_idx: sym_off + p.sym_idx,
+                                        x: p.x,
+                                        y: p.y,
+                                        etype: p.etype,
+                                        num: p.num,
+                                        name: p.name,
+                                    })
+                                    pi += 1
+                                }
+                                wires.extend(chunk_res[ci].wires)
+                                labels.extend(chunk_res[ci].labels)
+                                junctions.extend(chunk_res[ci].junctions)
+                                no_connects.extend(chunk_res[ci].no_connects)
+                                sheet_files.extend(chunk_res[ci].sheet_files)
+                                sheet_pins.extend(chunk_res[ci].sheet_pins)
+                                sheet_meta.set(1, sheet_meta[1] + chunk_res[ci].sheet_refs)
+                                ci += 1
+                            }
+                            return chunk_res[nc - 1].end_pos
+                        }
+                    }
+                }
+            }
+        } else if c0 == 115u8 && sch_bytes_eq(src, ts, te, "sheet") {
+            sheet_meta.set(1, sheet_meta[1] + 1)
+            pos = sch_parse_sheet_into(src, n, pos, cur_sheet, mut sheet_files, mut sheet_pins)
+        } else if c0 == 115u8 && sch_bytes_eq(src, ts, te, "sheet_block") {
+            let blk_body_start = pos
+            let mut blk_sheet = sheet_meta[2]
+            let mut scan_p = blk_body_start
+            while scan_p < n {
+                scan_p = sch_skip_ws(src, n, scan_p)
+                if scan_p >= n { return -1 }
+                let bc = src.byte(scan_p)
+                if bc == 41u8 { scan_p += 1; break }
+                if bc != 40u8 {
+                    scan_p = sch_scan_tok_end(src, n, scan_p)
+                    if scan_p < 0 { return -1 }
+                    continue
+                }
+                scan_p = sch_skip_ws(src, n, scan_p + 1)
+                if scan_p >= n { return -1 }
+                if src.byte(scan_p) == 41u8 { scan_p += 1; continue }
+                let bts = scan_p
+                let bte = sch_scan_tok_end(src, n, bts)
+                if bte < 0 { return -1 }
+                scan_p = bte
+                if src.byte(bts) == 105u8 && sch_bytes_eq(src, bts, bte, "index") {
+                    scan_p = sch_skip_ws(src, n, scan_p)
+                    let ie = sch_scan_tok_end(src, n, scan_p)
+                    if ie > scan_p {
+                        blk_sheet = sch_parse_i64_bytes(src, scan_p, ie, blk_sheet)
+                        scan_p = ie
+                    }
+                }
+                scan_p = sch_skip_list_rest(src, n, scan_p)
+                if scan_p < 0 { return -1 }
+            }
+            if blk_sheet >= sheet_meta[2] { sheet_meta.set(2, blk_sheet + 1) }
+            if blk_sheet > sheet_meta[0] { sheet_meta.set(0, blk_sheet) }
+            block_starts.push(blk_body_start)
+            block_sheets.push(blk_sheet)
+            pos = scan_p
+        } else if is_root && c0 == 118u8 && sch_bytes_eq(src, ts, te, "version") {
+            pos = sch_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ve = sch_scan_tok_end(src, n, pos)
+                if ve < 0 { return -1 }
+                version_box.set(0, sch_parse_i64_bytes(src, pos, ve, 0))
+                pos = ve
+            }
+            pos = sch_skip_list_rest(src, n, pos)
+        } else {
+            pos = sch_skip_list_rest(src, n, pos)
+        }
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+/// Parses a KiCad 10 `.kicad_sch` document in a single zero-AST streaming pass.
+@sanctuary
+pub fn parse_kicad_sch(src: str) -> Result<SchDoc, str> {
+    let n: i64 = src.len().to_i64()
+    let mut pos: i64 = sch_skip_ws(src, n, 0)
+    if pos >= n || src.byte(pos) != 40u8 {
+        return Result.Err("expected '(' at start of kicad_sch")
+    }
+    pos = sch_skip_ws(src, n, pos + 1)
+    if pos >= n {
+        return Result.Err("unexpected EOF in kicad_sch header")
+    }
+    let root_s = pos
+    let root_e = sch_scan_tok_end(src, n, root_s)
+    if root_e <= root_s || !sch_bytes_eq(src, root_s, root_e, "kicad_sch") {
+        return Result.Err("expected root tag 'kicad_sch'")
+    }
+    pos = root_e
+
+    let mut lib_store = lib_store_new()
+    let mut version_box: Vec<i64> = Vec.new()
+    version_box.push(0)
+    let mut sheet_meta: Vec<i64> = Vec.new()
+    sheet_meta.push(0)
+    sheet_meta.push(0)
+    sheet_meta.push(1)
+
+    let est_syms: i64 = if n > 4096 { n / 1200 + 16 } else { 16 }
+    let est_wires: i64 = if n > 4096 { n / 280 + 32 } else { 32 }
+    let mut symbols: Vec<SchSymbol> = Vec.with_capacity(est_syms)
+    let mut pins: Vec<SchPin> = Vec.with_capacity(est_syms * 4)
+    let mut pending: Vec<PendingSymbol> = Vec.new()
+    let mut wires: Vec<SchWire> = Vec.with_capacity(est_wires)
+    let mut labels: Vec<SchLabel> = Vec.with_capacity(est_syms * 2)
+    let mut junctions: Vec<SchPoint> = Vec.with_capacity(est_syms)
+    let mut no_connects: Vec<SchPoint> = Vec.with_capacity(32)
+    let mut sheet_files: Vec<str> = Vec.new()
+    let mut sheet_pins: Vec<SchSheetPin> = Vec.new()
+
+    let mut block_starts: Vec<i64> = Vec.new()
+    let mut block_sheets: Vec<i64> = Vec.new()
+
+    let end_pos = sch_stream_container(
+        src,
+        n,
+        pos,
+        0,
+        true,
+        mut lib_store,
+        mut version_box,
+        mut sheet_meta,
+        mut symbols,
+        mut pins,
+        mut pending,
+        mut wires,
+        mut labels,
+        mut junctions,
+        mut no_connects,
+        mut sheet_files,
+        mut sheet_pins,
+        mut block_starts,
+        mut block_sheets,
+    )
+    if end_pos < 0 {
+        return Result.Err("malformed S-expression in kicad_sch")
+    }
+
+    let mut bh: i64 = 0
+    while bh < block_starts.len().to_i64() {
+        let bstart = block_starts[bh]
+        let bsh = block_sheets[bh]
+        bh += 1
+        let bend = sch_stream_container(
+            src,
+            n,
+            bstart,
+            bsh,
+            false,
+            mut lib_store,
+            mut version_box,
+            mut sheet_meta,
+            mut symbols,
+            mut pins,
+            mut pending,
+            mut wires,
+            mut labels,
+            mut junctions,
+            mut no_connects,
+            mut sheet_files,
+            mut sheet_pins,
+            mut block_starts,
+            mut block_sheets,
+        )
+        if bend < 0 {
+            return Result.Err("malformed S-expression in sheet_block")
+        }
+    }
+
+    let npend = pending.len().to_i64()
+    let mut pi: i64 = 0
+    while pi < npend {
+        let ps = pending[pi]
+        if lib_store.lib_defined.get_or(ps.lib_id.clone(), 0) != 0 {
+            symbols[ps.sym_idx].has_lib_def = true
+            sch_instantiate_symbol_pins(
+                lib_store,
+                ps.sym_idx,
+                ps.lib_id,
+                ps.sx,
+                ps.sy,
+                ps.srot,
+                ps.mirror_x,
+                ps.mirror_y,
+                mut pins,
+            )
+        }
+        pi += 1
+    }
+
+    let mut sheet_count = sheet_meta[0] + 1
+    if sheet_meta[1] > 0 && sheet_meta[1] + 1 > sheet_count {
+        sheet_count = sheet_meta[1] + 1
+    }
+
+    Result.Ok(SchDoc {
+        version: version_box[0],
+        sheet_count: sheet_count,
+        symbols: move symbols,
+        pins: move pins,
+        wires: move wires,
+        labels: move labels,
+        junctions: move junctions,
+        no_connects: move no_connects,
+        sheet_files: move sheet_files,
+        sheet_pins: move sheet_pins,
+    })
+}
+
+/// Streams a hierarchical child `.kicad_sch` file directly into an existing `SchDoc`
+/// under `sheet_idx` (returning any nested `Sheetfile` references discovered in the child).
+@sanctuary
+pub fn parse_kicad_sch_append_subsheet(
+    src: str,
+    sheet_idx: i64,
+    mut doc: SchDoc,
+) -> Result<Vec<str>, str> {
+    let n: i64 = src.len().to_i64()
+    let mut pos: i64 = sch_skip_ws(src, n, 0)
+    if pos >= n || src.byte(pos) != 40u8 {
+        return Result.Err("expected '(' at start of subsheet kicad_sch")
+    }
+    pos = sch_skip_ws(src, n, pos + 1)
+    if pos >= n {
+        return Result.Err("unexpected EOF in subsheet kicad_sch header")
+    }
+    let root_s = pos
+    let root_e = sch_scan_tok_end(src, n, root_s)
+    if root_e <= root_s || !sch_bytes_eq(src, root_s, root_e, "kicad_sch") {
+        return Result.Err("expected root tag 'kicad_sch' in subsheet")
+    }
+    pos = root_e
+
+    let mut lib_store = lib_store_empty()
+    let mut version_box: Vec<i64> = Vec.new()
+    version_box.push(doc.version)
+    let mut sheet_meta: Vec<i64> = Vec.new()
+    sheet_meta.push(sheet_idx)
+    sheet_meta.push(0)
+    sheet_meta.push(sheet_idx + 1)
+
+    let mut pending: Vec<PendingSymbol> = Vec.new()
+    let mut child_files: Vec<str> = Vec.new()
+    let mut block_starts: Vec<i64> = Vec.new()
+    let mut block_sheets: Vec<i64> = Vec.new()
+
+    let end_pos = sch_stream_container(
+        src,
+        n,
+        pos,
+        sheet_idx,
+        false,
+        mut lib_store,
+        mut version_box,
+        mut sheet_meta,
+        mut doc.symbols,
+        mut doc.pins,
+        mut pending,
+        mut doc.wires,
+        mut doc.labels,
+        mut doc.junctions,
+        mut doc.no_connects,
+        mut child_files,
+        mut doc.sheet_pins,
+        mut block_starts,
+        mut block_sheets,
+    )
+    if end_pos < 0 {
+        return Result.Err("malformed S-expression in subsheet kicad_sch")
+    }
+
+    let npend = pending.len().to_i64()
+    let mut pi: i64 = 0
+    while pi < npend {
+        let ps = pending[pi]
+        if lib_store.lib_defined.get_or(ps.lib_id.clone(), 0) != 0 {
+            doc.symbols[ps.sym_idx].has_lib_def = true
+            sch_instantiate_symbol_pins(
+                lib_store,
+                ps.sym_idx,
+                ps.lib_id,
+                ps.sx,
+                ps.sy,
+                ps.srot,
+                ps.mirror_x,
+                ps.mirror_y,
+                mut doc.pins,
+            )
+        }
+        pi += 1
+    }
+
+    if sheet_idx + 1 > doc.sheet_count {
+        doc.sheet_count = sheet_idx + 1
+    }
+    Result.Ok(move child_files)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "zero-AST streaming schematic parser extracts symbols, pins, wires, labels, and subsheets" {
+    let mut src = "(kicad_sch\n"
+    src.push_str("  (version 20250114)\n")
+    src.push_str("  (lib_symbols\n")
+    src.push_str("    (symbol \"Device:R\"\n")
+    src.push_str("      (symbol \"R_1_1\"\n")
+    src.push_str("        (pin passive line (at -2.54 0 0) (length 2.54) (name \"~\" (effects)) (number \"1\" (effects)))\n")
+    src.push_str("        (pin passive line (at 2.54 0 180) (length 2.54) (name \"~\" (effects)) (number \"2\" (effects)))\n")
+    src.push_str("      )\n")
+    src.push_str("    )\n")
+    src.push_str("  )\n")
+    src.push_str("  (symbol (lib_id \"Device:R\") (at 10.16 20.32 90) (property \"Reference\" \"R1\"))\n")
+    src.push_str("  (wire (pts (xy 10.16 17.78) (xy 10.16 10.16) (xy 20.32 10.16)) (stroke (width 0)))\n")
+    src.push_str("  (junction (at 10.16 10.16))\n")
+    src.push_str("  (no_connect (at 10.16 22.86))\n")
+    src.push_str("  (label \"SIG_A\" (at 20.32 10.16 0))\n")
+    src.push_str("  (global_label \"VCC\" (shape input) (at 20.32 10.16 0))\n")
+    src.push_str("  (sheet (at 30 10) (size 20 10) (property \"Sheetfile\" \"sub/child.kicad_sch\") (pin \"IN1\" input (at 30 15.24 180)))\n")
+    src.push_str(")\n")
+
+    let res = parse_kicad_sch(src)
+    assert res.is_ok()
+    let doc = res.unwrap()
+    assert doc.version == 20250114
+    assert doc.symbols.len().to_i64() == 1
+    assert doc.symbols[0].refdes == "R1"
+    assert doc.symbols[0].has_lib_def
+    assert doc.pins.len().to_i64() == 2
+    assert (doc.pins[0].x - 10.16).abs() < 1.0e-6
+    assert (doc.pins[0].y - 17.78).abs() < 1.0e-6
+    assert doc.wires.len().to_i64() == 2
+    assert doc.junctions.len().to_i64() == 1
+    assert doc.no_connects.len().to_i64() == 1
+    assert doc.labels.len().to_i64() == 2
+    assert !doc.labels[0].is_global
+    assert doc.labels[1].is_global
+    assert doc.sheet_files.len().to_i64() == 1
+    assert doc.sheet_files[0] == "sub/child.kicad_sch"
+    assert doc.sheet_pins.len().to_i64() == 1
+    assert doc.sheet_pins[0].name == "IN1"
+    assert (doc.sheet_pins[0].y - 15.24).abs() < 1.0e-6
+    assert doc.sheet_count == 2
+}

@@ -1,0 +1,1934 @@
+/// Stone First-Party Package — Typed SQL Subset Engine (`pkg.sql`)
+///
+/// Full SQL lexer, recursive-descent parser, static schema/type query planner,
+/// and in-memory relational table executor supporting:
+/// - `CREATE TABLE name (col INT|TEXT|BOOL, ...)`
+/// - `INSERT INTO name [(cols...)] VALUES (expr, ...)`
+/// - `SELECT * | col | COUNT(*) | COUNT(col) | SUM(col) FROM name`
+///   `[WHERE pred] [ORDER BY col [ASC|DESC]] [LIMIT n]`
+/// - Parameterized bindings (`$1`, `$2`, ... and `?`)
+/// Verified with Demonstratio contracts, unit tests, and native `-O3` build.
+
+// ============================================================================
+// Relational Schema & Value Types
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub enum SqlType {
+    Int,
+    Text,
+    Bool,
+}
+
+@derive(Clone, Eq, Show)
+pub enum SqlVal {
+    Null,
+    Int(i64),
+    Text(str),
+    Bool(bool),
+}
+
+@derive(Clone, Eq, Show)
+pub struct ColumnDef {
+    pub name: str,
+    pub col_type: SqlType,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Table {
+    pub name: str,
+    pub columns: Vec<ColumnDef>,
+    pub rows: Vec<Vec<SqlVal>>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct Database {
+    pub tables: Vec<Table>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct QueryResult {
+    pub columns: Vec<str>,
+    pub rows: Vec<Vec<SqlVal>>,
+    pub affected_rows: i64,
+}
+
+// ============================================================================
+// Lexer Tokens
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+enum TokKind {
+    Ident,
+    IntLit,
+    StrLit,
+    Param,
+    Star,
+    Comma,
+    LParen,
+    RParen,
+    Semicolon,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Eof,
+}
+
+@derive(Clone, Eq, Show)
+struct Token {
+    kind: TokKind,
+    text: str,
+    int_val: i64,
+}
+
+// ============================================================================
+// AST & Arena Expressions
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+enum ExprKind {
+    LitNull,
+    LitInt,
+    LitStr,
+    LitBool,
+    ColRef,
+    ParamRef,
+    Not,
+    And,
+    Or,
+    Eq,
+    Neq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+}
+
+@derive(Clone, Eq, Show)
+struct ExprNode {
+    kind: ExprKind,
+    int_val: i64,
+    str_val: str,
+    bool_val: bool,
+    left: i64,
+    right: i64,
+}
+
+@derive(Clone, Eq, Show)
+enum SelectItemKind {
+    Star,
+    Col,
+    CountStar,
+    CountCol,
+    SumCol,
+}
+
+@derive(Clone, Eq, Show)
+struct SelectItem {
+    kind: SelectItemKind,
+    col_name: str,
+    alias: str,
+}
+
+@derive(Clone, Eq, Show)
+enum StmtKind {
+    CreateTable,
+    Insert,
+    Select,
+}
+
+@derive(Clone, Eq, Show)
+struct ParsedStmt {
+    kind: StmtKind,
+    table_name: str,
+    create_cols: Vec<ColumnDef>,
+    insert_cols: Vec<str>,
+    insert_vals: Vec<i64>,
+    select_items: Vec<SelectItem>,
+    where_expr: i64,
+    order_col: str,
+    order_desc: bool,
+    limit_val: i64,
+    exprs: Vec<ExprNode>,
+}
+
+// ============================================================================
+// Query Planner Types (Validated Against Table Schema)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+enum PlanSelectOp {
+    ColIdx,
+    CountStar,
+    CountColIdx,
+    SumColIdx,
+}
+
+@derive(Clone, Eq, Show)
+struct PlannedCol {
+    op: PlanSelectOp,
+    col_idx: i64,
+    label: str,
+}
+
+@derive(Clone, Eq, Show)
+struct QueryPlan {
+    kind: StmtKind,
+    table_name: str,
+    table_idx: i64,
+    create_cols: Vec<ColumnDef>,
+    insert_row: Vec<SqlVal>,
+    select_cols: Vec<PlannedCol>,
+    is_aggregate: bool,
+    where_expr: i64,
+    order_col_idx: i64,
+    order_desc: bool,
+    limit_val: i64,
+    exprs: Vec<ExprNode>,
+    params: Vec<SqlVal>,
+}
+
+// ============================================================================
+// Lexer
+// ============================================================================
+
+@sanctuary
+fn is_ws(c: char) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+@sanctuary
+fn is_digit(c: char) -> bool {
+    let code = c.to_i64()
+    code >= 48 && code <= 57
+}
+
+@sanctuary
+fn is_ident_start(c: char) -> bool {
+    let code = c.to_i64()
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+}
+
+@sanctuary
+fn is_ident_cont(c: char) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+@sanctuary
+fn tokenize_sql(input: str) -> Result<Vec<Token>, str> {
+    let chars = input.chars()
+    let n = chars.len().to_i64()
+    let mut toks: Vec<Token> = Vec.new()
+    let mut qmark_idx: i64 = 1
+    let mut i = 0
+
+    while i < n invariant { i >= 0 } {
+        let c = chars[i]
+        if is_ws(c) {
+            i += 1
+        } else if c == '-' && i + 1 < n && chars[i + 1] == '-' {
+            // SQL line comment
+            while i < n && chars[i] != '\n' invariant { i >= 0 } {
+                i += 1
+            }
+        } else if c == '*' {
+            toks.push(Token { kind: TokKind.Star, text: "*", int_val: 0 })
+            i += 1
+        } else if c == ',' {
+            toks.push(Token { kind: TokKind.Comma, text: ",", int_val: 0 })
+            i += 1
+        } else if c == '(' {
+            toks.push(Token { kind: TokKind.LParen, text: "(", int_val: 0 })
+            i += 1
+        } else if c == ')' {
+            toks.push(Token { kind: TokKind.RParen, text: ")", int_val: 0 })
+            i += 1
+        } else if c == ';' {
+            toks.push(Token { kind: TokKind.Semicolon, text: ";", int_val: 0 })
+            i += 1
+        } else if c == '=' {
+            toks.push(Token { kind: TokKind.Eq, text: "=", int_val: 0 })
+            i += 1
+        } else if c == '!' && i + 1 < n && chars[i + 1] == '=' {
+            toks.push(Token { kind: TokKind.Neq, text: "!=", int_val: 0 })
+            i += 2
+        } else if c == '<' && i + 1 < n && chars[i + 1] == '>' {
+            toks.push(Token { kind: TokKind.Neq, text: "<>", int_val: 0 })
+            i += 2
+        } else if c == '<' && i + 1 < n && chars[i + 1] == '=' {
+            toks.push(Token { kind: TokKind.Lte, text: "<=", int_val: 0 })
+            i += 2
+        } else if c == '<' {
+            toks.push(Token { kind: TokKind.Lt, text: "<", int_val: 0 })
+            i += 1
+        } else if c == '>' && i + 1 < n && chars[i + 1] == '=' {
+            toks.push(Token { kind: TokKind.Gte, text: ">=", int_val: 0 })
+            i += 2
+        } else if c == '>' {
+            toks.push(Token { kind: TokKind.Gt, text: ">", int_val: 0 })
+            i += 1
+        } else if c == '?' {
+            toks.push(Token { kind: TokKind.Param, text: "?", int_val: qmark_idx })
+            qmark_idx += 1
+            i += 1
+        } else if c == '$' {
+            let mut j = i + 1
+            let mut idx_val: i64 = 0
+            let mut digits = 0
+            while j < n && is_digit(chars[j]) invariant { j >= i } {
+                idx_val = idx_val * 10 + (chars[j].to_i64() - 48)
+                digits += 1
+                j += 1
+            }
+            if digits == 0 || idx_val <= 0 {
+                return Result.Err("invalid SQL parameter placeholder")
+            }
+            toks.push(Token { kind: TokKind.Param, text: "$", int_val: idx_val })
+            i = j
+        } else if c == '\'' {
+            let mut j = i + 1
+            let mut s = ""
+            let mut closed = false
+            while j < n invariant { j >= i } {
+                if chars[j] == '\'' {
+                    if j + 1 < n && chars[j + 1] == '\'' {
+                        s.push_str("'")
+                        j += 2
+                    } else {
+                        closed = true
+                        j += 1
+                        break
+                    }
+                } else {
+                    s.push_str(chars[j].to_str())
+                    j += 1
+                }
+            }
+            if !closed {
+                return Result.Err("unterminated SQL string literal")
+            }
+            toks.push(Token { kind: TokKind.StrLit, text: s, int_val: 0 })
+            i = j
+        } else if is_digit(c) || (c == '-' && i + 1 < n && is_digit(chars[i + 1])) {
+            let mut neg = false
+            let mut j = i
+            if c == '-' {
+                neg = true
+                j += 1
+            }
+            let mut acc: i64 = 0
+            while j < n && is_digit(chars[j]) invariant { j >= i } {
+                acc = acc * 10 + (chars[j].to_i64() - 48)
+                j += 1
+            }
+            let val = if neg { 0 - acc } else { acc }
+            toks.push(Token { kind: TokKind.IntLit, text: "${val}", int_val: val })
+            i = j
+        } else if is_ident_start(c) {
+            let mut j = i
+            let mut ident = ""
+            while j < n && is_ident_cont(chars[j]) invariant { j >= i } {
+                ident.push_str(chars[j].to_str())
+                j += 1
+            }
+            toks.push(Token { kind: TokKind.Ident, text: ident, int_val: 0 })
+            i = j
+        } else {
+            return Result.Err("unexpected character in SQL: ${c}")
+        }
+    }
+
+    toks.push(Token { kind: TokKind.Eof, text: "", int_val: 0 })
+    Result.Ok(toks)
+}
+
+// ============================================================================
+// Recursive-Descent SQL Parser
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+struct SqlParser {
+    toks: Vec<Token>,
+    pos: i64,
+    exprs: Vec<ExprNode>,
+}
+
+impl SqlParser {
+    fn new(toks: Vec<Token>) -> SqlParser {
+        SqlParser {
+            toks: toks.clone(),
+            pos: 0,
+            exprs: Vec.new(),
+        }
+    }
+
+    fn peek(self) -> Token {
+        let n = self.toks.len().to_i64()
+        if self.pos >= 0 && self.pos < n {
+            self.toks[self.pos]
+        } else {
+            Token { kind: TokKind.Eof, text: "", int_val: 0 }
+        }
+    }
+
+    fn advance(mut self) -> Token {
+        let t = self.peek()
+        if self.pos + 1 < self.toks.len().to_i64() {
+            self.pos += 1
+        }
+        t
+    }
+
+    fn peek_kw(self, kw: str) -> bool {
+        let t = self.peek()
+        match t.kind {
+            TokKind.Ident => t.text.to_upper() == kw,
+            _ => false,
+        }
+    }
+
+    fn eat_kw(mut self, kw: str) -> bool {
+        if self.peek_kw(kw) {
+            let _ = self.advance()
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(mut self, kw: str) -> Result<bool, str> {
+        if self.eat_kw(kw) {
+            Result.Ok(true)
+        } else {
+            let got = self.peek().text
+            Result.Err("expected SQL keyword ${kw}, found '${got}'")
+        }
+    }
+
+    fn expect_ident(mut self) -> Result<str, str> {
+        let t = self.peek()
+        match t.kind {
+            TokKind.Ident => {
+                let _ = self.advance()
+                Result.Ok(t.text)
+            }
+            _ => Result.Err("expected identifier, found '${t.text}'"),
+        }
+    }
+
+    fn expect_kind(mut self, expected: TokKind, label: str) -> Result<bool, str> {
+        let t = self.peek()
+        if t.kind == expected {
+            let _ = self.advance()
+            Result.Ok(true)
+        } else {
+            Result.Err("expected '${label}', found '${t.text}'")
+        }
+    }
+
+    fn add_expr(mut self, node: ExprNode) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.exprs.len().to_i64()
+        self.exprs.push(node.clone())
+        if id < 0 { 0 } else { id }
+    }
+
+    fn parse_primary_expr(mut self) -> Result<i64, str> {
+        let t = self.peek()
+        match t.kind {
+            TokKind.IntLit => {
+                let _ = self.advance()
+                Result.Ok(self.add_expr(ExprNode {
+                    kind: ExprKind.LitInt,
+                    int_val: t.int_val,
+                    str_val: "",
+                    bool_val: false,
+                    left: -1,
+                    right: -1,
+                }))
+            }
+            TokKind.StrLit => {
+                let _ = self.advance()
+                Result.Ok(self.add_expr(ExprNode {
+                    kind: ExprKind.LitStr,
+                    int_val: 0,
+                    str_val: t.text,
+                    bool_val: false,
+                    left: -1,
+                    right: -1,
+                }))
+            }
+            TokKind.Param => {
+                let _ = self.advance()
+                Result.Ok(self.add_expr(ExprNode {
+                    kind: ExprKind.ParamRef,
+                    int_val: t.int_val,
+                    str_val: "",
+                    bool_val: false,
+                    left: -1,
+                    right: -1,
+                }))
+            }
+            TokKind.LParen => {
+                let _ = self.advance()
+                let inner = match self.parse_or_expr() {
+                    Result.Ok(id) => id,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                let _ = match self.expect_kind(TokKind.RParen, ")") {
+                    Result.Ok(_) => true,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                Result.Ok(inner)
+            }
+            TokKind.Ident => {
+                let _ = self.advance()
+                let up = t.text.to_upper()
+                if up == "TRUE" {
+                    Result.Ok(self.add_expr(ExprNode {
+                        kind: ExprKind.LitBool,
+                        int_val: 0,
+                        str_val: "",
+                        bool_val: true,
+                        left: -1,
+                        right: -1,
+                    }))
+                } else if up == "FALSE" {
+                    Result.Ok(self.add_expr(ExprNode {
+                        kind: ExprKind.LitBool,
+                        int_val: 0,
+                        str_val: "",
+                        bool_val: false,
+                        left: -1,
+                        right: -1,
+                    }))
+                } else if up == "NULL" {
+                    Result.Ok(self.add_expr(ExprNode {
+                        kind: ExprKind.LitNull,
+                        int_val: 0,
+                        str_val: "",
+                        bool_val: false,
+                        left: -1,
+                        right: -1,
+                    }))
+                } else {
+                    Result.Ok(self.add_expr(ExprNode {
+                        kind: ExprKind.ColRef,
+                        int_val: 0,
+                        str_val: t.text,
+                        bool_val: false,
+                        left: -1,
+                        right: -1,
+                    }))
+                }
+            }
+            _ => Result.Err("unexpected token in SQL expression: '${t.text}'"),
+        }
+    }
+
+    fn parse_cmp_expr(mut self) -> Result<i64, str> {
+        let lhs = match self.parse_primary_expr() {
+            Result.Ok(id) => id,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let op = self.peek().kind
+        let cmp_kind = match op {
+            TokKind.Eq => Option.Some(ExprKind.Eq),
+            TokKind.Neq => Option.Some(ExprKind.Neq),
+            TokKind.Lt => Option.Some(ExprKind.Lt),
+            TokKind.Lte => Option.Some(ExprKind.Lte),
+            TokKind.Gt => Option.Some(ExprKind.Gt),
+            TokKind.Gte => Option.Some(ExprKind.Gte),
+            _ => Option.None,
+        }
+        match cmp_kind {
+            Option.Some(k) => {
+                let _ = self.advance()
+                let rhs = match self.parse_primary_expr() {
+                    Result.Ok(id) => id,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                Result.Ok(self.add_expr(ExprNode {
+                    kind: k,
+                    int_val: 0,
+                    str_val: "",
+                    bool_val: false,
+                    left: lhs,
+                    right: rhs,
+                }))
+            }
+            Option.None => Result.Ok(lhs),
+        }
+    }
+
+    fn parse_not_expr(mut self) -> Result<i64, str> {
+        if self.eat_kw("NOT") {
+            let sub = match self.parse_not_expr() {
+                Result.Ok(id) => id,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            Result.Ok(self.add_expr(ExprNode {
+                kind: ExprKind.Not,
+                int_val: 0,
+                str_val: "",
+                bool_val: false,
+                left: sub,
+                right: -1,
+            }))
+        } else {
+            self.parse_cmp_expr()
+        }
+    }
+
+    fn parse_and_expr(mut self) -> Result<i64, str> {
+        let mut lhs = match self.parse_not_expr() {
+            Result.Ok(id) => id,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        while self.eat_kw("AND") {
+            let rhs = match self.parse_not_expr() {
+                Result.Ok(id) => id,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            lhs = self.add_expr(ExprNode {
+                kind: ExprKind.And,
+                int_val: 0,
+                str_val: "",
+                bool_val: false,
+                left: lhs,
+                right: rhs,
+            })
+        }
+        Result.Ok(lhs)
+    }
+
+    fn parse_or_expr(mut self) -> Result<i64, str> {
+        let mut lhs = match self.parse_and_expr() {
+            Result.Ok(id) => id,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        while self.eat_kw("OR") {
+            let rhs = match self.parse_and_expr() {
+                Result.Ok(id) => id,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            lhs = self.add_expr(ExprNode {
+                kind: ExprKind.Or,
+                int_val: 0,
+                str_val: "",
+                bool_val: false,
+                left: lhs,
+                right: rhs,
+            })
+        }
+        Result.Ok(lhs)
+    }
+
+    fn parse_create_table(mut self) -> Result<ParsedStmt, str> {
+        let _ = match self.expect_kw("TABLE") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let tname = match self.expect_ident() {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let _ = match self.expect_kind(TokKind.LParen, "(") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let mut cols: Vec<ColumnDef> = Vec.new()
+        loop {
+            let cname = match self.expect_ident() {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let ctype_str = match self.expect_ident() {
+                Result.Ok(s) => s.to_upper(),
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let ctype = if ctype_str == "INT" || ctype_str == "INTEGER" {
+                SqlType.Int
+            } else if ctype_str == "TEXT" || ctype_str == "VARCHAR" {
+                SqlType.Text
+            } else if ctype_str == "BOOL" || ctype_str == "BOOLEAN" {
+                SqlType.Bool
+            } else {
+                return Result.Err("unsupported SQL column type: ${ctype_str}")
+            }
+            cols.push(ColumnDef { name: cname, col_type: ctype })
+            if self.peek().kind == TokKind.Comma {
+                let _ = self.advance()
+            } else {
+                break
+            }
+        }
+        let _ = match self.expect_kind(TokKind.RParen, ")") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        Result.Ok(ParsedStmt {
+            kind: StmtKind.CreateTable,
+            table_name: tname,
+            create_cols: cols,
+            insert_cols: Vec.new(),
+            insert_vals: Vec.new(),
+            select_items: Vec.new(),
+            where_expr: -1,
+            order_col: "",
+            order_desc: false,
+            limit_val: -1,
+            exprs: self.exprs.clone(),
+        })
+    }
+
+    fn parse_insert(mut self) -> Result<ParsedStmt, str> {
+        let _ = match self.expect_kw("INTO") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let tname = match self.expect_ident() {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let mut icols: Vec<str> = Vec.new()
+        if self.peek().kind == TokKind.LParen {
+            let _ = self.advance()
+            loop {
+                let cname = match self.expect_ident() {
+                    Result.Ok(s) => s,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                icols.push(cname)
+                if self.peek().kind == TokKind.Comma {
+                    let _ = self.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = match self.expect_kind(TokKind.RParen, ")") {
+                Result.Ok(_) => true,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        }
+        let _ = match self.expect_kw("VALUES") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let _ = match self.expect_kind(TokKind.LParen, "(") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let mut ivals: Vec<i64> = Vec.new()
+        loop {
+            let eid = match self.parse_primary_expr() {
+                Result.Ok(id) => id,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            ivals.push(eid)
+            if self.peek().kind == TokKind.Comma {
+                let _ = self.advance()
+            } else {
+                break
+            }
+        }
+        let _ = match self.expect_kind(TokKind.RParen, ")") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        Result.Ok(ParsedStmt {
+            kind: StmtKind.Insert,
+            table_name: tname,
+            create_cols: Vec.new(),
+            insert_cols: icols,
+            insert_vals: ivals,
+            select_items: Vec.new(),
+            where_expr: -1,
+            order_col: "",
+            order_desc: false,
+            limit_val: -1,
+            exprs: self.exprs.clone(),
+        })
+    }
+
+    fn parse_select_item(mut self) -> Result<SelectItem, str> {
+        if self.peek().kind == TokKind.Star {
+            let _ = self.advance()
+            return Result.Ok(SelectItem {
+                kind: SelectItemKind.Star,
+                col_name: "*",
+                alias: "",
+            })
+        }
+        let ident = match self.expect_ident() {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let up = ident.to_upper()
+        let mut item = if (up == "COUNT" || up == "SUM") && self.peek().kind == TokKind.LParen {
+            let _ = self.advance()
+            if up == "COUNT" && self.peek().kind == TokKind.Star {
+                let _ = self.advance()
+                let _ = match self.expect_kind(TokKind.RParen, ")") {
+                    Result.Ok(_) => true,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                SelectItem {
+                    kind: SelectItemKind.CountStar,
+                    col_name: "*",
+                    alias: "COUNT(*)",
+                }
+            } else {
+                let cname = match self.expect_ident() {
+                    Result.Ok(s) => s,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                let _ = match self.expect_kind(TokKind.RParen, ")") {
+                    Result.Ok(_) => true,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                if up == "COUNT" {
+                    SelectItem {
+                        kind: SelectItemKind.CountCol,
+                        col_name: cname.clone(),
+                        alias: "COUNT(${cname})",
+                    }
+                } else {
+                    SelectItem {
+                        kind: SelectItemKind.SumCol,
+                        col_name: cname.clone(),
+                        alias: "SUM(${cname})",
+                    }
+                }
+            }
+        } else {
+            SelectItem {
+                kind: SelectItemKind.Col,
+                col_name: ident.clone(),
+                alias: ident,
+            }
+        }
+
+        if self.eat_kw("AS") {
+            let al = match self.expect_ident() {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            item.alias = al
+        }
+        Result.Ok(item)
+    }
+
+    fn parse_select(mut self) -> Result<ParsedStmt, str> {
+        let mut items: Vec<SelectItem> = Vec.new()
+        loop {
+            let it = match self.parse_select_item() {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            items.push(it)
+            if self.peek().kind == TokKind.Comma {
+                let _ = self.advance()
+            } else {
+                break
+            }
+        }
+        let _ = match self.expect_kw("FROM") {
+            Result.Ok(_) => true,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let tname = match self.expect_ident() {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+
+        let mut where_id: i64 = -1
+        if self.eat_kw("WHERE") {
+            where_id = match self.parse_or_expr() {
+                Result.Ok(id) => id,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        }
+
+        let mut order_col = ""
+        let mut order_desc = false
+        if self.eat_kw("ORDER") {
+            let _ = match self.expect_kw("BY") {
+                Result.Ok(_) => true,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            order_col = match self.expect_ident() {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            if self.eat_kw("DESC") {
+                order_desc = true
+            } else {
+                let _ = self.eat_kw("ASC")
+            }
+        }
+
+        let mut limit_val: i64 = -1
+        if self.eat_kw("LIMIT") {
+            let lt = self.peek()
+            match lt.kind {
+                TokKind.IntLit => {
+                    let _ = self.advance()
+                    if lt.int_val < 0 {
+                        return Result.Err("LIMIT cannot be negative")
+                    }
+                    limit_val = lt.int_val
+                }
+                _ => { return Result.Err("expected non-negative integer after LIMIT") }
+            }
+        }
+
+        Result.Ok(ParsedStmt {
+            kind: StmtKind.Select,
+            table_name: tname,
+            create_cols: Vec.new(),
+            insert_cols: Vec.new(),
+            insert_vals: Vec.new(),
+            select_items: items,
+            where_expr: where_id,
+            order_col: order_col,
+            order_desc: order_desc,
+            limit_val: limit_val,
+            exprs: self.exprs.clone(),
+        })
+    }
+
+    fn parse_stmt(mut self) -> Result<ParsedStmt, str> {
+        let stmt = if self.eat_kw("CREATE") {
+            match self.parse_create_table() {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        } else if self.eat_kw("INSERT") {
+            match self.parse_insert() {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        } else if self.eat_kw("SELECT") {
+            match self.parse_select() {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        } else {
+            let got = self.peek().text
+            return Result.Err("unsupported SQL statement starting with '${got}'")
+        }
+
+        if self.peek().kind == TokKind.Semicolon {
+            let _ = self.advance()
+        }
+        if self.peek().kind != TokKind.Eof {
+            let got = self.peek().text
+            return Result.Err("unexpected trailing SQL token: '${got}'")
+        }
+        Result.Ok(stmt)
+    }
+}
+
+// ============================================================================
+// Schema Resolution, Type Checking & Query Planner
+// ============================================================================
+
+@sanctuary
+fn find_table_idx(db: Database, name: str) -> i64 {
+    let n = db.tables.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let t = db.tables[i]
+        if t.name == name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+fn find_col_idx(tbl: Table, col_name: str) -> i64 {
+    let n = tbl.columns.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let c = tbl.columns[i]
+        if c.name == col_name {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+fn val_matches_type(v: SqlVal, ty: SqlType) -> bool {
+    match v {
+        SqlVal.Null => true,
+        SqlVal.Int(_) => ty == SqlType.Int,
+        SqlVal.Text(_) => ty == SqlType.Text,
+        SqlVal.Bool(_) => ty == SqlType.Bool,
+    }
+}
+
+@sanctuary
+fn eval_const_or_param(exprs: Vec<ExprNode>, eid: i64, params: Vec<SqlVal>) -> Result<SqlVal, str>
+    requires { eid >= 0 }
+{
+    let node = exprs[eid]
+    match node.kind {
+        ExprKind.LitNull => Result.Ok(SqlVal.Null),
+        ExprKind.LitInt => Result.Ok(SqlVal.Int(node.int_val)),
+        ExprKind.LitStr => Result.Ok(SqlVal.Text(node.str_val)),
+        ExprKind.LitBool => Result.Ok(SqlVal.Bool(node.bool_val)),
+        ExprKind.ParamRef => {
+            let idx = node.int_val - 1
+            if idx < 0 || idx >= params.len().to_i64() {
+                return Result.Err("missing parameter binding $${node.int_val}")
+            }
+            Result.Ok(params[idx])
+        }
+        _ => Result.Err("INSERT VALUES must be literals or parameter bindings"),
+    }
+}
+
+@sanctuary
+fn validate_expr_refs(exprs: Vec<ExprNode>, eid: i64, tbl: Table, params: Vec<SqlVal>) -> Result<bool, str>
+    requires { eid >= 0 }
+{
+    let node = exprs[eid]
+    match node.kind {
+        ExprKind.ColRef => {
+            if find_col_idx(tbl, node.str_val) < 0 {
+                return Result.Err("unknown column '${node.str_val}' in table '${tbl.name}'")
+            }
+            Result.Ok(true)
+        }
+        ExprKind.ParamRef => {
+            let idx = node.int_val - 1
+            if idx < 0 || idx >= params.len().to_i64() {
+                return Result.Err("missing parameter binding $${node.int_val}")
+            }
+            Result.Ok(true)
+        }
+        ExprKind.Not => {
+            if node.left >= 0 {
+                validate_expr_refs(exprs, node.left, tbl, params)
+            } else {
+                Result.Ok(true)
+            }
+        }
+        ExprKind.And | ExprKind.Or | ExprKind.Eq | ExprKind.Neq | ExprKind.Lt | ExprKind.Lte | ExprKind.Gt | ExprKind.Gte => {
+            if node.left >= 0 {
+                let _ = match validate_expr_refs(exprs, node.left, tbl, params) {
+                    Result.Ok(_) => true,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+            }
+            if node.right >= 0 {
+                validate_expr_refs(exprs, node.right, tbl, params)
+            } else {
+                Result.Ok(true)
+            }
+        }
+        _ => Result.Ok(true),
+    }
+}
+
+@sanctuary
+fn plan_stmt(db: Database, stmt: ParsedStmt, params: Vec<SqlVal>) -> Result<QueryPlan, str> {
+    match stmt.kind {
+        StmtKind.CreateTable => {
+            if find_table_idx(db, stmt.table_name) >= 0 {
+                return Result.Err("table '${stmt.table_name}' already exists")
+            }
+            if stmt.create_cols.is_empty() {
+                return Result.Err("CREATE TABLE requires at least one column")
+            }
+            Result.Ok(QueryPlan {
+                kind: StmtKind.CreateTable,
+                table_name: stmt.table_name.clone(),
+                table_idx: -1,
+                create_cols: stmt.create_cols.clone(),
+                insert_row: Vec.new(),
+                select_cols: Vec.new(),
+                is_aggregate: false,
+                where_expr: -1,
+                order_col_idx: -1,
+                order_desc: false,
+                limit_val: -1,
+                exprs: stmt.exprs.clone(),
+                params: params.clone(),
+            })
+        }
+        StmtKind.Insert => {
+            let tidx = find_table_idx(db, stmt.table_name)
+            if tidx < 0 {
+                return Result.Err("unknown table '${stmt.table_name}'")
+            }
+            let tbl = db.tables[tidx]
+            let ncols = tbl.columns.len().to_i64()
+            let mut row: Vec<SqlVal> = Vec.new()
+            let mut ci = 0
+            while ci < ncols invariant { ci >= 0 } {
+                row.push(SqlVal.Null)
+                ci += 1
+            }
+
+            let vlen = stmt.insert_vals.len().to_i64()
+            if stmt.insert_cols.is_empty() {
+                if vlen != ncols {
+                    return Result.Err("INSERT column count mismatch: expected ${ncols}, got ${vlen}")
+                }
+                let mut i = 0
+                while i < vlen invariant { i >= 0 } {
+                    let eid = stmt.insert_vals[i]
+                    if eid < 0 {
+                        return Result.Err("invalid INSERT expression")
+                    }
+                    let val = match eval_const_or_param(stmt.exprs, eid, params) {
+                        Result.Ok(v) => v,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    let cdef = tbl.columns[i]
+                    if !val_matches_type(val, cdef.col_type) {
+                        return Result.Err("type mismatch for column '${cdef.name}'")
+                    }
+                    row.set(i, val)
+                    i += 1
+                }
+            } else {
+                let ilen = stmt.insert_cols.len().to_i64()
+                if ilen != vlen {
+                    return Result.Err("INSERT column list length does not match VALUES length")
+                }
+                let mut i = 0
+                while i < ilen invariant { i >= 0 } {
+                    let cname = stmt.insert_cols[i]
+                    let cidx = find_col_idx(tbl, cname)
+                    if cidx < 0 {
+                        return Result.Err("unknown column '${cname}' in INSERT")
+                    }
+                    let eid = stmt.insert_vals[i]
+                    if eid < 0 {
+                        return Result.Err("invalid INSERT expression")
+                    }
+                    let val = match eval_const_or_param(stmt.exprs, eid, params) {
+                        Result.Ok(v) => v,
+                        Result.Err(e) => { return Result.Err(e) }
+                    }
+                    let cdef = tbl.columns[cidx]
+                    if !val_matches_type(val, cdef.col_type) {
+                        return Result.Err("type mismatch for column '${cdef.name}'")
+                    }
+                    row.set(cidx, val)
+                    i += 1
+                }
+            }
+
+            Result.Ok(QueryPlan {
+                kind: StmtKind.Insert,
+                table_name: stmt.table_name.clone(),
+                table_idx: tidx,
+                create_cols: Vec.new(),
+                insert_row: row,
+                select_cols: Vec.new(),
+                is_aggregate: false,
+                where_expr: -1,
+                order_col_idx: -1,
+                order_desc: false,
+                limit_val: -1,
+                exprs: stmt.exprs.clone(),
+                params: params.clone(),
+            })
+        }
+        StmtKind.Select => {
+            let tidx = find_table_idx(db, stmt.table_name)
+            if tidx < 0 {
+                return Result.Err("unknown table '${stmt.table_name}'")
+            }
+            let tbl = db.tables[tidx]
+            if stmt.where_expr >= 0 {
+                let _ = match validate_expr_refs(stmt.exprs, stmt.where_expr, tbl, params) {
+                    Result.Ok(_) => true,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+            }
+
+            let mut pcols: Vec<PlannedCol> = Vec.new()
+            let mut has_agg = false
+            let mut has_non_agg = false
+            let sn = stmt.select_items.len().to_i64()
+            let mut i = 0
+            while i < sn invariant { i >= 0 } {
+                let item = stmt.select_items[i]
+                match item.kind {
+                    SelectItemKind.Star => {
+                        has_non_agg = true
+                        let cn = tbl.columns.len().to_i64()
+                        let mut c = 0
+                        while c < cn invariant { c >= 0 } {
+                            let cdef = tbl.columns[c]
+                            pcols.push(PlannedCol {
+                                op: PlanSelectOp.ColIdx,
+                                col_idx: c,
+                                label: cdef.name,
+                            })
+                            c += 1
+                        }
+                    }
+                    SelectItemKind.Col => {
+                        has_non_agg = true
+                        let cidx = find_col_idx(tbl, item.col_name)
+                        if cidx < 0 {
+                            return Result.Err("unknown column '${item.col_name}'")
+                        }
+                        pcols.push(PlannedCol {
+                            op: PlanSelectOp.ColIdx,
+                            col_idx: cidx,
+                            label: item.alias,
+                        })
+                    }
+                    SelectItemKind.CountStar => {
+                        has_agg = true
+                        pcols.push(PlannedCol {
+                            op: PlanSelectOp.CountStar,
+                            col_idx: -1,
+                            label: item.alias,
+                        })
+                    }
+                    SelectItemKind.CountCol => {
+                        has_agg = true
+                        let cidx = find_col_idx(tbl, item.col_name)
+                        if cidx < 0 {
+                            return Result.Err("unknown column '${item.col_name}' in COUNT")
+                        }
+                        pcols.push(PlannedCol {
+                            op: PlanSelectOp.CountColIdx,
+                            col_idx: cidx,
+                            label: item.alias,
+                        })
+                    }
+                    SelectItemKind.SumCol => {
+                        has_agg = true
+                        let cidx = find_col_idx(tbl, item.col_name)
+                        if cidx < 0 {
+                            return Result.Err("unknown column '${item.col_name}' in SUM")
+                        }
+                        let cdef = tbl.columns[cidx]
+                        if cdef.col_type != SqlType.Int {
+                            return Result.Err("SUM requires an INT column, got '${cdef.name}'")
+                        }
+                        pcols.push(PlannedCol {
+                            op: PlanSelectOp.SumColIdx,
+                            col_idx: cidx,
+                            label: item.alias,
+                        })
+                    }
+                }
+                i += 1
+            }
+
+            if has_agg && has_non_agg {
+                return Result.Err("cannot mix aggregate and non-aggregate projections without GROUP BY")
+            }
+
+            let mut order_idx: i64 = -1
+            if !stmt.order_col.is_empty() {
+                order_idx = find_col_idx(tbl, stmt.order_col)
+                if order_idx < 0 {
+                    return Result.Err("unknown ORDER BY column '${stmt.order_col}'")
+                }
+            }
+
+            Result.Ok(QueryPlan {
+                kind: StmtKind.Select,
+                table_name: stmt.table_name.clone(),
+                table_idx: tidx,
+                create_cols: Vec.new(),
+                insert_row: Vec.new(),
+                select_cols: pcols,
+                is_aggregate: has_agg,
+                where_expr: stmt.where_expr,
+                order_col_idx: order_idx,
+                order_desc: stmt.order_desc,
+                limit_val: stmt.limit_val,
+                exprs: stmt.exprs.clone(),
+                params: params.clone(),
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Expression Evaluator & Relational Executor
+// ============================================================================
+
+@sanctuary
+fn compare_str_lex(a: str, b: str) -> i64
+    ensures { r => r >= -1 && r <= 1 }
+{
+    let ac = a.chars()
+    let bc = b.chars()
+    let al = ac.len().to_i64()
+    let bl = bc.len().to_i64()
+    let min_len = if al < bl { al + 0 } else { bl + 0 }
+    let mut i = 0
+    while i < min_len invariant { i >= 0 } {
+        let ca = ac[i].to_i64()
+        let cb = bc[i].to_i64()
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i += 1
+    }
+    if al < bl {
+        -1
+    } else if al > bl {
+        1
+    } else {
+        0
+    }
+}
+
+@sanctuary
+fn compare_sql_val(a: SqlVal, b: SqlVal) -> i64
+    ensures { r => r >= -1 && r <= 1 }
+{
+    match a {
+        SqlVal.Null => match b {
+            SqlVal.Null => 0,
+            _ => -1,
+        },
+        SqlVal.Int(ai) => match b {
+            SqlVal.Int(bi) => if ai < bi { -1 } else if ai > bi { 1 } else { 0 },
+            SqlVal.Null => 1,
+            _ => 0,
+        },
+        SqlVal.Text(as_) => match b {
+            SqlVal.Text(bs) => compare_str_lex(as_, bs),
+            SqlVal.Null => 1,
+            _ => 0,
+        },
+        SqlVal.Bool(ab) => match b {
+            SqlVal.Bool(bb) => {
+                if ab == bb {
+                    0
+                } else if !ab && bb {
+                    -1
+                } else {
+                    1
+                }
+            }
+            SqlVal.Null => 1,
+            _ => 0,
+        },
+    }
+}
+
+@sanctuary
+fn compare_sql_val_typed(a: SqlVal, b: SqlVal) -> Result<Option<i64>, str> {
+    match a {
+        SqlVal.Null => Result.Ok(Option.None),
+        SqlVal.Int(ai) => match b {
+            SqlVal.Null => Result.Ok(Option.None),
+            SqlVal.Int(bi) => Result.Ok(Option.Some(if ai < bi { -1 } else if ai > bi { 1 } else { 0 })),
+            _ => Result.Err("type error: cannot compare INT with non-INT value"),
+        },
+        SqlVal.Text(as_) => match b {
+            SqlVal.Null => Result.Ok(Option.None),
+            SqlVal.Text(bs) => Result.Ok(Option.Some(compare_str_lex(as_, bs))),
+            _ => Result.Err("type error: cannot compare TEXT with non-TEXT value"),
+        },
+        SqlVal.Bool(ab) => match b {
+            SqlVal.Null => Result.Ok(Option.None),
+            SqlVal.Bool(bb) => {
+                let c = if ab == bb { 0 } else if !ab && bb { -1 } else { 1 }
+                Result.Ok(Option.Some(c))
+            }
+            _ => Result.Err("type error: cannot compare BOOL with non-BOOL value"),
+        },
+    }
+}
+
+/// Evaluates an expression under SQL 3-Valued Logic (`TRUE` / `FALSE` / `NULL` UNKNOWN).
+@sanctuary
+fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, params: Vec<SqlVal>) -> Result<SqlVal, str>
+    requires { eid >= 0 }
+{
+    let node = exprs[eid]
+    match node.kind {
+        ExprKind.LitNull => Result.Ok(SqlVal.Null),
+        ExprKind.LitInt => Result.Ok(SqlVal.Int(node.int_val)),
+        ExprKind.LitStr => Result.Ok(SqlVal.Text(node.str_val)),
+        ExprKind.LitBool => Result.Ok(SqlVal.Bool(node.bool_val)),
+        ExprKind.ColRef => {
+            let idx = find_col_idx(tbl, node.str_val)
+            if idx >= 0 && idx < row.len().to_i64() {
+                Result.Ok(row[idx])
+            } else {
+                Result.Ok(SqlVal.Null)
+            }
+        }
+        ExprKind.ParamRef => {
+            let idx = node.int_val - 1
+            if idx >= 0 && idx < params.len().to_i64() {
+                Result.Ok(params[idx])
+            } else {
+                Result.Ok(SqlVal.Null)
+            }
+        }
+        ExprKind.Not => {
+            let v = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match v {
+                SqlVal.Null => Result.Ok(SqlVal.Null),
+                SqlVal.Bool(b) => Result.Ok(SqlVal.Bool(!b)),
+                SqlVal.Int(i) => Result.Ok(SqlVal.Bool(i == 0)),
+                _ => Result.Err("type error: NOT requires boolean operand"),
+            }
+        }
+        ExprKind.And => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            // SQL 3VL AND: FALSE AND anything => FALSE; TRUE AND TRUE => TRUE; else UNKNOWN (Null)
+            let lb_false = match lv { SqlVal.Bool(b) => !b, SqlVal.Int(i) => i == 0, _ => false }
+            let rb_false = match rv { SqlVal.Bool(b) => !b, SqlVal.Int(i) => i == 0, _ => false }
+            if lb_false || rb_false {
+                return Result.Ok(SqlVal.Bool(false))
+            }
+            let lb_true = match lv { SqlVal.Bool(b) => b, SqlVal.Int(i) => i != 0, _ => false }
+            let rb_true = match rv { SqlVal.Bool(b) => b, SqlVal.Int(i) => i != 0, _ => false }
+            if lb_true && rb_true {
+                Result.Ok(SqlVal.Bool(true))
+            } else {
+                Result.Ok(SqlVal.Null)
+            }
+        }
+        ExprKind.Or => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            // SQL 3VL OR: TRUE OR anything => TRUE; FALSE OR FALSE => FALSE; else UNKNOWN (Null)
+            let lb_true = match lv { SqlVal.Bool(b) => b, SqlVal.Int(i) => i != 0, _ => false }
+            let rb_true = match rv { SqlVal.Bool(b) => b, SqlVal.Int(i) => i != 0, _ => false }
+            if lb_true || rb_true {
+                return Result.Ok(SqlVal.Bool(true))
+            }
+            let lb_false = match lv { SqlVal.Bool(b) => !b, SqlVal.Int(i) => i == 0, _ => false }
+            let rb_false = match rv { SqlVal.Bool(b) => !b, SqlVal.Int(i) => i == 0, _ => false }
+            if lb_false && rb_false {
+                Result.Ok(SqlVal.Bool(false))
+            } else {
+                Result.Ok(SqlVal.Null)
+            }
+        }
+        ExprKind.Eq => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match compare_sql_val_typed(lv, rv) {
+                Result.Ok(Option.Some(c)) => Result.Ok(SqlVal.Bool(c == 0)),
+                Result.Ok(Option.None) => Result.Ok(SqlVal.Null),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        ExprKind.Neq => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match compare_sql_val_typed(lv, rv) {
+                Result.Ok(Option.Some(c)) => Result.Ok(SqlVal.Bool(c != 0)),
+                Result.Ok(Option.None) => Result.Ok(SqlVal.Null),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        ExprKind.Lt => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match compare_sql_val_typed(lv, rv) {
+                Result.Ok(Option.Some(c)) => Result.Ok(SqlVal.Bool(c < 0)),
+                Result.Ok(Option.None) => Result.Ok(SqlVal.Null),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        ExprKind.Lte => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match compare_sql_val_typed(lv, rv) {
+                Result.Ok(Option.Some(c)) => Result.Ok(SqlVal.Bool(c <= 0)),
+                Result.Ok(Option.None) => Result.Ok(SqlVal.Null),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        ExprKind.Gt => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match compare_sql_val_typed(lv, rv) {
+                Result.Ok(Option.Some(c)) => Result.Ok(SqlVal.Bool(c > 0)),
+                Result.Ok(Option.None) => Result.Ok(SqlVal.Null),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        ExprKind.Gte => {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+                Result.Ok(x) => x,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            match compare_sql_val_typed(lv, rv) {
+                Result.Ok(Option.Some(c)) => Result.Ok(SqlVal.Bool(c >= 0)),
+                Result.Ok(Option.None) => Result.Ok(SqlVal.Null),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+    }
+}
+
+@sanctuary
+fn eval_expr_bool(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, params: Vec<SqlVal>) -> Result<bool, str> {
+    if eid < 0 {
+        return Result.Ok(true)
+    }
+    match eval_expr_val(exprs, eid, tbl, row, params) {
+        Result.Ok(SqlVal.Bool(b)) => Result.Ok(b),
+        Result.Ok(SqlVal.Int(v)) => Result.Ok(v != 0),
+        Result.Ok(_) => Result.Ok(false),
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+/// Stable O(N log N) bottom-up merge sort by column `col_idx`.
+@sanctuary
+fn sort_rows_by_col(rows: Vec<Vec<SqlVal>>, col_idx: i64, desc: bool) -> Vec<Vec<SqlVal>>
+    requires { col_idx >= 0 }
+{
+    let n: i64 = rows.len().to_i64()
+    if n <= 1 {
+        return rows.clone()
+    }
+    let mut src = rows.clone()
+    let mut width: i64 = 1
+    while width < n invariant { width >= 1 } {
+        let mut dst: Vec<Vec<SqlVal>> = Vec.new()
+        let mut left: i64 = 0
+        while left < n invariant { left >= 0 } {
+            let mid_raw = left + width
+            let mid = if mid_raw < n { mid_raw } else { n }
+            let right_raw = left + width * 2
+            let right = if right_raw < n { right_raw } else { n }
+            let mut i = left + 0
+            let mut j = mid + 0
+            while i < mid && j < right invariant { i >= left && j >= mid } {
+                let cmp = compare_sql_val(src[i][col_idx], src[j][col_idx])
+                let take_left = if desc { cmp >= 0 } else { cmp <= 0 }
+                if take_left {
+                    dst.push(src[i])
+                    i += 1
+                } else {
+                    dst.push(src[j])
+                    j += 1
+                }
+            }
+            while i < mid invariant { i >= left } {
+                dst.push(src[i])
+                i += 1
+            }
+            while j < right invariant { j >= mid } {
+                dst.push(src[j])
+                j += 1
+            }
+            left += width * 2
+        }
+        src = dst
+        width = width * 2
+    }
+    src
+}
+
+impl Database {
+    @sanctuary
+    pub fn new() -> Database {
+        Database { tables: Vec.new() }
+    }
+
+    /// Parses, plans, and executes a parameterized SQL statement against this database.
+    pub fn exec_params(mut self, sql: str, params: Vec<SqlVal>) -> Result<QueryResult, str> {
+        let toks = match tokenize_sql(sql) {
+            Result.Ok(ts) => ts,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let mut parser = SqlParser.new(toks)
+        let stmt = match parser.parse_stmt() {
+            Result.Ok(s) => s,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let plan = match plan_stmt(self, stmt, params) {
+            Result.Ok(p) => p,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+
+        match plan.kind {
+            StmtKind.CreateTable => {
+                self.tables.push(Table {
+                    name: plan.table_name,
+                    columns: plan.create_cols,
+                    rows: Vec.new(),
+                })
+                Result.Ok(QueryResult {
+                    columns: Vec.new(),
+                    rows: Vec.new(),
+                    affected_rows: 0,
+                })
+            }
+            StmtKind.Insert => {
+                self.tables[plan.table_idx].rows.push(plan.insert_row)
+                Result.Ok(QueryResult {
+                    columns: Vec.new(),
+                    rows: Vec.new(),
+                    affected_rows: 1,
+                })
+            }
+            StmtKind.Select => {
+                let tbl = self.tables[plan.table_idx]
+                // 1. Filter via WHERE (SQL 3VL + strict type checking)
+                let mut filtered: Vec<Vec<SqlVal>> = Vec.new()
+                let rn = tbl.rows.len().to_i64()
+                let mut r = 0
+                while r < rn invariant { r >= 0 } {
+                    let row = tbl.rows[r]
+                    let keep = if plan.where_expr < 0 {
+                        true
+                    } else {
+                        match eval_expr_bool(plan.exprs, plan.where_expr, tbl, row, plan.params) {
+                            Result.Ok(b) => b,
+                            Result.Err(e) => { return Result.Err(e) }
+                        }
+                    }
+                    if keep {
+                        filtered.push(row)
+                    }
+                    r += 1
+                }
+
+                // Collect output column labels
+                let mut labels: Vec<str> = Vec.new()
+                let pcn = plan.select_cols.len().to_i64()
+                let mut ci = 0
+                while ci < pcn invariant { ci >= 0 } {
+                    let pc = plan.select_cols[ci]
+                    labels.push(pc.label)
+                    ci += 1
+                }
+
+                // 2. Aggregate query (COUNT(*), COUNT(col), SUM(col))
+                if plan.is_aggregate {
+                    let mut agg_row: Vec<SqlVal> = Vec.new()
+                    let fn_rows = filtered.len().to_i64()
+                    let mut ai = 0
+                    while ai < pcn invariant { ai >= 0 } {
+                        let pc = plan.select_cols[ai]
+                        match pc.op {
+                            PlanSelectOp.CountStar => {
+                                agg_row.push(SqlVal.Int(fn_rows))
+                            }
+                            PlanSelectOp.CountColIdx => {
+                                let mut cnt: i64 = 0
+                                let mut fi = 0
+                                while fi < fn_rows invariant { fi >= 0 && cnt >= 0 } {
+                                    let frow = filtered[fi]
+                                    match frow[pc.col_idx] {
+                                        SqlVal.Null => {}
+                                        _ => { cnt += 1 }
+                                    }
+                                    fi += 1
+                                }
+                                agg_row.push(SqlVal.Int(cnt))
+                            }
+                            PlanSelectOp.SumColIdx => {
+                                let mut sum: i64 = 0
+                                let mut saw_int = false
+                                let mut fi = 0
+                                while fi < fn_rows invariant { fi >= 0 } {
+                                    let frow = filtered[fi]
+                                    match frow[pc.col_idx] {
+                                        SqlVal.Int(v) => {
+                                            sum += v
+                                            saw_int = true
+                                        }
+                                        _ => {}
+                                    }
+                                    fi += 1
+                                }
+                                if saw_int {
+                                    agg_row.push(SqlVal.Int(sum))
+                                } else {
+                                    agg_row.push(SqlVal.Null)
+                                }
+                            }
+                            PlanSelectOp.ColIdx => {
+                                agg_row.push(SqlVal.Null)
+                            }
+                        }
+                        ai += 1
+                    }
+                    let mut out_rows: Vec<Vec<SqlVal>> = Vec.new()
+                    out_rows.push(agg_row)
+                    return Result.Ok(QueryResult {
+                        columns: labels,
+                        rows: out_rows,
+                        affected_rows: 1,
+                    })
+                }
+
+                // 3. ORDER BY
+                let ordered = if plan.order_col_idx >= 0 {
+                    sort_rows_by_col(filtered, plan.order_col_idx, plan.order_desc)
+                } else {
+                    filtered
+                }
+
+                // 4. LIMIT + Projection
+                let total = ordered.len().to_i64()
+                let take = if plan.limit_val >= 0 && plan.limit_val < total {
+                    plan.limit_val + 0
+                } else {
+                    total + 0
+                }
+                let mut out_rows: Vec<Vec<SqlVal>> = Vec.new()
+                let mut ri = 0
+                while ri < take invariant { ri >= 0 } {
+                    let src = ordered[ri]
+                    let mut proj: Vec<SqlVal> = Vec.new()
+                    let mut pi = 0
+                    while pi < pcn invariant { pi >= 0 } {
+                        let pc = plan.select_cols[pi]
+                        proj.push(src[pc.col_idx])
+                        pi += 1
+                    }
+                    out_rows.push(proj)
+                    ri += 1
+                }
+
+                Result.Ok(QueryResult {
+                    columns: labels,
+                    rows: out_rows,
+                    affected_rows: take,
+                })
+            }
+        }
+    }
+
+    /// Convenience wrapper executing a SQL statement with no bound parameters.
+    pub fn exec(mut self, sql: str) -> Result<QueryResult, str> {
+        let empty: Vec<SqlVal> = Vec.new()
+        self.exec_params(sql, empty)
+    }
+}
+
+// ============================================================================
+// Native `-O3` Verification Driver (`main`)
+// ============================================================================
+
+pub fn main() -> u8 {
+    let mut db = Database.new()
+    if db.exec("CREATE TABLE items (id INT, name TEXT, price INT, active BOOL)").is_err() {
+        return 1
+    }
+    if db.exec("INSERT INTO items VALUES (1, 'stone', 50, TRUE)").is_err() {
+        return 2
+    }
+    let mut p: Vec<SqlVal> = Vec.new()
+    p.push(SqlVal.Int(2))
+    p.push(SqlVal.Text("marble"))
+    p.push(SqlVal.Int(120))
+    p.push(SqlVal.Bool(true))
+    if db.exec_params("INSERT INTO items VALUES (?, ?, ?, ?)", p).is_err() {
+        return 3
+    }
+    let res = match db.exec("SELECT COUNT(*), SUM(price) FROM items WHERE active = TRUE") {
+        Result.Ok(r) => r,
+        Result.Err(_) => { return 4 }
+    }
+    if res.rows.len().to_i64() != 1 {
+        return 5
+    }
+    if res.rows[0][0] != SqlVal.Int(2) || res.rows[0][1] != SqlVal.Int(170) {
+        return 6
+    }
+    0
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "sql create insert select where order by and limit" {
+    let mut db = Database.new()
+    let _ = db.exec("CREATE TABLE users (id INT, name TEXT, score INT, active BOOL);").unwrap()
+    let _ = db.exec("INSERT INTO users VALUES (1, 'Alice', 95, TRUE)").unwrap()
+    let _ = db.exec("INSERT INTO users VALUES (2, 'Bob', 70, TRUE)").unwrap()
+    let _ = db.exec("INSERT INTO users VALUES (3, 'Carol', 88, FALSE)").unwrap()
+    let _ = db.exec("INSERT INTO users VALUES (4, 'David', 99, TRUE)").unwrap()
+
+    let r1 = db.exec("SELECT name, score FROM users WHERE active = TRUE AND score >= 80 ORDER BY score DESC LIMIT 2").unwrap()
+    assert r1.columns.len().to_i64() == 2
+    assert r1.columns[0] == "name"
+    assert r1.columns[1] == "score"
+    assert r1.rows.len().to_i64() == 2
+    assert r1.rows[0][0] == SqlVal.Text("David")
+    assert r1.rows[0][1] == SqlVal.Int(99)
+    assert r1.rows[1][0] == SqlVal.Text("Alice")
+    assert r1.rows[1][1] == SqlVal.Int(95)
+
+    // SELECT * with NOT / OR
+    let r2 = db.exec("SELECT * FROM users WHERE NOT active = TRUE OR id = 2 ORDER BY id ASC").unwrap()
+    assert r2.rows.len().to_i64() == 2
+    assert r2.rows[0][1] == SqlVal.Text("Bob")
+    assert r2.rows[1][1] == SqlVal.Text("Carol")
+}
+
+test "sql count and sum aggregates with null handling" {
+    let mut db = Database.new()
+    let _ = db.exec("CREATE TABLE orders (id INT, customer TEXT, amount INT)").unwrap()
+    let _ = db.exec("INSERT INTO orders (id, customer, amount) VALUES (1, 'A', 100)").unwrap()
+    let _ = db.exec("INSERT INTO orders (id, customer, amount) VALUES (2, 'A', 250)").unwrap()
+    let _ = db.exec("INSERT INTO orders (id, customer) VALUES (3, 'A')").unwrap()
+    let _ = db.exec("INSERT INTO orders VALUES (4, 'B', 900)").unwrap()
+
+    let agg = db.exec("SELECT COUNT(*) AS n, COUNT(amount) AS priced, SUM(amount) AS total FROM orders WHERE customer = 'A'").unwrap()
+    assert agg.columns[0] == "n"
+    assert agg.columns[1] == "priced"
+    assert agg.columns[2] == "total"
+    assert agg.rows.len().to_i64() == 1
+    assert agg.rows[0][0] == SqlVal.Int(3)
+    assert agg.rows[0][1] == SqlVal.Int(2)
+    assert agg.rows[0][2] == SqlVal.Int(350)
+}
+
+test "sql parameterized bindings positional and dollar-numbered" {
+    let mut db = Database.new()
+    let _ = db.exec("CREATE TABLE logs (id INT, level TEXT, msg TEXT)").unwrap()
+
+    let mut ins_p: Vec<SqlVal> = Vec.new()
+    ins_p.push(SqlVal.Int(10))
+    ins_p.push(SqlVal.Text("WARN"))
+    ins_p.push(SqlVal.Text("disk 'almost' full"))
+    let _ = db.exec_params("INSERT INTO logs VALUES (?, ?, ?)", ins_p).unwrap()
+
+    let mut ins_p2: Vec<SqlVal> = Vec.new()
+    ins_p2.push(SqlVal.Int(11))
+    ins_p2.push(SqlVal.Text("INFO"))
+    ins_p2.push(SqlVal.Text("ok"))
+    let _ = db.exec_params("INSERT INTO logs VALUES ($1, $2, $3)", ins_p2).unwrap()
+
+    let mut q_p: Vec<SqlVal> = Vec.new()
+    q_p.push(SqlVal.Text("WARN"))
+    q_p.push(SqlVal.Int(5))
+    let q = db.exec_params("SELECT msg FROM logs WHERE level = $1 AND id > $2", q_p).unwrap()
+    assert q.rows.len().to_i64() == 1
+    assert q.rows[0][0] == SqlVal.Text("disk 'almost' full")
+}
+
+test "sql planner rejects type mismatches unknown tables and invalid sum" {
+    let mut db = Database.new()
+    let _ = db.exec("CREATE TABLE t (id INT, label TEXT)").unwrap()
+    assert db.exec("CREATE TABLE t (id INT)").is_err()
+    assert db.exec("INSERT INTO t VALUES ('not_int', 'ok')").is_err()
+    assert db.exec("SELECT * FROM missing_table").is_err()
+    assert db.exec("SELECT unknown_col FROM t").is_err()
+    assert db.exec("SELECT SUM(label) FROM t").is_err()
+    assert db.exec("SELECT id, COUNT(*) FROM t").is_err()
+    assert main() == 0
+}
+
+test "sql 3VL NULL semantics, empty SUM -> Null, incompatible comparisons, and O(N log N) ORDER BY" {
+    let mut db = Database.new()
+    let _ = db.exec("CREATE TABLE people (id INT, age INT)").unwrap()
+    let _ = db.exec("INSERT INTO people VALUES (1, 25)").unwrap()
+    let _ = db.exec("INSERT INTO people (id) VALUES (2)").unwrap()
+
+    // NULL never matches = NULL, < 0, != 10, or NOT (age = 10) under SQL 3VL
+    assert db.exec("SELECT id FROM people WHERE age = NULL").unwrap().rows.len().to_i64() == 0
+    assert db.exec("SELECT id FROM people WHERE age < 0").unwrap().rows.len().to_i64() == 0
+    let neq = db.exec("SELECT id FROM people WHERE age != 10").unwrap()
+    assert neq.rows.len().to_i64() == 1 && neq.rows[0][0] == SqlVal.Int(1)
+    let not_eq = db.exec("SELECT id FROM people WHERE NOT age = 10").unwrap()
+    assert not_eq.rows.len().to_i64() == 1 && not_eq.rows[0][0] == SqlVal.Int(1)
+
+    // SUM on empty set and all-NULL set returns SqlVal.Null
+    let sum_empty = db.exec("SELECT SUM(age) FROM people WHERE id = 999").unwrap()
+    assert sum_empty.rows[0][0] == SqlVal.Null
+    let sum_null = db.exec("SELECT SUM(age) FROM people WHERE id = 2").unwrap()
+    assert sum_null.rows[0][0] == SqlVal.Null
+
+    // Incompatible type comparison returns Err
+    assert db.exec("SELECT id FROM people WHERE age <= 'zzz'").is_err()
+
+    // Merge sort ORDER BY on 20 reversed rows
+    let mut db2 = Database.new()
+    let _ = db2.exec("CREATE TABLE nums (v INT)").unwrap()
+    let mut i = 20
+    while i > 0 invariant { i >= 0 } {
+        let mut p: Vec<SqlVal> = Vec.new()
+        p.push(SqlVal.Int(i))
+        let _ = db2.exec_params("INSERT INTO nums VALUES (?)", p).unwrap()
+        i -= 1
+    }
+    let sorted = db2.exec("SELECT v FROM nums ORDER BY v ASC").unwrap()
+    assert sorted.rows.len().to_i64() == 20
+    assert sorted.rows[0][0] == SqlVal.Int(1)
+    assert sorted.rows[19][0] == SqlVal.Int(20)
+}

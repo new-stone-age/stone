@@ -1,0 +1,1135 @@
+/// Stone-KiCad Symbol (`.kicad_sym`) & Footprint (`.kicad_mod`) Library Loader (`lib.stone`)
+///
+/// Streaming parsers + library table (`fp-lib-table`, `sym-lib-table`) & directory
+/// loaders for KiCad 10 footprint and symbol libraries:
+/// - `parse_kicad_mod`: extracts footprint name, layer, pad count & pad numbers, and courtyard BBox.
+/// - `parse_kicad_sym`: extracts all top-level `(symbol "Name" ...)` entries & pin definitions
+///   (including unit sub-symbols and `(extends ...)` inheritance).
+/// - `parse_lib_table`: parses KiCad `fp-lib-table` and `sym-lib-table` S-expressions.
+/// - `load_fp_lib_dir` / `load_fp_lib_table` / `load_sym_lib_dir` / `load_sym_lib_table`:
+///   filesystem loaders feeding `FootprintLibraryIndex` and `SymbolLibraryIndex` for
+///   `drc.stone` (`lib_footprint_issues`) and `erc.stone` (`lib_symbol_issues`).
+
+use sexpr
+use geom
+
+// ============================================================================
+// Public Data Structures
+// ============================================================================
+
+pub struct LibFootprint {
+    pub name: str,
+    pub lib_name: str,
+    pub layer_mask: u64,
+    pub pad_count: i64,
+    pub pad_nums: Vec<str>,
+    pub has_crtyd: bool,
+    pub crtyd_min_x: f64,
+    pub crtyd_min_y: f64,
+    pub crtyd_max_x: f64,
+    pub crtyd_max_y: f64,
+}
+
+pub struct LibSymPin {
+    pub num: str,
+    pub name: str,
+    pub etype: str,
+    pub x: f64,
+    pub y: f64,
+}
+
+pub struct LibSymbol {
+    pub name: str,
+    pub lib_name: str,
+    pub pin_count: i64,
+    pub pin_nums: Vec<str>,
+    pub pins: Vec<LibSymPin>,
+}
+
+pub struct LibTableEntry {
+    pub name: str,
+    pub lib_type: str,
+    pub uri: str,
+    pub descr: str,
+}
+
+pub struct FootprintLibraryIndex {
+    pub configured_libs: Set<str>,
+    pub fp_map: Map<str, i64>,
+    pub footprints: Vec<LibFootprint>,
+}
+
+pub struct SymbolLibraryIndex {
+    pub configured_libs: Set<str>,
+    pub sym_map: Map<str, i64>,
+    pub symbols: Vec<LibSymbol>,
+}
+
+// ============================================================================
+// Pure Streaming Byte Scanner Helpers
+// ============================================================================
+
+@inline
+@sanctuary
+fn lib_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@inline
+@sanctuary
+fn lib_is_delim(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 40u8 || c == 41u8 || c == 34u8
+}
+
+@inline
+@sanctuary
+fn lib_skip_ws(src: str, n: i64, start: i64) -> i64 {
+    let mut pos: i64 = start
+    while pos < n {
+        while pos < n && lib_is_ws(src.byte(pos)) {
+            pos += 1
+        }
+        if pos < n && (src.byte(pos) == 59u8 || src.byte(pos) == 35u8) {
+            pos += 1
+            while pos < n && src.byte(pos) != 10u8 {
+                pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+@inline
+@sanctuary
+fn lib_scan_tok_end(src: str, n: i64, start: i64) -> i64 {
+    if start < 0 || start >= n {
+        return -1
+    }
+    if src.byte(start) == 34u8 {
+        let mut pos: i64 = start + 1
+        while pos < n {
+            let c = src.byte(pos)
+            if c == 34u8 {
+                return pos + 1
+            }
+            if c == 92u8 {
+                if pos + 1 >= n {
+                    return -1
+                }
+                pos += 2
+            } else {
+                pos += 1
+            }
+        }
+        return -1
+    }
+    let mut pos: i64 = start
+    while pos < n && !lib_is_delim(src.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+@inline
+@sanctuary
+fn lib_skip_list_rest(src: str, n: i64, start: i64) -> i64 {
+    let mut pos: i64 = start
+    let mut depth: i64 = 1
+    while pos < n && depth > 0 {
+        let c = src.byte(pos)
+        if c == 41u8 {
+            depth -= 1
+            pos += 1
+        } else if c == 40u8 {
+            depth += 1
+            pos += 1
+        } else if c == 34u8 {
+            pos += 1
+            let mut closed = false
+            while pos < n {
+                let qc = src.byte(pos)
+                if qc == 34u8 {
+                    pos += 1
+                    closed = true
+                    break
+                }
+                if qc == 92u8 {
+                    if pos + 1 >= n { return -1 }
+                    pos += 2
+                } else {
+                    pos += 1
+                }
+            }
+            if !closed { return -1 }
+        } else if c == 59u8 || c == 35u8 {
+            pos += 1
+            while pos < n && src.byte(pos) != 10u8 {
+                pos += 1
+            }
+        } else {
+            pos += 1
+        }
+    }
+    if depth == 0 { pos } else { -1 }
+}
+
+@inline
+@sanctuary
+fn lib_bytes_eq(src: str, s: i64, e: i64, lit: str) -> bool {
+    let len: i64 = e - s
+    if len != lit.len().to_i64() || s < 0 {
+        return false
+    }
+    let mut k: i64 = 0
+    while k < len {
+        if src.byte(s + k) != lit.byte(k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+@sanctuary
+fn lib_extract_atom(src: str, s: i64, e: i64) -> str {
+    if e <= s || s < 0 {
+        return ""
+    }
+    if e - s >= 2 && src.byte(s) == 34u8 && src.byte(e - 1) == 34u8 {
+        return src.slice_bytes(s + 1, e - 1)
+    }
+    src.slice_bytes(s, e)
+}
+
+// ============================================================================
+// 1. Streaming `.kicad_mod` Footprint Parser
+// ============================================================================
+
+/// Parses a KiCad 10 `.kicad_mod` footprint S-expression into `LibFootprint`.
+@sanctuary
+pub fn parse_kicad_mod(src: str, lib_name: str) -> Result<LibFootprint, str> {
+    let n: i64 = src.len().to_i64()
+    let mut pos: i64 = lib_skip_ws(src, n, 0)
+    if pos >= n || src.byte(pos) != 40u8 {
+        return Result.Err("expected '(' at start of .kicad_mod")
+    }
+    pos = lib_skip_ws(src, n, pos + 1)
+    let r_s: i64 = pos
+    let r_e: i64 = lib_scan_tok_end(src, n, r_s)
+    if r_e <= r_s || (!lib_bytes_eq(src, r_s, r_e, "footprint") && !lib_bytes_eq(src, r_s, r_e, "module")) {
+        return Result.Err("expected '(footprint ...)' or '(module ...)' root in .kicad_mod")
+    }
+    pos = lib_skip_ws(src, n, r_e)
+
+    let mut fp_name = ""
+    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+        let ne: i64 = lib_scan_tok_end(src, n, pos)
+        if ne < 0 {
+            return Result.Err("unterminated footprint name in .kicad_mod")
+        }
+        fp_name = lib_extract_atom(src, pos, ne)
+        pos = ne
+    }
+
+    let mut layer_mask: u64 = LAYER_F_CU
+    let mut pad_nums: Vec<str> = Vec.new()
+    let mut has_crtyd: bool = false
+    let mut cmin_x: f64 = 0.0
+    let mut cmin_y: f64 = 0.0
+    let mut cmax_x: f64 = 0.0
+    let mut cmax_y: f64 = 0.0
+    let mut closed: bool = false
+
+    while pos < n {
+        pos = lib_skip_ws(src, n, pos)
+        if pos >= n { break }
+        let c = src.byte(pos)
+        if c == 41u8 {
+            closed = true
+            break
+        }
+        if c != 40u8 {
+            let te = lib_scan_tok_end(src, n, pos)
+            if te < 0 { return Result.Err("unterminated token in .kicad_mod") }
+            pos = te
+            continue
+        }
+        pos = lib_skip_ws(src, n, pos + 1)
+        if pos >= n { return Result.Err("unexpected EOF in .kicad_mod") }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts: i64 = pos
+        let te: i64 = lib_scan_tok_end(src, n, ts)
+        if te < 0 { return Result.Err("unterminated tag in .kicad_mod") }
+        pos = te
+
+        if lib_bytes_eq(src, ts, te, "layer") {
+            pos = lib_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let le = lib_scan_tok_end(src, n, pos)
+                if le > pos {
+                    layer_mask = layer_name_to_mask(lib_extract_atom(src, pos, le))
+                    pos = le
+                }
+            }
+        } else if lib_bytes_eq(src, ts, te, "pad") {
+            pos = lib_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let pe = lib_scan_tok_end(src, n, pos)
+                if pe < 0 { return Result.Err("unterminated pad number in .kicad_mod") }
+                pad_nums.push(lib_extract_atom(src, pos, pe))
+                pos = pe
+            }
+        } else if lib_bytes_eq(src, ts, te, "fp_rect") || lib_bytes_eq(src, ts, te, "fp_line") {
+            let mut lx1: f64 = 0.0
+            let mut ly1: f64 = 0.0
+            let mut lx2: f64 = 0.0
+            let mut ly2: f64 = 0.0
+            let mut smask: u64 = 0u64
+            while pos < n {
+                pos = lib_skip_ws(src, n, pos)
+                if pos >= n || src.byte(pos) == 41u8 { break }
+                if src.byte(pos) != 40u8 {
+                    let xe = lib_scan_tok_end(src, n, pos)
+                    if xe < 0 { return Result.Err("unterminated token in fp_rect") }
+                    pos = xe
+                    continue
+                }
+                pos = lib_skip_ws(src, n, pos + 1)
+                if pos >= n { return Result.Err("unexpected EOF in fp_rect") }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let s_s = pos
+                let s_e = lib_scan_tok_end(src, n, s_s)
+                if s_e < 0 { return Result.Err("unterminated tag in fp_rect") }
+                pos = s_e
+                if lib_bytes_eq(src, s_s, s_e, "start") {
+                    pos = lib_skip_ws(src, n, pos)
+                    let a1_e = lib_scan_tok_end(src, n, pos)
+                    if a1_e > pos {
+                        lx1 = parse_f64_fast(lib_extract_atom(src, pos, a1_e), 0.0)
+                        pos = lib_skip_ws(src, n, a1_e)
+                        let a2_e = lib_scan_tok_end(src, n, pos)
+                        if a2_e > pos {
+                            ly1 = parse_f64_fast(lib_extract_atom(src, pos, a2_e), 0.0)
+                            pos = a2_e
+                        }
+                    }
+                } else if lib_bytes_eq(src, s_s, s_e, "end") {
+                    pos = lib_skip_ws(src, n, pos)
+                    let a1_e = lib_scan_tok_end(src, n, pos)
+                    if a1_e > pos {
+                        lx2 = parse_f64_fast(lib_extract_atom(src, pos, a1_e), 0.0)
+                        pos = lib_skip_ws(src, n, a1_e)
+                        let a2_e = lib_scan_tok_end(src, n, pos)
+                        if a2_e > pos {
+                            ly2 = parse_f64_fast(lib_extract_atom(src, pos, a2_e), 0.0)
+                            pos = a2_e
+                        }
+                    }
+                } else if lib_bytes_eq(src, s_s, s_e, "layer") {
+                    pos = lib_skip_ws(src, n, pos)
+                    let a1_e = lib_scan_tok_end(src, n, pos)
+                    if a1_e > pos {
+                        smask = layer_name_to_mask(lib_extract_atom(src, pos, a1_e))
+                        pos = a1_e
+                    }
+                }
+                let sub_e = lib_skip_list_rest(src, n, pos)
+                if sub_e < 0 { return Result.Err("unclosed sub-list in fp_rect") }
+                pos = sub_e
+            }
+            if (smask & (LAYER_F_CRTYD | LAYER_B_CRTYD)) != 0u64 {
+                let lo_x = if lx1 < lx2 { lx1 } else { lx2 }
+                let hi_x = if lx1 > lx2 { lx1 } else { lx2 }
+                let lo_y = if ly1 < ly2 { ly1 } else { ly2 }
+                let hi_y = if ly1 > ly2 { ly1 } else { ly2 }
+                if !has_crtyd {
+                    cmin_x = lo_x
+                    cmax_x = hi_x
+                    cmin_y = lo_y
+                    cmax_y = hi_y
+                    has_crtyd = true
+                } else {
+                    if lo_x < cmin_x { cmin_x = lo_x }
+                    if hi_x > cmax_x { cmax_x = hi_x }
+                    if lo_y < cmin_y { cmin_y = lo_y }
+                    if hi_y > cmax_y { cmax_y = hi_y }
+                }
+            }
+        }
+
+        let end_sub: i64 = lib_skip_list_rest(src, n, pos)
+        if end_sub < 0 {
+            return Result.Err("unclosed sub-list in .kicad_mod")
+        }
+        pos = end_sub
+    }
+
+    if !closed {
+        return Result.Err("unclosed '(footprint' root in .kicad_mod")
+    }
+
+    let pcnt: i64 = pad_nums.len().to_i64()
+    Result.Ok(LibFootprint {
+        name: fp_name,
+        lib_name: lib_name.clone(),
+        layer_mask: layer_mask,
+        pad_count: pcnt,
+        pad_nums: move pad_nums,
+        has_crtyd: has_crtyd,
+        crtyd_min_x: cmin_x,
+        crtyd_min_y: cmin_y,
+        crtyd_max_x: cmax_x,
+        crtyd_max_y: cmax_y,
+    })
+}
+
+// ============================================================================
+// 2. Streaming `.kicad_sym` Symbol Library Parser
+// ============================================================================
+
+@sanctuary
+fn lib_parse_sym_pin(src: str, n: i64, pos_in: i64, mut pins: Vec<LibSymPin>, mut pin_nums: Vec<str>) -> i64 {
+    let mut pos: i64 = lib_skip_ws(src, n, pos_in)
+    if pos >= n { return -1 }
+
+    let mut etype = "unspecified"
+    if src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+        let ee = lib_scan_tok_end(src, n, pos)
+        if ee < 0 { return -1 }
+        etype = lib_extract_atom(src, pos, ee)
+        pos = ee
+    }
+
+    let mut px: f64 = 0.0
+    let mut py: f64 = 0.0
+    let mut pname = ""
+    let mut pnum = ""
+
+    while pos < n {
+        pos = lib_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let c = src.byte(pos)
+        if c == 41u8 {
+            pin_nums.push(pnum.clone())
+            pins.push(LibSymPin {
+                num: pnum,
+                name: pname,
+                etype: etype,
+                x: px,
+                y: py,
+            })
+            return pos + 1
+        }
+        if c != 40u8 {
+            pos = lib_scan_tok_end(src, n, pos)
+            if pos < 0 { return -1 }
+            continue
+        }
+        pos = lib_skip_ws(src, n, pos + 1)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts = pos
+        let te = lib_scan_tok_end(src, n, ts)
+        if te < 0 { return -1 }
+        pos = te
+
+        if lib_bytes_eq(src, ts, te, "at") {
+            pos = lib_skip_ws(src, n, pos)
+            let a1_e = lib_scan_tok_end(src, n, pos)
+            if a1_e > pos {
+                px = parse_f64_fast(lib_extract_atom(src, pos, a1_e), 0.0)
+                pos = lib_skip_ws(src, n, a1_e)
+                let a2_e = lib_scan_tok_end(src, n, pos)
+                if a2_e > pos {
+                    py = parse_f64_fast(lib_extract_atom(src, pos, a2_e), 0.0)
+                    pos = a2_e
+                }
+            }
+        } else if lib_bytes_eq(src, ts, te, "name") {
+            pos = lib_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ne = lib_scan_tok_end(src, n, pos)
+                if ne < 0 { return -1 }
+                pname = lib_extract_atom(src, pos, ne)
+                pos = ne
+            }
+        } else if lib_bytes_eq(src, ts, te, "number") {
+            pos = lib_skip_ws(src, n, pos)
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ne = lib_scan_tok_end(src, n, pos)
+                if ne < 0 { return -1 }
+                pnum = lib_extract_atom(src, pos, ne)
+                pos = ne
+            }
+        }
+        pos = lib_skip_list_rest(src, n, pos)
+        if pos < 0 { return -1 }
+    }
+    -1
+}
+
+/// Parses a KiCad 10 `.kicad_sym` symbol library file into `Vec<LibSymbol>`.
+@sanctuary
+pub fn parse_kicad_sym(src: str, lib_name: str) -> Result<Vec<LibSymbol>, str> {
+    let n: i64 = src.len().to_i64()
+    let mut pos: i64 = lib_skip_ws(src, n, 0)
+    if pos >= n || src.byte(pos) != 40u8 {
+        return Result.Err("expected '(' at start of .kicad_sym")
+    }
+    pos = lib_skip_ws(src, n, pos + 1)
+    let r_s: i64 = pos
+    let r_e: i64 = lib_scan_tok_end(src, n, r_s)
+    if r_e <= r_s || !lib_bytes_eq(src, r_s, r_e, "kicad_symbol_lib") {
+        return Result.Err("expected '(kicad_symbol_lib ...)' root in .kicad_sym")
+    }
+    pos = r_e
+
+    let mut out: Vec<LibSymbol> = Vec.new()
+    let mut name_to_idx: Map<str, i64> = Map.new()
+    let mut ext_child_idx: Vec<i64> = Vec.new()
+    let mut ext_parent_name: Vec<str> = Vec.new()
+    let mut closed: bool = false
+
+    while pos < n {
+        pos = lib_skip_ws(src, n, pos)
+        if pos >= n { break }
+        let c = src.byte(pos)
+        if c == 41u8 {
+            closed = true
+            break
+        }
+        if c != 40u8 {
+            let te = lib_scan_tok_end(src, n, pos)
+            if te < 0 { return Result.Err("unterminated token in .kicad_sym") }
+            pos = te
+            continue
+        }
+        pos = lib_skip_ws(src, n, pos + 1)
+        if pos >= n { return Result.Err("unexpected EOF in .kicad_sym") }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let ts = pos
+        let te = lib_scan_tok_end(src, n, ts)
+        if te < 0 { return Result.Err("unterminated tag in .kicad_sym") }
+        pos = te
+
+        if lib_bytes_eq(src, ts, te, "symbol") {
+            pos = lib_skip_ws(src, n, pos)
+            let mut sym_name = ""
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ne = lib_scan_tok_end(src, n, pos)
+                if ne < 0 { return Result.Err("unterminated symbol name in .kicad_sym") }
+                sym_name = lib_extract_atom(src, pos, ne)
+                pos = ne
+            }
+            let mut pins: Vec<LibSymPin> = Vec.new()
+            let mut pin_nums: Vec<str> = Vec.new()
+            let mut extends_name = ""
+
+            while pos < n {
+                pos = lib_skip_ws(src, n, pos)
+                if pos >= n { return Result.Err("unclosed '(symbol' in .kicad_sym") }
+                let sc = src.byte(pos)
+                if sc == 41u8 {
+                    pos += 1
+                    break
+                }
+                if sc != 40u8 {
+                    let xe = lib_scan_tok_end(src, n, pos)
+                    if xe < 0 { return Result.Err("unterminated token in symbol") }
+                    pos = xe
+                    continue
+                }
+                pos = lib_skip_ws(src, n, pos + 1)
+                if pos >= n { return Result.Err("unexpected EOF in symbol") }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let cts = pos
+                let cte = lib_scan_tok_end(src, n, cts)
+                if cte < 0 { return Result.Err("unterminated sub-tag in symbol") }
+                pos = cte
+
+                if lib_bytes_eq(src, cts, cte, "pin") {
+                    pos = lib_parse_sym_pin(src, n, pos, mut pins, mut pin_nums)
+                    if pos < 0 { return Result.Err("malformed pin in .kicad_sym") }
+                } else if lib_bytes_eq(src, cts, cte, "extends") {
+                    pos = lib_skip_ws(src, n, pos)
+                    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                        let ee = lib_scan_tok_end(src, n, pos)
+                        if ee < 0 { return Result.Err("unterminated extends target") }
+                        extends_name = lib_extract_atom(src, pos, ee)
+                        pos = ee
+                    }
+                    pos = lib_skip_list_rest(src, n, pos)
+                    if pos < 0 { return Result.Err("unclosed extends in .kicad_sym") }
+                } else if lib_bytes_eq(src, cts, cte, "symbol") {
+                    // Unit sub-symbol (e.g. "GATE4_1_1") — scan pins inside!
+                    while pos < n {
+                        pos = lib_skip_ws(src, n, pos)
+                        if pos >= n { return Result.Err("unclosed unit sub-symbol in .kicad_sym") }
+                        let uc = src.byte(pos)
+                        if uc == 41u8 {
+                            pos += 1
+                            break
+                        }
+                        if uc != 40u8 {
+                            let xe = lib_scan_tok_end(src, n, pos)
+                            if xe < 0 { return Result.Err("unterminated token in unit sub-symbol") }
+                            pos = xe
+                            continue
+                        }
+                        pos = lib_skip_ws(src, n, pos + 1)
+                        if pos >= n { return Result.Err("unexpected EOF in unit sub-symbol") }
+                        if src.byte(pos) == 41u8 { pos += 1; continue }
+                        let uts = pos
+                        let ute = lib_scan_tok_end(src, n, uts)
+                        if ute < 0 { return Result.Err("unterminated tag in unit sub-symbol") }
+                        pos = ute
+                        if lib_bytes_eq(src, uts, ute, "pin") {
+                            pos = lib_parse_sym_pin(src, n, pos, mut pins, mut pin_nums)
+                            if pos < 0 { return Result.Err("malformed pin in unit sub-symbol") }
+                        } else {
+                            pos = lib_skip_list_rest(src, n, pos)
+                            if pos < 0 { return Result.Err("unclosed list in unit sub-symbol") }
+                        }
+                    }
+                } else {
+                    pos = lib_skip_list_rest(src, n, pos)
+                    if pos < 0 { return Result.Err("unclosed sub-list in symbol") }
+                }
+            }
+
+            if !sym_name.is_empty() {
+                let sidx: i64 = out.len().to_i64()
+                let pcnt: i64 = pins.len().to_i64()
+                let _ = name_to_idx.insert(sym_name.clone(), sidx)
+                if !extends_name.is_empty() {
+                    ext_child_idx.push(sidx)
+                    ext_parent_name.push(extends_name)
+                }
+                out.push(LibSymbol {
+                    name: sym_name,
+                    lib_name: lib_name.clone(),
+                    pin_count: pcnt,
+                    pin_nums: move pin_nums,
+                    pins: move pins,
+                })
+            }
+        } else {
+            pos = lib_skip_list_rest(src, n, pos)
+            if pos < 0 { return Result.Err("unclosed top-level list in .kicad_sym") }
+        }
+    }
+
+    if !closed {
+        return Result.Err("unclosed '(kicad_symbol_lib' root")
+    }
+
+    // Resolve `(extends "Parent")` pin inheritance
+    let n_ext: i64 = ext_child_idx.len().to_i64()
+    let mut ei: i64 = 0
+    while ei < n_ext {
+        let cidx: i64 = ext_child_idx[ei]
+        let pidx: i64 = name_to_idx.get_or(ext_parent_name[ei].clone(), -1)
+        if pidx >= 0 && out[cidx].pin_count == 0 {
+            let np: i64 = out[pidx].pins.len().to_i64()
+            let mut k: i64 = 0
+            while k < np {
+                out[cidx].pin_nums.push(out[pidx].pins[k].num.clone())
+                out[cidx].pins.push(LibSymPin {
+                    num: out[pidx].pins[k].num.clone(),
+                    name: out[pidx].pins[k].name.clone(),
+                    etype: out[pidx].pins[k].etype.clone(),
+                    x: out[pidx].pins[k].x,
+                    y: out[pidx].pins[k].y,
+                })
+                k += 1
+            }
+            out[cidx].pin_count = out[cidx].pins.len().to_i64()
+        }
+        ei += 1
+    }
+
+    Result.Ok(move out)
+}
+
+// ============================================================================
+// 3. `fp-lib-table` & `sym-lib-table` Parser
+// ============================================================================
+
+/// Parses a KiCad `fp-lib-table` or `sym-lib-table` file into `Vec<LibTableEntry>`.
+@sanctuary
+pub fn parse_lib_table(src: str) -> Result<Vec<LibTableEntry>, str> {
+    let doc = match parse_sexpr(src) {
+        Result.Ok(d) => d,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let root_tag = snode_tag(doc, doc.root)
+    if root_tag != "fp_lib_table" && root_tag != "sym_lib_table" {
+        return Result.Err("expected '(fp_lib_table ...)' or '(sym_lib_table ...)', got '" + root_tag + "'")
+    }
+    let mut entries: Vec<LibTableEntry> = Vec.new()
+    let cnt: i64 = snode_child_count(doc, doc.root)
+    let mut i: i64 = 1
+    while i < cnt {
+        let cid = snode_child_at(doc, doc.root, i)
+        if snode_tag(doc, cid) == "lib" {
+            let n_node = snode_find_child(doc, cid, "name")
+            let t_node = snode_find_child(doc, cid, "type")
+            let u_node = snode_find_child(doc, cid, "uri")
+            let d_node = snode_find_child(doc, cid, "descr")
+            let name = if n_node >= 0 { snode_atom_at(doc, n_node, 1) } else { "" }
+            let ltype = if t_node >= 0 { snode_atom_at(doc, t_node, 1) } else { "KiCad" }
+            let uri = if u_node >= 0 { snode_atom_at(doc, u_node, 1) } else { "" }
+            let descr = if d_node >= 0 { snode_atom_at(doc, d_node, 1) } else { "" }
+            if !name.is_empty() {
+                entries.push(LibTableEntry {
+                    name: name,
+                    lib_type: ltype,
+                    uri: uri,
+                    descr: descr,
+                })
+            }
+        }
+        i += 1
+    }
+    Result.Ok(move entries)
+}
+
+// ============================================================================
+// 4. Library Registries & Pure Lookup Helpers (for DRC & ERC)
+// ============================================================================
+
+@sanctuary
+pub fn empty_fp_lib_index() -> FootprintLibraryIndex {
+    FootprintLibraryIndex {
+        configured_libs: Set.new(),
+        fp_map: Map.new(),
+        footprints: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn empty_sym_lib_index() -> SymbolLibraryIndex {
+    SymbolLibraryIndex {
+        configured_libs: Set.new(),
+        sym_map: Map.new(),
+        symbols: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn fp_lib_add(mut idx: FootprintLibraryIndex, fp: LibFootprint) -> () {
+    let key: str = fp.lib_name.clone() + ":" + fp.name.clone()
+    let _ = idx.configured_libs.insert(fp.lib_name.clone())
+    let slot: i64 = idx.footprints.len().to_i64()
+    let _ = idx.fp_map.insert(key, slot)
+    idx.footprints.push(fp)
+}
+
+@sanctuary
+pub fn sym_lib_add(mut idx: SymbolLibraryIndex, sym: LibSymbol) -> () {
+    let key: str = sym.lib_name.clone() + ":" + sym.name.clone()
+    let _ = idx.configured_libs.insert(sym.lib_name.clone())
+    let slot: i64 = idx.symbols.len().to_i64()
+    let _ = idx.sym_map.insert(key, slot)
+    idx.symbols.push(sym)
+}
+
+@sanctuary
+fn lib_split_colon_left(s: str) -> str {
+    let n: i64 = s.len().to_i64()
+    let mut i: i64 = 0
+    while i < n {
+        if s.byte(i) == 58u8 {
+            return s.slice_bytes(0, i)
+        }
+        i += 1
+    }
+    ""
+}
+
+@sanctuary
+fn lib_split_colon_right(s: str) -> str {
+    let n: i64 = s.len().to_i64()
+    let mut i: i64 = 0
+    while i < n {
+        if s.byte(i) == 58u8 {
+            return s.slice_bytes(i + 1, n)
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+/// Checks a placed PCB footprint's `lib_link` (e.g. `"Package_SO:SOIC-4_3.9x4.9mm"`)
+/// against `idx`. Returns `""` when cleanly resolved, or the exact KiCad
+/// `lib_footprint_issues` diagnostic string when missing or mismatched.
+@sanctuary
+pub fn fp_lib_check(idx: FootprintLibraryIndex, lib_link: str, placed_pad_count: i64) -> str {
+    if lib_link.is_empty() || !lib_link.contains(":") {
+        return "Footprint has missing or unqualified library link '" + lib_link + "'"
+    }
+    let lname: str = lib_split_colon_left(lib_link.clone())
+    let fname: str = lib_split_colon_right(lib_link.clone())
+    if !idx.configured_libs.contains(lname.clone()) {
+        return "The current configuration does not include the footprint library '" + lname + "'"
+    }
+    let slot: i64 = idx.fp_map.get_or(lib_link.clone(), -1)
+    if slot < 0 {
+        return "Footprint '" + fname + "' not found in footprint library '" + lname + "'"
+    }
+    let lib_pads: i64 = idx.footprints[slot].pad_count
+    if placed_pad_count >= 0 && lib_pads != placed_pad_count {
+        return "Footprint '" + lib_link + "' pad count mismatch (board has " + placed_pad_count.to_str() + ", library has " + lib_pads.to_str() + ")"
+    }
+    ""
+}
+
+/// Checks a placed schematic symbol's `lib_id` (e.g. `"Logic:GATE4"`) against `idx`.
+/// Returns `""` when cleanly resolved, or the exact KiCad `lib_symbol_issues`
+/// diagnostic string when missing or mismatched.
+@sanctuary
+pub fn sym_lib_check(idx: SymbolLibraryIndex, lib_id: str, placed_pin_count: i64) -> str {
+    if lib_id.is_empty() || !lib_id.contains(":") {
+        return "Symbol has missing or unqualified library link '" + lib_id + "'"
+    }
+    let lname: str = lib_split_colon_left(lib_id.clone())
+    let sname: str = lib_split_colon_right(lib_id.clone())
+    if !idx.configured_libs.contains(lname.clone()) {
+        return "The current configuration does not include the symbol library '" + lname + "'"
+    }
+    let slot: i64 = idx.sym_map.get_or(lib_id.clone(), -1)
+    if slot < 0 {
+        return "Symbol '" + sname + "' not found in symbol library '" + lname + "'"
+    }
+    let lib_pins: i64 = idx.symbols[slot].pin_count
+    if placed_pin_count >= 0 && lib_pins != placed_pin_count {
+        return "Symbol '" + lib_id + "' pin count mismatch (schematic has " + placed_pin_count.to_str() + ", library has " + lib_pins.to_str() + ")"
+    }
+    ""
+}
+
+// ============================================================================
+// 5. Filesystem Library Scanners & URI Resolution (`needs { Fs }`)
+// ============================================================================
+
+@sanctuary
+fn lib_join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." {
+        return name.clone()
+    }
+    if name.starts_with("/") {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        dir + name
+    } else {
+        dir + "/" + name
+    }
+}
+
+@sanctuary
+fn lib_basename(path: str) -> str {
+    let n: i64 = path.len().to_i64()
+    let mut end: i64 = n
+    while end > 1 && path.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < end {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash < 0 {
+        path.slice_bytes(0, end)
+    } else {
+        path.slice_bytes(last_slash + 1, end)
+    }
+}
+
+@sanctuary
+fn lib_strip_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix.clone()) {
+        s.slice_bytes(0, s.len().to_i64() - suffix.len().to_i64())
+    } else {
+        s.clone()
+    }
+}
+
+@sanctuary
+fn lib_resolve_uri(uri: str, base_dir: str) -> str {
+    let var_tag = "$" + "{KIPRJMOD}"
+    let prefix = var_tag.clone() + "/"
+    if uri.starts_with(prefix.clone()) {
+        let rel = uri.slice_bytes(prefix.len().to_i64(), uri.len().to_i64())
+        return lib_join_path(base_dir, rel)
+    }
+    if uri == var_tag {
+        return base_dir.clone()
+    }
+    if uri.starts_with("/") {
+        return uri.clone()
+    }
+    lib_join_path(base_dir, uri)
+}
+
+fn lib_read_file_opt(path: str) -> str needs { Fs } {
+    try {
+        Fs.read_text(path)
+    } catch {
+        _ => ""
+    }
+}
+
+fn lib_list_dir_opt(path: str) -> Vec<str> needs { Fs } {
+    try {
+        Fs.list_dir(path)
+    } catch {
+        _ => Vec.new()
+    }
+}
+
+/// Loads all `.kicad_mod` files inside a single `.pretty` footprint library directory.
+fn load_pretty_dir(pretty_dir: str, lib_name: str, mut idx: FootprintLibraryIndex) -> i64 needs { Fs } {
+    let _ = idx.configured_libs.insert(lib_name.clone())
+    let entries: Vec<str> = lib_list_dir_opt(pretty_dir.clone())
+    let n: i64 = entries.len().to_i64()
+    let mut loaded: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let entry = entries[i].clone()
+        if entry.ends_with(".kicad_mod") {
+            let full = lib_join_path(pretty_dir.clone(), entry)
+            let src = lib_read_file_opt(full)
+            if !src.is_empty() {
+                match parse_kicad_mod(src, lib_name.clone()) {
+                    Result.Ok(fp) => {
+                        fp_lib_add(mut idx, fp)
+                        loaded += 1
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+        i += 1
+    }
+    loaded
+}
+
+/// Loads all footprint libraries listed in a KiCad `fp-lib-table` file.
+pub fn load_fp_lib_table(table_path: str, base_dir: str, mut idx: FootprintLibraryIndex) -> i64 needs { Fs } {
+    let src = lib_read_file_opt(table_path)
+    if src.is_empty() {
+        return 0
+    }
+    let entries = match parse_lib_table(src) {
+        Result.Ok(es) => es,
+        Result.Err(_) => { return 0 }
+    }
+    let n: i64 = entries.len().to_i64()
+    let mut loaded: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let uri_path = lib_resolve_uri(entries[i].uri.clone(), base_dir.clone())
+        let _ = idx.configured_libs.insert(entries[i].name.clone())
+        if Fs.is_dir(uri_path.clone()) {
+            loaded += load_pretty_dir(uri_path, entries[i].name.clone(), mut idx)
+        }
+        i += 1
+    }
+    loaded
+}
+
+/// Scans a footprint library directory (`--fp-lib-dir <dir>`):
+/// - Loads `fp-lib-table` inside `dir_path` if present,
+/// - Loads any `*.pretty` subdirectories (library name = stem),
+/// - Loads any direct `*.kicad_mod` files (library name = directory stem).
+pub fn load_fp_lib_dir(dir_path: str, mut idx: FootprintLibraryIndex) -> i64 needs { Fs } {
+    if !Fs.exists(dir_path.clone()) {
+        return 0
+    }
+    let mut loaded: i64 = 0
+    let tbl = lib_join_path(dir_path.clone(), "fp-lib-table")
+    if Fs.is_file(tbl.clone()) {
+        loaded += load_fp_lib_table(tbl, dir_path.clone(), mut idx)
+    }
+    let entries: Vec<str> = lib_list_dir_opt(dir_path.clone())
+    let n: i64 = entries.len().to_i64()
+    let dir_lib = lib_strip_suffix(lib_basename(dir_path.clone()), ".pretty")
+    let mut i: i64 = 0
+    while i < n {
+        let entry = entries[i].clone()
+        let full = lib_join_path(dir_path.clone(), entry.clone())
+        if entry.ends_with(".pretty") && Fs.is_dir(full.clone()) {
+            let lname = lib_strip_suffix(entry, ".pretty")
+            loaded += load_pretty_dir(full, lname, mut idx)
+        } else if entry.ends_with(".kicad_mod") && Fs.is_file(full.clone()) {
+            let src = lib_read_file_opt(full)
+            if !src.is_empty() {
+                match parse_kicad_mod(src, dir_lib.clone()) {
+                    Result.Ok(fp) => {
+                        fp_lib_add(mut idx, fp)
+                        loaded += 1
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+        i += 1
+    }
+    loaded
+}
+
+/// Loads a single `.kicad_sym` file under library nickname `lib_name`.
+fn load_sym_file(sym_path: str, lib_name: str, mut idx: SymbolLibraryIndex) -> i64 needs { Fs } {
+    let _ = idx.configured_libs.insert(lib_name.clone())
+    let src = lib_read_file_opt(sym_path)
+    if src.is_empty() {
+        return 0
+    }
+    match parse_kicad_sym(src, lib_name) {
+        Result.Ok(syms) => {
+            let n: i64 = syms.len().to_i64()
+            let mut i: i64 = 0
+            while i < n {
+                sym_lib_add(mut idx, syms[i])
+                i += 1
+            }
+            n
+        }
+        Result.Err(_) => 0,
+    }
+}
+
+/// Loads all symbol libraries listed in a KiCad `sym-lib-table` file.
+pub fn load_sym_lib_table(table_path: str, base_dir: str, mut idx: SymbolLibraryIndex) -> i64 needs { Fs } {
+    let src = lib_read_file_opt(table_path)
+    if src.is_empty() {
+        return 0
+    }
+    let entries = match parse_lib_table(src) {
+        Result.Ok(es) => es,
+        Result.Err(_) => { return 0 }
+    }
+    let n: i64 = entries.len().to_i64()
+    let mut loaded: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let uri_path = lib_resolve_uri(entries[i].uri.clone(), base_dir.clone())
+        let _ = idx.configured_libs.insert(entries[i].name.clone())
+        if Fs.is_file(uri_path.clone()) {
+            loaded += load_sym_file(uri_path, entries[i].name.clone(), mut idx)
+        }
+        i += 1
+    }
+    loaded
+}
+
+/// Scans a symbol library directory (`--sym-lib-dir <dir>`):
+/// - Loads `sym-lib-table` inside `dir_path` if present,
+/// - Loads all `*.kicad_sym` files (library name = file stem).
+pub fn load_sym_lib_dir(dir_path: str, mut idx: SymbolLibraryIndex) -> i64 needs { Fs } {
+    if !Fs.exists(dir_path.clone()) {
+        return 0
+    }
+    let mut loaded: i64 = 0
+    let tbl = lib_join_path(dir_path.clone(), "sym-lib-table")
+    if Fs.is_file(tbl.clone()) {
+        loaded += load_sym_lib_table(tbl, dir_path.clone(), mut idx)
+    }
+    let entries: Vec<str> = lib_list_dir_opt(dir_path.clone())
+    let n: i64 = entries.len().to_i64()
+    let mut i: i64 = 0
+    while i < n {
+        let entry = entries[i].clone()
+        if entry.ends_with(".kicad_sym") {
+            let full = lib_join_path(dir_path.clone(), entry.clone())
+            if Fs.is_file(full.clone()) {
+                let lname = lib_strip_suffix(entry, ".kicad_sym")
+                loaded += load_sym_file(full, lname, mut idx)
+            }
+        }
+        i += 1
+    }
+    loaded
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "lib parses .kicad_mod footprint, .kicad_sym library, and lib tables" {
+    let mut mod_src = "(footprint \"SOIC-4_3.9x4.9mm\" (layer \"F.Cu\")\n"
+    mod_src.push_str("  (fp_rect (start -2.5 -2.7) (end 2.5 2.7) (layer \"F.CrtYd\"))\n")
+    mod_src.push_str("  (pad \"1\" smd roundrect (at -1.9 -0.635) (size 1.5 0.6) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n")
+    mod_src.push_str("  (pad \"2\" smd roundrect (at -1.9 0.635) (size 1.5 0.6) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n")
+    mod_src.push_str("  (pad \"3\" smd roundrect (at 1.9 0.635) (size 1.5 0.6) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n")
+    mod_src.push_str("  (pad \"4\" smd roundrect (at 1.9 -0.635) (size 1.5 0.6) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\"))\n")
+    mod_src.push_str(")\n")
+
+    let fp_res = parse_kicad_mod(mod_src, "Package_SO")
+    assert fp_res.is_ok()
+    let fp = fp_res.unwrap()
+    assert fp.name == "SOIC-4_3.9x4.9mm"
+    assert fp.lib_name == "Package_SO"
+    assert fp.layer_mask == LAYER_F_CU
+    assert fp.pad_count == 4
+    assert fp.pad_nums[0] == "1"
+    assert fp.pad_nums[3] == "4"
+    assert fp.has_crtyd
+    assert (fp.crtyd_min_x - (-2.5)).abs() < 1.0e-9
+    assert (fp.crtyd_max_y - 2.7).abs() < 1.0e-9
+
+    let mut fp_idx = empty_fp_lib_index()
+    // Unconfigured library -> flags missing library!
+    let miss_msg = fp_lib_check(fp_idx, "Package_SO:SOIC-4_3.9x4.9mm", 4)
+    assert miss_msg.contains("does not include the footprint library 'Package_SO'")
+
+    // Register footprint -> resolves cleanly for 4 pads, flags mismatch for 6 pads!
+    fp_lib_add(mut fp_idx, fp)
+    assert fp_lib_check(fp_idx, "Package_SO:SOIC-4_3.9x4.9mm", 4) == ""
+    let bad_pads = fp_lib_check(fp_idx, "Package_SO:SOIC-4_3.9x4.9mm", 6)
+    assert bad_pads.contains("pad count mismatch")
+
+    // Parse .kicad_sym
+    let mut sym_src = "(kicad_symbol_lib (version 20241209)\n"
+    sym_src.push_str("  (symbol \"GATE4\"\n")
+    sym_src.push_str("    (symbol \"GATE4_1_1\"\n")
+    sym_src.push_str("      (pin input line (at -7.62 0 0) (length 2.54) (name \"IN_A\") (number \"1\"))\n")
+    sym_src.push_str("      (pin input line (at -5.08 0 0) (length 2.54) (name \"IN_B\") (number \"2\"))\n")
+    sym_src.push_str("      (pin output line (at 7.62 0 180) (length 2.54) (name \"OUT\") (number \"3\"))\n")
+    sym_src.push_str("      (pin power_in line (at 0 0 270) (length 2.54) (name \"VDD\") (number \"4\"))\n")
+    sym_src.push_str("    )\n")
+    sym_src.push_str("  )\n")
+    sym_src.push_str("  (symbol \"GATE4_ALT\" (extends \"GATE4\"))\n")
+    sym_src.push_str(")\n")
+
+    let syms_res = parse_kicad_sym(sym_src, "Logic")
+    assert syms_res.is_ok()
+    let syms = syms_res.unwrap()
+    assert syms.len().to_i64() == 2
+    assert syms[0].name == "GATE4"
+    assert syms[0].pin_count == 4
+    assert syms[1].name == "GATE4_ALT"
+    assert syms[1].pin_count == 4
+
+    let mut sym_idx = empty_sym_lib_index()
+    assert sym_lib_check(sym_idx, "Logic:GATE4", 4).contains("does not include the symbol library 'Logic'")
+    sym_lib_add(mut sym_idx, syms[0])
+    assert sym_lib_check(sym_idx, "Logic:GATE4", 4) == ""
+    assert sym_lib_check(sym_idx, "Logic:GATE4", 2).contains("pin count mismatch")
+
+    // Parse fp-lib-table
+    let tbl_src = "(fp_lib_table (version 7)\n  (lib (name \"Package_SO\") (type \"KiCad\") (uri \"$" + "{KIPRJMOD}/Package_SO.pretty\") (options \"\") (descr \"SOIC\"))\n)\n"
+    let tbl_res = parse_lib_table(tbl_src)
+    assert tbl_res.is_ok()
+    let tbl = tbl_res.unwrap()
+    assert tbl.len().to_i64() == 1
+    assert tbl[0].name == "Package_SO"
+    assert tbl[0].lib_type == "KiCad"
+    assert lib_resolve_uri(tbl[0].uri.clone(), "/tmp/proj") == "/tmp/proj/Package_SO.pretty"
+}

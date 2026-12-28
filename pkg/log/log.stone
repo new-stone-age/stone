@@ -1,0 +1,418 @@
+/// Stone First-Party Package — Structured JSON & Key-Value Logger (`pkg.log`)
+///
+/// Structured observability logger with `Clock` + `Stdio` capability effects,
+/// pure `@sanctuary` JSON & logfmt formatters, level filtering, and
+/// deterministic unit tests via `CaptureStdio` & `FixedClock`:
+/// - `LogLevel`: `Trace`, `Debug`, `Info`, `Warn`, `Error` with severity ranking
+/// - `LogField`: typed string, integer, float, and boolean key-value fields
+/// - `format_json`: RFC 8259 compliant JSON lines with proper string escaping
+/// - `format_logfmt`: human-readable `key=value` logfmt with automatic quoting
+/// - `Logger`: service metadata, base fields, level filtering, `Clock.now_ms()`
+///   timestamping, and `Stdio.println(...)` emission!
+
+// ============================================================================
+// Log Levels & Structured Fields
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum LogFormat {
+    Json,
+    Logfmt,
+}
+
+@sanctuary
+pub fn level_rank(lvl: LogLevel) -> i64
+    ensures { r => r >= 0 && r <= 4 }
+{
+    match lvl {
+        LogLevel.Trace => 0,
+        LogLevel.Debug => 1,
+        LogLevel.Info => 2,
+        LogLevel.Warn => 3,
+        LogLevel.Error => 4,
+    }
+}
+
+@sanctuary
+pub fn level_name(lvl: LogLevel) -> str {
+    match lvl {
+        LogLevel.Trace => "TRACE",
+        LogLevel.Debug => "DEBUG",
+        LogLevel.Info => "INFO",
+        LogLevel.Warn => "WARN",
+        LogLevel.Error => "ERROR",
+    }
+}
+
+@sanctuary
+pub fn parse_level(name: str) -> Result<LogLevel, str> {
+    if name == "TRACE" || name == "trace" {
+        Result.Ok(LogLevel.Trace)
+    } else if name == "DEBUG" || name == "debug" {
+        Result.Ok(LogLevel.Debug)
+    } else if name == "INFO" || name == "info" {
+        Result.Ok(LogLevel.Info)
+    } else if name == "WARN" || name == "warn" || name == "WARNING" {
+        Result.Ok(LogLevel.Warn)
+    } else if name == "ERROR" || name == "error" {
+        Result.Ok(LogLevel.Error)
+    } else {
+        Result.Err("unknown log level")
+    }
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub enum FieldKind {
+    Str,
+    Int,
+    Float,
+    Bool,
+}
+
+@derive(Clone, Eq, Show)
+pub struct LogField {
+    pub key: str,
+    pub value: str,
+    pub kind: FieldKind,
+}
+
+@sanctuary
+pub fn field_str(key: str, val: str) -> LogField {
+    LogField { key: key.clone(), value: val.clone(), kind: FieldKind.Str }
+}
+
+@sanctuary
+pub fn field_i64(key: str, val: i64) -> LogField {
+    LogField { key: key.clone(), value: val.to_str(), kind: FieldKind.Int }
+}
+
+@sanctuary
+pub fn field_f64(key: str, val: f64) -> LogField {
+    LogField { key: key.clone(), value: val.to_str(), kind: FieldKind.Float }
+}
+
+@sanctuary
+pub fn field_bool(key: str, val: bool) -> LogField {
+    LogField {
+        key: key.clone(),
+        value: if val { "true" } else { "false" },
+        kind: FieldKind.Bool,
+    }
+}
+
+@derive(Clone, Eq, Show)
+pub struct LogRecord {
+    pub timestamp_ms: i64,
+    pub level: LogLevel,
+    pub service: str,
+    pub message: str,
+    pub fields: Vec<LogField>,
+}
+
+// ============================================================================
+// Pure @sanctuary JSON & Logfmt Escaping and Formatters
+// ============================================================================
+
+@sanctuary
+pub fn escape_json_str(s: str) -> str {
+    let cs = s.chars()
+    let n = cs.len().to_i64()
+    let mut out = "\""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let ch = cs[i]
+        let code = ch.to_i64()
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if code == 10 {
+            out.push_str("\\n")
+        } else if code == 13 {
+            out.push_str("\\r")
+        } else if code == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out.push_str("\"")
+    out
+}
+
+@sanctuary
+fn logfmt_needs_quotes(s: str) -> bool {
+    let cs = s.chars()
+    let n = cs.len().to_i64()
+    if n == 0 {
+        return true
+    }
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let ch = cs[i]
+        let code = ch.to_i64()
+        if code <= 32 || ch == '=' || ch == '"' || ch == '\\' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn format_logfmt_val(s: str) -> str {
+    if logfmt_needs_quotes(s) {
+        escape_json_str(s)
+    } else {
+        s.clone()
+    }
+}
+
+/// Formats a `LogRecord` as a single structured JSON line (NDJSON / JSONL).
+@sanctuary
+pub fn format_json(rec: LogRecord) -> str {
+    let mut out = "{\"ts_ms\":" + rec.timestamp_ms.to_str()
+        + ",\"level\":" + escape_json_str(level_name(rec.level))
+    if !rec.service.is_empty() {
+        out.push_str(",\"service\":" + escape_json_str(rec.service))
+    }
+    out.push_str(",\"msg\":" + escape_json_str(rec.message))
+
+    let nf = rec.fields.len().to_i64()
+    let mut i = 0
+    while i < nf invariant { i >= 0 } {
+        let f = rec.fields[i]
+        out.push_str("," + escape_json_str(f.key) + ":")
+        match f.kind {
+            FieldKind.Str => out.push_str(escape_json_str(f.value)),
+            FieldKind.Int => out.push_str(f.value),
+            FieldKind.Float => out.push_str(f.value),
+            FieldKind.Bool => out.push_str(f.value),
+        }
+        i += 1
+    }
+    out.push_str("}")
+    out
+}
+
+/// Formats a `LogRecord` in human-friendly key=value `logfmt` format.
+@sanctuary
+pub fn format_logfmt(rec: LogRecord) -> str {
+    let mut out = "ts_ms=" + rec.timestamp_ms.to_str()
+        + " level=" + level_name(rec.level)
+    if !rec.service.is_empty() {
+        out.push_str(" service=" + format_logfmt_val(rec.service))
+    }
+    out.push_str(" msg=" + format_logfmt_val(rec.message))
+
+    let nf = rec.fields.len().to_i64()
+    let mut i = 0
+    while i < nf invariant { i >= 0 } {
+        let f = rec.fields[i]
+        out.push_str(" " + f.key + "=")
+        match f.kind {
+            FieldKind.Str => out.push_str(format_logfmt_val(f.value)),
+            _ => out.push_str(f.value),
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn format_record(fmt: LogFormat, rec: LogRecord) -> str {
+    match fmt {
+        LogFormat.Json => format_json(rec),
+        LogFormat.Logfmt => format_logfmt(rec),
+    }
+}
+
+// ============================================================================
+// Capability-Typed Structured Logger (`needs { Clock, Stdio }`)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct Logger {
+    pub service: str,
+    pub min_level: LogLevel,
+    pub format: LogFormat,
+    pub base_fields: Vec<LogField>,
+    pub emitted_count: i64,
+    pub dropped_count: i64,
+}
+
+impl Logger {
+    @sanctuary
+    pub fn new(service: str, min_level: LogLevel, format: LogFormat) -> Logger {
+        Logger {
+            service: service.clone(),
+            min_level: min_level,
+            format: format,
+            base_fields: Vec.new(),
+            emitted_count: 0,
+            dropped_count: 0,
+        }
+    }
+
+    @sanctuary
+    pub fn with_field(self, field: LogField) -> Logger {
+        let mut next = self.clone()
+        next.base_fields.push(field.clone())
+        next
+    }
+
+    @sanctuary
+    pub fn should_log(self, lvl: LogLevel) -> bool {
+        level_rank(lvl) >= level_rank(self.min_level)
+    }
+
+    /// Emits a structured log record via `Stdio.println` stamped with `Clock.now_ms()`.
+    /// Returns `Option.Some(formatted_line)` if emitted, or `Option.None` if filtered out.
+    pub fn log(mut self, level: LogLevel, msg: str, fields: Vec<LogField>) -> Option<str>
+        needs { Clock, Stdio }
+    {
+        if !self.should_log(level) {
+            self.dropped_count += 1
+            return Option.None
+        }
+        let mut all_fields = self.base_fields.clone()
+        let nf = fields.len().to_i64()
+        let mut i = 0
+        while i < nf invariant { i >= 0 } {
+            all_fields.push(fields[i].clone())
+            i += 1
+        }
+        let rec = LogRecord {
+            timestamp_ms: Clock.now_ms(),
+            level: level,
+            service: self.service.clone(),
+            message: msg.clone(),
+            fields: all_fields,
+        }
+        let line = format_record(self.format, rec)
+        Stdio.println(line)
+        self.emitted_count += 1
+        Option.Some(line)
+    }
+
+    pub fn trace(mut self, msg: str, fields: Vec<LogField>) -> Option<str> needs { Clock, Stdio } {
+        self.log(LogLevel.Trace, msg, fields)
+    }
+
+    pub fn debug(mut self, msg: str, fields: Vec<LogField>) -> Option<str> needs { Clock, Stdio } {
+        self.log(LogLevel.Debug, msg, fields)
+    }
+
+    pub fn info(mut self, msg: str, fields: Vec<LogField>) -> Option<str> needs { Clock, Stdio } {
+        self.log(LogLevel.Info, msg, fields)
+    }
+
+    pub fn warn(mut self, msg: str, fields: Vec<LogField>) -> Option<str> needs { Clock, Stdio } {
+        self.log(LogLevel.Warn, msg, fields)
+    }
+
+    pub fn error(mut self, msg: str, fields: Vec<LogField>) -> Option<str> needs { Clock, Stdio } {
+        self.log(LogLevel.Error, msg, fields)
+    }
+}
+
+// ============================================================================
+// Unit & Deterministic CaptureStdio + FixedClock Tests
+// ============================================================================
+
+test "structured JSON and logfmt formatters with escaping" {
+    let rec = LogRecord {
+        timestamp_ms: 1700000000123,
+        level: LogLevel.Warn,
+        service: "billing-api",
+        message: "retry \"charge\"\nnext",
+        fields: [
+            field_i64("status", 503),
+            field_bool("retryable", true),
+            field_str("region", "us-east"),
+        ].to_vec(),
+    }
+
+    let j = format_json(rec)
+    assert j == "{\"ts_ms\":1700000000123,\"level\":\"WARN\",\"service\":\"billing-api\",\"msg\":\"retry \\\"charge\\\"\\nnext\",\"status\":503,\"retryable\":true,\"region\":\"us-east\"}"
+
+    let lf = format_logfmt(rec)
+    assert lf == "ts_ms=1700000000123 level=WARN service=billing-api msg=\"retry \\\"charge\\\"\\nnext\" status=503 retryable=true region=us-east"
+
+    assert parse_level("info") == Result.Ok(LogLevel.Info)
+    assert parse_level("ERROR") == Result.Ok(LogLevel.Error)
+    assert parse_level("bogus").is_err()
+}
+
+test "deterministic logger level filtering and structured emission via CaptureStdio and FixedClock" {
+    let mut json_log = Logger.new("auth-svc", LogLevel.Info, LogFormat.Json)
+        .with_field(field_str("env", "prod"))
+
+    entrust { CaptureStdio, FixedClock(1766602800000) } {
+        // Below Info threshold -> filtered & counted as dropped
+        assert json_log.trace("verbose trace", Vec.new()).is_none()
+        assert json_log.debug("cache miss", Vec.new()).is_none()
+        assert json_log.dropped_count == 2
+        assert json_log.emitted_count == 0
+
+        // Info & Error pass filter and capture FixedClock timestamp deterministically
+        let line1 = json_log.info("user signed in", [
+            field_i64("user_id", 42),
+            field_bool("mfa", true),
+        ].to_vec()).unwrap()
+        assert line1 == "{\"ts_ms\":1766602800000,\"level\":\"INFO\",\"service\":\"auth-svc\",\"msg\":\"user signed in\",\"env\":\"prod\",\"user_id\":42,\"mfa\":true}"
+
+        let line2 = json_log.error("token expired", [field_str("reason", "ttl=0")].to_vec()).unwrap()
+        assert line2 == "{\"ts_ms\":1766602800000,\"level\":\"ERROR\",\"service\":\"auth-svc\",\"msg\":\"token expired\",\"env\":\"prod\",\"reason\":\"ttl=0\"}"
+        assert json_log.emitted_count == 2
+    }
+
+    // Logfmt logger under advanced FixedClock
+    let mut kv_log = Logger.new("worker", LogLevel.Debug, LogFormat.Logfmt)
+    entrust { CaptureStdio, FixedClock(1766602805500) } {
+        let out = kv_log.warn("queue depth high", [
+            field_i64("depth", 128),
+            field_str("queue", "emails"),
+        ].to_vec()).unwrap()
+        assert out == "ts_ms=1766602805500 level=WARN service=worker msg=\"queue depth high\" depth=128 queue=emails"
+        assert kv_log.emitted_count == 1
+    }
+}
+
+test "prop: level filtering monotonicity across all 5 LogLevels" (seed: u64, mut rng: Tape) {
+    let levels = [
+        LogLevel.Trace,
+        LogLevel.Debug,
+        LogLevel.Info,
+        LogLevel.Warn,
+        LogLevel.Error,
+    ].to_vec()
+    let min_i = rng.range(0, 5)
+    let ev_i = rng.range(0, 5)
+    let min_lvl = levels[min_i]
+    let ev_lvl = levels[ev_i]
+
+    let mut logger = Logger.new("svc", min_lvl, LogFormat.Json)
+    entrust { CaptureStdio, FixedClock(1000) } {
+        let res = logger.log(ev_lvl, "ping", Vec.new())
+        if ev_i >= min_i {
+            assert res.is_some()
+            assert logger.emitted_count == 1
+            assert logger.dropped_count == 0
+        } else {
+            assert res.is_none()
+            assert logger.emitted_count == 0
+            assert logger.dropped_count == 1
+        }
+    }
+}

@@ -1,0 +1,607 @@
+/// Stone First-Party Package — PDF 1.4 Binary Document Generator (`pkg.pdf`)
+///
+/// Pure `@sanctuary` PDF 1.4 document builder & structural xref verifier:
+/// - `%PDF-1.4` header, Catalog (`/Type /Catalog`), Pages tree (`/Type /Pages`),
+///   multi-page `/Type /Page` objects, built-in Type1 fonts (`/Helvetica`, `/Helvetica-Bold`)
+/// - Page content streams supporting `BT`/`ET`/`Tf`/`Td`/`Tj` text rendering,
+///   PDF literal string escaping, and `RG`/`rg`/`w`/`m`/`l`/`re`/`S`/`f` vector graphics
+/// - Byte-exact 20-byte `xref` table entries (`0000000000 65535 f \n` + `NNNNNNNNNN 00000 n \n`),
+///   `trailer`, `startxref`, and `%%EOF`
+/// - Built-in `verify_pdf_xref` parser validating every byte offset in the generated binary PDF
+
+// ============================================================================
+// Formatting & Escaping Helpers (@sanctuary)
+// ============================================================================
+
+/// Escapes PDF literal string delimiters `(`, `)`, and `\`.
+@sanctuary
+pub fn pdf_escape_text(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i]
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '(' {
+            out.push_str("\\(")
+        } else if c == ')' {
+            out.push_str("\\)")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_str(c.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Formats a non-negative byte offset as an exact 10-digit zero-padded PDF xref offset.
+@sanctuary
+pub fn format_xref_offset(offset: i64) -> str
+    requires { offset >= 0, offset < 10000000000 }
+{
+    let mut digits: Vec<i64> = Vec.new()
+    let mut cur = offset + 0
+    let mut i = 0
+    while i < 10 invariant { i >= 0 && i <= 10 } {
+        digits.push(cur % 10)
+        cur = cur / 10
+        i += 1
+    }
+    let mut out = ""
+    let mut j = 9
+    while j >= 0 invariant { j >= -1 && j < 10 } {
+        let d = digits[j]
+        out.push_str((48 + d).to_char().to_str())
+        j -= 1
+    }
+    out
+}
+
+/// Formats a floating-point coordinate cleanly to up to 2 decimal places.
+@sanctuary
+pub fn fmt_pdf_num(v: f64) -> str {
+    let scaled = (v * 100.0).round().to_i64()
+    if scaled == 0 {
+        return "0"
+    }
+    let neg = scaled < 0
+    let mag = if neg { 0 - scaled } else { scaled }
+    let whole = mag / 100
+    let frac = mag % 100
+    let sign = if neg { "-" } else { "" }
+    if frac == 0 {
+        "${sign}${whole}"
+    } else if frac < 10 {
+        "${sign}${whole}.0${frac}"
+    } else if frac % 10 == 0 {
+        let tenth = frac / 10
+        "${sign}${whole}.${tenth}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Clamps an RGB channel component to `[0.0, 1.0]` formatted with 2 decimals.
+@sanctuary
+pub fn fmt_rgb_channel(c: f64) -> str {
+    let clamped = if c < 0.0 { 0.0 } else if c > 1.0 { 1.0 } else { c }
+    fmt_pdf_num(clamped)
+}
+
+// ============================================================================
+// PDF 1.4 Page & Document Builder
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct PdfPage {
+    pub width: i64,
+    pub height: i64,
+    pub stream: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct PdfDocument {
+    pub title: str,
+    pub pages: Vec<PdfPage>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct PdfXrefReport {
+    pub object_count: i64,
+    pub page_count: i64,
+    pub xref_offset: i64,
+    pub total_bytes: i64,
+}
+
+impl PdfPage {
+    @sanctuary
+    pub fn new(width: i64, height: i64) -> PdfPage
+        requires { width > 0, height > 0 }
+    {
+        PdfPage {
+            width: width,
+            height: height,
+            stream: "",
+        }
+    }
+
+    @sanctuary
+    pub fn letter() -> PdfPage {
+        PdfPage.new(612, 792)
+    }
+
+    @sanctuary
+    pub fn a4() -> PdfPage {
+        PdfPage.new(595, 842)
+    }
+
+    /// Sets stroke RGB color (`0.0..=1.0`).
+    pub fn set_stroke_rgb(mut self, r: f64, g: f64, b: f64) {
+        self.stream.push_str("${fmt_rgb_channel(r)} ${fmt_rgb_channel(g)} ${fmt_rgb_channel(b)} RG\n")
+    }
+
+    /// Sets fill RGB color (`0.0..=1.0`).
+    pub fn set_fill_rgb(mut self, r: f64, g: f64, b: f64) {
+        self.stream.push_str("${fmt_rgb_channel(r)} ${fmt_rgb_channel(g)} ${fmt_rgb_channel(b)} rg\n")
+    }
+
+    /// Sets vector stroke line width in PDF user-space points.
+    pub fn set_line_width(mut self, w: f64) {
+        self.stream.push_str("${fmt_pdf_num(w)} w\n")
+    }
+
+    /// Renders Helvetica text at `(x, y)` using `BT /F1 <size> Tf <x> <y> Td (<text>) Tj ET`.
+    pub fn draw_text(mut self, x: f64, y: f64, size: f64, text: str) {
+        let esc = pdf_escape_text(text)
+        self.stream.push_str("BT /F1 ${fmt_pdf_num(size)} Tf ${fmt_pdf_num(x)} ${fmt_pdf_num(y)} Td (${esc}) Tj ET\n")
+    }
+
+    /// Renders Helvetica-Bold text at `(x, y)` using `/F2`.
+    pub fn draw_bold_text(mut self, x: f64, y: f64, size: f64, text: str) {
+        let esc = pdf_escape_text(text)
+        self.stream.push_str("BT /F2 ${fmt_pdf_num(size)} Tf ${fmt_pdf_num(x)} ${fmt_pdf_num(y)} Td (${esc}) Tj ET\n")
+    }
+
+    /// Draws a stroked line segment from `(x1, y1)` to `(x2, y2)` (`m`, `l`, `S`).
+    pub fn draw_line(mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
+        self.stream.push_str("${fmt_pdf_num(x1)} ${fmt_pdf_num(y1)} m ${fmt_pdf_num(x2)} ${fmt_pdf_num(y2)} l S\n")
+    }
+
+    /// Draws a stroked rectangle (`re S`).
+    pub fn draw_rect(mut self, x: f64, y: f64, w: f64, h: f64) {
+        self.stream.push_str("${fmt_pdf_num(x)} ${fmt_pdf_num(y)} ${fmt_pdf_num(w)} ${fmt_pdf_num(h)} re S\n")
+    }
+
+    /// Draws a filled rectangle (`re f`).
+    pub fn fill_rect(mut self, x: f64, y: f64, w: f64, h: f64) {
+        self.stream.push_str("${fmt_pdf_num(x)} ${fmt_pdf_num(y)} ${fmt_pdf_num(w)} ${fmt_pdf_num(h)} re f\n")
+    }
+}
+
+impl PdfDocument {
+    @sanctuary
+    pub fn new(title: str) -> PdfDocument {
+        PdfDocument {
+            title: title.clone(),
+            pages: Vec.new(),
+        }
+    }
+
+    pub fn add_page(mut self, page: PdfPage) {
+        self.pages.push(page)
+    }
+
+    @sanctuary
+    pub fn page_count(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        let n = self.pages.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+
+    /// Serializes the complete PDF 1.4 binary document with exact byte-offset `xref` table.
+    @sanctuary
+    pub fn build(self) -> Bytes {
+        let mut out = Bytes.new()
+        let mut offsets: Vec<i64> = Vec.new()
+
+        // PDF 1.4 Header
+        out.extend(Bytes.from_str("%PDF-1.4\n"))
+
+        let pcount = self.pages.len().to_i64()
+
+        // Object 1: Catalog
+        offsets.push(out.len().to_i64())
+        out.extend(Bytes.from_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"))
+
+        // Object 2: Pages Tree (Kids are object IDs 5, 7, 9, ...)
+        let mut kids = ""
+        let mut pi = 0
+        while pi < pcount invariant { pi >= 0 && pi <= pcount } {
+            let page_obj_id = 5 + pi * 2
+            if pi > 0 {
+                kids.push_str(" ")
+            }
+            kids.push_str("${page_obj_id} 0 R")
+            pi += 1
+        }
+        offsets.push(out.len().to_i64())
+        out.extend(Bytes.from_str("2 0 obj\n<< /Type /Pages /Kids [ ${kids} ] /Count ${pcount} >>\nendobj\n"))
+
+        // Object 3: Type1 Font /F1 (Helvetica)
+        offsets.push(out.len().to_i64())
+        out.extend(Bytes.from_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"))
+
+        // Object 4: Type1 Font /F2 (Helvetica-Bold)
+        offsets.push(out.len().to_i64())
+        out.extend(Bytes.from_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n"))
+
+        // Page Objects (5, 7, ...) & Content Streams (6, 8, ...)
+        let mut idx = 0
+        while idx < pcount invariant { idx >= 0 && idx <= pcount } {
+            let page = self.pages[idx]
+            let page_id = 5 + idx * 2
+            let content_id = 6 + idx * 2
+            let stream_bytes = Bytes.from_str(page.stream)
+            let stream_len = stream_bytes.len().to_i64()
+            let needs_eol = stream_len > 0 && (stream_bytes[stream_len - 1].to_i64() & 0xFF) != 10
+
+            // Page object
+            offsets.push(out.len().to_i64())
+            let page_dict = "${page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${page.width} ${page.height}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${content_id} 0 R >>\nendobj\n"
+            out.extend(Bytes.from_str(page_dict))
+
+            // Content stream object (PDF 1.4 §3.2.7: EOL before endstream, excluded from /Length)
+            offsets.push(out.len().to_i64())
+            out.extend(Bytes.from_str("${content_id} 0 obj\n<< /Length ${stream_len} >>\nstream\n"))
+            out.extend(stream_bytes)
+            if needs_eol {
+                out.extend(Bytes.from_str("\nendstream\nendobj\n"))
+            } else {
+                out.extend(Bytes.from_str("endstream\nendobj\n"))
+            }
+
+            idx += 1
+        }
+
+        // Document Info dictionary object (emits PdfDocument.title)
+        let info_id = 5 + pcount * 2
+        offsets.push(out.len().to_i64())
+        let info_dict = "${info_id} 0 obj\n<< /Title (${pdf_escape_text(self.title)}) >>\nendobj\n"
+        out.extend(Bytes.from_str(info_dict))
+
+        // Cross-Reference Table (xref)
+        let xref_offset = out.len().to_i64()
+        let obj_count = offsets.len().to_i64()
+        let total_entries = obj_count + 1
+
+        out.extend(Bytes.from_str("xref\n0 ${total_entries}\n"))
+        // Entry 0: free head (exact 20 bytes)
+        out.extend(Bytes.from_str("0000000000 65535 f \n"))
+
+        let mut oi = 0
+        while oi < obj_count invariant { oi >= 0 && oi <= obj_count } {
+            let off = offsets[oi]
+            let safe_off = if off < 0 { 0 } else if off >= 10000000000 { 0 } else { off }
+            let entry = "${format_xref_offset(safe_off)} 00000 n \n"
+            out.extend(Bytes.from_str(entry))
+            oi += 1
+        }
+
+        // Trailer & startxref & %%EOF
+        let trailer = "trailer\n<< /Size ${total_entries} /Root 1 0 R /Info ${info_id} 0 R >>\nstartxref\n${xref_offset}\n%%EOF\n"
+        out.extend(Bytes.from_str(trailer))
+        out
+    }
+}
+
+// ============================================================================
+// Binary PDF 1.4 XRef Byte-Offset Verifier (@sanctuary)
+// ============================================================================
+
+@sanctuary
+fn bytes_starts_with_ascii(data: Bytes, offset: i64, pat: str) -> bool
+    requires { offset >= 0 }
+{
+    let pb = Bytes.from_str(pat)
+    let plen = pb.len().to_i64()
+    let n = data.len().to_i64()
+    if offset + plen > n {
+        return false
+    }
+    let mut i = 0
+    while i < plen invariant { i >= 0 && i <= plen } {
+        if data[offset + i] != pb[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn bytes_ascii_slice(data: Bytes, start: i64, len: i64) -> str
+    requires { start >= 0, len >= 0 }
+{
+    let n = data.len().to_i64()
+    if start + len > n {
+        return ""
+    }
+    let mut out = ""
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        let b = data[start + i].to_i64() & 0xFF
+        if b < 128 {
+            out.push_str(b.to_char().to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn parse_uint_ascii(s: str) -> Result<i64, str> {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return Result.Err("pdf: empty integer field")
+    }
+    let mut acc: i64 = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let c = chars[i].to_i64()
+        if c < 48 || c > 57 {
+            return Result.Err("pdf: non-digit in integer field")
+        }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    Result.Ok(acc)
+}
+
+@sanctuary
+fn find_sub_ascii(data: Bytes, pat: str) -> i64 {
+    let n = data.len().to_i64()
+    let pb = Bytes.from_str(pat)
+    let plen = pb.len().to_i64()
+    if plen == 0 || plen > n {
+        return -1
+    }
+    let mut pos = n - plen
+    while pos >= 0 invariant { pos >= -1 && pos <= n - plen } {
+        let mut matched = true
+        let mut i = 0
+        while i < plen invariant { i >= 0 && i <= plen } {
+            if data[pos + i] != pb[i] {
+                matched = false
+                break
+            }
+            i += 1
+        }
+        if matched {
+            return pos
+        }
+        pos -= 1
+    }
+    -1
+}
+
+/// Independently verifies a binary PDF 1.4 document:
+/// - Checks `%PDF-1.4\n` header and `%%EOF` trailer
+/// - Parses `startxref` and jumps to the exact `xref` byte offset
+/// - Verifies EVERY indirect object's 10-digit xref byte offset points to `<id> 0 obj`
+@sanctuary
+pub fn verify_pdf_xref(pdf: Bytes) -> Result<PdfXrefReport, str> {
+    let n = pdf.len().to_i64()
+    if !bytes_starts_with_ascii(pdf, 0, "%PDF-1.4\n") {
+        return Result.Err("pdf: missing %PDF-1.4 header")
+    }
+    if find_sub_ascii(pdf, "%%EOF") < 0 {
+        return Result.Err("pdf: missing %%EOF marker")
+    }
+
+    let sxref_pos = find_sub_ascii(pdf, "startxref\n")
+    if sxref_pos < 0 {
+        return Result.Err("pdf: missing startxref")
+    }
+    let num_start = sxref_pos + 10
+    let mut num_end = num_start + 0
+    while num_end < n invariant { num_end >= num_start } {
+        let b = pdf[num_end].to_i64() & 0xFF
+        if b == 10 || b == 13 {
+            break
+        }
+        num_end += 1
+    }
+    let xref_off = match parse_uint_ascii(bytes_ascii_slice(pdf, num_start, num_end - num_start)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+
+    if xref_off < 0 || !bytes_starts_with_ascii(pdf, xref_off, "xref\n0 ") {
+        return Result.Err("pdf: startxref does not point to valid xref table")
+    }
+
+    // Parse entry count after "xref\n0 "
+    let cnt_start = xref_off + 7
+    let mut cnt_end = cnt_start + 0
+    while cnt_end < n invariant { cnt_end >= cnt_start } {
+        if (pdf[cnt_end].to_i64() & 0xFF) == 10 {
+            break
+        }
+        cnt_end += 1
+    }
+    let total_entries = match parse_uint_ascii(bytes_ascii_slice(pdf, cnt_start, cnt_end - cnt_start)) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    if total_entries < 5 {
+        return Result.Err("pdf: xref must contain at least Catalog, Pages, Fonts, and free entry")
+    }
+
+    // Check entry 0 ("0000000000 65535 f \n")
+    let table_start = cnt_end + 1
+    if !bytes_starts_with_ascii(pdf, table_start, "0000000000 65535 f \n") {
+        return Result.Err("pdf: invalid xref free entry 0")
+    }
+
+    // Check every object entry 1..(total_entries-1) (20 bytes each)
+    let obj_count = total_entries - 1
+    let mut obj_id = 1
+    while obj_id <= obj_count invariant { obj_id >= 1 && obj_id <= obj_count + 1 } {
+        let row_pos = table_start + obj_id * 20
+        if row_pos + 20 > n {
+            return Result.Err("pdf: truncated xref table row")
+        }
+        let off_str = bytes_ascii_slice(pdf, row_pos, 10)
+        let obj_off = match parse_uint_ascii(off_str) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        if !bytes_starts_with_ascii(pdf, row_pos + 10, " 00000 n \n") {
+            return Result.Err("pdf: malformed xref in-use entry suffix")
+        }
+        // Verify exact byte offset points to "<obj_id> 0 obj\n"
+        let expected_hdr = "${obj_id} 0 obj\n"
+        if obj_off < 0 || !bytes_starts_with_ascii(pdf, obj_off, expected_hdr) {
+            return Result.Err("pdf: xref byte offset does not point to matching object header")
+        }
+        obj_id += 1
+    }
+
+    let has_info = find_sub_ascii(pdf, "/Info ") >= 0
+    let base_objs = if has_info { 5 } else { 4 }
+    let page_count = if obj_count >= base_objs { (obj_count - base_objs) / 2 } else { 0 }
+    Result.Ok(PdfXrefReport {
+        object_count: obj_count,
+        page_count: page_count,
+        xref_offset: xref_off,
+        total_bytes: n,
+    })
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "pdf literal escaping and 10-digit xref offset formatting" {
+    assert pdf_escape_text("Hello (Stone) \\ PDF") == "Hello \\(Stone\\) \\\\ PDF"
+    assert format_xref_offset(0) == "0000000000"
+    assert format_xref_offset(9) == "0000000009"
+    assert format_xref_offset(12345) == "0000012345"
+    assert fmt_pdf_num(72.0) == "72"
+    assert fmt_pdf_num(12.5) == "12.5"
+    assert fmt_pdf_num(0.25) == "0.25"
+}
+
+test "pdf 1.4 single-page document with text and vector graphics passes xref verifier" {
+    let mut doc = PdfDocument.new("Stone Architecture Report")
+    let mut p1 = PdfPage.letter()
+    p1.set_fill_rgb(0.95, 0.95, 0.98)
+    p1.fill_rect(50.0, 680.0, 512.0, 60.0)
+    p1.set_stroke_rgb(0.15, 0.25, 0.45)
+    p1.set_line_width(1.5)
+    p1.draw_rect(50.0, 680.0, 512.0, 60.0)
+    p1.set_fill_rgb(0.1, 0.1, 0.2)
+    p1.draw_bold_text(72.0, 710.0, 20.0, "Stone Systems Language (PDF 1.4)")
+    p1.draw_line(72.0, 698.0, 540.0, 698.0)
+    p1.draw_text(72.0, 650.0, 12.0, "Generated purely in @sanctuary Stone with exact xref byte offsets.")
+    doc.add_page(p1)
+
+    let pdf_bytes = doc.build()
+    assert bytes_starts_with_ascii(pdf_bytes, 0, "%PDF-1.4\n")
+    assert find_sub_ascii(pdf_bytes, "/BaseFont /Helvetica") > 0
+    assert find_sub_ascii(pdf_bytes, "BT /F2 20 Tf") > 0
+    assert find_sub_ascii(pdf_bytes, "re f\n") > 0
+    assert find_sub_ascii(pdf_bytes, "re S\n") > 0
+    assert find_sub_ascii(pdf_bytes, "l S\n") > 0
+    assert find_sub_ascii(pdf_bytes, "/Title (Stone Architecture Report)") > 0
+    assert find_sub_ascii(pdf_bytes, "/Info 7 0 R") > 0
+
+    // 4 base objects + 1*2 (Page + Contents) + 1 Info = 7 indirect objects
+    let ok = match verify_pdf_xref(pdf_bytes) {
+        Result.Ok(rep) => rep.object_count == 7 && rep.page_count == 1 && rep.xref_offset > 0,
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "pdf 1.4 multi-page document verifies all page and stream xref offsets" {
+    let mut doc = PdfDocument.new("Multi-Page Treatise")
+
+    let mut p1 = PdfPage.a4()
+    p1.draw_bold_text(50.0, 780.0, 18.0, "Page 1: Foundations")
+    p1.draw_text(50.0, 750.0, 11.0, "Super hanc petram aedificabo.")
+    doc.add_page(p1)
+
+    let mut p2 = PdfPage.a4()
+    p2.draw_bold_text(50.0, 780.0, 18.0, "Page 2: Verification")
+    p2.draw_rect(50.0, 600.0, 495.0, 120.0)
+    p2.draw_text(64.0, 680.0, 11.0, "Every xref byte offset is checked at the binary level.")
+    doc.add_page(p2)
+
+    let mut p3 = PdfPage.letter()
+    p3.draw_text(72.0, 720.0, 14.0, "Page 3: Conclusion (A4 + Letter mixed MediaBox)")
+    doc.add_page(p3)
+
+    assert doc.page_count() == 3
+    let bytes = doc.build()
+    // 4 base objects (Catalog, Pages, F1, F2) + 3 * 2 (Page + Contents) + 1 Info = 11 indirect objects
+    let ok = match verify_pdf_xref(bytes) {
+        Result.Ok(rep) => rep.object_count == 11 && rep.page_count == 3 && rep.total_bytes == bytes.len().to_i64(),
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "pdf emits escaped Info title and guarantees EOL before endstream" {
+    let mut doc = PdfDocument.new("Spec (v1.4) \\ Notes")
+    let raw_page = PdfPage {
+        width: 612,
+        height: 792,
+        stream: "0 0 10 10 re S",
+    }
+    doc.add_page(raw_page)
+    let bytes = doc.build()
+    assert find_sub_ascii(bytes, "/Title (Spec \\(v1.4\\) \\\\ Notes)") > 0
+    assert find_sub_ascii(bytes, "/Length 14") > 0
+    assert find_sub_ascii(bytes, "0 0 10 10 re S\nendstream\n") > 0
+    let ok = match verify_pdf_xref(bytes) {
+        Result.Ok(rep) => rep.object_count == 7 && rep.page_count == 1,
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "pdf xref verifier rejects corrupted byte offset" {
+    let mut doc = PdfDocument.new("Tamper Test")
+    let mut p = PdfPage.letter()
+    p.draw_text(72.0, 720.0, 12.0, "Integrity check")
+    doc.add_page(p)
+    let raw = doc.build()
+
+    // Corrupt a byte right in the xref table
+    let xref_idx = find_sub_ascii(raw, "00000 n \n")
+    assert xref_idx > 10
+    let target = xref_idx - 1
+    let n = raw.len().to_i64()
+    let mut tampered = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i == target {
+            let cur = raw[i].to_i64() & 0xFF
+            let repl = if cur == 57 { 48 } else { cur + 1 }
+            tampered.push(repl.to_u8())
+        } else {
+            tampered.push(raw[i])
+        }
+        i += 1
+    }
+    assert verify_pdf_xref(tampered).is_err()
+}

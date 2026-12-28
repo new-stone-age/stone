@@ -1,0 +1,997 @@
+/// Stone First-Party Package — Git Object Store & Repository Primitives (`pkg.git`)
+///
+/// Pure-Stone Git plumbing engine over `Bytes` and Stone's `Fs` office (`entrust { MemFs }`):
+/// - **SHA-1** (NIST FIPS 180-4), verified against official vectors:
+///   - `""` -> `da39a3ee5e6b4b0d3255bfef95601890afd80709`
+///   - `"abc"` -> `a9993e364706816aba3e25717850c26c9cd0d89d`
+/// - **Git Object Framing** (`"<type> <size>\0<payload>"`) with exact `git hash-object` parity:
+///   - blob `"hello\n"` -> `ce013625030ba8dba906f756967f9e9ca394464a`
+/// - **Binary Tree & Commit Codecs**: sorted Git tree entries (`"<mode> <name>\0<20B raw oid>"`)
+///   and structured commits (`tree`, multiple `parent`s, `author`, `committer`, message)
+/// - **Zlib-Framed Loose Object Store** (`objects/XX/YYYY...`) backed by `Fs` (`MemFs`),
+///   verifying Adler-32 checksums AND SHA-1 content hashes on every read
+/// - **Commit Ancestry Walk**: DAG-safe BFS traversal across linear and merge commit histories
+
+// ============================================================================
+// Constants & 32-Bit Word / Hex Helpers (@sanctuary)
+// ============================================================================
+
+const MASK32: i64 = 0xFFFFFFFF
+const ADLER_MOD: i64 = 65521
+
+@sanctuary
+fn u32_add(a: i64, b: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let v = ((a & MASK32) + (b & MASK32)) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+@sanctuary
+fn u32_rotl(x: i64, n: i64) -> i64
+    requires { n > 0, n < 32 }
+    ensures { r => r >= 0 }
+{
+    let v = x & MASK32
+    let out = (((v << n) & MASK32) | (v >> (32 - n))) & MASK32
+    if out < 0 { 0 } else { out }
+}
+
+@sanctuary
+fn u32_not(x: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    let v = (x ^ MASK32) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+@sanctuary
+fn u32_to_be_bytes(word: i64) -> Bytes {
+    let w = word & MASK32
+    let mut out = Bytes.new()
+    out.push(((w >> 24) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push((w & 0xFF).to_u8())
+    out
+}
+
+@sanctuary
+fn read_u32_be(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    let v = ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+@sanctuary
+fn hex_nibble(n: i64) -> str
+    requires { n >= 0, n <= 15 }
+{
+    if n == 0 { "0" }
+    else if n == 1 { "1" }
+    else if n == 2 { "2" }
+    else if n == 3 { "3" }
+    else if n == 4 { "4" }
+    else if n == 5 { "5" }
+    else if n == 6 { "6" }
+    else if n == 7 { "7" }
+    else if n == 8 { "8" }
+    else if n == 9 { "9" }
+    else if n == 10 { "a" }
+    else if n == 11 { "b" }
+    else if n == 12 { "c" }
+    else if n == 13 { "d" }
+    else if n == 14 { "e" }
+    else { "f" }
+}
+
+@sanctuary
+fn hex_char_val(c: char) -> i64 {
+    let code = c.to_i64()
+    if code >= 48 && code <= 57 {
+        code - 48
+    } else if code >= 97 && code <= 102 {
+        code - 87
+    } else if code >= 65 && code <= 70 {
+        code - 55
+    } else {
+        -1
+    }
+}
+
+@sanctuary
+pub fn bytes_to_hex(data: Bytes) -> str {
+    let n = data.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = data[i].to_i64() & 0xFF
+        let hi = (b >> 4) & 0x0F
+        let lo = b & 0x0F
+        out.push_str(hex_nibble(hi))
+        out.push_str(hex_nibble(lo))
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn hex_to_bytes(hex: str) -> Result<Bytes, str> {
+    let chars = hex.chars()
+    let n = chars.len().to_i64()
+    if n % 2 != 0 {
+        return Result.Err("git: hex string must have even length")
+    }
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let hi = hex_char_val(chars[i])
+        let lo = hex_char_val(chars[i + 1])
+        if hi < 0 || lo < 0 {
+            return Result.Err("git: invalid hex character")
+        }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    Result.Ok(out)
+}
+
+@sanctuary
+pub fn bytes_eq(a: Bytes, b: Bytes) -> bool {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    if na != nb {
+        return false
+    }
+    let mut i = 0
+    while i < na invariant { i >= 0 && i <= na } {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn bytes_to_ascii_str(data: Bytes, start: i64, end: i64) -> str
+    requires { start >= 0, end >= start }
+{
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        let b = data[i].to_i64() & 0xFF
+        if b < 128 {
+            out.push_str(b.to_char().to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn compare_str(a: str, b: str) -> i64
+    ensures { r => r >= -1 && r <= 1 }
+{
+    let ac = a.chars()
+    let bc = b.chars()
+    let al = ac.len().to_i64()
+    let bl = bc.len().to_i64()
+    let min_len = if al < bl { al + 0 } else { bl + 0 }
+    let mut i = 0
+    while i < min_len invariant { i >= 0 && i <= min_len } {
+        let ca = ac[i].to_i64()
+        let cb = bc[i].to_i64()
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i += 1
+    }
+    if al < bl { -1 } else if al > bl { 1 } else { 0 }
+}
+
+// ============================================================================
+// Pure-Stone SHA-1 (NIST FIPS 180-4)
+// ============================================================================
+
+/// Computes the 20-byte FIPS 180-4 SHA-1 digest of `data`.
+@sanctuary
+pub fn sha1_bytes(data: Bytes) -> Bytes {
+    let orig_len = data.len().to_i64()
+    let bit_len = orig_len * 8
+
+    // Pad message: data || 0x80 || 0x00* || u64_be(bit_len) to multiple of 64 bytes
+    let mut padded = data.clone()
+    padded.push(0x80u8)
+    while (padded.len().to_i64() % 64) != 56 invariant { padded.len().to_i64() >= 0 } {
+        padded.push(0x00u8)
+    }
+    let hi_bits = (bit_len >> 32) & MASK32
+    let lo_bits = bit_len & MASK32
+    padded.extend(u32_to_be_bytes(hi_bits))
+    padded.extend(u32_to_be_bytes(lo_bits))
+
+    let mut h0: i64 = 0x67452301
+    let mut h1: i64 = 0xEFCDAB89
+    let mut h2: i64 = 0x98BADCFE
+    let mut h3: i64 = 0x10325476
+    let mut h4: i64 = 0xC3D2E1F0
+
+    let total_len = padded.len().to_i64()
+    let mut chunk = 0
+    while chunk < total_len invariant { chunk >= 0 && chunk <= total_len } {
+        let mut w: Vec<i64> = Vec.new()
+        let mut t = 0
+        while t < 16 invariant { t >= 0 && t <= 16 } {
+            w.push(read_u32_be(padded.clone(), chunk + t * 4))
+            t += 1
+        }
+        let mut t2 = 16
+        while t2 < 80 invariant { t2 >= 16 && t2 <= 80 } {
+            let x = (w[t2 - 3] ^ w[t2 - 8] ^ w[t2 - 14] ^ w[t2 - 16]) & MASK32
+            w.push(u32_rotl(x, 1))
+            t2 += 1
+        }
+
+        let mut a = h0 + 0
+        let mut b = h1 + 0
+        let mut c = h2 + 0
+        let mut d = h3 + 0
+        let mut e = h4 + 0
+
+        let mut r = 0
+        while r < 80 invariant { r >= 0 && r <= 80 } {
+            let mut f: i64 = 0
+            let mut k: i64 = 0
+            if r < 20 {
+                f = ((b & c) | (u32_not(b) & d)) & MASK32
+                k = 0x5A827999
+            } else if r < 40 {
+                f = (b ^ c ^ d) & MASK32
+                k = 0x6ED9EBA1
+            } else if r < 60 {
+                f = ((b & c) | (b & d) | (c & d)) & MASK32
+                k = 0x8F1BBCDC
+            } else {
+                f = (b ^ c ^ d) & MASK32
+                k = 0xCA62C1D6
+            }
+
+            let temp = u32_add(u32_add(u32_add(u32_rotl(a, 5), f), u32_add(e, k)), w[r])
+            e = d + 0
+            d = c + 0
+            c = u32_rotl(b, 30)
+            b = a + 0
+            a = temp + 0
+            r += 1
+        }
+
+        h0 = u32_add(h0, a)
+        h1 = u32_add(h1, b)
+        h2 = u32_add(h2, c)
+        h3 = u32_add(h3, d)
+        h4 = u32_add(h4, e)
+        chunk += 64
+    }
+
+    let mut digest = Bytes.new()
+    digest.extend(u32_to_be_bytes(h0))
+    digest.extend(u32_to_be_bytes(h1))
+    digest.extend(u32_to_be_bytes(h2))
+    digest.extend(u32_to_be_bytes(h3))
+    digest.extend(u32_to_be_bytes(h4))
+    digest
+}
+
+/// Computes the 40-character lowercase hex SHA-1 digest of `data`.
+@sanctuary
+pub fn sha1_hex(data: Bytes) -> str {
+    bytes_to_hex(sha1_bytes(data))
+}
+
+/// Computes the 40-character lowercase hex SHA-1 digest of UTF-8 string `s`.
+@sanctuary
+pub fn sha1_str(s: str) -> str {
+    sha1_hex(Bytes.from_str(s))
+}
+
+// ============================================================================
+// RFC 1950 Zlib Stored-Block Framing (Standard Git Loose Object Wrapper)
+// ============================================================================
+
+@sanctuary
+fn adler32(data: Bytes) -> i64
+    ensures { r => r >= 0 }
+{
+    let n = data.len().to_i64()
+    let mut s1: i64 = 1
+    let mut s2: i64 = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n && s1 >= 0 && s2 >= 0 } {
+        let b = data[i].to_i64() & 0xFF
+        s1 = (s1 + b) % ADLER_MOD
+        s2 = (s2 + s1) % ADLER_MOD
+        i += 1
+    }
+    let res = ((s2 << 16) | s1) & MASK32
+    if res < 0 { 0 } else { res }
+}
+
+@sanctuary
+fn zlib_wrap_stored(data: Bytes) -> Bytes {
+    let n = data.len().to_i64()
+    let mut out = Bytes.new()
+    out.push(0x78u8)
+    out.push(0x01u8)
+
+    if n == 0 {
+        out.push(0x01u8)
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0xFFu8)
+        out.push(0xFFu8)
+    } else {
+        let mut offset = 0
+        while offset < n invariant { offset >= 0 && offset <= n } {
+            let rem = n - offset
+            let blk = if rem > 65535 { 65535 } else { rem }
+            let is_final = if offset + blk >= n { 1 } else { 0 }
+            let nlen = (blk ^ 0xFFFF) & 0xFFFF
+            out.push(is_final.to_u8())
+            out.push((blk & 0xFF).to_u8())
+            out.push(((blk >> 8) & 0xFF).to_u8())
+            out.push((nlen & 0xFF).to_u8())
+            out.push(((nlen >> 8) & 0xFF).to_u8())
+            let mut k = 0
+            while k < blk invariant { k >= 0 && k <= blk } {
+                out.push(data[offset + k])
+                k += 1
+            }
+            offset += blk
+        }
+    }
+    out.extend(u32_to_be_bytes(adler32(data)))
+    out
+}
+
+@sanctuary
+fn zlib_unwrap_stored(frame: Bytes) -> Result<Bytes, str> {
+    let n = frame.len().to_i64()
+    if n < 6 {
+        return Result.Err("git: truncated loose object zlib stream")
+    }
+    let cmf = frame[0].to_i64() & 0xFF
+    let flg = frame[1].to_i64() & 0xFF
+    if cmf != 0x78 || ((cmf * 256 + flg) % 31) != 0 {
+        return Result.Err("git: invalid zlib header on loose object")
+    }
+    let payload_end = n - 4
+    let mut pos = 2
+    let mut out = Bytes.new()
+    let mut done = false
+    while !done invariant { pos >= 2 } {
+        if pos + 5 > payload_end {
+            return Result.Err("git: truncated zlib stored block")
+        }
+        let hdr = frame[pos].to_i64() & 0xFF
+        let bfinal = hdr & 1
+        let btype = (hdr >> 1) & 3
+        if btype != 0 {
+            return Result.Err("git: expected stored zlib block")
+        }
+        let blen = (frame[pos + 1].to_i64() & 0xFF) | ((frame[pos + 2].to_i64() & 0xFF) << 8)
+        let nlen = (frame[pos + 3].to_i64() & 0xFF) | ((frame[pos + 4].to_i64() & 0xFF) << 8)
+        if ((blen ^ 0xFFFF) & 0xFFFF) != nlen {
+            return Result.Err("git: zlib LEN/NLEN mismatch")
+        }
+        pos += 5
+        if pos + blen > payload_end {
+            return Result.Err("git: truncated zlib block data")
+        }
+        let mut k = 0
+        while k < blen invariant { k >= 0 && k <= blen } {
+            out.push(frame[pos + k])
+            k += 1
+        }
+        pos += blen
+        if bfinal == 1 {
+            done = true
+        }
+    }
+    let expected = read_u32_be(frame, payload_end)
+    if expected != adler32(out.clone()) {
+        return Result.Err("git: Adler-32 checksum mismatch on loose object")
+    }
+    Result.Ok(out)
+}
+
+// ============================================================================
+// Git Object Framing, Tree & Commit Codecs
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct GitObject {
+    pub kind: str,
+    pub payload: Bytes,
+    pub oid: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct TreeEntry {
+    pub mode: str,
+    pub name: str,
+    pub oid: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct GitCommit {
+    pub tree: str,
+    pub parents: Vec<str>,
+    pub author: str,
+    pub committer: str,
+    pub message: str,
+}
+
+/// Frames a raw Git object: `"<kind> <byte_len>\0<payload>"`.
+@sanctuary
+pub fn frame_git_object(kind: str, payload: Bytes) -> Bytes {
+    let plen = payload.len().to_i64()
+    let mut out = Bytes.from_str("${kind} ${plen}")
+    out.push(0u8)
+    out.extend(payload)
+    out
+}
+
+/// Computes the exact Git SHA-1 Object ID (OID) for `kind` and `payload`.
+@sanctuary
+pub fn hash_git_object(kind: str, payload: Bytes) -> str {
+    sha1_hex(frame_git_object(kind, payload))
+}
+
+/// Exact `git hash-object` equivalent for a UTF-8 blob string.
+/// Verified parity: `hash_blob_str("hello\n") == "ce013625030ba8dba906f756967f9e9ca394464a"`.
+@sanctuary
+pub fn hash_blob_str(content: str) -> str {
+    hash_git_object("blob", Bytes.from_str(content))
+}
+
+/// Parses a framed Git object `"<kind> <len>\0<payload>"`, verifying byte length & computing OID.
+@sanctuary
+pub fn parse_git_object(framed: Bytes) -> Result<GitObject, str> {
+    let n = framed.len().to_i64()
+    let mut nul_pos = -1
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if (framed[i].to_i64() & 0xFF) == 0 {
+            nul_pos = i
+            break
+        }
+        i += 1
+    }
+    if nul_pos < 3 {
+        return Result.Err("git: missing NUL header terminator in object")
+    }
+    let header = bytes_to_ascii_str(framed.clone(), 0, nul_pos)
+    let parts = header.split(" ")
+    if parts.len().to_i64() != 2 {
+        return Result.Err("git: malformed object header")
+    }
+    let kind = parts[0]
+    let declared_len = match parts[1].parse_i64() {
+        Result.Ok(v) => v,
+        Result.Err(_) => { return Result.Err("git: invalid object length in header") }
+    }
+    let payload_start = nul_pos + 1
+    let actual_len = n - payload_start
+    if actual_len != declared_len {
+        return Result.Err("git: object payload length mismatch")
+    }
+
+    let mut payload = Bytes.new()
+    let mut k = 0
+    while k < actual_len invariant { k >= 0 && k <= actual_len } {
+        payload.push(framed[payload_start + k])
+        k += 1
+    }
+
+    let oid = sha1_hex(framed)
+    Result.Ok(GitObject {
+        kind: kind,
+        payload: payload,
+        oid: oid,
+    })
+}
+
+@sanctuary
+fn sort_tree_entries(entries: Vec<TreeEntry>) -> Vec<TreeEntry> {
+    let mut out = entries.clone()
+    let n = out.len().to_i64()
+    let mut i = 1
+    while i < n invariant { i >= 1 } {
+        let key_e = out[i]
+        let mut j = i
+        while j > 0 invariant { j >= 0 } {
+            let prev = out[j - 1]
+            if compare_str(prev.name, key_e.name) > 0 {
+                out.set(j, prev)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out.set(j, key_e)
+        i += 1
+    }
+    out
+}
+
+/// Encodes entries into Git's binary tree format (`"<mode> <name>\0<20B raw sha1>"`), sorted by name.
+@sanctuary
+pub fn encode_tree(entries: Vec<TreeEntry>) -> Result<Bytes, str> {
+    let sorted = sort_tree_entries(entries)
+    let n = sorted.len().to_i64()
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let e = sorted[i]
+        let raw_oid = match hex_to_bytes(e.oid) {
+            Result.Ok(b) => b,
+            Result.Err(err) => { return Result.Err(err) }
+        }
+        if raw_oid.len().to_i64() != 20 {
+            return Result.Err("git: tree entry OID must be 20 bytes (40 hex chars)")
+        }
+        out.extend(Bytes.from_str("${e.mode} ${e.name}"))
+        out.push(0u8)
+        out.extend(raw_oid)
+        i += 1
+    }
+    Result.Ok(out)
+}
+
+/// Parses a binary Git tree object payload back into `Vec<TreeEntry>`.
+@sanctuary
+pub fn parse_tree(payload: Bytes) -> Result<Vec<TreeEntry>, str> {
+    let n = payload.len().to_i64()
+    let mut entries: Vec<TreeEntry> = Vec.new()
+    let mut pos = 0
+
+    while pos < n invariant { pos >= 0 && pos <= n } {
+        let mut sp = -1
+        let mut i = pos + 0
+        while i < n invariant { i >= pos && i <= n } {
+            if (payload[i].to_i64() & 0xFF) == 32 {
+                sp = i
+                break
+            }
+            i += 1
+        }
+        if sp < 0 {
+            return Result.Err("git: malformed tree entry (missing space)")
+        }
+        let mut nul = -1
+        let mut j = sp + 1
+        while j < n invariant { j >= sp && j <= n } {
+            if (payload[j].to_i64() & 0xFF) == 0 {
+                nul = j
+                break
+            }
+            j += 1
+        }
+        if nul < 0 || nul + 21 > n {
+            return Result.Err("git: truncated tree entry OID")
+        }
+        let mode = bytes_to_ascii_str(payload.clone(), pos, sp)
+        let name = bytes_to_ascii_str(payload.clone(), sp + 1, nul)
+        let mut raw_oid = Bytes.new()
+        let mut k = 0
+        while k < 20 invariant { k >= 0 && k <= 20 } {
+            raw_oid.push(payload[nul + 1 + k])
+            k += 1
+        }
+        entries.push(TreeEntry {
+            mode: mode,
+            name: name,
+            oid: bytes_to_hex(raw_oid),
+        })
+        pos = nul + 21
+    }
+    Result.Ok(entries)
+}
+
+/// Encodes a Git commit object payload (`tree`, `parent` lines, `author`, `committer`, blank line, message).
+@sanctuary
+pub fn encode_commit(c: GitCommit) -> Bytes {
+    let mut txt = "tree ${c.tree}\n"
+    let pn = c.parents.len().to_i64()
+    let mut i = 0
+    while i < pn invariant { i >= 0 && i <= pn } {
+        txt.push_str("parent ${c.parents[i]}\n")
+        i += 1
+    }
+    txt.push_str("author ${c.author}\n")
+    txt.push_str("committer ${c.committer}\n\n")
+    txt.push_str(c.message)
+    Bytes.from_str(txt)
+}
+
+/// Parses a Git commit payload into a structured `GitCommit`.
+@sanctuary
+pub fn parse_commit(payload: Bytes) -> Result<GitCommit, str> {
+    let txt = bytes_to_ascii_str(payload, 0, payload.len().to_i64())
+    let lines = txt.lines()
+    let n = lines.len().to_i64()
+
+    let mut tree = ""
+    let mut parents: Vec<str> = Vec.new()
+    let mut author = ""
+    let mut committer = ""
+    let mut msg_start = n + 0
+
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let line = lines[i]
+        if line.is_empty() {
+            msg_start = i + 1
+            break
+        }
+        if line.starts_with("tree ") {
+            let parts = line.split(" ")
+            if parts.len().to_i64() >= 2 { tree = parts[1] }
+        } else if line.starts_with("parent ") {
+            let parts = line.split(" ")
+            if parts.len().to_i64() >= 2 { parents.push(parts[1]) }
+        } else if line.starts_with("author ") {
+            let lc = line.chars()
+            let mut a = ""
+            let mut k = 7
+            while k < lc.len().to_i64() invariant { k >= 7 } {
+                a.push_str(lc[k].to_str())
+                k += 1
+            }
+            author = a
+        } else if line.starts_with("committer ") {
+            let lc = line.chars()
+            let mut cm = ""
+            let mut k = 10
+            while k < lc.len().to_i64() invariant { k >= 10 } {
+                cm.push_str(lc[k].to_str())
+                k += 1
+            }
+            committer = cm
+        }
+        i += 1
+    }
+
+    if tree.is_empty() {
+        return Result.Err("git: commit missing tree header")
+    }
+
+    let mut message = ""
+    let mut mi = msg_start + 0
+    while mi < n invariant { mi >= msg_start && mi <= n } {
+        if mi > msg_start {
+            message.push_str("\n")
+        }
+        message.push_str(lines[mi])
+        mi += 1
+    }
+
+    Result.Ok(GitCommit {
+        tree: tree,
+        parents: parents,
+        author: author,
+        committer: committer,
+        message: message,
+    })
+}
+
+// ============================================================================
+// Loose-Object Store & Commit Ancestry Walker over `Fs` (`entrust { MemFs }`)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct GitRepo {
+    pub git_dir: str,
+}
+
+@sanctuary
+fn oid_fanout_dir(git_dir: str, oid: str) -> str {
+    let chars = oid.chars()
+    if chars.len().to_i64() < 40 {
+        return "${git_dir}/objects/00"
+    }
+    let p0 = chars[0].to_str()
+    let p1 = chars[1].to_str()
+    "${git_dir}/objects/${p0}${p1}"
+}
+
+@sanctuary
+fn oid_object_path(git_dir: str, oid: str) -> str {
+    let chars = oid.chars()
+    let n = chars.len().to_i64()
+    if n < 40 {
+        return "${git_dir}/objects/00/invalid"
+    }
+    let mut rest = ""
+    let mut i = 2
+    while i < n invariant { i >= 2 && i <= n } {
+        rest.push_str(chars[i].to_str())
+        i += 1
+    }
+    let dir = oid_fanout_dir(git_dir, oid)
+    "${dir}/${rest}"
+}
+
+impl GitRepo {
+    /// Initializes a bare/standard `.git` directory layout on `Fs`.
+    pub fn init(git_dir: str) -> GitRepo
+        needs { Fs }
+        fails { IoError }
+    {
+        Fs.make_dir_all("${git_dir}/objects")
+        Fs.make_dir_all("${git_dir}/refs/heads")
+        Fs.write_text("${git_dir}/HEAD", "ref: refs/heads/main\n")
+        GitRepo { git_dir: git_dir.clone() }
+    }
+
+    /// Writes a zlib-framed Git loose object (`objects/XX/YYYY...`) and returns its 40-char SHA-1 OID.
+    pub fn write_object(self, kind: str, payload: Bytes) -> str
+        needs { Fs }
+        fails { IoError }
+    {
+        let framed = frame_git_object(kind, payload)
+        let oid = sha1_hex(framed.clone())
+        let dir = oid_fanout_dir(self.git_dir.clone(), oid.clone())
+        let path = oid_object_path(self.git_dir.clone(), oid.clone())
+        Fs.make_dir_all(dir)
+        let compressed = zlib_wrap_stored(framed)
+        Fs.write_bytes(path, compressed)
+        oid
+    }
+
+    /// Reads a loose object by OID, verifying zlib Adler-32 AND SHA-1 content hash integrity.
+    pub fn read_object(self, oid: str) -> Result<GitObject, str>
+        needs { Fs }
+        fails { IoError }
+    {
+        let path = oid_object_path(self.git_dir.clone(), oid.clone())
+        if !Fs.exists(path.clone()) {
+            return Result.Err("git: object not found: ${oid}")
+        }
+        let raw_zlib = Fs.read_bytes(path)
+        let framed = match zlib_unwrap_stored(raw_zlib) {
+            Result.Ok(b) => b,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let obj = match parse_git_object(framed) {
+            Result.Ok(o) => o,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        if obj.oid != oid {
+            return Result.Err("git: SHA-1 integrity mismatch for loose object")
+        }
+        Result.Ok(obj)
+    }
+
+    pub fn write_blob(self, data: Bytes) -> str
+        needs { Fs }
+        fails { IoError }
+    {
+        self.write_object("blob", data)
+    }
+
+    pub fn write_blob_str(self, content: str) -> str
+        needs { Fs }
+        fails { IoError }
+    {
+        self.write_object("blob", Bytes.from_str(content))
+    }
+
+    pub fn write_tree(self, entries: Vec<TreeEntry>) -> Result<str, str>
+        needs { Fs }
+        fails { IoError }
+    {
+        match encode_tree(entries) {
+            Result.Ok(payload) => Result.Ok(self.write_object("tree", payload)),
+            Result.Err(e) => Result.Err(e),
+        }
+    }
+
+    pub fn write_commit(self, commit: GitCommit) -> str
+        needs { Fs }
+        fails { IoError }
+    {
+        let payload = encode_commit(commit)
+        self.write_object("commit", payload)
+    }
+
+    pub fn update_ref(self, ref_path: str, oid: str)
+        needs { Fs }
+        fails { IoError }
+    {
+        Fs.write_text("${self.git_dir}/${ref_path}", "${oid}\n")
+    }
+
+    pub fn read_ref(self, ref_path: str) -> Option<str>
+        needs { Fs }
+        fails { IoError }
+    {
+        let full = "${self.git_dir}/${ref_path}"
+        if !Fs.exists(full.clone()) {
+            return Option.None
+        }
+        Option.Some(Fs.read_text(full).trim())
+    }
+
+    /// Walks commit ancestry starting from `start_oid` (BFS over commit DAG, deduplicating merge ancestors).
+    pub fn walk_ancestry(self, start_oid: str) -> Result<Vec<str>, str>
+        needs { Fs }
+        fails { IoError }
+    {
+        let mut order: Vec<str> = Vec.new()
+        let mut seen: Map<str, bool> = Map.new()
+        let mut queue: Vec<str> = Vec.new()
+
+        queue.push(start_oid.clone())
+        let _ = seen.insert(start_oid, true)
+
+        let mut head = 0
+        while head < queue.len().to_i64() invariant { head >= 0 } {
+            let cur_oid = queue[head]
+            head += 1
+
+            let obj = match self.read_object(cur_oid.clone()) {
+                Result.Ok(o) => o,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            if obj.kind != "commit" {
+                return Result.Err("git: ancestry walk encountered non-commit object")
+            }
+            let commit = match parse_commit(obj.payload) {
+                Result.Ok(c) => c,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            order.push(cur_oid)
+
+            let pn = commit.parents.len().to_i64()
+            let mut pi = 0
+            while pi < pn invariant { pi >= 0 && pi <= pn } {
+                let p_oid = commit.parents[pi]
+                if seen.get(p_oid.clone()).is_none() {
+                    let _ = seen.insert(p_oid.clone(), true)
+                    queue.push(p_oid)
+                }
+                pi += 1
+            }
+        }
+
+        Result.Ok(order)
+    }
+}
+
+// ============================================================================
+// Unit Tests (FIPS 180-4 SHA-1, Git Hash Parity, MemFs Loose Store & Ancestry)
+// ============================================================================
+
+test "git FIPS 180-4 SHA-1 vectors and exact git hash-object parity" {
+    // Official NIST FIPS 180-4 SHA-1 test vectors
+    assert sha1_str("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha1_str("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+
+    // Exact `printf 'hello\n' | git hash-object --stdin` parity!
+    assert hash_blob_str("hello\n") == "ce013625030ba8dba906f756967f9e9ca394464a"
+    // Exact empty blob hash (`git hash-object -t blob /dev/null`)!
+    assert hash_blob_str("") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+}
+
+test "git binary tree and commit roundtrip codecs" {
+    let blob_a = hash_blob_str("hello\n")
+    let blob_b = hash_blob_str("world\n")
+
+    let mut entries: Vec<TreeEntry> = Vec.new()
+    entries.push(TreeEntry { mode: "100644", name: "z.txt", oid: blob_b.clone() })
+    entries.push(TreeEntry { mode: "100644", name: "a.txt", oid: blob_a.clone() })
+
+    let tree_ok = match encode_tree(entries) {
+        Result.Ok(raw_tree) => match parse_tree(raw_tree) {
+            Result.Ok(parsed) => {
+                parsed.len().to_i64() == 2
+                    && parsed[0].name == "a.txt"
+                    && parsed[0].oid == blob_a
+                    && parsed[1].name == "z.txt"
+                    && parsed[1].oid == blob_b
+            }
+            Result.Err(_) => false,
+        },
+        Result.Err(_) => false,
+    }
+    assert tree_ok
+}
+
+test "git MemFs loose object store ref tracking and merge commit ancestry walk" {
+    entrust { MemFs } {
+        let ok = try {
+            let repo = GitRepo.init("/repo/.git")
+            let b1 = repo.write_blob_str("hello\n")
+            assert b1 == "ce013625030ba8dba906f756967f9e9ca394464a"
+
+            // Read back and verify loose object content & OID
+            let read_ok = match repo.read_object(b1.clone()) {
+                Result.Ok(obj) => obj.kind == "blob" && bytes_eq(obj.payload, Bytes.from_str("hello\n")),
+                Result.Err(_) => false,
+            }
+            assert read_ok
+
+            // Build a diamond commit DAG: c1 <- c2, c1 <- c3, (c2, c3) <- c4 (merge commit)
+            let mut t_entries: Vec<TreeEntry> = Vec.new()
+            t_entries.push(TreeEntry { mode: "100644", name: "hello.txt", oid: b1 })
+            let tree_oid = match repo.write_tree(t_entries) {
+                Result.Ok(id) => id,
+                Result.Err(_) => "",
+            }
+            assert tree_oid.chars().len().to_i64() == 40
+
+            let c1 = repo.write_commit(GitCommit {
+                tree: tree_oid.clone(),
+                parents: Vec.new(),
+                author: "Stone <dev@stone.dev> 1735000000 +0000",
+                committer: "Stone <dev@stone.dev> 1735000000 +0000",
+                message: "Initial commit\n",
+            })
+
+            let mut p_c1: Vec<str> = Vec.new()
+            p_c1.push(c1.clone())
+            let c2 = repo.write_commit(GitCommit {
+                tree: tree_oid.clone(),
+                parents: p_c1.clone(),
+                author: "Stone <dev@stone.dev> 1735000010 +0000",
+                committer: "Stone <dev@stone.dev> 1735000010 +0000",
+                message: "Feature branch A\n",
+            })
+            let c3 = repo.write_commit(GitCommit {
+                tree: tree_oid.clone(),
+                parents: p_c1,
+                author: "Stone <dev@stone.dev> 1735000020 +0000",
+                committer: "Stone <dev@stone.dev> 1735000020 +0000",
+                message: "Feature branch B\n",
+            })
+
+            let mut p_merge: Vec<str> = Vec.new()
+            p_merge.push(c2.clone())
+            p_merge.push(c3.clone())
+            let c4 = repo.write_commit(GitCommit {
+                tree: tree_oid,
+                parents: p_merge,
+                author: "Stone <dev@stone.dev> 1735000030 +0000",
+                committer: "Stone <dev@stone.dev> 1735000030 +0000",
+                message: "Merge branches A and B\n",
+            })
+
+            repo.update_ref("refs/heads/main", c4.clone())
+            assert repo.read_ref("refs/heads/main") == Option.Some(c4.clone())
+
+            // Walk ancestry from merge commit c4 -> must visit c4, c2, c3, c1 (4 unique commits!)
+            let walk_ok = match repo.walk_ancestry(c4.clone()) {
+                Result.Ok(chain) => {
+                    chain.len().to_i64() == 4
+                        && chain[0] == c4
+                        && chain[1] == c2
+                        && chain[2] == c3
+                        && chain[3] == c1
+                }
+                Result.Err(_) => false,
+            }
+            walk_ok
+        } catch {
+            _ => false,
+        }
+        assert ok
+    }
+}

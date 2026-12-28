@@ -1,0 +1,1432 @@
+/// Stone-KiCad Drop-In `kicad-cli`-Compatible CLI & Benchmark Runner (`main`)
+///
+/// Subcommands:
+/// - `stone-kicad pcb drc [--format json] [--exit-code-violations] [--threads N] [-o OUT] <board.kicad_pcb>`
+/// - `stone-kicad sch erc [--format json] [--exit-code-violations] [-o OUT] <sheet.kicad_sch>`
+/// - `stone-kicad pcb fmt [--check] [-o OUT] <board.kicad_pcb>`
+/// - `stone-kicad pcb save-edit <track_id> <dx> <dy> -o <OUT> <board.kicad_pcb>`
+/// - `stone-kicad pcb export gerbers -o <OUT_DIR> <board.kicad_pcb>`
+/// - `stone-kicad pcb export drill -o <OUT_FILE> <board.kicad_pcb>`
+/// - `stone-kicad pcb export svg -o <OUT_FILE> <board.kicad_pcb>`
+/// - `stone-kicad bench-edits <board.kicad_pcb> <num_edits>`
+/// - `stone-kicad bench-warm <board.kicad_pcb> <iters> [--threads N]`
+/// - `stone-kicad ipc <board.kicad_pcb> <method> [arg_id] [dx] [dy]`
+
+use sexpr
+use geom
+use pcb
+use sch
+use zones
+use dru
+use lib
+use drc
+use erc
+use export
+use export3d
+use ipc
+
+const BENCH_GRID_INV_CELL: f64 = 0.5
+const BENCH_GRID_BUCKETS: i64 = 32768
+
+// ============================================================================
+// Pure Formatting & Spatial Benchmark Helpers
+// ============================================================================
+
+@sanctuary
+fn cli_fmt_fixed(v: f64, decimals: i64) -> str {
+    if !v.is_finite() {
+        return "0.0"
+    }
+    if v.abs() > 1.0e11 {
+        return v.to_str()
+    }
+    let d: i64 = if decimals < 1 {
+        1
+    } else if decimals > 6 {
+        6
+    } else {
+        decimals
+    }
+    let scale_i: i64 = if d == 1 {
+        10
+    } else if d == 2 {
+        100
+    } else if d == 3 {
+        1000
+    } else if d == 4 {
+        10000
+    } else if d == 5 {
+        100000
+    } else {
+        1000000
+    }
+    let scaled: i64 = (v * scale_i.to_f64()).round().to_i64()
+    if scaled == 0 {
+        let mut z = "0."
+        let mut zi: i64 = 0
+        while zi < d {
+            z.push_str("0")
+            zi += 1
+        }
+        return z
+    }
+    let neg: bool = scaled < 0
+    let mag: i64 = if neg { 0 - scaled } else { scaled }
+    let whole: i64 = mag / scale_i
+    let frac: i64 = mag % scale_i
+    let mut out = if neg { "-" } else { "" }
+    out.push_str(whole.to_str())
+    out.push_str(".")
+    let fstr = frac.to_str()
+    let pad: i64 = d - fstr.len().to_i64()
+    let mut pi: i64 = 0
+    while pi < pad {
+        out.push_str("0")
+        pi += 1
+    }
+    out.push_str(fstr)
+    out
+}
+
+@sanctuary
+fn join_dir_file(dir: str, fname: str) -> str {
+    if dir.is_empty() || dir == "." {
+        return fname.clone()
+    }
+    if fname.starts_with("/") {
+        return fname.clone()
+    }
+    if dir.ends_with("/") {
+        dir + fname
+    } else {
+        dir + "/" + fname
+    }
+}
+
+@sanctuary
+fn parent_dir_of(path: str) -> str {
+    let n: i64 = path.len().to_i64()
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+        }
+        i += 1
+    }
+    if last_slash < 0 {
+        ""
+    } else if last_slash == 0 {
+        "/"
+    } else {
+        path.slice_bytes(0, last_slash)
+    }
+}
+
+@sanctuary
+fn format_drc_text(rep: DrcReport, source_path: str) -> str {
+    let n: i64 = rep.violations.len().to_i64()
+    let mut out = "Stone-KiCad PCB DRC Report: "
+    out.push_str(source_path)
+    out.push_str("\n")
+    out.push_str("  tracks_checked: ")
+    out.push_str((rep.tracks_checked + 0).to_str())
+    out.push_str(", vias_checked: ")
+    out.push_str((rep.vias_checked + 0).to_str())
+    out.push_str(", pads_checked: ")
+    out.push_str((rep.pads_checked + 0).to_str())
+    out.push_str(", nets_checked: ")
+    out.push_str((rep.nets_checked + 0).to_str())
+    out.push_str(", pair_tests: ")
+    out.push_str((rep.pair_tests + 0).to_str())
+    out.push_str("\n")
+    out.push_str("  violations: ")
+    out.push_str(n.to_str())
+    out.push_str("\n")
+    let mut i: i64 = 0
+    while i < n {
+        out.push_str("  [")
+        out.push_str(rep.violations[i].severity.clone())
+        out.push_str("] ")
+        out.push_str(rep.violations[i].rule.clone())
+        out.push_str(" @ (")
+        out.push_str(cli_fmt_fixed(rep.violations[i].x + 0.0, 3))
+        out.push_str(", ")
+        out.push_str(cli_fmt_fixed(rep.violations[i].y + 0.0, 3))
+        out.push_str("): ")
+        out.push_str(rep.violations[i].message.clone())
+        out.push_str("\n")
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn format_erc_text(rep: ErcReport, source_path: str) -> str {
+    let n: i64 = rep.violations.len().to_i64()
+    let mut out = "Stone-KiCad Schematic ERC Report: "
+    out.push_str(source_path)
+    out.push_str("\n")
+    out.push_str("  symbols_checked: ")
+    out.push_str((rep.symbols_checked + 0).to_str())
+    out.push_str(", pins_checked: ")
+    out.push_str((rep.pins_checked + 0).to_str())
+    out.push_str(", nets_checked: ")
+    out.push_str((rep.nets_checked + 0).to_str())
+    out.push_str("\n")
+    out.push_str("  violations: ")
+    out.push_str(n.to_str())
+    out.push_str("\n")
+    let mut i: i64 = 0
+    while i < n {
+        out.push_str("  [")
+        out.push_str(rep.violations[i].severity.clone())
+        out.push_str("] ")
+        out.push_str(rep.violations[i].rule.clone())
+        out.push_str(" (sheet ")
+        out.push_str((rep.violations[i].sheet + 0).to_str())
+        out.push_str(" @ ")
+        out.push_str(cli_fmt_fixed(rep.violations[i].x + 0.0, 3))
+        out.push_str(", ")
+        out.push_str(cli_fmt_fixed(rep.violations[i].y + 0.0, 3))
+        out.push_str("): ")
+        out.push_str(rep.violations[i].message.clone())
+        out.push_str("\n")
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn bench_local_clearance(
+    board: PcbBoard,
+    head: Vec<i64>,
+    next_entry: Vec<i64>,
+    entry_item: Vec<i64>,
+    tid: i64,
+    nx1: f64,
+    ny1: f64,
+    nx2: f64,
+    ny2: f64,
+    width: f64,
+    mask: u64,
+    net: i64,
+    min_clr: f64,
+) -> i64 {
+    let hw: f64 = width * 0.5
+    let pad: f64 = hw + min_clr + 0.5
+    let lo_x: f64 = (if nx1 < nx2 { nx1 } else { nx2 }) - pad
+    let hi_x: f64 = (if nx1 > nx2 { nx1 } else { nx2 }) + pad
+    let lo_y: f64 = (if ny1 < ny2 { ny1 } else { ny2 }) - pad
+    let hi_y: f64 = (if ny1 > ny2 { ny1 } else { ny2 }) + pad
+
+    let cx0: i64 = cell_coord(lo_x, BENCH_GRID_INV_CELL)
+    let cx1: i64 = cell_coord(hi_x, BENCH_GRID_INV_CELL)
+    let cy0: i64 = cell_coord(lo_y, BENCH_GRID_INV_CELL)
+    let cy1: i64 = cell_coord(hi_y, BENCH_GRID_INV_CELL)
+
+    let mut hits: i64 = 0
+    let mut cx: i64 = cx0
+    while cx <= cx1 {
+        let mut cy: i64 = cy0
+        while cy <= cy1 {
+            let b: i64 = grid_bucket_index(cell_key(cx, cy), BENCH_GRID_BUCKETS)
+            let mut cur: i64 = head[b] + 0
+            while cur >= 0 {
+                let oi: i64 = entry_item[cur] + 0
+                if oi != tid {
+                    let onet: i64 = board.tracks[oi].net + 0
+                    if net == 0 || onet != net {
+                        let omask: u64 = board.tracks[oi].layer_mask | 0u64
+                        if lset_shares_copper(mask, omask) {
+                            let ox1: f64 = board.tracks[oi].x1 + 0.0
+                            let oy1: f64 = board.tracks[oi].y1 + 0.0
+                            let ox2: f64 = board.tracks[oi].x2 + 0.0
+                            let oy2: f64 = board.tracks[oi].y2 + 0.0
+                            let ow: f64 = board.tracks[oi].width + 0.0
+                            let req: f64 = hw + ow * 0.5 + min_clr
+                            let a_min_x: f64 = if nx1 < nx2 { nx1 } else { nx2 }
+                            let a_max_x: f64 = if nx1 > nx2 { nx1 } else { nx2 }
+                            let b_min_x: f64 = if ox1 < ox2 { ox1 } else { ox2 }
+                            let b_max_x: f64 = if ox1 > ox2 { ox1 } else { ox2 }
+                            if a_max_x + req >= b_min_x && b_max_x + req >= a_min_x {
+                                let a_min_y: f64 = if ny1 < ny2 { ny1 } else { ny2 }
+                                let a_max_y: f64 = if ny1 > ny2 { ny1 } else { ny2 }
+                                let b_min_y: f64 = if oy1 < oy2 { oy1 } else { oy2 }
+                                let b_max_y: f64 = if oy1 > oy2 { oy1 } else { oy2 }
+                                if a_max_y + req >= b_min_y && b_max_y + req >= a_min_y {
+                                    let dsq: f64 = seg_seg_dist_sq(nx1, ny1, nx2, ny2, ox1, oy1, ox2, oy2)
+                                    if dsq + 1.0e-9 < req * req {
+                                        hits += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = next_entry[cur] + 0
+            }
+            cy += 1
+        }
+        cx += 1
+    }
+    hits
+}
+
+@sanctuary
+fn percentile_us(sorted_ns: Vec<i64>, pct: f64) -> f64 {
+    let n: i64 = sorted_ns.len().to_i64()
+    if n <= 0 {
+        return 0.0
+    }
+    let mut idx: i64 = ((pct / 100.0) * ((n - 1).to_f64())).round().to_i64()
+    if idx < 0 {
+        idx = 0
+    }
+    if idx >= n {
+        idx = n - 1
+    }
+    (sorted_ns[idx] + 0).to_f64() / 1000.0
+}
+
+// ============================================================================
+// Safe IO Wrappers (Handle `IoError` Cleanly)
+// ============================================================================
+
+fn read_file_safe(path: str) -> Result<str, str> needs { Fs } {
+    try {
+        Result.Ok(Fs.read_text(path))
+    } catch {
+        _ => Result.Err("failed to read file: " + path)
+    }
+}
+
+fn write_file_safe(path: str, content: str) -> bool needs { Fs } {
+    try {
+        Fs.write_text(path, content)
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn mkdir_safe(path: str) -> bool needs { Fs } {
+    if path.is_empty() || path == "." {
+        return true
+    }
+    try {
+        Fs.create_dir_all(path)
+        true
+    } catch {
+        _ => false
+    }
+}
+
+fn emit_output(out_path: str, content: str) -> u8 needs { Stdio, Fs } {
+    if out_path.is_empty() {
+        Stdio.print(content)
+        0u8
+    } else if write_file_safe(out_path.clone(), content) {
+        0u8
+    } else {
+        Stdio.eprintln("stone-kicad: error: failed to write output file: " + out_path)
+        1u8
+    }
+}
+
+@sanctuary
+fn sibling_dru_path(pcb_path: str) -> str {
+    if pcb_path.ends_with(".kicad_pcb") {
+        let n: i64 = pcb_path.len().to_i64()
+        pcb_path.slice_bytes(0, n - 10) + ".kicad_dru"
+    } else {
+        pcb_path + ".kicad_dru"
+    }
+}
+
+fn print_usage() -> () needs { Stdio } {
+    Stdio.println("stone-kicad 0.2.0 — Stone-Powered Drop-In KiCad 10 CLI Engine")
+    Stdio.println("")
+    Stdio.println("USAGE:")
+    Stdio.println("  stone-kicad pcb drc [--format json|text] [--exit-code-violations] [--all-rules] [--dru FILE] [--fp-lib-dir DIR] [--fp-lib-table FILE] [--max-errors N] [--threads N] [-o OUT] <board.kicad_pcb>")
+    Stdio.println("  stone-kicad sch erc [--format json|text] [--exit-code-violations] [--all-rules] [--sym-lib-dir DIR] [--sym-lib-table FILE] [-o OUT] <sheet.kicad_sch>")
+    Stdio.println("  stone-kicad pcb fmt [--check] [-o OUT] <board.kicad_pcb>")
+    Stdio.println("  stone-kicad pcb save-edit <track_id> <dx> <dy> -o <OUT> <board.kicad_pcb>")
+    Stdio.println("  stone-kicad pcb export gerbers -o <OUT_DIR> <board.kicad_pcb>")
+    Stdio.println("  stone-kicad pcb export drill -o <OUT_FILE> <board.kicad_pcb>")
+    Stdio.println("  stone-kicad pcb export svg [--layers F.Cu,B.Cu,Edge.Cuts] -o <OUT_FILE> <board.kicad_pcb>")
+    Stdio.println("  stone-kicad pcb export step -o <OUT_FILE> <board.kicad_pcb>")
+    Stdio.println("  stone-kicad pcb export vrml -o <OUT_FILE> <board.kicad_pcb>")
+    Stdio.println("  stone-kicad bench-edits <board.kicad_pcb> <num_edits>")
+    Stdio.println("  stone-kicad bench-warm <board.kicad_pcb> <iters> [--threads N]")
+    Stdio.println("  stone-kicad ipc <board.kicad_pcb> <method> [arg_id] [dx] [dy]")
+}
+
+// ============================================================================
+// Subcommand Handlers
+// ============================================================================
+
+fn cmd_pcb_drc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
+    let argc: i64 = args.len().to_i64()
+    let mut format = "text"
+    let mut exit_on_viol: bool = false
+    let mut all_rules: bool = false
+    let mut threads: i64 = 1
+    let mut max_errors: i64 = 199
+    let mut dru_path = ""
+    let mut fp_lib_dir = ""
+    let mut fp_lib_table = ""
+    let mut out_path = ""
+    let mut input_path = ""
+
+    let mut i: i64 = start_idx
+    while i < argc {
+        let a = args[i].clone()
+        if a == "--format" && i + 1 < argc {
+            format = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--format=") {
+            format = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a == "--exit-code-violations" {
+            exit_on_viol = true
+            i += 1
+        } else if a == "--all-rules" {
+            all_rules = true
+            i += 1
+        } else if a == "--threads" && i + 1 < argc {
+            threads = parse_i64_fast(args[i + 1].clone(), 1)
+            i += 2
+        } else if a.starts_with("--threads=") {
+            threads = parse_i64_fast(a.slice_bytes(10, a.len().to_i64()), 1)
+            i += 1
+        } else if a == "--max-errors" && i + 1 < argc {
+            max_errors = parse_i64_fast(args[i + 1].clone(), 199)
+            i += 2
+        } else if a.starts_with("--max-errors=") {
+            max_errors = parse_i64_fast(a.slice_bytes(13, a.len().to_i64()), 199)
+            i += 1
+        } else if a == "--dru" && i + 1 < argc {
+            dru_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--dru=") {
+            dru_path = a.slice_bytes(6, a.len().to_i64())
+            i += 1
+        } else if a == "--fp-lib-dir" && i + 1 < argc {
+            fp_lib_dir = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--fp-lib-dir=") {
+            fp_lib_dir = a.slice_bytes(13, a.len().to_i64())
+            i += 1
+        } else if a == "--fp-lib-table" && i + 1 < argc {
+            fp_lib_table = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--fp-lib-table=") {
+            fp_lib_table = a.slice_bytes(15, a.len().to_i64())
+            i += 1
+        } else if (a == "-o" || a == "--output") && i + 1 < argc {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a == "--schematic-parity" || a == "--all-track-errors" || a == "--severity-all" {
+            i += 1
+        } else if a.starts_with("-") {
+            Stdio.eprintln("stone-kicad pcb drc: unknown option: " + a)
+            return 2u8
+        } else {
+            input_path = a
+            i += 1
+        }
+    }
+
+    if input_path.is_empty() {
+        Stdio.eprintln("stone-kicad pcb drc: missing <board.kicad_pcb> input path")
+        return 2u8
+    }
+
+    let src = match read_file_safe(input_path.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb drc: " + msg)
+            return 1u8
+        }
+    }
+
+    let board = match parse_kicad_pcb(src) {
+        Result.Ok(b) => b,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb drc: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    // Load configured footprint libraries if specified (or sibling `fp-lib-table` in board directory)
+    let mut fp_libs = empty_fp_lib_index()
+    if all_rules {
+        let board_dir = parent_dir_of(input_path.clone())
+        if !fp_lib_table.is_empty() {
+            let tbl_dir = parent_dir_of(fp_lib_table.clone())
+            let _ = load_fp_lib_table(fp_lib_table.clone(), tbl_dir, mut fp_libs)
+        }
+        if !fp_lib_dir.is_empty() {
+            let _ = load_fp_lib_dir(fp_lib_dir.clone(), mut fp_libs)
+        }
+        if fp_lib_table.is_empty() && fp_lib_dir.is_empty() {
+            let sib_tbl = join_dir_file(board_dir.clone(), "fp-lib-table")
+            if Fs.is_file(sib_tbl.clone()) {
+                let _ = load_fp_lib_table(sib_tbl, board_dir, mut fp_libs)
+            }
+        }
+    }
+
+    let mut rep = if all_rules {
+        run_pcb_drc_all_rules_with_libs(board, threads, fp_libs, max_errors)
+    } else if threads <= 1 {
+        run_pcb_drc(board)
+    } else {
+        run_pcb_drc_parallel(board, threads)
+    }
+
+    // Evaluate custom `.kicad_dru` file if `--dru` provided OR sibling `<board_stem>.kicad_dru` exists
+    let eff_dru_path = if !dru_path.is_empty() {
+        dru_path.clone()
+    } else {
+        let sib = sibling_dru_path(input_path.clone())
+        if Fs.is_file(sib.clone()) { sib } else { "" }
+    }
+    if !eff_dru_path.is_empty() {
+        let dru_src = match read_file_safe(eff_dru_path.clone()) {
+            Result.Ok(s) => s,
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad pcb drc: " + msg)
+                return 1u8
+            }
+        }
+        let dru_doc = match parse_kicad_dru(dru_src) {
+            Result.Ok(d) => d,
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad pcb drc: dru error: " + msg)
+                return 1u8
+            }
+        }
+        drc_append_dru(mut rep, board, dru_doc)
+    }
+
+    let vcount: i64 = rep.violations.len().to_i64()
+    let rendered = if format == "json" {
+        drc_report_to_json(rep, input_path)
+    } else {
+        format_drc_text(rep, input_path)
+    }
+
+    let rc: u8 = emit_output(out_path, rendered)
+    if rc != 0u8 {
+        return rc
+    }
+    if exit_on_viol && vcount > 0 {
+        5u8
+    } else {
+        0u8
+    }
+}
+
+fn cmd_sch_erc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
+    let argc: i64 = args.len().to_i64()
+    let mut format = "text"
+    let mut exit_on_viol: bool = false
+    let mut all_rules: bool = false
+    let mut sym_lib_dir = ""
+    let mut sym_lib_table = ""
+    let mut out_path = ""
+    let mut input_path = ""
+
+    let mut i: i64 = start_idx
+    while i < argc {
+        let a = args[i].clone()
+        if a == "--format" && i + 1 < argc {
+            format = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--format=") {
+            format = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a == "--exit-code-violations" {
+            exit_on_viol = true
+            i += 1
+        } else if a == "--all-rules" {
+            all_rules = true
+            i += 1
+        } else if a == "--sym-lib-dir" && i + 1 < argc {
+            sym_lib_dir = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--sym-lib-dir=") {
+            sym_lib_dir = a.slice_bytes(14, a.len().to_i64())
+            i += 1
+        } else if a == "--sym-lib-table" && i + 1 < argc {
+            sym_lib_table = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--sym-lib-table=") {
+            sym_lib_table = a.slice_bytes(16, a.len().to_i64())
+            i += 1
+        } else if (a == "-o" || a == "--output") && i + 1 < argc {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a == "--severity-all" {
+            i += 1
+        } else if a.starts_with("-") {
+            Stdio.eprintln("stone-kicad sch erc: unknown option: " + a)
+            return 2u8
+        } else {
+            input_path = a
+            i += 1
+        }
+    }
+
+    if input_path.is_empty() {
+        Stdio.eprintln("stone-kicad sch erc: missing <sheet.kicad_sch> input path")
+        return 2u8
+    }
+
+    let src = match read_file_safe(input_path.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad sch erc: " + msg)
+            return 1u8
+        }
+    }
+
+    let mut doc = match parse_kicad_sch(src) {
+        Result.Ok(d) => d,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad sch erc: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    // Iteratively load relative hierarchical child `.kicad_sch` sheets (with cycle guard)
+    let n_root_sheets: i64 = doc.sheet_files.len().to_i64()
+    if n_root_sheets > 0 {
+        let root_dir = parent_dir_of(input_path.clone())
+        let mut loaded_paths: Set<str> = Set.new()
+        let _ = loaded_paths.insert(input_path.clone())
+        let mut queue_paths: Vec<str> = Vec.with_capacity(n_root_sheets)
+        let mut qi: i64 = 0
+        while qi < n_root_sheets {
+            queue_paths.push(join_dir_file(root_dir.clone(), doc.sheet_files[qi].clone()))
+            qi += 1
+        }
+        let mut next_sheet_idx: i64 = 1
+        let mut qhead: i64 = 0
+        while qhead < queue_paths.len().to_i64() && next_sheet_idx < 4096 {
+            let spath = queue_paths[qhead].clone()
+            qhead += 1
+            if !loaded_paths.contains(spath.clone()) {
+                let _ = loaded_paths.insert(spath.clone())
+                match read_file_safe(spath.clone()) {
+                    Result.Ok(sub_src) => {
+                        match parse_kicad_sch_append_subsheet(sub_src, next_sheet_idx, mut doc) {
+                            Result.Ok(nested_files) => {
+                                let sub_dir = parent_dir_of(spath)
+                                let nn: i64 = nested_files.len().to_i64()
+                                let mut ni: i64 = 0
+                                while ni < nn {
+                                    queue_paths.push(join_dir_file(sub_dir.clone(), nested_files[ni].clone()))
+                                    ni += 1
+                                }
+                                next_sheet_idx += 1
+                            }
+                            Result.Err(_) => {}
+                        }
+                    }
+                    Result.Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let mut sym_libs = empty_sym_lib_index()
+    if all_rules {
+        let sch_dir = parent_dir_of(input_path.clone())
+        if !sym_lib_table.is_empty() {
+            let tbl_dir = parent_dir_of(sym_lib_table.clone())
+            let _ = load_sym_lib_table(sym_lib_table.clone(), tbl_dir, mut sym_libs)
+        }
+        if !sym_lib_dir.is_empty() {
+            let _ = load_sym_lib_dir(sym_lib_dir.clone(), mut sym_libs)
+        }
+        if sym_lib_table.is_empty() && sym_lib_dir.is_empty() {
+            let sib_tbl = join_dir_file(sch_dir.clone(), "sym-lib-table")
+            if Fs.is_file(sib_tbl.clone()) {
+                let _ = load_sym_lib_table(sib_tbl, sch_dir, mut sym_libs)
+            }
+        }
+    }
+
+    let rep = if all_rules {
+        run_sch_erc_all_rules_with_libs(doc, sym_libs)
+    } else {
+        run_sch_erc(doc)
+    }
+    let vcount: i64 = rep.violations.len().to_i64()
+    let rendered = if format == "json" {
+        erc_report_to_json(rep, input_path)
+    } else {
+        format_erc_text(rep, input_path)
+    }
+
+    let rc: u8 = emit_output(out_path, rendered)
+    if rc != 0u8 {
+        return rc
+    }
+    if exit_on_viol && vcount > 0 {
+        5u8
+    } else {
+        0u8
+    }
+}
+
+fn cmd_pcb_fmt(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
+    let argc: i64 = args.len().to_i64()
+    let mut check_only: bool = false
+    let mut out_path = ""
+    let mut input_path = ""
+
+    let mut i: i64 = start_idx
+    while i < argc {
+        let a = args[i].clone()
+        if a == "--check" {
+            check_only = true
+            i += 1
+        } else if (a == "-o" || a == "--output") && i + 1 < argc {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a.starts_with("-") {
+            Stdio.eprintln("stone-kicad pcb fmt: unknown option: " + a)
+            return 2u8
+        } else {
+            input_path = a
+            i += 1
+        }
+    }
+
+    if input_path.is_empty() {
+        Stdio.eprintln("stone-kicad pcb fmt: missing <board.kicad_pcb> input path")
+        return 2u8
+    }
+
+    let src = match read_file_safe(input_path.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb fmt: " + msg)
+            return 1u8
+        }
+    }
+
+    let board = match parse_kicad_pcb(src.clone()) {
+        Result.Ok(b) => b,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb fmt: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    let empty_dirty: Vec<i64> = Vec.new()
+    let saved = save_pcb_incremental(board, empty_dirty)
+    let identical: bool = saved == src
+
+    if check_only {
+        if identical {
+            Stdio.println("OK: byte-identical roundtrip (" + saved.len().to_i64().to_str() + " bytes)")
+            return 0u8
+        } else {
+            Stdio.eprintln("FAIL: incremental save differed from original source")
+            return 1u8
+        }
+    }
+
+    emit_output(out_path, saved)
+}
+
+fn cmd_pcb_save_edit(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
+    let argc: i64 = args.len().to_i64()
+    let mut out_path = ""
+    let mut pos: Vec<str> = Vec.new()
+
+    let mut i: i64 = start_idx
+    while i < argc {
+        let a = args[i].clone()
+        if (a == "-o" || a == "--output") && i + 1 < argc {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else {
+            pos.push(a)
+            i += 1
+        }
+    }
+
+    if pos.len().to_i64() < 4 {
+        Stdio.eprintln("usage: stone-kicad pcb save-edit <track_id> <dx> <dy> -o <OUT> <board.kicad_pcb>")
+        return 2u8
+    }
+
+    let track_id: i64 = parse_i64_fast(pos[0].clone(), -1)
+    let dx: f64 = parse_f64_fast(pos[1].clone(), 0.0)
+    let dy: f64 = parse_f64_fast(pos[2].clone(), 0.0)
+    let input_path = pos[3].clone()
+
+    let src = match read_file_safe(input_path) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb save-edit: " + msg)
+            return 1u8
+        }
+    }
+
+    let mut board = match parse_kicad_pcb(src) {
+        Result.Ok(b) => b,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb save-edit: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    let n: i64 = board.tracks.len().to_i64()
+    let mut idx: i64 = -1
+    if track_id >= 0 && track_id < n && (board.tracks[track_id].id + 0) == track_id {
+        idx = track_id
+    } else {
+        let mut k: i64 = 0
+        while k < n {
+            if (board.tracks[k].id + 0) == track_id {
+                idx = k
+                break
+            }
+            k += 1
+        }
+    }
+
+    if idx < 0 {
+        Stdio.eprintln("stone-kicad pcb save-edit: track_id not found: " + track_id.to_str())
+        return 1u8
+    }
+
+    let mut t = board.tracks[idx]
+    t.x1 = t.x1 + dx
+    t.y1 = t.y1 + dy
+    t.x2 = t.x2 + dx
+    t.y2 = t.y2 + dy
+    board.tracks.set(idx, t)
+
+    let mut dirty: Vec<i64> = Vec.new()
+    dirty.push(track_id)
+    let saved = save_pcb_incremental(board, dirty)
+
+    if out_path.is_empty() {
+        Stdio.print(saved)
+        0u8
+    } else if write_file_safe(out_path.clone(), saved.clone()) {
+        Stdio.println(
+            "Saved selective edit for track "
+                + track_id.to_str()
+                + " -> "
+                + out_path
+                + " ("
+                + saved.len().to_i64().to_str()
+                + " bytes)"
+        )
+        0u8
+    } else {
+        Stdio.eprintln("stone-kicad pcb save-edit: failed to write: " + out_path)
+        1u8
+    }
+}
+
+fn cmd_pcb_export(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
+    let argc: i64 = args.len().to_i64()
+    if start_idx >= argc {
+        Stdio.eprintln("usage: stone-kicad pcb export <gerbers|drill|svg|step|vrml> -o <OUT> <board.kicad_pcb>")
+        return 2u8
+    }
+    let kind = args[start_idx].clone()
+    let mut out_path = ""
+    let mut layers_arg = ""
+    let mut input_path = ""
+
+    let mut i: i64 = start_idx + 1
+    while i < argc {
+        let a = args[i].clone()
+        if (a == "-o" || a == "--output") && i + 1 < argc {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--output=") {
+            out_path = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a == "--layers" && i + 1 < argc {
+            layers_arg = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--layers=") {
+            layers_arg = a.slice_bytes(9, a.len().to_i64())
+            i += 1
+        } else if a.starts_with("-") {
+            Stdio.eprintln("stone-kicad pcb export: unknown option: " + a)
+            return 2u8
+        } else {
+            input_path = a
+            i += 1
+        }
+    }
+
+    if input_path.is_empty() {
+        Stdio.eprintln("stone-kicad pcb export: missing <board.kicad_pcb> input path")
+        return 2u8
+    }
+
+    let src = match read_file_safe(input_path) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb export: " + msg)
+            return 1u8
+        }
+    }
+
+    let board = match parse_kicad_pcb(src) {
+        Result.Ok(b) => b,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad pcb export: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    if kind == "gerbers" {
+        let out_dir = if out_path.is_empty() { "." } else { out_path }
+        if !mkdir_safe(out_dir.clone()) {
+            Stdio.eprintln("stone-kicad pcb export gerbers: unable to create output dir: " + out_dir)
+            return 1u8
+        }
+        let f_path = join_dir_file(out_dir.clone(), "F_Cu.gbr")
+        let b_path = join_dir_file(out_dir, "B_Cu.gbr")
+        let g_pair = if board.tracks.len().to_i64() >= 1024 {
+            export_gerbers_fb_parallel(board)
+        } else {
+            let mut v: Vec<str> = Vec.with_capacity(2)
+            v.push(export_gerber_layer(board, LAYER_F_CU, "F.Cu"))
+            v.push(export_gerber_layer(board, LAYER_B_CU, "B.Cu"))
+            v
+        }
+        let g_f = g_pair[0].clone()
+        let g_b = g_pair[1].clone()
+        if !write_file_safe(f_path.clone(), g_f.clone()) {
+            Stdio.eprintln("stone-kicad pcb export gerbers: failed to write " + f_path)
+            return 1u8
+        }
+        if !write_file_safe(b_path.clone(), g_b.clone()) {
+            Stdio.eprintln("stone-kicad pcb export gerbers: failed to write " + b_path)
+            return 1u8
+        }
+        Stdio.println(
+            "Exported Gerbers: "
+                + f_path
+                + " ("
+                + g_f.len().to_i64().to_str()
+                + " B), "
+                + b_path
+                + " ("
+                + g_b.len().to_i64().to_str()
+                + " B)"
+        )
+        return 0u8
+    }
+
+    if kind == "drill" {
+        let drl = export_excellon_drill(board)
+        let target = if out_path.ends_with("/") {
+            out_path + "board.drl"
+        } else {
+            out_path
+        }
+        return emit_output(target, drl)
+    }
+
+    if kind == "svg" {
+        let layer_mask: u64 = parse_layer_list_mask(layers_arg)
+        let svg = export_pcb_svg_layers(board, layer_mask)
+        return emit_output(out_path, svg)
+    }
+
+    if kind == "step" {
+        if out_path.is_empty() {
+            Stdio.print(export_step_str(board))
+            return 0u8
+        }
+        return match export_step(board, out_path.clone()) {
+            Result.Ok(nbytes) => {
+                Stdio.println("Exported STEP AP214: " + out_path + " (" + nbytes.to_str() + " B)")
+                0u8
+            }
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad pcb export step: " + msg)
+                1u8
+            }
+        }
+    }
+
+    if kind == "vrml" {
+        if out_path.is_empty() {
+            Stdio.print(export_vrml_str(board))
+            return 0u8
+        }
+        return match export_vrml(board, out_path.clone()) {
+            Result.Ok(nbytes) => {
+                Stdio.println("Exported VRML 2.0: " + out_path + " (" + nbytes.to_str() + " B)")
+                0u8
+            }
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad pcb export vrml: " + msg)
+                1u8
+            }
+        }
+    }
+
+    Stdio.eprintln("stone-kicad pcb export: unsupported target '" + kind + "' (expected gerbers|drill|svg|step|vrml)")
+    2u8
+}
+
+fn cmd_bench_edits(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs, Clock } {
+    let argc: i64 = args.len().to_i64()
+    if start_idx >= argc {
+        Stdio.eprintln("usage: stone-kicad bench-edits <board.kicad_pcb> <num_edits>")
+        return 2u8
+    }
+
+    let input_path = args[start_idx].clone()
+    let mut num_edits: i64 = 1000
+    if start_idx + 1 < argc {
+        num_edits = parse_i64_fast(args[start_idx + 1].clone(), 1000)
+    }
+    if num_edits < 1 {
+        num_edits = 1
+    }
+
+    let src = match read_file_safe(input_path.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad bench-edits: " + msg)
+            return 1u8
+        }
+    }
+
+    let t_p0: i64 = Clock.monotonic_ns()
+    let mut board = match parse_kicad_pcb(src) {
+        Result.Ok(b) => b,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad bench-edits: parse error: " + msg)
+            return 1u8
+        }
+    }
+    let t_p1: i64 = Clock.monotonic_ns()
+    let parse_ms: f64 = (t_p1 - t_p0).to_f64() / 1.0e6
+
+    let track_cnt: i64 = board.tracks.len().to_i64()
+    if track_cnt <= 0 {
+        Stdio.eprintln("stone-kicad bench-edits: board contains 0 tracks")
+        return 1u8
+    }
+
+    // Build flat CSR spatial hash grid once after loading board
+    let mut head: Vec<i64> = Vec.with_capacity(BENCH_GRID_BUCKETS)
+    let mut bi: i64 = 0
+    while bi < BENCH_GRID_BUCKETS {
+        head.push(-1)
+        bi += 1
+    }
+    let mut next_entry: Vec<i64> = Vec.with_capacity(track_cnt * 4)
+    let mut entry_item: Vec<i64> = Vec.with_capacity(track_cnt * 4)
+
+    let mut ti: i64 = 0
+    while ti < track_cnt {
+        let tx1: f64 = board.tracks[ti].x1 + 0.0
+        let tx2: f64 = board.tracks[ti].x2 + 0.0
+        let ty1: f64 = board.tracks[ti].y1 + 0.0
+        let ty2: f64 = board.tracks[ti].y2 + 0.0
+        let hw: f64 = board.tracks[ti].width * 0.5
+        let cx0: i64 = cell_coord((if tx1 < tx2 { tx1 } else { tx2 }) - hw, BENCH_GRID_INV_CELL)
+        let cx1: i64 = cell_coord((if tx1 > tx2 { tx1 } else { tx2 }) + hw, BENCH_GRID_INV_CELL)
+        let cy0: i64 = cell_coord((if ty1 < ty2 { ty1 } else { ty2 }) - hw, BENCH_GRID_INV_CELL)
+        let cy1: i64 = cell_coord((if ty1 > ty2 { ty1 } else { ty2 }) + hw, BENCH_GRID_INV_CELL)
+        let mut cells_added: i64 = 0
+        let mut cx: i64 = cx0
+        while cx <= cx1 && cells_added < 512 {
+            let mut cy: i64 = cy0
+            while cy <= cy1 && cells_added < 512 {
+                let b: i64 = grid_bucket_index(cell_key(cx, cy), BENCH_GRID_BUCKETS)
+                let eid: i64 = entry_item.len().to_i64()
+                entry_item.push(ti)
+                next_entry.push(head[b] + 0)
+                head[b] = eid
+                cells_added += 1
+                cy += 1
+            }
+            cx += 1
+        }
+        ti += 1
+    }
+
+    let min_clr: f64 = board.rules.min_clearance + 0.0
+    let mut lat_ns: Vec<i64> = Vec.with_capacity(num_edits)
+    let mut sink: i64 = 0
+    let mut dirty: Vec<i64> = Vec.with_capacity(1)
+    dirty.push(0)
+
+    let mut e: i64 = 0
+    while e < num_edits {
+        let tid: i64 = (e * 17) % track_cnt
+        let track_id: i64 = board.tracks[tid].id + 0
+        let dx: f64 = if (e % 2) == 0 { 0.02 } else { -0.02 }
+        let dy: f64 = if (e % 3) == 0 { 0.05 } else { -0.05 }
+
+        let s0: i64 = Clock.monotonic_ns()
+
+        let nx1: f64 = board.tracks[tid].x1 + dx
+        let ny1: f64 = board.tracks[tid].y1 + dy
+        let nx2: f64 = board.tracks[tid].x2 + dx
+        let ny2: f64 = board.tracks[tid].y2 + dy
+        let width: f64 = board.tracks[tid].width + 0.0
+        let mask: u64 = board.tracks[tid].layer_mask | 0u64
+        let net: i64 = board.tracks[tid].net + 0
+
+        board.tracks[tid].x1 = nx1
+        board.tracks[tid].y1 = ny1
+        board.tracks[tid].x2 = nx2
+        board.tracks[tid].y2 = ny2
+
+        let local_hits: i64 = bench_local_clearance(
+            board,
+            head,
+            next_entry,
+            entry_item,
+            tid,
+            nx1,
+            ny1,
+            nx2,
+            ny2,
+            width,
+            mask,
+            net,
+            min_clr,
+        )
+
+        dirty[0] = track_id
+        let saved = save_pcb_incremental(board, dirty)
+
+        let s1: i64 = Clock.monotonic_ns()
+        let dt: i64 = if s1 >= s0 { s1 - s0 } else { 0 }
+        lat_ns.push(dt)
+        sink += local_hits + saved.len().to_i64()
+        e += 1
+    }
+
+    lat_ns.sort_by(|a: i64, b: i64| -> i64 {
+        if a < b {
+            -1
+        } else if a > b {
+            1
+        } else {
+            0
+        }
+    })
+
+    let p50_us: f64 = percentile_us(lat_ns, 50.0)
+    let p99_us: f64 = percentile_us(lat_ns, 99.0)
+    let p999_us: f64 = percentile_us(lat_ns, 99.9)
+    let max_us: f64 = (lat_ns[num_edits - 1] + 0).to_f64() / 1000.0
+
+    let mut out = "bench-edits ("
+    out.push_str(input_path)
+    out.push_str(", tracks=")
+    out.push_str(track_cnt.to_str())
+    out.push_str(", edits=")
+    out.push_str(num_edits.to_str())
+    out.push_str("): parse_ms=")
+    out.push_str(cli_fmt_fixed(parse_ms, 3))
+    out.push_str(" p50_us=")
+    out.push_str(cli_fmt_fixed(p50_us, 3))
+    out.push_str(" p99_us=")
+    out.push_str(cli_fmt_fixed(p99_us, 3))
+    out.push_str(" p999_us=")
+    out.push_str(cli_fmt_fixed(p999_us, 3))
+    out.push_str(" max_us=")
+    out.push_str(cli_fmt_fixed(max_us, 3))
+    out.push_str(" (sink=")
+    out.push_str(sink.to_str())
+    out.push_str(")")
+    Stdio.println(out)
+    0u8
+}
+
+fn cmd_bench_warm(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs, Clock } {
+    let argc: i64 = args.len().to_i64()
+    let mut threads: i64 = 1
+    let mut pos: Vec<str> = Vec.new()
+
+    let mut i: i64 = start_idx
+    while i < argc {
+        let a = args[i].clone()
+        if a == "--threads" && i + 1 < argc {
+            threads = parse_i64_fast(args[i + 1].clone(), 1)
+            i += 2
+        } else if a.starts_with("--threads=") {
+            threads = parse_i64_fast(a.slice_bytes(10, a.len().to_i64()), 1)
+            i += 1
+        } else {
+            pos.push(a)
+            i += 1
+        }
+    }
+
+    if pos.len().to_i64() < 1 {
+        Stdio.eprintln("usage: stone-kicad bench-warm <board.kicad_pcb> <iters> [--threads N]")
+        return 2u8
+    }
+
+    let input_path = pos[0].clone()
+    let mut iters: i64 = if pos.len().to_i64() >= 2 {
+        parse_i64_fast(pos[1].clone(), 5)
+    } else {
+        5
+    }
+    if iters < 1 {
+        iters = 1
+    }
+
+    let src = match read_file_safe(input_path.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad bench-warm: " + msg)
+            return 1u8
+        }
+    }
+    let src_bytes: i64 = src.len().to_i64()
+
+    // Warmup run (untimed)
+    match parse_kicad_pcb(src.clone()) {
+        Result.Ok(wb) => {
+            let _wr = if threads <= 1 {
+                run_pcb_drc(wb)
+            } else {
+                run_pcb_drc_parallel(wb, threads)
+            }
+        }
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad bench-warm: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    let mut parse_ns_vec: Vec<i64> = Vec.with_capacity(iters)
+    let mut drc_ns_vec: Vec<i64> = Vec.with_capacity(iters)
+    let mut total_parse_ns: i64 = 0
+    let mut total_drc_ns: i64 = 0
+    let mut last_tracks: i64 = 0
+    let mut last_viols: i64 = 0
+
+    let mut it: i64 = 0
+    while it < iters {
+        let t0: i64 = Clock.monotonic_ns()
+        let board = match parse_kicad_pcb(src.clone()) {
+            Result.Ok(b) => b,
+            Result.Err(msg) => {
+                Stdio.eprintln("stone-kicad bench-warm: parse error: " + msg)
+                return 1u8
+            }
+        }
+        let t1: i64 = Clock.monotonic_ns()
+        let rep = if threads <= 1 {
+            run_pcb_drc(board)
+        } else {
+            run_pcb_drc_parallel(board, threads)
+        }
+        let t2: i64 = Clock.monotonic_ns()
+
+        let pns: i64 = if t1 >= t0 { t1 - t0 } else { 0 }
+        let dns: i64 = if t2 >= t1 { t2 - t1 } else { 0 }
+        parse_ns_vec.push(pns)
+        drc_ns_vec.push(dns)
+        total_parse_ns += pns
+        total_drc_ns += dns
+        last_tracks = rep.tracks_checked + 0
+        last_viols = rep.violations.len().to_i64()
+        it += 1
+    }
+
+    parse_ns_vec.sort_by(|a: i64, b: i64| -> i64 {
+        if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+    drc_ns_vec.sort_by(|a: i64, b: i64| -> i64 {
+        if a < b { -1 } else if a > b { 1 } else { 0 }
+    })
+
+    let mean_parse_ms: f64 = total_parse_ns.to_f64() / (iters.to_f64() * 1.0e6)
+    let mean_drc_ms: f64 = total_drc_ns.to_f64() / (iters.to_f64() * 1.0e6)
+    let med_parse_ms: f64 = percentile_us(parse_ns_vec, 50.0) / 1000.0
+    let med_drc_ms: f64 = percentile_us(drc_ns_vec, 50.0) / 1000.0
+    let parse_mb_s: f64 = if med_parse_ms > 1.0e-6 {
+        (src_bytes.to_f64() / 1048576.0) / (med_parse_ms / 1000.0)
+    } else {
+        0.0
+    }
+
+    let mut out = "bench-warm ("
+    out.push_str(input_path)
+    out.push_str(", iters=")
+    out.push_str(iters.to_str())
+    out.push_str(", threads=")
+    out.push_str(threads.to_str())
+    out.push_str(", tracks=")
+    out.push_str(last_tracks.to_str())
+    out.push_str(", violations=")
+    out.push_str(last_viols.to_str())
+    out.push_str("): parse_med_ms=")
+    out.push_str(cli_fmt_fixed(med_parse_ms, 3))
+    out.push_str(" parse_mean_ms=")
+    out.push_str(cli_fmt_fixed(mean_parse_ms, 3))
+    out.push_str(" parse_mb_s=")
+    out.push_str(cli_fmt_fixed(parse_mb_s, 1))
+    out.push_str(" drc_med_ms=")
+    out.push_str(cli_fmt_fixed(med_drc_ms, 3))
+    out.push_str(" drc_mean_ms=")
+    out.push_str(cli_fmt_fixed(mean_drc_ms, 3))
+    out.push_str(" total_med_ms=")
+    out.push_str(cli_fmt_fixed(med_parse_ms + med_drc_ms, 3))
+    Stdio.println(out)
+    0u8
+}
+
+fn cmd_ipc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
+    let argc: i64 = args.len().to_i64()
+    if start_idx + 1 >= argc {
+        Stdio.eprintln("usage: stone-kicad ipc <board.kicad_pcb> <method> [arg_id] [dx] [dy]")
+        return 2u8
+    }
+
+    let input_path = args[start_idx].clone()
+    let method = args[start_idx + 1].clone()
+    let arg_id: i64 = if start_idx + 2 < argc {
+        parse_i64_fast(args[start_idx + 2].clone(), 0)
+    } else {
+        0
+    }
+    let dx: f64 = if start_idx + 3 < argc {
+        parse_f64_fast(args[start_idx + 3].clone(), 0.0)
+    } else {
+        0.0
+    }
+    let dy: f64 = if start_idx + 4 < argc {
+        parse_f64_fast(args[start_idx + 4].clone(), 0.0)
+    } else {
+        0.0
+    }
+
+    let src = match read_file_safe(input_path) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad ipc: " + msg)
+            return 1u8
+        }
+    }
+
+    let board = match parse_kicad_pcb(src) {
+        Result.Ok(b) => b,
+        Result.Err(msg) => {
+            Stdio.eprintln("stone-kicad ipc: parse error: " + msg)
+            return 1u8
+        }
+    }
+
+    let resp = handle_ipc_request(board, method, arg_id, dx, dy)
+    Stdio.print(resp)
+    0u8
+}
+
+// ============================================================================
+// Main Entrypoint
+// ============================================================================
+
+pub fn main() -> u8 needs { Stdio, Fs, Env, Clock } {
+    let args: Vec<str> = Env.args()
+    let argc: i64 = args.len().to_i64()
+    if argc <= 1 {
+        print_usage()
+        return 0u8
+    }
+
+    let cmd = args[1].clone()
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "--version" || cmd == "-v" || cmd == "version" {
+        Stdio.println("stone-kicad 0.2.0")
+        return 0u8
+    }
+
+    if cmd == "pcb" {
+        if argc <= 2 {
+            Stdio.eprintln("usage: stone-kicad pcb <drc|fmt|save-edit|export> ...")
+            return 2u8
+        }
+        let sub = args[2].clone()
+        if sub == "drc" {
+            return cmd_pcb_drc(args, 3)
+        }
+        if sub == "fmt" {
+            return cmd_pcb_fmt(args, 3)
+        }
+        if sub == "save-edit" {
+            return cmd_pcb_save_edit(args, 3)
+        }
+        if sub == "export" {
+            return cmd_pcb_export(args, 3)
+        }
+        Stdio.eprintln("stone-kicad pcb: unknown subcommand '" + sub + "'")
+        return 2u8
+    }
+
+    if cmd == "sch" {
+        if argc <= 2 {
+            Stdio.eprintln("usage: stone-kicad sch erc ...")
+            return 2u8
+        }
+        let sub = args[2].clone()
+        if sub == "erc" {
+            return cmd_sch_erc(args, 3)
+        }
+        Stdio.eprintln("stone-kicad sch: unknown subcommand '" + sub + "'")
+        return 2u8
+    }
+
+    if cmd == "bench-edits" {
+        return cmd_bench_edits(args, 2)
+    }
+
+    if cmd == "bench-warm" {
+        return cmd_bench_warm(args, 2)
+    }
+
+    if cmd == "ipc" {
+        return cmd_ipc(args, 2)
+    }
+
+    Stdio.eprintln("stone-kicad: unknown command '" + cmd + "'")
+    print_usage()
+    2u8
+}

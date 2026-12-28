@@ -1,0 +1,808 @@
+/// Stone First-Party Package — PKZIP Archive Writer & Reader (`pkg.zip`)
+///
+/// Pure `@sanctuary` PKZIP binary archive codec over `Bytes`:
+/// - IEEE 802.3 CRC32 (`0xEDB88320`, check value `"123456789"` == `0xCBF43926`)
+/// - Local File Headers (`PK\x03\x04` / `0x04034B50`)
+/// - Stored (method 0) entries with UTF-8 filename flag (`0x0800`)
+/// - Central Directory File Headers (`PK\x01\x02` / `0x02014B50`)
+/// - End of Central Directory Record (`PK\x05\x06` / `0x06054B50`)
+/// - Strict reader verifying signatures, offsets, sizes, and CRC32 integrity
+
+// ============================================================================
+// Constants & Little-Endian Binary Helpers (@sanctuary)
+// ============================================================================
+
+const MASK32: i64 = 0xFFFFFFFF
+const CRC32_POLY: i64 = 0xEDB88320
+
+const SIG_LOCAL_FILE: i64 = 0x04034B50
+const SIG_CENTRAL_DIR: i64 = 0x02014B50
+const SIG_EOCD: i64 = 0x06054B50
+
+const ZIP_VERSION_20: i64 = 20
+const ZIP_FLAG_UTF8: i64 = 0x0800
+const ZIP_METHOD_STORE: i64 = 0
+const LOCAL_HDR_SIZE: i64 = 30
+const CENTRAL_HDR_SIZE: i64 = 46
+const EOCD_MIN_SIZE: i64 = 22
+
+@sanctuary
+pub fn crc32(data: Bytes) -> i64
+    ensures { r => r >= 0 }
+{
+    let n = data.len().to_i64()
+    let mut crc: i64 = MASK32
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = data[i].to_i64() & 0xFF
+        crc = (crc ^ b) & MASK32
+        let mut bit = 0
+        while bit < 8 invariant { bit >= 0 && bit <= 8 } {
+            if (crc & 1) != 0 {
+                crc = ((crc >> 1) ^ CRC32_POLY) & MASK32
+            } else {
+                crc = (crc >> 1) & MASK32
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    let res = (crc ^ MASK32) & MASK32
+    if res < 0 { 0 } else { res }
+}
+
+@sanctuary
+pub fn crc32_str(s: str) -> i64
+    ensures { r => r >= 0 }
+{
+    crc32(Bytes.from_str(s))
+}
+
+@sanctuary
+fn u16_le_bytes(val: i64) -> Bytes {
+    let v = val & 0xFFFF
+    let mut out = Bytes.new()
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out
+}
+
+@sanctuary
+fn u32_le_bytes(val: i64) -> Bytes {
+    let v = val & MASK32
+    let mut out = Bytes.new()
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out
+}
+
+@sanctuary
+fn read_u16_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let v = (b0 | (b1 << 8)) & 0xFFFF
+    if v < 0 { 0 } else { v }
+}
+
+@sanctuary
+fn read_u32_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+    ensures { r => r >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    let v = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & MASK32
+    if v < 0 { 0 } else { v }
+}
+
+@sanctuary
+pub fn bytes_eq(a: Bytes, b: Bytes) -> bool {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    if na != nb {
+        return false
+    }
+    let mut i = 0
+    while i < na invariant { i >= 0 && i <= na } {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn slice_bytes(data: Bytes, start: i64, len: i64) -> Bytes
+    requires { start >= 0, len >= 0 }
+{
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        out.push(data[start + i])
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn bytes_to_utf8(data: Bytes) -> Result<str, str> {
+    let end = data.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < end invariant { i >= 0 } {
+        let b0 = data[i].to_i64() & 0xFF
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end {
+                return Result.Err("zip: truncated 2-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            if b1 < 128 || b1 > 191 {
+                return Result.Err("zip: invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 192) * 64 + (b1 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end {
+                return Result.Err("zip: truncated 3-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
+                return Result.Err("zip: invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end {
+                return Result.Err("zip: truncated 4-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let b3 = data[i + 3].to_i64() & 0xFF
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+                return Result.Err("zip: invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return Result.Err("zip: invalid UTF-8 byte")
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Computes DOS packed date `(year-1980)<<9 | month<<5 | day`.
+@sanctuary
+pub fn dos_date(year: i64, month: i64, day: i64) -> i64
+    requires { year >= 1980, year <= 2107, month >= 1, month <= 12, day >= 1, day <= 31 }
+    ensures { r => r >= 0 }
+{
+    let v = ((year - 1980) << 9) | (month << 5) | day
+    if v < 0 { 0 } else { v }
+}
+
+/// Computes DOS packed time `hour<<11 | minute<<5 | (second/2)`.
+@sanctuary
+pub fn dos_time(hour: i64, minute: i64, second: i64) -> i64
+    requires { hour >= 0, hour <= 23, minute >= 0, minute <= 59, second >= 0, second <= 59 }
+    ensures { r => r >= 0 }
+{
+    let v = (hour << 11) | (minute << 5) | (second / 2)
+    if v < 0 { 0 } else { v }
+}
+
+// ============================================================================
+// Core ZIP Data Structures
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct ZipEntry {
+    pub name: str,
+    pub data: Bytes,
+    pub crc: i64,
+    pub compressed_size: i64,
+    pub uncompressed_size: i64,
+    pub method: i64,
+    pub mod_time: i64,
+    pub mod_date: i64,
+}
+
+@derive(Clone, Eq, Show)
+struct ZipCdRecord {
+    name_bytes: Bytes,
+    crc: i64,
+    comp_size: i64,
+    uncomp_size: i64,
+    method: i64,
+    mod_time: i64,
+    mod_date: i64,
+    local_offset: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ZipWriter {
+    pub body: Bytes,
+    records: Vec<ZipCdRecord>,
+    pub default_time: i64,
+    pub default_date: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ZipArchive {
+    pub entries: Vec<ZipEntry>,
+    pub comment: str,
+}
+
+// ============================================================================
+// PKZIP Writer
+// ============================================================================
+
+impl ZipWriter {
+    @sanctuary
+    pub fn new() -> ZipWriter {
+        ZipWriter {
+            body: Bytes.new(),
+            records: Vec.new(),
+            default_time: dos_time(12, 0, 0),
+            default_date: dos_date(2026, 12, 24),
+        }
+    }
+
+    @sanctuary
+    pub fn entry_count(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        let n = self.records.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+
+    /// Appends a stored (method 0) file entry with a Local File Header (`PK\x03\x04`).
+    pub fn add_bytes(mut self, name: str, data: Bytes) {
+        let name_bytes = Bytes.from_str(name)
+        let name_len = name_bytes.len().to_i64()
+        let data_len = data.len().to_i64()
+        let checksum = crc32(data.clone())
+        let local_offset = self.body.len().to_i64()
+
+        // Local File Header (30 bytes + name)
+        let mut hdr = Bytes.new()
+        hdr.extend(u32_le_bytes(SIG_LOCAL_FILE))
+        hdr.extend(u16_le_bytes(ZIP_VERSION_20))
+        hdr.extend(u16_le_bytes(ZIP_FLAG_UTF8))
+        hdr.extend(u16_le_bytes(ZIP_METHOD_STORE))
+        hdr.extend(u16_le_bytes(self.default_time))
+        hdr.extend(u16_le_bytes(self.default_date))
+        hdr.extend(u32_le_bytes(checksum))
+        hdr.extend(u32_le_bytes(data_len))
+        hdr.extend(u32_le_bytes(data_len))
+        hdr.extend(u16_le_bytes(name_len))
+        hdr.extend(u16_le_bytes(0)) // extra field length
+        hdr.extend(name_bytes.clone())
+        hdr.extend(data)
+
+        self.body.extend(hdr)
+        self.records.push(ZipCdRecord {
+            name_bytes: name_bytes,
+            crc: checksum + 0,
+            comp_size: data_len + 0,
+            uncomp_size: data_len + 0,
+            method: ZIP_METHOD_STORE,
+            mod_time: self.default_time + 0,
+            mod_date: self.default_date + 0,
+            local_offset: local_offset + 0,
+        })
+    }
+
+    /// Appends a UTF-8 text file entry.
+    pub fn add_text(mut self, name: str, content: str) {
+        self.add_bytes(name, Bytes.from_str(content))
+    }
+
+    /// Finalizes the archive by writing Central Directory (`PK\x01\x02`) and EOCD (`PK\x05\x06`).
+    @sanctuary
+    pub fn finish_with_comment(self, comment: str) -> Bytes {
+        let mut out = self.body.clone()
+        let cd_offset = out.len().to_i64()
+        let count = self.records.len().to_i64()
+
+        let mut i = 0
+        while i < count invariant { i >= 0 && i <= count } {
+            let rec = self.records[i]
+            let nlen = rec.name_bytes.len().to_i64()
+            let mut cd = Bytes.new()
+            cd.extend(u32_le_bytes(SIG_CENTRAL_DIR))
+            cd.extend(u16_le_bytes(ZIP_VERSION_20)) // version made by
+            cd.extend(u16_le_bytes(ZIP_VERSION_20)) // version needed
+            cd.extend(u16_le_bytes(ZIP_FLAG_UTF8))
+            cd.extend(u16_le_bytes(rec.method))
+            cd.extend(u16_le_bytes(rec.mod_time))
+            cd.extend(u16_le_bytes(rec.mod_date))
+            cd.extend(u32_le_bytes(rec.crc))
+            cd.extend(u32_le_bytes(rec.comp_size))
+            cd.extend(u32_le_bytes(rec.uncomp_size))
+            cd.extend(u16_le_bytes(nlen))
+            cd.extend(u16_le_bytes(0)) // extra len
+            cd.extend(u16_le_bytes(0)) // file comment len
+            cd.extend(u16_le_bytes(0)) // disk number start
+            cd.extend(u16_le_bytes(0)) // internal attrs
+            cd.extend(u32_le_bytes(0)) // external attrs
+            cd.extend(u32_le_bytes(rec.local_offset))
+            cd.extend(rec.name_bytes)
+            out.extend(cd)
+            i += 1
+        }
+
+        let cd_size = out.len().to_i64() - cd_offset
+        let comment_bytes = Bytes.from_str(comment)
+        let comment_len = comment_bytes.len().to_i64()
+
+        // End of Central Directory Record (22 bytes + comment)
+        let mut eocd = Bytes.new()
+        eocd.extend(u32_le_bytes(SIG_EOCD))
+        eocd.extend(u16_le_bytes(0)) // number of this disk
+        eocd.extend(u16_le_bytes(0)) // disk where central dir starts
+        eocd.extend(u16_le_bytes(count)) // entries on this disk
+        eocd.extend(u16_le_bytes(count)) // total entries
+        eocd.extend(u32_le_bytes(cd_size))
+        eocd.extend(u32_le_bytes(cd_offset))
+        eocd.extend(u16_le_bytes(comment_len))
+        eocd.extend(comment_bytes)
+        out.extend(eocd)
+        out
+    }
+
+    @sanctuary
+    pub fn finish(self) -> Bytes {
+        self.finish_with_comment("")
+    }
+}
+
+// ============================================================================
+// PKZIP Reader & Integrity Verifier
+// ============================================================================
+
+/// Validates that a ZIP archive entry path cannot escape extraction root
+/// (rejects absolute paths, drive letters, NUL bytes, and `..` traversal components).
+@sanctuary
+pub fn is_safe_zip_path(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let chars = name.chars()
+    let n = chars.len().to_i64()
+    if chars[0] == '/' || chars[0] == '\\' {
+        return false
+    }
+    if n >= 2 && chars[1] == ':' {
+        return false
+    }
+    let mut seg = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch.to_i64() == 0 {
+            return false
+        }
+        if ch == '/' || ch == '\\' {
+            if seg == ".." {
+                return false
+            }
+            seg = ""
+        } else {
+            seg.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    seg != ".."
+}
+
+/// Locates the End of Central Directory record (`PK\x05\x06`) by scanning backward
+/// without cloning the archive buffer.
+@sanctuary
+fn find_eocd(data: Bytes) -> Result<i64, str> {
+    let n = data.len().to_i64()
+    if n < EOCD_MIN_SIZE {
+        return Result.Err("zip: archive too small for EOCD")
+    }
+    let min_pos = if n > 65557 { n - 65557 } else { 0 }
+    let mut pos = n - EOCD_MIN_SIZE
+    while pos >= min_pos invariant { pos >= -1 } {
+        if read_u32_le(data, pos) == SIG_EOCD {
+            let cmt_len = read_u16_le(data, pos + 20)
+            if pos + EOCD_MIN_SIZE + cmt_len == n {
+                return Result.Ok(pos)
+            }
+        }
+        pos -= 1
+    }
+    Result.Err("zip: End of Central Directory (PK\\x05\\x06) not found")
+}
+
+impl ZipArchive {
+    /// Parses a PKZIP archive, validating EOCD, Central Directory, Local File Headers,
+    /// path-traversal safety, and IEEE CRC32 checksums on every entry (O(N), zero buffer clones).
+    @sanctuary
+    pub fn parse(data: Bytes) -> Result<ZipArchive, str> {
+        let n = data.len().to_i64()
+        let eocd_pos = match find_eocd(data) {
+            Result.Ok(p) => p,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+
+        let disk_num = read_u16_le(data, eocd_pos + 4)
+        let cd_disk = read_u16_le(data, eocd_pos + 6)
+        if disk_num != 0 || cd_disk != 0 {
+            return Result.Err("zip: multi-disk archives are not supported")
+        }
+        let disk_entries = read_u16_le(data, eocd_pos + 8)
+        let total_entries = read_u16_le(data, eocd_pos + 10)
+        if disk_entries != total_entries {
+            return Result.Err("zip: central directory entry count mismatch")
+        }
+        let cd_size = read_u32_le(data, eocd_pos + 12)
+        let cd_offset = read_u32_le(data, eocd_pos + 16)
+        let comment_len = read_u16_le(data, eocd_pos + 20)
+
+        if cd_offset + cd_size > eocd_pos {
+            return Result.Err("zip: central directory extends past EOCD")
+        }
+
+        let comment = if comment_len > 0 {
+            match bytes_to_utf8(slice_bytes(data, eocd_pos + EOCD_MIN_SIZE, comment_len)) {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+        } else {
+            ""
+        }
+
+        let mut entries: Vec<ZipEntry> = Vec.new()
+        let mut cd_pos = cd_offset
+        let cd_end = cd_offset + cd_size
+        let mut idx = 0
+
+        while idx < total_entries invariant { idx >= 0 && idx <= total_entries } {
+            if cd_pos + CENTRAL_HDR_SIZE > cd_end {
+                return Result.Err("zip: truncated central directory header")
+            }
+            if read_u32_le(data, cd_pos) != SIG_CENTRAL_DIR {
+                return Result.Err("zip: invalid central directory signature")
+            }
+
+            let method = read_u16_le(data, cd_pos + 10)
+            if method != ZIP_METHOD_STORE {
+                return Result.Err("zip: unsupported compression method (expected STORE=0)")
+            }
+            let mod_time = read_u16_le(data, cd_pos + 12)
+            let mod_date = read_u16_le(data, cd_pos + 14)
+            let expected_crc = read_u32_le(data, cd_pos + 16)
+            let comp_size = read_u32_le(data, cd_pos + 20)
+            let uncomp_size = read_u32_le(data, cd_pos + 24)
+            let name_len = read_u16_le(data, cd_pos + 28)
+            let extra_len = read_u16_le(data, cd_pos + 30)
+            let fcmt_len = read_u16_le(data, cd_pos + 32)
+            let local_off = read_u32_le(data, cd_pos + 42)
+
+            if comp_size != uncomp_size {
+                return Result.Err("zip: stored entry compressed/uncompressed size mismatch")
+            }
+            if cd_pos + CENTRAL_HDR_SIZE + name_len + extra_len + fcmt_len > cd_end {
+                return Result.Err("zip: central directory variable fields out of bounds")
+            }
+            let cd_name_bytes = slice_bytes(data, cd_pos + CENTRAL_HDR_SIZE, name_len)
+            let entry_name = match bytes_to_utf8(cd_name_bytes) {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            if !is_safe_zip_path(entry_name) {
+                return Result.Err("zip: unsafe path traversal or absolute path in entry name")
+            }
+
+            // Validate matching Local File Header
+            if local_off + LOCAL_HDR_SIZE > cd_offset {
+                return Result.Err("zip: local file header offset out of bounds")
+            }
+            if read_u32_le(data, local_off) != SIG_LOCAL_FILE {
+                return Result.Err("zip: invalid local file header signature")
+            }
+            let l_method = read_u16_le(data, local_off + 8)
+            let l_crc = read_u32_le(data, local_off + 14)
+            let l_comp = read_u32_le(data, local_off + 18)
+            let l_uncomp = read_u32_le(data, local_off + 22)
+            let l_name_len = read_u16_le(data, local_off + 26)
+            let l_extra_len = read_u16_le(data, local_off + 28)
+
+            if l_method != method || l_crc != expected_crc || l_comp != comp_size || l_uncomp != uncomp_size {
+                return Result.Err("zip: local header metadata disagrees with central directory")
+            }
+            let payload_start = local_off + LOCAL_HDR_SIZE + l_name_len + l_extra_len
+            if payload_start + comp_size > cd_offset || payload_start + comp_size > n {
+                return Result.Err("zip: entry payload extends out of bounds")
+            }
+            let l_name_bytes = slice_bytes(data, local_off + LOCAL_HDR_SIZE, l_name_len)
+            if !bytes_eq(cd_name_bytes, l_name_bytes) {
+                return Result.Err("zip: local header filename differs from central directory")
+            }
+
+            let payload = slice_bytes(data, payload_start, comp_size)
+            let actual_crc = crc32(payload)
+            if actual_crc != expected_crc {
+                return Result.Err("zip: CRC32 mismatch (corrupted or tampered entry)")
+            }
+
+            entries.push(ZipEntry {
+                name: entry_name,
+                data: payload,
+                crc: expected_crc,
+                compressed_size: comp_size,
+                uncompressed_size: uncomp_size,
+                method: method,
+                mod_time: mod_time,
+                mod_date: mod_date,
+            })
+
+            cd_pos = cd_pos + CENTRAL_HDR_SIZE + name_len + extra_len + fcmt_len
+            idx += 1
+        }
+
+        if cd_pos != cd_end {
+            return Result.Err("zip: trailing bytes in central directory")
+        }
+
+        Result.Ok(ZipArchive {
+            entries: entries,
+            comment: comment,
+        })
+    }
+
+    @sanctuary
+    pub fn len(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        let n = self.entries.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+
+    @sanctuary
+    pub fn get(self, name: str) -> Option<ZipEntry> {
+        let n = self.entries.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let e = self.entries[i]
+            if e.name == name {
+                return Option.Some(e)
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    @sanctuary
+    pub fn read_text(self, name: str) -> Result<str, str> {
+        match self.get(name) {
+            Option.Some(e) => bytes_to_utf8(e.data),
+            Option.None => Result.Err("zip: entry not found"),
+        }
+    }
+}
+
+// ============================================================================
+// Native Entry Point (Self-Test for `stone build --release`)
+// ============================================================================
+
+pub fn main() needs { Stdio } {
+    assert crc32_str("123456789") == 0xCBF43926
+
+    let mut w = ZipWriter.new()
+    w.add_text("hello.txt", "Hello from Stone PKZIP!\n")
+    w.add_text("dir/manifest.toml", "[package]\nname = \"stone-zip\"\nversion = \"1.0.0\"\n")
+    let mut bin = Bytes.new()
+    let mut b = 0
+    while b < 64 invariant { b >= 0 && b <= 64 } {
+        bin.push((b * 3 & 0xFF).to_u8())
+        b += 1
+    }
+    w.add_bytes("data/sample.bin", bin.clone())
+    let raw_zip = w.finish_with_comment("Built in Stone")
+
+    // Verify PKZIP signatures
+    assert raw_zip[0] == 0x50u8 && raw_zip[1] == 0x4Bu8 && raw_zip[2] == 0x03u8 && raw_zip[3] == 0x04u8
+
+    let ok = match ZipArchive.parse(raw_zip.clone()) {
+        Result.Ok(arch) => {
+            let c1 = arch.len() == 3 && arch.comment == "Built in Stone"
+            let c2 = match arch.read_text("hello.txt") {
+                Result.Ok(t) => t == "Hello from Stone PKZIP!\n",
+                Result.Err(_) => false,
+            }
+            let c3 = match arch.get("data/sample.bin") {
+                Option.Some(e) => bytes_eq(e.data, bin.clone()) && e.crc == crc32(bin.clone()),
+                Option.None => false,
+            }
+            c1 && c2 && c3
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+    Stdio.println("pkg.zip native self-check OK — archive=" + raw_zip.len().to_i64().to_str() + "B entries=3 CRC32=0xCBF43926 verified")
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "zip IEEE CRC32 standard vectors and DOS timestamps" {
+    assert crc32_str("") == 0
+    assert crc32_str("123456789") == 0xCBF43926
+    assert crc32_str("The quick brown fox jumps over the lazy dog") == 0x414FA339
+    assert dos_date(2026, 12, 24) == ((46 << 9) | (12 << 5) | 24)
+    assert dos_time(14, 30, 10) == ((14 << 11) | (30 << 5) | 5)
+}
+
+test "zip multi-file PKZIP binary headers and roundtrip" {
+    let mut w = ZipWriter.new()
+    w.add_text("README.md", "# Stone ZIP\nPure Stone PKZIP archive.\n")
+    w.add_text("src/main.stone", "pub fn main() {}\n")
+    w.add_bytes("empty.bin", Bytes.new())
+    assert w.entry_count() == 3
+
+    let blob = w.finish_with_comment("Stone Archive v1")
+    // Starts with Local File Header PK\x03\x04
+    assert read_u32_le(blob.clone(), 0) == SIG_LOCAL_FILE
+    // Central directory and EOCD must be parsed accurately
+    let ok = match ZipArchive.parse(blob) {
+        Result.Ok(parsed) => {
+            let empty_ok = match parsed.get("empty.bin") {
+                Option.Some(e) => e.uncompressed_size == 0 && e.crc == 0,
+                Option.None => false,
+            }
+            parsed.len() == 3
+                && parsed.comment == "Stone Archive v1"
+                && parsed.read_text("README.md") == Result.Ok("# Stone ZIP\nPure Stone PKZIP archive.\n")
+                && parsed.read_text("src/main.stone") == Result.Ok("pub fn main() {}\n")
+                && empty_ok
+                && parsed.get("missing.txt").is_none()
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "zip CRC32 tamper detection rejects modified payload and modified header" {
+    let mut w = ZipWriter.new()
+    w.add_text("secret.txt", "123456789")
+    let raw = w.finish()
+    let n = raw.len().to_i64()
+
+    // Payload starts at offset 30 + len("secret.txt") = 40
+    let mut tampered_payload = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i == 40 {
+            tampered_payload.push(((raw[i].to_i64() ^ 0x01) & 0xFF).to_u8())
+        } else {
+            tampered_payload.push(raw[i])
+        }
+        i += 1
+    }
+    assert ZipArchive.parse(tampered_payload).is_err()
+
+    // Corrupting the EOCD signature fails parsing
+    let mut bad_eocd = Bytes.new()
+    let mut j = 0
+    while j < n invariant { j >= 0 && j <= n } {
+        if j == n - 22 {
+            bad_eocd.push(0x00u8)
+        } else {
+            bad_eocd.push(raw[j])
+        }
+        j += 1
+    }
+    assert ZipArchive.parse(bad_eocd).is_err()
+}
+
+test "zip empty archive roundtrip" {
+    let w = ZipWriter.new()
+    let raw = w.finish()
+    assert raw.len().to_i64() == EOCD_MIN_SIZE
+    assert read_u32_le(raw.clone(), 0) == SIG_EOCD
+    let ok = match ZipArchive.parse(raw) {
+        Result.Ok(a) => a.len() == 0 && a.comment == "",
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "prop: zip arbitrary multi-file binary roundtrip" (seed: u64, mut rng: Tape) {
+    let file_count = rng.range(0, 5)
+    let mut w = ZipWriter.new()
+    let mut names: Vec<str> = Vec.new()
+    let mut payloads: Vec<Bytes> = Vec.new()
+
+    let mut f = 0
+    while f < file_count invariant { f >= 0 && f <= file_count } {
+        let name = "file_${f}.dat"
+        let plen = rng.range(0, 32)
+        let mut p = Bytes.new()
+        let mut k = 0
+        while k < plen invariant { k >= 0 && k <= plen } {
+            p.push(rng.range(0, 256).to_u8())
+            k += 1
+        }
+        w.add_bytes(name.clone(), p.clone())
+        names.push(name)
+        payloads.push(p)
+        f += 1
+    }
+
+    let raw = w.finish()
+    let ok = match ZipArchive.parse(raw) {
+        Result.Ok(arch) => {
+            if arch.len() != file_count {
+                false
+            } else {
+                let mut all_match = true
+                let mut i = 0
+                while i < file_count invariant { i >= 0 && i <= file_count } {
+                    match arch.get(names[i]) {
+                        Option.Some(e) => {
+                            if !bytes_eq(e.data, payloads[i]) {
+                                all_match = false
+                            }
+                        }
+                        Option.None => { all_match = false }
+                    }
+                    i += 1
+                }
+                all_match
+            }
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "zip rejects path traversal (../ and absolute paths) and parses large comment linearly" {
+    let mut w_rel = ZipWriter.new()
+    w_rel.add_text("../evil.txt", "pwn")
+    assert ZipArchive.parse(w_rel.finish()).is_err()
+
+    let mut w_nested = ZipWriter.new()
+    w_nested.add_text("a/../../escape.txt", "pwn")
+    assert ZipArchive.parse(w_nested.finish()).is_err()
+
+    let mut w_abs = ZipWriter.new()
+    w_abs.add_text("/etc/passwd", "root")
+    assert ZipArchive.parse(w_abs.finish()).is_err()
+
+    let mut w_win = ZipWriter.new()
+    w_win.add_text("C:evil.txt", "pwn")
+    assert ZipArchive.parse(w_win.finish()).is_err()
+
+    // Large comment EOCD scan completes cleanly without O(N^2) buffer cloning
+    let mut cmt = ""
+    let mut ci = 0
+    while ci < 512 invariant { ci >= 0 && ci <= 512 } {
+        cmt.push_str("abcd")
+        ci += 1
+    }
+    let mut w_big = ZipWriter.new()
+    w_big.add_text("docs/safe.txt", "ok")
+    let raw_big = w_big.finish_with_comment(cmt.clone())
+    let parsed_big = ZipArchive.parse(raw_big).unwrap()
+    assert parsed_big.len() == 1 && parsed_big.comment == cmt
+}

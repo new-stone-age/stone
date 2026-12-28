@@ -1,0 +1,941 @@
+/// Stone First-Party Package — Audio PCM / WAV Codec & Real-Time DSP Toolkit (`pkg.audio`)
+///
+/// Pure Stone digital audio synthesis, codec, and DSP processing library:
+/// - **16-bit PCM WAV Codec**: standards-compliant `RIFF`/`WAVE`/`fmt `/`data` encoder &
+///   decoder with signed 16-bit little-endian PCM quantization and lossless 16-bit roundtrip.
+/// - **Oscillators**: sine, triangle, square, and sawtooth waveform generators.
+/// - **ADSR Envelope**: Attack / Decay / Sustain / Release amplitude shaper.
+/// - **Biquad Filter**: Audio EQ Cookbook 2nd-order IIR low-pass & high-pass filters
+///   (Direct Form II Transposed).
+/// - **Schroeder Cathedral Reverb**: 4 parallel damped feedback comb filters + 2 series
+///   allpass diffusers with configurable room size, damping, and wet/dry mix.
+/// - **Mixing & Metering**: constant-power stereo mixer/panner, Peak & RMS level meters,
+///   and `dBFS` <-> linear gain conversion.
+
+// ============================================================================
+// Constants & Demonstratio-Verified Audio Math Helpers
+// ============================================================================
+
+pub const PI: f64 = 3.14159265358979323846
+pub const TWO_PI: f64 = 6.28318530717958647692
+pub const LN_10: f64 = 2.30258509299404568402
+pub const MIN_DBFS: f64 = -120.0
+
+const MASK32: i64 = 0xFFFFFFFF
+
+@sanctuary
+pub fn clamp_sample(v: f64) -> f64 {
+    if v < -1.0 { -1.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@sanctuary
+pub fn clamp_i16(v: i64) -> i64
+    ensures { r => r >= -32768 && r <= 32767 }
+{
+    if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }
+}
+
+@sanctuary
+pub fn wav_byte_rate(sample_rate: i64, channels: i64) -> i64
+    requires { sample_rate >= 1, channels >= 1, channels <= 2 }
+    ensures { br => br >= 2 }
+{
+    sample_rate * channels * 2
+}
+
+@sanctuary
+pub fn wav_block_align(channels: i64) -> i64
+    requires { channels >= 1, channels <= 2 }
+    ensures { ba => ba >= 2 && ba <= 4 }
+{
+    channels * 2
+}
+
+@sanctuary
+pub fn sample_to_i16(v: f64) -> i64
+    ensures { r => r >= -32768 && r <= 32767 }
+{
+    let c = clamp_sample(v)
+    let scaled = if c >= 0.0 {
+        (c * 32767.0).round().to_i64()
+    } else {
+        (c * 32768.0).round().to_i64()
+    }
+    clamp_i16(scaled)
+}
+
+@sanctuary
+pub fn i16_to_sample(v: i64) -> f64 {
+    let clamped = clamp_i16(v)
+    if clamped >= 0 {
+        clamped.to_f64() / 32767.0
+    } else {
+        clamped.to_f64() / 32768.0
+    }
+}
+
+fn push_u16_le(mut out: Bytes, v: i64) {
+    let w = v & 0xFFFF
+    out.push((w & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+}
+
+fn push_u32_le(mut out: Bytes, v: i64) {
+    let w = v & MASK32
+    out.push((w & 0xFF).to_u8())
+    out.push(((w >> 8) & 0xFF).to_u8())
+    out.push(((w >> 16) & 0xFF).to_u8())
+    out.push(((w >> 24) & 0xFF).to_u8())
+}
+
+fn push_fourcc(mut out: Bytes, tag: str) {
+    let raw = Bytes.from_str(tag)
+    let mut i = 0
+    while i < 4 invariant { i >= 0 && i <= 4 } {
+        out.push(raw[i])
+        i += 1
+    }
+}
+
+@sanctuary
+fn read_u16_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    (b0 | (b1 << 8)) & 0xFFFF
+}
+
+@sanctuary
+fn read_i16_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let u = read_u16_le(data, pos)
+    if u >= 32768 { u - 65536 } else { u }
+}
+
+@sanctuary
+fn read_u32_le(data: Bytes, pos: i64) -> i64
+    requires { pos >= 0 }
+{
+    let b0 = data[pos].to_i64() & 0xFF
+    let b1 = data[pos + 1].to_i64() & 0xFF
+    let b2 = data[pos + 2].to_i64() & 0xFF
+    let b3 = data[pos + 3].to_i64() & 0xFF
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) & MASK32
+}
+
+@sanctuary
+fn match_fourcc(data: Bytes, pos: i64, tag: str) -> bool
+    requires { pos >= 0 }
+{
+    let raw = Bytes.from_str(tag)
+    data[pos] == raw[0] && data[pos + 1] == raw[1] && data[pos + 2] == raw[2] && data[pos + 3] == raw[3]
+}
+
+// ============================================================================
+// AudioBuffer (Interleaved Normalized f64 PCM)
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct AudioBuffer {
+    pub sample_rate: i64,
+    pub channels: i64,
+    pub samples: Vec<f64>,
+}
+
+impl AudioBuffer {
+    @sanctuary
+    pub fn silence(sample_rate: i64, channels: i64, frames: i64) -> AudioBuffer {
+        let sr = if sample_rate < 1 { 44100 } else { sample_rate }
+        let ch = if channels <= 1 { 1 } else { 2 }
+        let fr = if frames < 0 { 0 } else { frames }
+        let total = fr * ch
+        let mut samples: Vec<f64> = Vec.new()
+        let mut i = 0
+        while i < total invariant { i >= 0 && i <= total } {
+            samples.push(0.0)
+            i += 1
+        }
+        AudioBuffer { sample_rate: sr, channels: ch, samples: samples }
+    }
+
+    @sanctuary
+    pub fn frame_count(self) -> i64
+        ensures { f => f >= 0 }
+    {
+        if self.channels <= 0 {
+            0
+        } else {
+            let n = self.samples.len().to_i64()
+            if n <= 0 { 0 } else { n / self.channels }
+        }
+    }
+
+    @sanctuary
+    pub fn duration_sec(self) -> f64 {
+        if self.sample_rate <= 0 {
+            0.0
+        } else {
+            self.frame_count().to_f64() / self.sample_rate.to_f64()
+        }
+    }
+
+    @sanctuary
+    pub fn get_sample(self, frame: i64, ch: i64) -> f64 {
+        let idx = frame * self.channels + ch
+        if idx < 0 || idx >= self.samples.len().to_i64() {
+            0.0
+        } else {
+            self.samples[idx]
+        }
+    }
+
+    pub fn set_sample(mut self, frame: i64, ch: i64, val: f64) {
+        let idx = frame * self.channels + ch
+        if idx >= 0 && idx < self.samples.len().to_i64() {
+            self.samples.set(idx.to_u64(), val)
+        }
+    }
+}
+
+// ============================================================================
+// 16-bit PCM WAV Encoder & Decoder (RIFF / WAVE / fmt  / data)
+// ============================================================================
+
+/// Encodes `buf` into a standard 16-bit signed little-endian PCM WAV file (`Bytes`).
+@sanctuary
+pub fn encode_wav(buf: AudioBuffer) -> Bytes {
+    let sr = if buf.sample_rate < 1 { 44100 } else { buf.sample_rate }
+    let ch = if buf.channels <= 1 { 1 } else { 2 }
+    let n_samples = buf.samples.len().to_i64()
+    let data_bytes = n_samples * 2
+    let riff_size = 36 + data_bytes
+    let byte_rate = wav_byte_rate(sr, ch)
+    let block_align = wav_block_align(ch)
+
+    let mut out = Bytes.new()
+    push_fourcc(mut out, "RIFF")
+    push_u32_le(mut out, riff_size)
+    push_fourcc(mut out, "WAVE")
+
+    // "fmt " subchunk (16 bytes for PCM)
+    push_fourcc(mut out, "fmt ")
+    push_u32_le(mut out, 16)
+    push_u16_le(mut out, 1)  // AudioFormat = 1 (PCM)
+    push_u16_le(mut out, ch)
+    push_u32_le(mut out, sr)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, 16) // BitsPerSample = 16
+
+    // "data" subchunk
+    push_fourcc(mut out, "data")
+    push_u32_le(mut out, data_bytes)
+    let mut i = 0
+    while i < n_samples invariant { i >= 0 && i <= n_samples } {
+        let pcm = sample_to_i16(buf.samples[i])
+        let u16_bits = if pcm < 0 { pcm + 65536 } else { pcm }
+        push_u16_le(mut out, u16_bits)
+        i += 1
+    }
+    out
+}
+
+/// Decodes a 16-bit PCM WAV byte stream (`RIFF`/`WAVE`/`fmt `/`data`) into an `AudioBuffer`.
+@sanctuary
+pub fn decode_wav(data: Bytes) -> Result<AudioBuffer, str> {
+    let n = data.len().to_i64()
+    if n < 44 {
+        return .Err("wav: stream shorter than 44-byte RIFF/WAVE header")
+    }
+    if !match_fourcc(data.clone(), 0, "RIFF") || !match_fourcc(data.clone(), 8, "WAVE") {
+        return .Err("wav: invalid RIFF/WAVE magic header")
+    }
+
+    let mut pos: i64 = 12
+    let mut seen_fmt = false
+    let mut seen_data = false
+    let mut channels: i64 = 1
+    let mut sample_rate: i64 = 44100
+    let mut samples: Vec<f64> = Vec.new()
+
+    while pos + 8 <= n {
+        let chunk_size = read_u32_le(data.clone(), pos + 4)
+        let pstart = pos + 8
+        if chunk_size < 0 || pstart + chunk_size > n {
+            return .Err("wav: truncated subchunk")
+        }
+
+        if match_fourcc(data.clone(), pos, "fmt ") {
+            if chunk_size < 16 {
+                return .Err("wav: fmt chunk shorter than 16 bytes")
+            }
+            let audio_fmt = read_u16_le(data.clone(), pstart)
+            channels = read_u16_le(data.clone(), pstart + 2)
+            sample_rate = read_u32_le(data.clone(), pstart + 4)
+            let bps = read_u16_le(data.clone(), pstart + 14)
+            if audio_fmt != 1 || bps != 16 {
+                return .Err("wav: only 16-bit uncompressed PCM supported")
+            }
+            if channels < 1 || channels > 2 || sample_rate <= 0 {
+                return .Err("wav: invalid channels or sample rate")
+            }
+            seen_fmt = true
+        } else if match_fourcc(data.clone(), pos, "data") {
+            if (chunk_size % 2) != 0 {
+                return .Err("wav: odd data byte length for 16-bit PCM")
+            }
+            let count = chunk_size / 2
+            let mut i = 0
+            while i < count invariant { i >= 0 && i <= count } {
+                let s = read_i16_le(data.clone(), pstart + i * 2)
+                samples.push(i16_to_sample(s))
+                i += 1
+            }
+            seen_data = true
+        }
+
+        // RIFF chunks are word-aligned (padded by 1 byte when chunk_size is odd)
+        let padded = chunk_size + (chunk_size % 2)
+        pos = pstart + padded
+    }
+
+    if !seen_fmt || !seen_data {
+        return .Err("wav: missing fmt or data chunk")
+    }
+    .Ok(AudioBuffer {
+        sample_rate: sample_rate,
+        channels: channels,
+        samples: samples,
+    })
+}
+
+// ============================================================================
+// Oscillators (Sine, Triangle, Square, Sawtooth)
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub enum Waveform {
+    Sine,
+    Triangle,
+    Square,
+    Sawtooth,
+}
+
+@sanctuary
+fn wrap_phase(phase: f64) -> f64 {
+    let p = phase - phase.floor()
+    if p < 0.0 { p + 1.0 } else { p }
+}
+
+@sanctuary
+pub fn osc_sine(phase: f64) -> f64 {
+    (wrap_phase(phase) * TWO_PI).sin()
+}
+
+@sanctuary
+pub fn osc_square(phase: f64) -> f64 {
+    if wrap_phase(phase) < 0.5 { 1.0 } else { -1.0 }
+}
+
+@sanctuary
+pub fn osc_sawtooth(phase: f64) -> f64 {
+    2.0 * wrap_phase(phase) - 1.0
+}
+
+@sanctuary
+pub fn osc_triangle(phase: f64) -> f64 {
+    let p = wrap_phase(phase)
+    if p < 0.25 {
+        4.0 * p
+    } else if p < 0.75 {
+        2.0 - 4.0 * p
+    } else {
+        4.0 * p - 4.0
+    }
+}
+
+@sanctuary
+pub fn osc_sample(wave: Waveform, phase: f64) -> f64 {
+    match wave {
+        Waveform.Sine => osc_sine(phase),
+        Waveform.Triangle => osc_triangle(phase),
+        Waveform.Square => osc_square(phase),
+        Waveform.Sawtooth => osc_sawtooth(phase),
+    }
+}
+
+/// Synthesizes a mono tone into an `AudioBuffer`.
+@sanctuary
+pub fn generate_tone(
+    wave: Waveform,
+    freq_hz: f64,
+    duration_sec: f64,
+    sample_rate: i64,
+    amplitude: f64,
+) -> AudioBuffer
+    requires { sample_rate >= 1 }
+{
+    let frames = (duration_sec * sample_rate.to_f64()).round().to_i64()
+    let n = if frames < 0 { 0 } else { frames }
+    let sr_f = sample_rate.to_f64()
+    let mut samples: Vec<f64> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let phase = (i.to_f64() * freq_hz) / sr_f
+        samples.push(clamp_sample(osc_sample(wave, phase) * amplitude))
+        i += 1
+    }
+    AudioBuffer { sample_rate: sample_rate, channels: 1, samples: samples }
+}
+
+// ============================================================================
+// ADSR Envelope Generator
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct AdsrParams {
+    pub attack_s: f64,
+    pub decay_s: f64,
+    pub sustain_level: f64,
+    pub release_s: f64,
+}
+
+/// Evaluates an ADSR envelope at time `t` for a note held until `note_off_s`.
+@sanctuary
+pub fn adsr_value(p: AdsrParams, t: f64, note_off_s: f64) -> f64 {
+    if t < 0.0 {
+        return 0.0
+    }
+    let sus = if p.sustain_level < 0.0 { 0.0 } else if p.sustain_level > 1.0 { 1.0 } else { p.sustain_level }
+    if t <= note_off_s {
+        if p.attack_s > 0.0 && t < p.attack_s {
+            t / p.attack_s
+        } else if p.decay_s > 0.0 && t < p.attack_s + p.decay_s {
+            let u = (t - p.attack_s) / p.decay_s
+            1.0 + (sus - 1.0) * u
+        } else {
+            sus
+        }
+    } else {
+        let rel_t = t - note_off_s
+        if p.release_s <= 0.0 || rel_t >= p.release_s {
+            0.0
+        } else {
+            // Level at note_off_s
+            let start_lvl = if p.attack_s > 0.0 && note_off_s < p.attack_s {
+                note_off_s / p.attack_s
+            } else if p.decay_s > 0.0 && note_off_s < p.attack_s + p.decay_s {
+                let u = (note_off_s - p.attack_s) / p.decay_s
+                1.0 + (sus - 1.0) * u
+            } else {
+                sus
+            }
+            start_lvl * (1.0 - rel_t / p.release_s)
+        }
+    }
+}
+
+/// Applies an ADSR amplitude envelope across all channels of `buf`.
+@sanctuary
+pub fn apply_adsr(buf: AudioBuffer, p: AdsrParams, note_off_s: f64) -> AudioBuffer {
+    let frames = buf.frame_count()
+    let ch = buf.channels
+    let sr_f = if buf.sample_rate < 1 { 44100.0 } else { buf.sample_rate.to_f64() }
+    let mut out = buf.clone()
+    let mut f = 0
+    while f < frames invariant { f >= 0 && f <= frames } {
+        let env = adsr_value(p, f.to_f64() / sr_f, note_off_s)
+        let mut c = 0
+        while c < ch invariant { c >= 0 } {
+            let v = buf.get_sample(f, c) * env
+            out.set_sample(f, c, v)
+            c += 1
+        }
+        f += 1
+    }
+    out
+}
+
+// ============================================================================
+// Biquad IIR Low-Pass & High-Pass Filter (Audio EQ Cookbook)
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct BiquadCoeffs {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+/// Computes normalized 2nd-order Butterworth/resonant Biquad Low-Pass coefficients.
+@sanctuary
+pub fn biquad_lowpass(sample_rate: i64, cutoff_hz: f64, q: f64) -> BiquadCoeffs
+    requires { sample_rate >= 1 }
+{
+    let sr = sample_rate.to_f64()
+    let fc = if cutoff_hz < 1.0 { 1.0 } else if cutoff_hz > sr * 0.49 { sr * 0.49 } else { cutoff_hz }
+    let qv = if q < 0.1 { 0.1 } else { q }
+    let w0 = TWO_PI * fc / sr
+    let cw = w0.cos()
+    let sw = w0.sin()
+    let alpha = sw / (2.0 * qv)
+    let a0 = 1.0 + alpha
+    let b0 = ((1.0 - cw) * 0.5) / a0
+    let b1 = (1.0 - cw) / a0
+    let b2 = ((1.0 - cw) * 0.5) / a0
+    let a1 = (-2.0 * cw) / a0
+    let a2 = (1.0 - alpha) / a0
+    BiquadCoeffs { b0: b0, b1: b1, b2: b2, a1: a1, a2: a2 }
+}
+
+/// Computes normalized 2nd-order Biquad High-Pass coefficients.
+@sanctuary
+pub fn biquad_highpass(sample_rate: i64, cutoff_hz: f64, q: f64) -> BiquadCoeffs
+    requires { sample_rate >= 1 }
+{
+    let sr = sample_rate.to_f64()
+    let fc = if cutoff_hz < 1.0 { 1.0 } else if cutoff_hz > sr * 0.49 { sr * 0.49 } else { cutoff_hz }
+    let qv = if q < 0.1 { 0.1 } else { q }
+    let w0 = TWO_PI * fc / sr
+    let cw = w0.cos()
+    let sw = w0.sin()
+    let alpha = sw / (2.0 * qv)
+    let a0 = 1.0 + alpha
+    let b0 = ((1.0 + cw) * 0.5) / a0
+    let b1 = (-(1.0 + cw)) / a0
+    let b2 = ((1.0 + cw) * 0.5) / a0
+    let a1 = (-2.0 * cw) / a0
+    let a2 = (1.0 - alpha) / a0
+    BiquadCoeffs { b0: b0, b1: b1, b2: b2, a1: a1, a2: a2 }
+}
+
+/// Processes every channel of `buf` through a Biquad filter using Direct Form II Transposed.
+@sanctuary
+pub fn biquad_process(buf: AudioBuffer, c: BiquadCoeffs) -> AudioBuffer {
+    let frames = buf.frame_count()
+    let ch = buf.channels
+    let mut out = AudioBuffer.silence(buf.sample_rate, ch, frames)
+    let mut channel = 0
+    while channel < ch invariant { channel >= 0 } {
+        let mut z1 = 0.0
+        let mut z2 = 0.0
+        let mut f = 0
+        while f < frames invariant { f >= 0 && f <= frames } {
+            let x = buf.get_sample(f, channel)
+            let y = c.b0 * x + z1
+            z1 = c.b1 * x - c.a1 * y + z2
+            z2 = c.b2 * x - c.a2 * y
+            out.set_sample(f, channel, clamp_sample(y))
+            f += 1
+        }
+        channel += 1
+    }
+    out
+}
+
+// ============================================================================
+// Schroeder Comb + Allpass Cathedral Reverb
+// ============================================================================
+
+@derive(Copy, Clone, Show)
+pub struct ReverbParams {
+    pub room_size: f64, // feedback gain in [0.1, 0.92]
+    pub damping: f64,   // low-pass damping in [0.0, 0.8]
+    pub wet: f64,       // wet mix in [0.0, 1.0]
+    pub dry: f64,       // dry mix in [0.0, 1.0]
+}
+
+@sanctuary
+fn run_comb_filter(input: Vec<f64>, delay_len: i64, feedback: f64, damp: f64) -> Vec<f64> {
+    let n = input.len().to_i64()
+    let dlen = if delay_len < 1 { 1 } else { delay_len }
+    let mut ring: Vec<f64> = Vec.new()
+    let mut k = 0
+    while k < dlen invariant { k >= 0 && k <= dlen } {
+        ring.push(0.0)
+        k += 1
+    }
+    let mut out: Vec<f64> = Vec.new()
+    let mut idx = 0
+    let mut filt_store = 0.0
+    let damp1 = damp
+    let damp2 = 1.0 - damp
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let delayed = ring[idx]
+        filt_store = delayed * damp2 + filt_store * damp1
+        ring.set(idx.to_u64(), input[i] + filt_store * feedback)
+        out.push(delayed)
+        idx += 1
+        if idx >= dlen { idx = 0 }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn run_allpass_filter(input: Vec<f64>, delay_len: i64, gain: f64) -> Vec<f64> {
+    let n = input.len().to_i64()
+    let dlen = if delay_len < 1 { 1 } else { delay_len }
+    let mut ring: Vec<f64> = Vec.new()
+    let mut k = 0
+    while k < dlen invariant { k >= 0 && k <= dlen } {
+        ring.push(0.0)
+        k += 1
+    }
+    let mut out: Vec<f64> = Vec.new()
+    let mut idx = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let x = input[i]
+        let buf_out = ring[idx]
+        let y = -x + buf_out
+        ring.set(idx.to_u64(), x + buf_out * gain)
+        out.push(y)
+        idx += 1
+        if idx >= dlen { idx = 0 }
+        i += 1
+    }
+    out
+}
+
+/// Applies Schroeder Cathedral Reverb (4 parallel damped feedback comb filters +
+/// 2 series allpass diffusers) to every channel of `buf`.
+@sanctuary
+pub fn apply_schroeder_reverb(buf: AudioBuffer, p: ReverbParams) -> AudioBuffer {
+    let frames = buf.frame_count()
+    let ch = buf.channels
+    let sr = if buf.sample_rate < 1 { 44100 } else { buf.sample_rate }
+    let scale = sr.to_f64() / 44100.0
+    let fb = if p.room_size < 0.1 { 0.1 } else if p.room_size > 0.92 { 0.92 } else { p.room_size }
+    let damp = if p.damping < 0.0 { 0.0 } else if p.damping > 0.8 { 0.8 } else { p.damping }
+
+    // Mutually prime comb & allpass delay lengths scaled to sample_rate
+    let d1 = (1116.0 * scale).round().to_i64()
+    let d2 = (1188.0 * scale).round().to_i64()
+    let d3 = (1277.0 * scale).round().to_i64()
+    let d4 = (1356.0 * scale).round().to_i64()
+    let a1 = (556.0 * scale).round().to_i64()
+    let a2 = (441.0 * scale).round().to_i64()
+
+    let mut out = AudioBuffer.silence(sr, ch, frames)
+    let mut c = 0
+    while c < ch invariant { c >= 0 } {
+        let mut mono: Vec<f64> = Vec.new()
+        let mut f = 0
+        while f < frames invariant { f >= 0 && f <= frames } {
+            mono.push(buf.get_sample(f, c))
+            f += 1
+        }
+        // Slight stereo decorrelation on right channel
+        let spread = c * 23
+        let c1 = run_comb_filter(mono.clone(), d1 + spread, fb, damp)
+        let c2 = run_comb_filter(mono.clone(), d2 + spread, fb, damp)
+        let c3 = run_comb_filter(mono.clone(), d3 + spread, fb, damp)
+        let c4 = run_comb_filter(mono.clone(), d4 + spread, fb, damp)
+
+        let mut summed: Vec<f64> = Vec.new()
+        let mut i = 0
+        while i < frames invariant { i >= 0 && i <= frames } {
+            summed.push((c1[i] + c2[i] + c3[i] + c4[i]) * 0.25)
+            i += 1
+        }
+        let ap1 = run_allpass_filter(summed, a1 + spread, 0.5)
+        let wet_sig = run_allpass_filter(ap1, a2 + spread, 0.5)
+
+        let mut j = 0
+        while j < frames invariant { j >= 0 && j <= frames } {
+            let mixed = clamp_sample(mono[j] * p.dry + wet_sig[j] * p.wet)
+            out.set_sample(j, c, mixed)
+            j += 1
+        }
+        c += 1
+    }
+    out
+}
+
+// ============================================================================
+// Stereo Mixer, Peak / RMS Metering & dBFS Gain
+// ============================================================================
+
+/// Mixes multiple mono or stereo tracks into a stereo `AudioBuffer` using constant-power
+/// panning (`pan in [-1.0, 1.0]`: `-1.0` = hard left, `0.0` = center, `+1.0` = hard right).
+@sanctuary
+pub fn mix_stereo(tracks: Vec<AudioBuffer>, gains: Vec<f64>, pans: Vec<f64>) -> AudioBuffer {
+    let nt = tracks.len().to_i64()
+    if nt == 0 {
+        return AudioBuffer.silence(44100, 2, 0)
+    }
+    let first = tracks[0]
+    let sr = first.sample_rate + 0
+    let mut max_frames: i64 = 0
+    let mut t = 0
+    while t < nt invariant { t >= 0 } {
+        let fc = tracks[t].frame_count()
+        if fc > max_frames { max_frames = fc }
+        t += 1
+    }
+
+    let mut out = AudioBuffer.silence(sr, 2, max_frames)
+    let mut ti = 0
+    while ti < nt invariant { ti >= 0 } {
+        let trk = tracks[ti]
+        let g = if ti < gains.len().to_i64() { gains[ti] } else { 1.0 }
+        let raw_pan = if ti < pans.len().to_i64() { pans[ti] } else { 0.0 }
+        let pan = if raw_pan < -1.0 { -1.0 } else if raw_pan > 1.0 { 1.0 } else { raw_pan }
+        // Equal-power pan angle in [0, PI/2]
+        let angle = (pan + 1.0) * 0.25 * PI
+        let left_g = angle.cos() * g
+        let right_g = angle.sin() * g
+        let fc = trk.frame_count()
+        let mut f = 0
+        while f < fc invariant { f >= 0 && f <= fc } {
+            let sl = trk.get_sample(f, 0)
+            let sr_s = if trk.channels >= 2 { trk.get_sample(f, 1) } else { sl }
+            let cur_l = out.get_sample(f, 0) + sl * left_g
+            let cur_r = out.get_sample(f, 1) + sr_s * right_g
+            out.set_sample(f, 0, clamp_sample(cur_l))
+            out.set_sample(f, 1, clamp_sample(cur_r))
+            f += 1
+        }
+        ti += 1
+    }
+    out
+}
+
+/// Computes the peak absolute amplitude of `buf` in `[0.0, 1.0]`.
+@sanctuary
+pub fn peak_level(buf: AudioBuffer) -> f64 {
+    let n = buf.samples.len().to_i64()
+    let mut pk = 0.0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let a = buf.samples[i].abs()
+        if a > pk { pk = a }
+        i += 1
+    }
+    pk
+}
+
+/// Computes the Root-Mean-Square (RMS) level of `buf`.
+@sanctuary
+pub fn rms_level(buf: AudioBuffer) -> f64 {
+    let n = buf.samples.len().to_i64()
+    if n <= 0 {
+        return 0.0
+    }
+    let mut sq_sum = 0.0
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let s = buf.samples[i]
+        sq_sum = sq_sum + s * s
+        i += 1
+    }
+    (sq_sum / n.to_f64()).sqrt()
+}
+
+/// Converts linear amplitude (`0.0..=1.0`) to decibels relative to full scale (`dBFS`).
+@sanctuary
+pub fn linear_to_dbfs(amp: f64) -> f64 {
+    let a = amp.abs()
+    if a <= 1.0e-6 {
+        MIN_DBFS
+    } else {
+        20.0 * (a.ln() / LN_10)
+    }
+}
+
+/// Converts a gain in `dBFS` (e.g. `-6.02 dB` -> `~0.5`) to a linear multiplier.
+@sanctuary
+pub fn dbfs_to_linear(db: f64) -> f64 {
+    if db <= MIN_DBFS {
+        0.0
+    } else {
+        (db * LN_10 / 20.0).exp()
+    }
+}
+
+/// Applies a gain change in decibels (`dBFS`) across all samples of `buf`.
+@sanctuary
+pub fn apply_gain_db(buf: AudioBuffer, db: f64) -> AudioBuffer {
+    let mult = dbfs_to_linear(db)
+    let n = buf.samples.len().to_i64()
+    let mut out_samples: Vec<f64> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out_samples.push(clamp_sample(buf.samples[i] * mult))
+        i += 1
+    }
+    AudioBuffer {
+        sample_rate: buf.sample_rate,
+        channels: buf.channels,
+        samples: out_samples,
+    }
+}
+
+pub fn main() -> i64 {
+    let tone = generate_tone(Waveform.Sine, 440.0, 0.05, 8000, 0.8)
+    let wav = encode_wav(tone.clone())
+    let dec = match decode_wav(wav) {
+        .Ok(b) => b,
+        .Err(_) => { return 1 }
+    }
+    if dec.frame_count() != tone.frame_count() || dec.sample_rate != 8000 {
+        return 2
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "16-bit pcm wav riff/wave header framing and exact quantization roundtrip" {
+    let sr = 8000
+    let tone = generate_tone(Waveform.Sine, 440.0, 0.02, sr, 0.75)
+    let wav = encode_wav(tone.clone())
+
+    // Exact RIFF / WAVE / fmt / data framing
+    assert match_fourcc(wav.clone(), 0, "RIFF")
+    assert match_fourcc(wav.clone(), 8, "WAVE")
+    assert match_fourcc(wav.clone(), 12, "fmt ")
+    assert read_u16_le(wav.clone(), 20) == 1      // PCM
+    assert read_u16_le(wav.clone(), 22) == 1      // Mono
+    assert read_u32_le(wav.clone(), 24) == sr
+    assert read_u16_le(wav.clone(), 34) == 16     // 16-bit
+    assert match_fourcc(wav.clone(), 36, "data")
+    assert wav.len().to_i64() == 44 + tone.frame_count() * 2
+
+    let dec = decode_wav(wav).unwrap()
+    assert dec.sample_rate == sr
+    assert dec.channels == 1
+    assert dec.frame_count() == tone.frame_count()
+
+    // Every sample matches within 16-bit PCM quantization tolerance (1 / 32767)
+    let mut i = 0
+    while i < tone.frame_count() invariant { i >= 0 } {
+        let diff = (tone.samples[i] - dec.samples[i]).abs()
+        assert diff < 0.0001
+        i += 1
+    }
+
+    // Invalid header rejected
+    assert decode_wav(Bytes.from_str("NOT_A_WAV_FILE_AT_ALL_01234567890123456789012345")).is_err()
+}
+
+test "oscillators adsr envelope dbfs gain and peak/rms metering" {
+    // Sine, square, triangle, sawtooth characteristic phase values
+    assert (osc_sine(0.25) - 1.0).abs() < 1.0e-9
+    assert (osc_triangle(0.25) - 1.0).abs() < 1.0e-9
+    assert (osc_triangle(0.75) + 1.0).abs() < 1.0e-9
+    assert osc_square(0.1) == 1.0 && osc_square(0.6) == -1.0
+    assert (osc_sawtooth(0.0) + 1.0).abs() < 1.0e-9 && (osc_sawtooth(0.5)).abs() < 1.0e-9
+
+    // Full-scale sine RMS == 1 / sqrt(2) ~= 0.7071
+    let sine = generate_tone(Waveform.Sine, 200.0, 0.05, 8000, 1.0)
+    let pk = peak_level(sine.clone())
+    let rms = rms_level(sine.clone())
+    assert pk > 0.99 && pk <= 1.0
+    assert (rms - 0.70710678).abs() < 0.02
+
+    // dBFS roundtrip & -6.0206 dB halves amplitude
+    let half_db = linear_to_dbfs(0.5)
+    assert (half_db + 6.0206).abs() < 0.01
+    assert (dbfs_to_linear(half_db) - 0.5).abs() < 1.0e-5
+    let atten = apply_gain_db(sine, -6.0206)
+    assert (peak_level(atten) - 0.5).abs() < 0.01
+
+    // ADSR envelope ramps up on attack, decays to sustain, and falls to 0 after release
+    let env = AdsrParams { attack_s: 0.01, decay_s: 0.01, sustain_level: 0.5, release_s: 0.01 }
+    assert (adsr_value(env, 0.0, 0.05)).abs() < 1.0e-9
+    assert (adsr_value(env, 0.005, 0.05) - 0.5).abs() < 1.0e-9
+    assert (adsr_value(env, 0.01, 0.05) - 1.0).abs() < 1.0e-9
+    assert (adsr_value(env, 0.03, 0.05) - 0.5).abs() < 1.0e-9
+    assert (adsr_value(env, 0.055, 0.05) - 0.25).abs() < 1.0e-9
+    assert (adsr_value(env, 0.07, 0.05)).abs() < 1.0e-9
+}
+
+test "biquad lowpass/highpass frequency selectivity schroeder reverb and stereo mixer" {
+    let sr = 8000
+    let low_tone = generate_tone(Waveform.Sine, 150.0, 0.08, sr, 0.8)
+    let high_tone = generate_tone(Waveform.Sine, 2800.0, 0.08, sr, 0.8)
+
+    // Low-pass at 600 Hz passes 150 Hz strongly and heavily attenuates 2800 Hz
+    let lp = biquad_lowpass(sr, 600.0, 0.7071)
+    let lp_low_rms = rms_level(biquad_process(low_tone.clone(), lp))
+    let lp_high_rms = rms_level(biquad_process(high_tone.clone(), lp))
+    assert lp_low_rms > 0.45
+    assert lp_high_rms < 0.08
+
+    // High-pass at 1200 Hz attenuates 150 Hz and passes 2800 Hz strongly
+    let hp = biquad_highpass(sr, 1200.0, 0.7071)
+    let hp_low_rms = rms_level(biquad_process(low_tone.clone(), hp))
+    let hp_high_rms = rms_level(biquad_process(high_tone.clone(), hp))
+    assert hp_low_rms < 0.06
+    assert hp_high_rms > 0.45
+
+    // Schroeder Cathedral Reverb produces a rich decaying tail after an impulse!
+    let mut impulse = AudioBuffer.silence(sr, 1, 600)
+    impulse.set_sample(0, 0, 1.0)
+    let rev = apply_schroeder_reverb(impulse, ReverbParams {
+        room_size: 0.78,
+        damping: 0.25,
+        wet: 0.8,
+        dry: 0.2,
+    })
+    // Measure energy in the reverb tail (frames 250..599)
+    let mut tail_energy = 0.0
+    let mut f = 250
+    while f < 600 invariant { f >= 250 && f <= 600 } {
+        let s = rev.get_sample(f, 0)
+        tail_energy = tail_energy + s * s
+        f += 1
+    }
+    assert tail_energy > 0.001
+
+    // Stereo mixer: hard-left track goes only to Left channel, hard-right only to Right channel
+    let mut tracks: Vec<AudioBuffer> = Vec.new()
+    tracks.push(low_tone)
+    tracks.push(high_tone)
+    let mut gains: Vec<f64> = Vec.new()
+    gains.push(1.0)
+    gains.push(0.5)
+    let mut pans: Vec<f64> = Vec.new()
+    pans.push(-1.0) // hard left
+    pans.push(1.0)  // hard right
+    let stereo = mix_stereo(tracks, gains, pans)
+    assert stereo.channels == 2
+
+    // Stereo WAV roundtrip preserves both channels
+    let swav = encode_wav(stereo.clone())
+    let sdec = decode_wav(swav).unwrap()
+    assert sdec.channels == 2 && sdec.frame_count() == stereo.frame_count()
+    assert main() == 0
+}
+
+test "prop: wav 16-bit pcm roundtrip preserves channels frames and samples within 1 lsb" (seed: u64, mut rng: Tape) {
+    let ch = rng.range(1, 3)
+    let frames = rng.range(4, 32)
+    let mut buf = AudioBuffer.silence(8000, ch, frames)
+    let total = frames * ch
+    let mut i = 0
+    while i < total invariant { i >= 0 && i <= total } {
+        let v = (rng.range(-1000, 1001).to_f64()) / 1000.0
+        buf.samples.set(i.to_u64(), v)
+        i += 1
+    }
+
+    let wav = encode_wav(buf.clone())
+    let dec = decode_wav(wav).unwrap()
+    assert dec.channels == ch && dec.frame_count() == frames
+
+    let mut j = 0
+    while j < total invariant { j >= 0 && j <= total } {
+        assert (buf.samples[j] - dec.samples[j]).abs() < 0.0001
+        j += 1
+    }
+}

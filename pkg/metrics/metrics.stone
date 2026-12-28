@@ -1,0 +1,676 @@
+/// Stone First-Party Package — Metrics Registry & Prometheus Exporter (`pkg.metrics`)
+///
+/// Full label-indexed observability metrics registry with Prometheus text
+/// exposition format (v0.0.4) export:
+/// - **Counter**: monotonic non-negative counter indexed by label sets
+/// - **Gauge**: arbitrary point-in-time gauge (`set`, `inc`, `dec`, `add`)
+/// - **Histogram**: explicit & exponential bucket histograms with cumulative
+///   Prometheus bucket counts and `histogram_quantile` (`p50`/`p95`/`p99`)
+/// - **Summary**: exact sample-sorted quantile estimator (`p50`/`p95`/`p99`)
+/// - **Prometheus Text Exposition**: `# HELP`, `# TYPE`, escaped labels,
+///   `_bucket{le="..."}`, `_bucket{le="+Inf"}`, `quantile="..."`, `_sum`, `_count`
+/// - Verified with Demonstratio contracts and 64-trial property tests.
+
+// ============================================================================
+// Labels & Formatting Helpers (Pure @sanctuary)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct MetricLabel {
+    pub key: str,
+    pub value: str,
+}
+
+@sanctuary
+pub fn escape_label_value(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Formats a label list into canonical Prometheus `{k1="v1",k2="v2"}` (or `""` if empty).
+@sanctuary
+pub fn format_labels(labels: Vec<MetricLabel>) -> str {
+    let n = labels.len().to_i64()
+    if n == 0 {
+        return ""
+    }
+    let mut out = "{"
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str(labels[i].key)
+        out.push_str("=\"")
+        out.push_str(escape_label_value(labels[i].value))
+        out.push_str("\"")
+        i += 1
+    }
+    out.push_str("}")
+    out
+}
+
+/// Formats labels merged with one extra synthetic label (e.g. `le="0.5"` or `quantile="0.99"`).
+@sanctuary
+pub fn format_labels_with(labels: Vec<MetricLabel>, extra_k: str, extra_v: str) -> str {
+    let n = labels.len().to_i64()
+    let mut out = "{"
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push_str(labels[i].key)
+        out.push_str("=\"")
+        out.push_str(escape_label_value(labels[i].value))
+        out.push_str("\",")
+        i += 1
+    }
+    out.push_str(extra_k)
+    out.push_str("=\"")
+    out.push_str(escape_label_value(extra_v))
+    out.push_str("\"}")
+    out
+}
+
+/// Generates `count` exponential bucket upper bounds `[start, start*factor, ...]`.
+@sanctuary
+pub fn exponential_buckets(start: f64, factor: f64, count: i64) -> Vec<f64>
+    requires { count >= 1 }
+{
+    let mut out: Vec<f64> = Vec.new()
+    let mut cur = start
+    let mut i = 0
+    while i < count invariant { i >= 0 && i <= count } {
+        out.push(cur)
+        cur = cur * factor
+        i += 1
+    }
+    out
+}
+
+/// Pure insertion sort of `Vec<f64>` ascending (used for exact Summary quantiles).
+@sanctuary
+pub fn sort_f64(xs: Vec<f64>) -> Vec<f64> {
+    let mut out = xs.clone()
+    let n = out.len().to_i64()
+    let mut i = 1
+    while i < n invariant { i >= 1 && i <= n } {
+        let key = out[i]
+        let mut j = i - 1
+        while j >= 0 && out[j] > key invariant { j >= -1 && j < n } {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn floor_nonneg_i64(x: f64) -> i64
+    ensures { r => r >= 0 }
+{
+    if x <= 0.0 {
+        0
+    } else {
+        let i = x.to_i64()
+        if i < 0 { 0 } else { i }
+    }
+}
+
+// ============================================================================
+// Counter & Gauge (Label-Indexed Series)
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct CounterSeries {
+    pub labels: Vec<MetricLabel>,
+    pub value: f64,
+}
+
+@derive(Clone, Show)
+pub struct Counter {
+    pub name: str,
+    pub help: str,
+    pub series: Vec<CounterSeries>,
+}
+
+impl Counter {
+    @sanctuary
+    pub fn new(name: str, help: str) -> Counter {
+        Counter { name: name.clone(), help: help.clone(), series: Vec.new() }
+    }
+
+    /// Monotonically increments the series matching `labels` by `delta >= 0.0`.
+    pub fn inc_by(mut self, labels: Vec<MetricLabel>, delta: f64)
+        requires { delta >= 0.0 }
+    {
+        let key = format_labels(labels.clone())
+        let n = self.series.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if format_labels(self.series[i].labels.clone()) == key {
+                self.series[i].value = self.series[i].value + delta
+                return
+            }
+            i += 1
+        }
+        self.series.push(CounterSeries { labels: labels.clone(), value: delta })
+    }
+
+    pub fn inc(mut self, labels: Vec<MetricLabel>) {
+        self.inc_by(labels, 1.0)
+    }
+
+    @sanctuary
+    pub fn get(self, labels: Vec<MetricLabel>) -> f64 {
+        let key = format_labels(labels)
+        let n = self.series.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if format_labels(self.series[i].labels.clone()) == key {
+                return self.series[i].value + 0.0
+            }
+            i += 1
+        }
+        0.0
+    }
+
+    @sanctuary
+    pub fn to_prometheus(self) -> str {
+        let mut out = "# HELP " + self.name + " " + self.help + "\n"
+        out.push_str("# TYPE " + self.name + " counter\n")
+        let n = self.series.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let s = self.series[i]
+            out.push_str(self.name + format_labels(s.labels) + " " + s.value.to_str() + "\n")
+            i += 1
+        }
+        out
+    }
+}
+
+@derive(Clone, Show)
+pub struct GaugeSeries {
+    pub labels: Vec<MetricLabel>,
+    pub value: f64,
+}
+
+@derive(Clone, Show)
+pub struct Gauge {
+    pub name: str,
+    pub help: str,
+    pub series: Vec<GaugeSeries>,
+}
+
+impl Gauge {
+    @sanctuary
+    pub fn new(name: str, help: str) -> Gauge {
+        Gauge { name: name.clone(), help: help.clone(), series: Vec.new() }
+    }
+
+    pub fn set(mut self, labels: Vec<MetricLabel>, val: f64) {
+        let key = format_labels(labels.clone())
+        let n = self.series.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if format_labels(self.series[i].labels.clone()) == key {
+                self.series[i].value = val
+                return
+            }
+            i += 1
+        }
+        self.series.push(GaugeSeries { labels: labels.clone(), value: val })
+    }
+
+    pub fn add(mut self, labels: Vec<MetricLabel>, delta: f64) {
+        let cur = self.get(labels.clone())
+        self.set(labels, cur + delta)
+    }
+
+    pub fn inc(mut self, labels: Vec<MetricLabel>) {
+        self.add(labels, 1.0)
+    }
+
+    pub fn dec(mut self, labels: Vec<MetricLabel>) {
+        self.add(labels, -1.0)
+    }
+
+    @sanctuary
+    pub fn get(self, labels: Vec<MetricLabel>) -> f64 {
+        let key = format_labels(labels)
+        let n = self.series.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            if format_labels(self.series[i].labels.clone()) == key {
+                return self.series[i].value + 0.0
+            }
+            i += 1
+        }
+        0.0
+    }
+
+    @sanctuary
+    pub fn to_prometheus(self) -> str {
+        let mut out = "# HELP " + self.name + " " + self.help + "\n"
+        out.push_str("# TYPE " + self.name + " gauge\n")
+        let n = self.series.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let s = self.series[i]
+            out.push_str(self.name + format_labels(s.labels) + " " + s.value.to_str() + "\n")
+            i += 1
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Histogram (Explicit & Exponential Buckets + Quantile Estimation)
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct Histogram {
+    pub name: str,
+    pub help: str,
+    pub labels: Vec<MetricLabel>,
+    pub bounds: Vec<f64>,      // sorted finite upper bounds
+    pub counts: Vec<i64>,      // cumulative counts for each bound
+    pub total_count: i64,      // +Inf bucket count
+    pub sum: f64,
+}
+
+impl Histogram {
+    @sanctuary
+    pub fn new(name: str, help: str, labels: Vec<MetricLabel>, bounds: Vec<f64>) -> Histogram {
+        let sorted = sort_f64(bounds)
+        let nb = sorted.len().to_i64()
+        let mut counts: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < nb invariant { i >= 0 && i <= nb } {
+            counts.push(0)
+            i += 1
+        }
+        Histogram {
+            name: name.clone(),
+            help: help.clone(),
+            labels: labels.clone(),
+            bounds: sorted,
+            counts: counts,
+            total_count: 0,
+            sum: 0.0,
+        }
+    }
+
+    @sanctuary
+    pub fn exponential(
+        name: str,
+        help: str,
+        labels: Vec<MetricLabel>,
+        start: f64,
+        factor: f64,
+        count: i64,
+    ) -> Histogram
+        requires { count >= 1 }
+    {
+        Histogram.new(name, help, labels, exponential_buckets(start, factor, count))
+    }
+
+    pub fn observe(mut self, v: f64) {
+        self.total_count += 1
+        self.sum = self.sum + v
+        let nb = self.bounds.len().to_i64()
+        let mut i = 0
+        while i < nb invariant { i >= 0 && i <= nb } {
+            if v <= self.bounds[i] {
+                self.counts[i] = self.counts[i] + 1
+            }
+            i += 1
+        }
+    }
+
+    /// Standard Prometheus linear-interpolation `histogram_quantile(q)` for `q in [0.0, 1.0]`.
+    @sanctuary
+    pub fn quantile(self, q: f64) -> f64
+        requires { q >= 0.0, q <= 1.0 }
+    {
+        if self.total_count <= 0 {
+            return 0.0
+        }
+        let nb = self.bounds.len().to_i64()
+        if nb == 0 {
+            return 0.0
+        }
+        let rank = q * self.total_count.to_f64()
+        let mut prev_bound = 0.0
+        let mut prev_count: i64 = 0
+        let mut i = 0
+        while i < nb invariant { i >= 0 && i <= nb } {
+            let c = self.counts[i]
+            let upper = self.bounds[i]
+            if c.to_f64() >= rank {
+                let bucket_width = upper - prev_bound
+                let bucket_count = c - prev_count
+                if bucket_count <= 0 {
+                    return upper
+                }
+                let frac = (rank - prev_count.to_f64()) / bucket_count.to_f64()
+                return prev_bound + bucket_width * frac
+            }
+            prev_bound = upper
+            prev_count = c
+            i += 1
+        }
+        self.bounds[nb - 1]
+    }
+
+    @sanctuary
+    pub fn p50(self) -> f64 { self.quantile(0.50) }
+
+    @sanctuary
+    pub fn p95(self) -> f64 { self.quantile(0.95) }
+
+    @sanctuary
+    pub fn p99(self) -> f64 { self.quantile(0.99) }
+
+    @sanctuary
+    pub fn to_prometheus(self) -> str {
+        let mut out = "# HELP " + self.name + " " + self.help + "\n"
+        out.push_str("# TYPE " + self.name + " histogram\n")
+        let nb = self.bounds.len().to_i64()
+        let mut i = 0
+        while i < nb invariant { i >= 0 && i <= nb } {
+            let lbl = format_labels_with(self.labels.clone(), "le", self.bounds[i].to_str())
+            out.push_str(self.name + "_bucket" + lbl + " " + self.counts[i].to_str() + "\n")
+            i += 1
+        }
+        let inf_lbl = format_labels_with(self.labels.clone(), "le", "+Inf")
+        out.push_str(self.name + "_bucket" + inf_lbl + " " + self.total_count.to_str() + "\n")
+        let base_lbl = format_labels(self.labels.clone())
+        out.push_str(self.name + "_sum" + base_lbl + " " + self.sum.to_str() + "\n")
+        out.push_str(self.name + "_count" + base_lbl + " " + self.total_count.to_str() + "\n")
+        out
+    }
+}
+
+// ============================================================================
+// Summary (Exact Order-Statistic Quantiles: p50, p95, p99)
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct Summary {
+    pub name: str,
+    pub help: str,
+    pub labels: Vec<MetricLabel>,
+    pub samples: Vec<f64>,
+    pub sum: f64,
+}
+
+impl Summary {
+    @sanctuary
+    pub fn new(name: str, help: str, labels: Vec<MetricLabel>) -> Summary {
+        Summary {
+            name: name.clone(),
+            help: help.clone(),
+            labels: labels.clone(),
+            samples: Vec.new(),
+            sum: 0.0,
+        }
+    }
+
+    pub fn observe(mut self, v: f64) {
+        self.samples.push(v)
+        self.sum = self.sum + v
+    }
+
+    /// Computes exact interpolated quantile `q in [0.0, 1.0]` over all observed samples.
+    @sanctuary
+    pub fn quantile(self, q: f64) -> f64
+        requires { q >= 0.0, q <= 1.0 }
+    {
+        let n = self.samples.len().to_i64()
+        if n == 0 {
+            return 0.0
+        }
+        let sorted = sort_f64(self.samples)
+        if n == 1 {
+            return sorted[0]
+        }
+        let pos = q * (n - 1).to_f64()
+        let lo = floor_nonneg_i64(pos)
+        let hi = if lo + 1 < n { lo + 1 } else { n - 1 }
+        if lo >= n {
+            return sorted[n - 1]
+        }
+        let frac = pos - lo.to_f64()
+        sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    }
+
+    @sanctuary
+    pub fn p50(self) -> f64 { self.quantile(0.50) }
+
+    @sanctuary
+    pub fn p95(self) -> f64 { self.quantile(0.95) }
+
+    @sanctuary
+    pub fn p99(self) -> f64 { self.quantile(0.99) }
+
+    @sanctuary
+    pub fn to_prometheus(self) -> str {
+        let mut out = "# HELP " + self.name + " " + self.help + "\n"
+        out.push_str("# TYPE " + self.name + " summary\n")
+        let l50 = format_labels_with(self.labels.clone(), "quantile", "0.5")
+        let l95 = format_labels_with(self.labels.clone(), "quantile", "0.95")
+        let l99 = format_labels_with(self.labels.clone(), "quantile", "0.99")
+        out.push_str(self.name + l50 + " " + self.p50().to_str() + "\n")
+        out.push_str(self.name + l95 + " " + self.p95().to_str() + "\n")
+        out.push_str(self.name + l99 + " " + self.p99().to_str() + "\n")
+        let base_lbl = format_labels(self.labels.clone())
+        out.push_str(self.name + "_sum" + base_lbl + " " + self.sum.to_str() + "\n")
+        out.push_str(self.name + "_count" + base_lbl + " " + self.samples.len().to_i64().to_str() + "\n")
+        out
+    }
+}
+
+// ============================================================================
+// Metrics Registry & Full Prometheus Exposition Export
+// ============================================================================
+
+@derive(Clone, Show)
+pub struct MetricsRegistry {
+    pub counters: Vec<Counter>,
+    pub gauges: Vec<Gauge>,
+    pub histograms: Vec<Histogram>,
+    pub summaries: Vec<Summary>,
+}
+
+impl MetricsRegistry {
+    @sanctuary
+    pub fn new() -> MetricsRegistry {
+        MetricsRegistry {
+            counters: Vec.new(),
+            gauges: Vec.new(),
+            histograms: Vec.new(),
+            summaries: Vec.new(),
+        }
+    }
+
+    pub fn register_counter(mut self, c: Counter) {
+        self.counters.push(c.clone())
+    }
+
+    pub fn register_gauge(mut self, g: Gauge) {
+        self.gauges.push(g.clone())
+    }
+
+    pub fn register_histogram(mut self, h: Histogram) {
+        self.histograms.push(h.clone())
+    }
+
+    pub fn register_summary(mut self, s: Summary) {
+        self.summaries.push(s.clone())
+    }
+
+    /// Exports all registered metrics in Prometheus Text Exposition Format (0.0.4).
+    @sanctuary
+    pub fn export_prometheus(self) -> str {
+        let mut out = ""
+        let nc = self.counters.len().to_i64()
+        let mut i = 0
+        while i < nc invariant { i >= 0 && i <= nc } {
+            out.push_str(self.counters[i].to_prometheus())
+            i += 1
+        }
+        let ng = self.gauges.len().to_i64()
+        let mut j = 0
+        while j < ng invariant { j >= 0 && j <= ng } {
+            out.push_str(self.gauges[j].to_prometheus())
+            j += 1
+        }
+        let nh = self.histograms.len().to_i64()
+        let mut k = 0
+        while k < nh invariant { k >= 0 && k <= nh } {
+            out.push_str(self.histograms[k].to_prometheus())
+            k += 1
+        }
+        let ns = self.summaries.len().to_i64()
+        let mut m = 0
+        while m < ns invariant { m >= 0 && m <= ns } {
+            out.push_str(self.summaries[m].to_prometheus())
+            m += 1
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "label-indexed Counter, Gauge, explicit & exponential Histogram, and Summary quantiles" {
+    // 1. Label-indexed Counter
+    let mut reqs = Counter.new("http_requests_total", "Total HTTP requests")
+    let mut l_get: Vec<MetricLabel> = Vec.new()
+    l_get.push(MetricLabel { key: "method", value: "GET" })
+    l_get.push(MetricLabel { key: "status", value: "200" })
+    let mut l_post: Vec<MetricLabel> = Vec.new()
+    l_post.push(MetricLabel { key: "method", value: "POST" })
+    l_post.push(MetricLabel { key: "status", value: "201" })
+
+    reqs.inc(l_get.clone())
+    reqs.inc_by(l_get.clone(), 4.0)
+    reqs.inc_by(l_post.clone(), 2.0)
+    assert reqs.get(l_get.clone()) == 5.0
+    assert reqs.get(l_post.clone()) == 2.0
+
+    // 2. Gauge
+    let mut mem = Gauge.new("active_connections", "Current open connections")
+    let empty_l: Vec<MetricLabel> = Vec.new()
+    mem.set(empty_l.clone(), 10.0)
+    mem.inc(empty_l.clone())
+    mem.dec(empty_l.clone())
+    mem.dec(empty_l.clone())
+    assert mem.get(empty_l.clone()) == 9.0
+
+    // 3. Explicit Histogram with exact quantile checks
+    // 10 observations uniformly across [10, 20, ..., 100] in buckets [25, 50, 75, 100]
+    let mut hist = Histogram.new(
+        "request_duration_ms",
+        "Request latency in milliseconds",
+        l_get.clone(),
+        [25.0, 50.0, 75.0, 100.0].to_vec(),
+    )
+    let mut v = 10
+    while v <= 100 {
+        hist.observe(v.to_f64())
+        v += 10
+    }
+    assert hist.total_count == 10
+    assert hist.counts[0] == 2  // 10, 20
+    assert hist.counts[1] == 5  // 10..50
+    assert hist.counts[2] == 7  // 10..70
+    assert hist.counts[3] == 10 // 10..100
+    assert hist.p50() == 50.0
+    assert hist.p95() > 90.0 && hist.p95() <= 100.0
+    assert hist.p99() > 95.0 && hist.p99() <= 100.0
+    assert hist.p50() <= hist.p95() && hist.p95() <= hist.p99()
+
+    // 4. Exponential Histogram bucket generator
+    let exp_h = Histogram.exponential("rpc_latency_s", "RPC latency", empty_l.clone(), 0.01, 2.0, 5)
+    assert exp_h.bounds.len().to_i64() == 5
+    assert exp_h.bounds[0] == 0.01
+    assert exp_h.bounds[1] == 0.02
+    assert exp_h.bounds[4] == 0.16
+
+    // 5. Exact Summary quantiles over 1..=101
+    let mut summ = Summary.new("db_query_ms", "DB query latency summary", empty_l)
+    let mut s = 1
+    while s <= 101 {
+        summ.observe(s.to_f64())
+        s += 1
+    }
+    assert summ.p50() == 51.0
+    assert summ.p95() == 96.0
+    assert summ.p99() == 100.0
+
+    // 6. Full Prometheus Text Exposition Format export
+    let mut reg = MetricsRegistry.new()
+    reg.register_counter(reqs)
+    reg.register_gauge(mem)
+    reg.register_histogram(hist)
+    reg.register_summary(summ)
+    let prom = reg.export_prometheus()
+    assert prom.contains("# TYPE http_requests_total counter")
+    assert prom.contains("http_requests_total{method=\"GET\",status=\"200\"} 5")
+    assert prom.contains("# TYPE active_connections gauge")
+    assert prom.contains("# TYPE request_duration_ms histogram")
+    assert prom.contains("request_duration_ms_bucket{method=\"GET\",status=\"200\",le=\"+Inf\"} 10")
+    assert prom.contains("# TYPE db_query_ms summary")
+    assert prom.contains("db_query_ms{quantile=\"0.99\"} 100")
+}
+
+test "prop: Histogram cumulative buckets and p50 <= p95 <= p99 monotonicity" (seed: u64, mut rng: Tape) {
+    let empty_l: Vec<MetricLabel> = Vec.new()
+    let mut h = Histogram.exponential("lat", "latency", empty_l.clone(), 1.0, 2.0, 6)
+    let mut s = Summary.new("lat_sum", "latency summary", empty_l)
+    let n = rng.range(1, 25)
+    let mut i = 0
+    while i < n {
+        let obs = rng.range(0, 80).to_f64()
+        h.observe(obs)
+        s.observe(obs)
+        i += 1
+    }
+    assert h.total_count == n
+    // Cumulative bucket counts must be non-decreasing and <= total_count
+    let nb = h.counts.len().to_i64()
+    let mut b = 0
+    while b < nb {
+        assert h.counts[b] >= 0 && h.counts[b] <= h.total_count
+        if b > 0 {
+            assert h.counts[b] >= h.counts[b - 1]
+        }
+        b += 1
+    }
+    // Quantile ordering holds for both Histogram and Summary
+    assert h.p50() <= h.p95()
+    assert h.p95() <= h.p99()
+    assert s.p50() <= s.p95()
+    assert s.p95() <= s.p99()
+}

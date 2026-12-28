@@ -1,0 +1,1210 @@
+/// Stone First-Party Package — RFC 9000 QUIC v1 Codec & Flow-Control Model (`pkg.quic`)
+///
+/// Full RFC 9000 QUIC v1 wire protocol codec and congestion/flow-control engine:
+/// - **RFC 9000 §16 Variable-Length Integers**: exact 1/2/4/8-byte prefix
+///   (`00` / `01` / `10` / `11`) encoder & decoder verified against RFC 9000 §A.1 vectors.
+/// - **QUIC v1 Packet Headers**: Long Header (`Initial`, `0-RTT`, `Handshake`,
+///   `Retry`, version `0x00000001`) and Short Header (1-RTT with spin bit, key phase,
+///   and 1..4-byte packet number).
+/// - **QUIC v1 Frames**: `PING (0x01)`, `ACK (0x02)`, `CRYPTO (0x06)`,
+///   `STREAM (0x08..0x0F)` with `OFF`/`LEN`/`FIN` flags, `MAX_DATA (0x10)`, and
+///   `CONNECTION_CLOSE (0x1C)`.
+/// - **Congestion & Flow-Control State Machine**: runtime controller + BFS
+///   `verify` model check proving `in_flight <= cwnd && sent <= max_data`.
+
+// ============================================================================
+// RFC 9000 Constants
+// ============================================================================
+
+pub const QUIC_VERSION_1: i64 = 1 // 0x00000001
+
+// RFC 9000 §16 Varint max values
+pub const VARINT_MAX_1B: i64 = 63
+pub const VARINT_MAX_2B: i64 = 16383
+pub const VARINT_MAX_4B: i64 = 1073741823
+pub const VARINT_MAX_8B: i64 = 4611686018427387903
+
+// Long Header Packet Types (bits 4..5)
+pub const LONG_INITIAL: i64 = 0
+pub const LONG_ZERO_RTT: i64 = 1
+pub const LONG_HANDSHAKE: i64 = 2
+pub const LONG_RETRY: i64 = 3
+
+// Frame Type IDs
+pub const FRAME_PING: i64 = 1              // 0x01
+pub const FRAME_ACK: i64 = 2               // 0x02
+pub const FRAME_CRYPTO: i64 = 6            // 0x06
+pub const FRAME_STREAM_BASE: i64 = 8       // 0x08..0x0F
+pub const FRAME_MAX_DATA: i64 = 16         // 0x10
+pub const FRAME_CONN_CLOSE: i64 = 28       // 0x1C
+
+// ============================================================================
+// Pure Byte Helpers
+// ============================================================================
+
+fn push_u8(mut out: Bytes, v: i64) {
+    let m = v % 256
+    let n = if m < 0 { m + 256 } else { m }
+    out.push(n.to_u8())
+}
+
+fn push_u32_be(mut out: Bytes, v: i64)
+    requires { v >= 0 }
+{
+    push_u8(mut out, (v / 16777216) % 256)
+    push_u8(mut out, (v / 65536) % 256)
+    push_u8(mut out, (v / 256) % 256)
+    push_u8(mut out, v % 256)
+}
+
+fn push_bytes(mut out: Bytes, src: Bytes) {
+    let n = src.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push(src[i])
+        i += 1
+    }
+}
+
+@sanctuary
+fn slice_bytes(data: Bytes, start: i64, len: i64) -> Result<Bytes, str>
+    requires { start >= 0, len >= 0 }
+{
+    let total = data.len().to_i64()
+    if start + len > total {
+        return .Err("quic: truncated byte slice")
+    }
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        out.push(data[start + i])
+        i += 1
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn decode_ascii_utf8(data: Bytes, start: i64, len: i64) -> Result<str, str>
+    requires { start >= 0, len >= 0 }
+{
+    let total = data.len().to_i64()
+    if start + len > total {
+        return .Err("quic: truncated UTF-8 string")
+    }
+    let end = start + len
+    let mut out = ""
+    let mut i = start + 0
+    while i < end invariant { i >= start && i <= end } {
+        let b0 = data[i].to_i64() & 0xFF
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end { return .Err("quic: truncated 2-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            if (b1 & 192) != 128 { return .Err("quic: invalid UTF-8 continuation") }
+            let cp = ((b0 & 31) << 6) | (b1 & 63)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end { return .Err("quic: truncated 3-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 { return .Err("quic: invalid UTF-8 continuation") }
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) { return .Err("quic: overlong or surrogate UTF-8") }
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end { return .Err("quic: truncated 4-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let b3 = data[i + 3].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 { return .Err("quic: invalid UTF-8 continuation") }
+            let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp < 65536 || cp > 1114111 { return .Err("quic: overlong or out-of-range UTF-8") }
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return .Err("quic: invalid UTF-8 leading byte")
+        }
+    }
+    .Ok(out)
+}
+
+@sanctuary
+fn read_u32_be(data: Bytes, pos: i64) -> Result<i64, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos + 4 > total {
+        return .Err("quic: truncated u32")
+    }
+    let b0 = data[pos].to_i64()
+    let b1 = data[pos + 1].to_i64()
+    let b2 = data[pos + 2].to_i64()
+    let b3 = data[pos + 3].to_i64()
+    .Ok(((b0 * 256 + b1) * 256 + b2) * 256 + b3)
+}
+
+// ============================================================================
+// RFC 9000 §16 Variable-Length Integer Codec
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct VarintStep {
+    pub value: i64,
+    pub next_pos: i64,
+}
+
+/// Returns the RFC 9000 §16 encoded byte width (`1`, `2`, `4`, or `8`) for `v`.
+@sanctuary
+pub fn varint_encoded_len(v: i64) -> i64
+    requires { v >= 0, v <= VARINT_MAX_8B }
+    ensures { r => r == 1 || r == 2 || r == 4 || r == 8 }
+{
+    if v <= VARINT_MAX_1B { 1 }
+    else if v <= VARINT_MAX_2B { 2 }
+    else if v <= VARINT_MAX_4B { 4 }
+    else { 8 }
+}
+
+/// Appends an RFC 9000 §16 variable-length integer to `out`.
+pub fn write_varint(mut out: Bytes, v: i64)
+    requires { v >= 0, v <= VARINT_MAX_8B }
+{
+    if v <= VARINT_MAX_1B {
+        // Prefix 00 (6-bit)
+        push_u8(mut out, v)
+    } else if v <= VARINT_MAX_2B {
+        // Prefix 01 (14-bit)
+        push_u8(mut out, 64 + (v / 256))
+        push_u8(mut out, v % 256)
+    } else if v <= VARINT_MAX_4B {
+        // Prefix 10 (30-bit)
+        push_u8(mut out, 128 + (v / 16777216))
+        push_u8(mut out, (v / 65536) % 256)
+        push_u8(mut out, (v / 256) % 256)
+        push_u8(mut out, v % 256)
+    } else {
+        // Prefix 11 (62-bit)
+        push_u8(mut out, 192 + (v / 72057594037927936))
+        push_u8(mut out, (v / 281474976710656) % 256)
+        push_u8(mut out, (v / 1099511627776) % 256)
+        push_u8(mut out, (v / 4294967296) % 256)
+        push_u8(mut out, (v / 16777216) % 256)
+        push_u8(mut out, (v / 65536) % 256)
+        push_u8(mut out, (v / 256) % 256)
+        push_u8(mut out, v % 256)
+    }
+}
+
+pub fn encode_varint(v: i64) -> Bytes
+    requires { v >= 0, v <= VARINT_MAX_8B }
+{
+    let mut out = Bytes.new()
+    write_varint(mut out, v)
+    out
+}
+
+/// Decodes an RFC 9000 §16 variable-length integer starting at `pos`.
+@sanctuary
+pub fn decode_varint(data: Bytes, pos: i64) -> Result<VarintStep, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos >= total {
+        return .Err("quic: unexpected EOF reading varint")
+    }
+    let first = data[pos].to_i64()
+    let prefix = first / 64
+    let low6 = first % 64
+
+    if prefix == 0 {
+        return .Ok(VarintStep { value: low6, next_pos: pos + 1 })
+    }
+    if prefix == 1 {
+        if pos + 2 > total {
+            return .Err("quic: truncated 2-byte varint")
+        }
+        let v = low6 * 256 + data[pos + 1].to_i64()
+        return .Ok(VarintStep { value: v, next_pos: pos + 2 })
+    }
+    if prefix == 2 {
+        if pos + 4 > total {
+            return .Err("quic: truncated 4-byte varint")
+        }
+        let b1 = data[pos + 1].to_i64()
+        let b2 = data[pos + 2].to_i64()
+        let b3 = data[pos + 3].to_i64()
+        let v = ((low6 * 256 + b1) * 256 + b2) * 256 + b3
+        return .Ok(VarintStep { value: v, next_pos: pos + 4 })
+    }
+    if pos + 8 > total {
+        return .Err("quic: truncated 8-byte varint")
+    }
+    let mut acc: i64 = low6
+    let mut k = 1
+    while k < 8 invariant { k >= 1 && k <= 8 } {
+        acc = acc * 256 + data[pos + k].to_i64()
+        k += 1
+    }
+    .Ok(VarintStep { value: acc, next_pos: pos + 8 })
+}
+
+// ============================================================================
+// QUIC v1 Packet Headers (Long Header & Short 1-RTT Header)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct QuicLongHeader {
+    pub packet_type: i64, // 0=Initial, 1=0-RTT, 2=Handshake, 3=Retry
+    pub version: i64,
+    pub dcid: Bytes,
+    pub scid: Bytes,
+    pub token: Bytes,     // Used by Initial & Retry
+    pub packet_num: i64,  // Used by Initial, 0-RTT, Handshake
+    pub payload: Bytes,   // Frames payload (or 16B Retry Integrity Tag for Retry)
+}
+
+@derive(Clone, Eq, Show)
+pub struct QuicShortHeader {
+    pub spin_bit: bool,
+    pub key_phase: bool,
+    pub pn_len: i64,      // 1..=4
+    pub dcid: Bytes,
+    pub packet_num: i64,
+    pub payload: Bytes,
+}
+
+fn push_packet_num(mut out: Bytes, pn: i64, pn_len: i64)
+    requires { pn >= 0, pn_len >= 1, pn_len <= 4 }
+{
+    if pn_len == 1 {
+        push_u8(mut out, pn % 256)
+    } else if pn_len == 2 {
+        push_u8(mut out, (pn / 256) % 256)
+        push_u8(mut out, pn % 256)
+    } else if pn_len == 3 {
+        push_u8(mut out, (pn / 65536) % 256)
+        push_u8(mut out, (pn / 256) % 256)
+        push_u8(mut out, pn % 256)
+    } else {
+        push_u32_be(mut out, pn)
+    }
+}
+
+@sanctuary
+fn read_packet_num(data: Bytes, pos: i64, pn_len: i64) -> Result<i64, str>
+    requires { pos >= 0, pn_len >= 1, pn_len <= 4 }
+{
+    let total = data.len().to_i64()
+    if pos + pn_len > total {
+        return .Err("quic: truncated packet number")
+    }
+    let mut acc: i64 = 0
+    let mut i = 0
+    while i < pn_len invariant { i >= 0 && i <= pn_len } {
+        acc = acc * 256 + data[pos + i].to_i64()
+        i += 1
+    }
+    .Ok(acc)
+}
+
+/// Encodes a QUIC v1 Long Header packet (`Initial`, `0-RTT`, `Handshake`, or `Retry`).
+pub fn encode_long_header(hdr: QuicLongHeader) -> Result<Bytes, str> {
+    if hdr.packet_type < 0 || hdr.packet_type > 3 {
+        return .Err("quic: invalid long header packet type")
+    }
+    let dlen = hdr.dcid.len().to_i64()
+    let slen = hdr.scid.len().to_i64()
+    if dlen > 20 || slen > 20 {
+        return .Err("quic: connection ID exceeds RFC 9000 20-byte limit")
+    }
+    let mut out = Bytes.new()
+    // Header Form (0x80) | Fixed Bit (0x40) | Long Packet Type (bits 4..5) | pn_len-1 (for non-Retry = 3 -> 4B PN)
+    let low_bits = if hdr.packet_type == LONG_RETRY { 0 } else { 3 }
+    let first_byte = 192 + hdr.packet_type * 16 + low_bits
+    push_u8(mut out, first_byte)
+    if hdr.version < 0 {
+        return .Err("quic: negative version")
+    }
+    push_u32_be(mut out, hdr.version)
+    push_u8(mut out, dlen)
+    push_bytes(mut out, hdr.dcid)
+    push_u8(mut out, slen)
+    push_bytes(mut out, hdr.scid)
+
+    if hdr.packet_type == LONG_RETRY {
+        push_bytes(mut out, hdr.token)
+        if hdr.payload.len().to_i64() != 16 {
+            return .Err("quic: Retry packet requires 16-byte integrity tag")
+        }
+        push_bytes(mut out, hdr.payload)
+        return .Ok(out)
+    }
+
+    if hdr.packet_type == LONG_INITIAL {
+        let tlen = hdr.token.len().to_i64()
+        if tlen < 0 || tlen > VARINT_MAX_8B {
+            return .Err("quic: invalid token length")
+        }
+        write_varint(mut out, tlen)
+        push_bytes(mut out, hdr.token)
+    }
+
+    let plen = 4 + hdr.payload.len().to_i64()
+    if plen < 4 || plen > VARINT_MAX_8B {
+        return .Err("quic: invalid payload length")
+    }
+    write_varint(mut out, plen)
+    if hdr.packet_num < 0 {
+        return .Err("quic: negative packet number")
+    }
+    push_packet_num(mut out, hdr.packet_num, 4)
+    push_bytes(mut out, hdr.payload)
+    .Ok(out)
+}
+
+/// Decodes a QUIC v1 Long Header packet from `data`.
+@sanctuary
+pub fn decode_long_header(data: Bytes) -> Result<QuicLongHeader, str> {
+    let total = data.len().to_i64()
+    if total < 7 {
+        return .Err("quic: truncated long header")
+    }
+    let first = data[0].to_i64()
+    if (first / 128) != 1 || ((first / 64) % 2) != 1 {
+        return .Err("quic: invalid long header form/fixed bits")
+    }
+    let ptype = (first / 16) % 4
+    let pn_len = (first % 4) + 1
+    let version = match read_u32_be(data, 1) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let dlen = data[5].to_i64()
+    if dlen < 0 || 6 + dlen >= total {
+        return .Err("quic: truncated DCID")
+    }
+    let dcid = match slice_bytes(data, 6, dlen) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let slen_pos = 6 + dlen
+    let slen = data[slen_pos].to_i64()
+    let mut cur = slen_pos + 1
+    if slen < 0 || cur + slen > total {
+        return .Err("quic: truncated SCID")
+    }
+    let scid = match slice_bytes(data, cur, slen) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    cur += slen
+
+    if ptype == LONG_RETRY {
+        if cur + 16 > total {
+            return .Err("quic: truncated Retry integrity tag")
+        }
+        let tok_len = total - 16 - cur
+        let tok = match slice_bytes(data, cur, tok_len) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        let tag = match slice_bytes(data, total - 16, 16) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(QuicLongHeader {
+            packet_type: ptype,
+            version: version,
+            dcid: dcid,
+            scid: scid,
+            token: tok,
+            packet_num: 0,
+            payload: tag,
+        })
+    }
+
+    let mut token = Bytes.new()
+    if ptype == LONG_INITIAL {
+        let tstep = match decode_varint(data, cur) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        cur = tstep.next_pos + 0
+        if tstep.value < 0 || cur < 0 || cur + tstep.value > total {
+            return .Err("quic: truncated Initial token")
+        }
+        token = match slice_bytes(data, cur, tstep.value) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        cur += tstep.value
+    }
+
+    let lstep = match decode_varint(data, cur) {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(e) }
+    }
+    cur = lstep.next_pos + 0
+    if lstep.value < pn_len || cur < 0 || cur + lstep.value > total {
+        return .Err("quic: invalid long header payload length")
+    }
+    let pn = match read_packet_num(data, cur, pn_len) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    cur += pn_len
+    let body_len = lstep.value - pn_len
+    let payload = match slice_bytes(data, cur, body_len) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(QuicLongHeader {
+        packet_type: ptype,
+        version: version,
+        dcid: dcid,
+        scid: scid,
+        token: token,
+        packet_num: pn,
+        payload: payload,
+    })
+}
+
+/// Encodes a QUIC v1 Short Header (1-RTT) packet.
+pub fn encode_short_header(hdr: QuicShortHeader) -> Result<Bytes, str> {
+    if hdr.pn_len < 1 || hdr.pn_len > 4 || hdr.packet_num < 0 {
+        return .Err("quic: invalid short header packet number")
+    }
+    let mut out = Bytes.new()
+    let spin_v = if hdr.spin_bit { 32 } else { 0 }
+    let kp_v = if hdr.key_phase { 4 } else { 0 }
+    let first = 64 + spin_v + kp_v + (hdr.pn_len - 1)
+    push_u8(mut out, first)
+    push_bytes(mut out, hdr.dcid)
+    push_packet_num(mut out, hdr.packet_num, hdr.pn_len)
+    push_bytes(mut out, hdr.payload)
+    .Ok(out)
+}
+
+/// Decodes a QUIC v1 Short Header (1-RTT) packet given known `dcid_len`.
+@sanctuary
+pub fn decode_short_header(data: Bytes, dcid_len: i64) -> Result<QuicShortHeader, str>
+    requires { dcid_len >= 0 }
+{
+    let total = data.len().to_i64()
+    if total < 1 + dcid_len + 1 {
+        return .Err("quic: truncated short header")
+    }
+    let first = data[0].to_i64()
+    if (first / 128) != 0 || ((first / 64) % 2) != 1 {
+        return .Err("quic: invalid short header form/fixed bits")
+    }
+    let spin_bit = ((first / 32) % 2) == 1
+    let key_phase = ((first / 4) % 2) == 1
+    let pn_len = (first % 4) + 1
+    if 1 + dcid_len + pn_len > total {
+        return .Err("quic: truncated short header packet number")
+    }
+    let dcid = match slice_bytes(data, 1, dcid_len) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    let pn = match read_packet_num(data, 1 + dcid_len, pn_len) {
+        .Ok(v) => v,
+        .Err(e) => { return .Err(e) }
+    }
+    let body_start = 1 + dcid_len + pn_len
+    let payload = match slice_bytes(data, body_start, total - body_start) {
+        .Ok(b) => b,
+        .Err(e) => { return .Err(e) }
+    }
+    .Ok(QuicShortHeader {
+        spin_bit: spin_bit,
+        key_phase: key_phase,
+        pn_len: pn_len,
+        dcid: dcid,
+        packet_num: pn,
+        payload: payload,
+    })
+}
+
+// ============================================================================
+// QUIC v1 Frame Codec (PING, ACK, CRYPTO, STREAM, MAX_DATA, CONNECTION_CLOSE)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct AckRange {
+    pub gap: i64,
+    pub ack_range_len: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct AckFrame {
+    pub largest_acked: i64,
+    pub ack_delay: i64,
+    pub ack_range_count: i64,
+    pub first_ack_range: i64,
+    pub ranges: Vec<AckRange> = Vec.new(),
+}
+
+@derive(Clone, Eq, Show)
+pub struct CryptoFrame {
+    pub offset: i64,
+    pub data: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct StreamFrame {
+    pub stream_id: i64,
+    pub offset: i64,
+    pub fin: bool,
+    pub data: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct ConnectionCloseFrame {
+    pub error_code: i64,
+    pub frame_type: i64,
+    pub reason: str,
+}
+
+@derive(Clone, Eq, Show)
+pub enum QuicFrame {
+    Ping,
+    Ack(AckFrame),
+    Crypto(CryptoFrame),
+    Stream(StreamFrame),
+    MaxData(i64),
+    ConnectionClose(ConnectionCloseFrame),
+}
+
+@derive(Clone, Eq, Show)
+pub struct DecodedFrame {
+    pub frame: QuicFrame,
+    pub next_pos: i64,
+}
+
+pub fn encode_frame(frame: QuicFrame) -> Result<Bytes, str> {
+    let mut out = Bytes.new()
+    match frame {
+        QuicFrame.Ping => {
+            push_u8(mut out, FRAME_PING)
+        }
+        QuicFrame.Ack(a) => {
+            if a.largest_acked < 0 || a.ack_delay < 0 || a.ack_range_count < 0 || a.first_ack_range < 0 {
+                return .Err("quic: negative ACK field")
+            }
+            if a.largest_acked > VARINT_MAX_8B || a.ack_delay > VARINT_MAX_8B || a.ack_range_count > VARINT_MAX_8B || a.first_ack_range > VARINT_MAX_8B {
+                return .Err("quic: ACK field exceeds varint range")
+            }
+            let nr = a.ranges.len().to_i64()
+            if a.ack_range_count != nr {
+                return .Err("quic: ACK ack_range_count does not match ranges length")
+            }
+            let mut ri = 0
+            while ri < nr invariant { ri >= 0 && ri <= nr } {
+                let rng_pair = a.ranges[ri]
+                if rng_pair.gap < 0 || rng_pair.gap > VARINT_MAX_8B || rng_pair.ack_range_len < 0 || rng_pair.ack_range_len > VARINT_MAX_8B {
+                    return .Err("quic: ACK range gap/len out of varint range")
+                }
+                ri += 1
+            }
+            push_u8(mut out, FRAME_ACK)
+            write_varint(mut out, a.largest_acked)
+            write_varint(mut out, a.ack_delay)
+            write_varint(mut out, a.ack_range_count)
+            write_varint(mut out, a.first_ack_range)
+            ri = 0
+            while ri < nr invariant { ri >= 0 && ri <= nr } {
+                let rng_pair = a.ranges[ri]
+                write_varint(mut out, rng_pair.gap)
+                write_varint(mut out, rng_pair.ack_range_len)
+                ri += 1
+            }
+        }
+        QuicFrame.Crypto(c) => {
+            let dlen = c.data.len().to_i64()
+            if c.offset < 0 || c.offset > VARINT_MAX_8B || dlen < 0 || dlen > VARINT_MAX_8B {
+                return .Err("quic: invalid CRYPTO frame bounds")
+            }
+            push_u8(mut out, FRAME_CRYPTO)
+            write_varint(mut out, c.offset)
+            write_varint(mut out, dlen)
+            push_bytes(mut out, c.data)
+        }
+        QuicFrame.Stream(s) => {
+            let dlen = s.data.len().to_i64()
+            if s.stream_id < 0 || s.stream_id > VARINT_MAX_8B || s.offset < 0 || s.offset > VARINT_MAX_8B || dlen < 0 || dlen > VARINT_MAX_8B {
+                return .Err("quic: invalid STREAM frame bounds")
+            }
+            let off_bit = if s.offset > 0 { 4 } else { 0 }
+            let len_bit = 2 // always include explicit length so frames concatenate cleanly
+            let fin_bit = if s.fin { 1 } else { 0 }
+            push_u8(mut out, FRAME_STREAM_BASE + off_bit + len_bit + fin_bit)
+            write_varint(mut out, s.stream_id)
+            if s.offset > 0 {
+                write_varint(mut out, s.offset)
+            }
+            write_varint(mut out, dlen)
+            push_bytes(mut out, s.data)
+        }
+        QuicFrame.MaxData(max_d) => {
+            if max_d < 0 || max_d > VARINT_MAX_8B {
+                return .Err("quic: invalid MAX_DATA value")
+            }
+            push_u8(mut out, FRAME_MAX_DATA)
+            write_varint(mut out, max_d)
+        }
+        QuicFrame.ConnectionClose(cc) => {
+            let rbytes = Bytes.from_str(cc.reason)
+            let rlen = rbytes.len().to_i64()
+            if cc.error_code < 0 || cc.error_code > VARINT_MAX_8B || cc.frame_type < 0 || cc.frame_type > VARINT_MAX_8B || rlen < 0 || rlen > VARINT_MAX_8B {
+                return .Err("quic: invalid CONNECTION_CLOSE bounds")
+            }
+            push_u8(mut out, FRAME_CONN_CLOSE)
+            write_varint(mut out, cc.error_code)
+            write_varint(mut out, cc.frame_type)
+            write_varint(mut out, rlen)
+            push_bytes(mut out, rbytes)
+        }
+    }
+    .Ok(out)
+}
+
+@sanctuary
+pub fn decode_frame_at(data: Bytes, pos: i64) -> Result<DecodedFrame, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos >= total {
+        return .Err("quic: unexpected EOF decoding frame")
+    }
+    let ftype = data[pos].to_i64()
+    if ftype == FRAME_PING {
+        return .Ok(DecodedFrame { frame: QuicFrame.Ping, next_pos: pos + 1 })
+    }
+    if ftype == FRAME_ACK {
+        let s1 = match decode_varint(data, pos + 1) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if s1.next_pos < 0 { return .Err("quic: bad cursor") }
+        let s2 = match decode_varint(data, s1.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if s2.next_pos < 0 { return .Err("quic: bad cursor") }
+        let s3 = match decode_varint(data, s2.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if s3.next_pos < 0 { return .Err("quic: bad cursor") }
+        let s4 = match decode_varint(data, s3.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        let mut cur = s4.next_pos + 0
+        let n_ranges = s3.value + 0
+        if n_ranges < 0 || cur < 0 || n_ranges > (total - cur) / 2 {
+            return .Err("quic: ACK range count exceeds remaining bytes")
+        }
+        let mut ranges: Vec<AckRange> = Vec.new()
+        let mut ri = 0
+        while ri < n_ranges invariant { ri >= 0 && ri <= n_ranges && cur >= 0 } {
+            let gstep = match decode_varint(data, cur) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+            if gstep.next_pos < 0 { return .Err("quic: bad ACK gap cursor") }
+            let lstep = match decode_varint(data, gstep.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+            if lstep.next_pos < 0 { return .Err("quic: bad ACK range length cursor") }
+            ranges.push(AckRange { gap: gstep.value, ack_range_len: lstep.value })
+            cur = lstep.next_pos + 0
+            ri += 1
+        }
+        return .Ok(DecodedFrame {
+            frame: QuicFrame.Ack(AckFrame {
+                largest_acked: s1.value,
+                ack_delay: s2.value,
+                ack_range_count: n_ranges,
+                first_ack_range: s4.value,
+                ranges: ranges,
+            }),
+            next_pos: cur,
+        })
+    }
+    if ftype == FRAME_CRYPTO {
+        let off = match decode_varint(data, pos + 1) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if off.next_pos < 0 { return .Err("quic: bad cursor") }
+        let len_s = match decode_varint(data, off.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if len_s.next_pos < 0 || len_s.value < 0 { return .Err("quic: invalid CRYPTO length") }
+        let payload = match slice_bytes(data, len_s.next_pos, len_s.value) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(DecodedFrame {
+            frame: QuicFrame.Crypto(CryptoFrame { offset: off.value, data: payload }),
+            next_pos: len_s.next_pos + len_s.value,
+        })
+    }
+    if ftype >= 8 && ftype <= 15 {
+        let has_off = ((ftype / 4) % 2) == 1
+        let has_len = ((ftype / 2) % 2) == 1
+        let is_fin = (ftype % 2) == 1
+        let sid = match decode_varint(data, pos + 1) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        let mut cur = sid.next_pos + 0
+        let mut off_val: i64 = 0
+        if has_off {
+            if cur < 0 { return .Err("quic: bad cursor") }
+            let os = match decode_varint(data, cur) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+            off_val = os.value + 0
+            cur = os.next_pos + 0
+        }
+        let mut dlen = total - cur
+        if has_len {
+            if cur < 0 { return .Err("quic: bad cursor") }
+            let ls = match decode_varint(data, cur) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+            dlen = ls.value + 0
+            cur = ls.next_pos + 0
+        }
+        if cur < 0 || dlen < 0 {
+            return .Err("quic: invalid STREAM payload bounds")
+        }
+        let payload = match slice_bytes(data, cur, dlen) {
+            .Ok(b) => b,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(DecodedFrame {
+            frame: QuicFrame.Stream(StreamFrame {
+                stream_id: sid.value,
+                offset: off_val,
+                fin: is_fin,
+                data: payload,
+            }),
+            next_pos: cur + dlen,
+        })
+    }
+    if ftype == FRAME_MAX_DATA {
+        let ms = match decode_varint(data, pos + 1) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        return .Ok(DecodedFrame { frame: QuicFrame.MaxData(ms.value), next_pos: ms.next_pos })
+    }
+    if ftype == FRAME_CONN_CLOSE {
+        let ec = match decode_varint(data, pos + 1) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if ec.next_pos < 0 { return .Err("quic: bad cursor") }
+        let ft = match decode_varint(data, ec.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if ft.next_pos < 0 { return .Err("quic: bad cursor") }
+        let rl = match decode_varint(data, ft.next_pos) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        if rl.next_pos < 0 || rl.value < 0 { return .Err("quic: invalid close reason len") }
+        let reason = match decode_ascii_utf8(data, rl.next_pos, rl.value) {
+            .Ok(s) => s,
+            .Err(e) => { return .Err(e) }
+        }
+        return .Ok(DecodedFrame {
+            frame: QuicFrame.ConnectionClose(ConnectionCloseFrame {
+                error_code: ec.value,
+                frame_type: ft.value,
+                reason: reason,
+            }),
+            next_pos: rl.next_pos + rl.value,
+        })
+    }
+    .Err("quic: unknown frame type ${ftype}")
+}
+
+// ============================================================================
+// Runtime Congestion & Flow-Control Controller (RFC 9000 + RFC 9002)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct QuicFlowController {
+    pub cwnd: i64,
+    pub min_cwnd: i64,
+    pub in_flight: i64,
+    pub sent: i64,
+    pub acked: i64,
+    pub max_data: i64,
+}
+
+impl QuicFlowController {
+    @sanctuary
+    pub fn new(initial_cwnd: i64, min_cwnd: i64, initial_max_data: i64) -> QuicFlowController
+        requires { initial_cwnd >= min_cwnd, min_cwnd > 0, initial_max_data >= 0 }
+    {
+        QuicFlowController {
+            cwnd: initial_cwnd,
+            min_cwnd: min_cwnd,
+            in_flight: 0,
+            sent: 0,
+            acked: 0,
+            max_data: initial_max_data,
+        }
+    }
+
+    @sanctuary
+    pub fn can_send(self, bytes: i64) -> bool
+        requires { bytes > 0 }
+    {
+        self.in_flight + bytes <= self.cwnd && self.sent + bytes <= self.max_data
+    }
+
+    pub fn try_send(mut self, bytes: i64) -> bool
+        requires { bytes > 0 }
+    {
+        if !self.can_send(bytes) {
+            return false
+        }
+        self.in_flight += bytes
+        self.sent += bytes
+        true
+    }
+
+    pub fn on_ack(mut self, bytes: i64)
+        requires { bytes > 0 }
+    {
+        let credit = if bytes > self.in_flight { self.in_flight } else { bytes }
+        self.in_flight -= credit
+        self.acked += credit
+        self.cwnd += credit
+    }
+
+    pub fn on_loss(mut self, lost_bytes: i64)
+        requires { lost_bytes > 0 }
+    {
+        let drop = if lost_bytes > self.in_flight { self.in_flight } else { lost_bytes }
+        self.in_flight -= drop
+        let halved = self.cwnd / 2
+        self.cwnd = if halved < self.min_cwnd { self.min_cwnd } else { halved }
+        if self.in_flight > self.cwnd {
+            self.cwnd = self.in_flight
+        }
+    }
+
+    pub fn on_max_data(mut self, new_max_data: i64) {
+        if new_max_data > self.max_data {
+            self.max_data = new_max_data
+        }
+    }
+}
+
+// ============================================================================
+// BFS Finite-State Model Check (`verify`): Flow Control & Congestion Safety
+// ============================================================================
+
+/// Exhaustively verifies QUIC RFC 9000 / 9002 stream flow control and
+/// congestion window safety across all reachable packet send, ACK, loss, and
+/// `MAX_DATA` window-update interleavings:
+/// - `in_flight <= cwnd` ALWAYS holds
+/// - `sent <= max_data` ALWAYS holds
+/// - `acked <= sent` and `in_flight + acked + lost == sent` ALWAYS hold
+verify "quic_flow_control_and_congestion_window" {
+    state cwnd: i64 = 4
+    state min_cwnd: i64 = 2
+    state max_cwnd: i64 = 8
+    state in_flight: i64 = 0
+    state sent: i64 = 0
+    state acked: i64 = 0
+    state lost: i64 = 0
+    state max_data: i64 = 6
+    state steps: i64 = 0
+
+    // Send 1 packet only when BOTH congestion window and stream flow-control permit
+    action send_one when in_flight + 1 <= cwnd && sent + 1 <= max_data && steps < 10 {
+        in_flight += 1
+        sent += 1
+        steps += 1
+    }
+
+    // Send 2-packet burst when BOTH cwnd and max_data permit
+    action send_burst_two when in_flight + 2 <= cwnd && sent + 2 <= max_data && steps < 10 {
+        in_flight += 2
+        sent += 2
+        steps += 1
+    }
+
+    // Receive ACK for 1 in-flight packet; grow cwnd (bounded by max_cwnd)
+    action recv_ack when in_flight >= 1 && steps < 10 {
+        in_flight -= 1
+        acked += 1
+        if cwnd < max_cwnd {
+            cwnd += 1
+        }
+        steps += 1
+    }
+
+    // Detect loss of 1 in-flight packet; multiplicative decrease (never below in_flight or min_cwnd)
+    action detect_loss when in_flight >= 1 && steps < 10 {
+        in_flight -= 1
+        lost += 1
+        let halved = cwnd / 2
+        let floor_c = if halved < min_cwnd { min_cwnd } else { halved }
+        cwnd = if floor_c < in_flight { in_flight } else { floor_c }
+        steps += 1
+    }
+
+    // Peer sends MAX_DATA frame extending flow-control credit
+    action recv_max_data when max_data < 10 && steps < 10 {
+        max_data += 2
+        steps += 1
+    }
+
+    invariant { in_flight >= 0 }
+    invariant { in_flight <= cwnd }
+    invariant { sent <= max_data }
+    invariant { acked <= sent }
+    invariant { in_flight + acked + lost == sent }
+    invariant { cwnd >= min_cwnd }
+    max_states = 8192
+}
+
+// ============================================================================
+// Native `-O3` Verification Driver (`main`)
+// ============================================================================
+
+pub fn main() -> u8 {
+    // 1. RFC 9000 §A.1 exact varint vectors
+    let v1 = encode_varint(37)
+    let v2 = encode_varint(15293)
+    let v4 = encode_varint(494878333)
+    let v8 = encode_varint(151288809941952652)
+    if v1.len().to_i64() != 1 || v2.len().to_i64() != 2 || v4.len().to_i64() != 4 || v8.len().to_i64() != 8 {
+        return 1
+    }
+    let d8 = match decode_varint(v8, 0) {
+        .Ok(s) => s.value,
+        .Err(_) => { return 2 }
+    }
+    if d8 != 151288809941952652 {
+        return 3
+    }
+
+    // 2. Long Header Initial packet carrying CRYPTO + PING frames
+    let crypto_wire = match encode_frame(QuicFrame.Crypto(CryptoFrame {
+        offset: 0,
+        data: Bytes.from_str("client-hello-payload"),
+    })) {
+        .Ok(b) => b,
+        .Err(_) => { return 4 }
+    }
+    let long_wire = match encode_long_header(QuicLongHeader {
+        packet_type: LONG_INITIAL,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("dcid0001"),
+        scid: Bytes.from_str("scid0001"),
+        token: Bytes.new(),
+        packet_num: 1,
+        payload: crypto_wire,
+    }) {
+        .Ok(b) => b,
+        .Err(_) => { return 5 }
+    }
+    let long_dec = match decode_long_header(long_wire) {
+        .Ok(h) => h,
+        .Err(_) => { return 6 }
+    }
+    if long_dec.version != QUIC_VERSION_1 || long_dec.packet_num != 1 {
+        return 7
+    }
+
+    // 3. Flow controller invariant check
+    let mut fc = QuicFlowController.new(12000, 2400, 16000)
+    if !fc.try_send(4000) || !fc.try_send(4000) {
+        return 8
+    }
+    fc.on_ack(4000)
+    if fc.in_flight > fc.cwnd || fc.sent > fc.max_data {
+        return 9
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "RFC 9000 §A.1 exact variable-length integer vectors" {
+    // 37 -> 0x25
+    let b1 = encode_varint(37)
+    assert b1.len().to_i64() == 1 && b1[0].to_i64() == 37
+    assert decode_varint(b1, 0).unwrap().value == 37
+
+    // 15293 -> 0x7bbd (123, 189)
+    let b2 = encode_varint(15293)
+    assert b2.len().to_i64() == 2 && b2[0].to_i64() == 123 && b2[1].to_i64() == 189
+    assert decode_varint(b2, 0).unwrap().value == 15293
+
+    // 494878333 -> 0x9d7f3e7d (157, 127, 62, 125)
+    let b4 = encode_varint(494878333)
+    assert b4.len().to_i64() == 4
+    assert b4[0].to_i64() == 157 && b4[1].to_i64() == 127 && b4[2].to_i64() == 62 && b4[3].to_i64() == 125
+    assert decode_varint(b4, 0).unwrap().value == 494878333
+
+    // 151288809941952652 -> 0xc2197c5eff14e88c
+    let b8 = encode_varint(151288809941952652)
+    assert b8.len().to_i64() == 8
+    assert b8[0].to_i64() == 194 && b8[1].to_i64() == 25 && b8[2].to_i64() == 124 && b8[3].to_i64() == 94
+    assert b8[4].to_i64() == 255 && b8[5].to_i64() == 20 && b8[6].to_i64() == 232 && b8[7].to_i64() == 140
+    assert decode_varint(b8, 0).unwrap().value == 151288809941952652
+}
+
+test "QUIC v1 Long Headers (Initial, 0-RTT, Handshake, Retry) and Short Header roundtrip" {
+    let init = QuicLongHeader {
+        packet_type: LONG_INITIAL,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("destconn"),
+        scid: Bytes.from_str("srcconn!"),
+        token: Bytes.from_str("retry-tok"),
+        packet_num: 42,
+        payload: Bytes.from_str("frames-here"),
+    }
+    let init_w = encode_long_header(init.clone()).unwrap()
+    assert decode_long_header(init_w).unwrap() == init
+
+    let zrtt = QuicLongHeader {
+        packet_type: LONG_ZERO_RTT,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("d123"),
+        scid: Bytes.from_str("s123"),
+        token: Bytes.new(),
+        packet_num: 100,
+        payload: Bytes.from_str("early-data"),
+    }
+    assert decode_long_header(encode_long_header(zrtt.clone()).unwrap()).unwrap() == zrtt
+
+    let hs = QuicLongHeader {
+        packet_type: LONG_HANDSHAKE,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("d123"),
+        scid: Bytes.from_str("s123"),
+        token: Bytes.new(),
+        packet_num: 7,
+        payload: Bytes.from_str("tls-finished"),
+    }
+    assert decode_long_header(encode_long_header(hs.clone()).unwrap()).unwrap() == hs
+
+    let retry = QuicLongHeader {
+        packet_type: LONG_RETRY,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("d123"),
+        scid: Bytes.from_str("s123"),
+        token: Bytes.from_str("opaque-retry-token"),
+        packet_num: 0,
+        payload: Bytes.from_str("0123456789abcdef"), // 16-byte Retry Integrity Tag
+    }
+    assert decode_long_header(encode_long_header(retry.clone()).unwrap()).unwrap() == retry
+
+    let sh = QuicShortHeader {
+        spin_bit: true,
+        key_phase: true,
+        pn_len: 2,
+        dcid: Bytes.from_str("12345678"),
+        packet_num: 1025,
+        payload: Bytes.from_str("1rtt-app-data"),
+    }
+    let sh_w = encode_short_header(sh.clone()).unwrap()
+    assert decode_short_header(sh_w, 8).unwrap() == sh
+}
+
+test "QUIC v1 all 6 frame types encode & decode roundtrip" {
+    let f1 = QuicFrame.Ping
+    assert decode_frame_at(encode_frame(f1.clone()).unwrap(), 0).unwrap().frame == f1
+
+    let f2 = QuicFrame.Ack(AckFrame {
+        largest_acked: 512,
+        ack_delay: 24,
+        ack_range_count: 0,
+        first_ack_range: 10,
+        ranges: Vec.new(),
+    })
+    assert decode_frame_at(encode_frame(f2.clone()).unwrap(), 0).unwrap().frame == f2
+
+    let f3 = QuicFrame.Crypto(CryptoFrame {
+        offset: 64,
+        data: Bytes.from_str("tls13-handshake-bytes"),
+    })
+    assert decode_frame_at(encode_frame(f3.clone()).unwrap(), 0).unwrap().frame == f3
+
+    let f4 = QuicFrame.Stream(StreamFrame {
+        stream_id: 4,
+        offset: 128,
+        fin: true,
+        data: Bytes.from_str("GET / HTTP/3"),
+    })
+    assert decode_frame_at(encode_frame(f4.clone()).unwrap(), 0).unwrap().frame == f4
+
+    let f5 = QuicFrame.MaxData(1048576)
+    assert decode_frame_at(encode_frame(f5.clone()).unwrap(), 0).unwrap().frame == f5
+
+    let f6 = QuicFrame.ConnectionClose(ConnectionCloseFrame {
+        error_code: 0,
+        frame_type: 0,
+        reason: "graceful shutdown",
+    })
+    assert decode_frame_at(encode_frame(f6.clone()).unwrap(), 0).unwrap().frame == f6
+
+    assert main() == 0
+}
+
+test "RFC 9000 sec 19.3 ACK multi-range pairs and UTF-8 CONNECTION_CLOSE reason" {
+    let mut ranges: Vec<AckRange> = Vec.new()
+    ranges.push(AckRange { gap: 2, ack_range_len: 5 })
+    ranges.push(AckRange { gap: 0, ack_range_len: 3 })
+    let ack = QuicFrame.Ack(AckFrame {
+        largest_acked: 100,
+        ack_delay: 12,
+        ack_range_count: 2,
+        first_ack_range: 4,
+        ranges: ranges,
+    })
+    let ack_wire = encode_frame(ack.clone()).unwrap()
+    let ping_wire = encode_frame(QuicFrame.Ping).unwrap()
+    let mut packet = ack_wire.clone()
+    push_bytes(mut packet, ping_wire)
+
+    let d1 = decode_frame_at(packet.clone(), 0).unwrap()
+    assert d1.frame == ack
+    let d2 = decode_frame_at(packet, d1.next_pos).unwrap()
+    assert d2.frame == QuicFrame.Ping
+
+    // Mismatched ack_range_count != ranges.len() rejected
+    let bad_ack = QuicFrame.Ack(AckFrame {
+        largest_acked: 10,
+        ack_delay: 0,
+        ack_range_count: 1,
+        first_ack_range: 0,
+        ranges: Vec.new(),
+    })
+    assert encode_frame(bad_ack).is_err()
+
+    // UTF-8 multi-byte CONNECTION_CLOSE reason roundtrips cleanly (not Latin-1)
+    let cc = QuicFrame.ConnectionClose(ConnectionCloseFrame {
+        error_code: 10,
+        frame_type: 2,
+        reason: "café closed ☕",
+    })
+    let cc_wire = encode_frame(cc.clone()).unwrap()
+    assert decode_frame_at(cc_wire, 0).unwrap().frame == cc
+}
+
+test "prop: QUIC varint & flow-control invariants hold across random inputs" (seed: u64, mut rng: Tape) {
+    let tier = rng.range(0, 4)
+    let v = if tier == 0 {
+        rng.range(0, 64)
+    } else if tier == 1 {
+        rng.range(64, 16384)
+    } else if tier == 2 {
+        rng.range(16384, 10000000)
+    } else {
+        rng.range(1073741824, 2000000000)
+    }
+    let w = encode_varint(v)
+    assert w.len().to_i64() == varint_encoded_len(v)
+    let d = decode_varint(w, 0).unwrap()
+    assert d.value == v && d.next_pos == w.len().to_i64()
+
+    let mut fc = QuicFlowController.new(8000, 2000, 12000)
+    let mut step = 0
+    while step < 12 {
+        let act = rng.range(0, 4)
+        if act == 0 {
+            let _ = fc.try_send(rng.range(1, 2000))
+        } else if act == 1 && fc.in_flight > 0 {
+            fc.on_ack(rng.range(1, fc.in_flight + 1))
+        } else if act == 2 && fc.in_flight > 0 {
+            fc.on_loss(rng.range(1, fc.in_flight + 1))
+        } else {
+            fc.on_max_data(fc.max_data + rng.range(500, 3000))
+        }
+        assert fc.in_flight >= 0
+        assert fc.in_flight <= fc.cwnd
+        assert fc.sent <= fc.max_data
+        step += 1
+    }
+}

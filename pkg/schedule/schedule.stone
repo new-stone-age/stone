@@ -1,0 +1,516 @@
+/// Stone First-Party Package — 5-Field Cron Expression Parser & Scheduler (`pkg.schedule`)
+///
+/// Pure `@sanctuary` POSIX/Vixie 5-field cron expression parser, matcher, and
+/// next-trigger timestamp calculator verified with Demonstratio contracts and
+/// property tests:
+/// - Fields: `minute (0-59)  hour (0-23)  day-of-month (1-31)  month (1-12)  day-of-week (0-6, 7=Sun)`
+/// - Syntax: `*`, `*/step`, `N`, `A-B`, `A-B/step`, comma-separated lists
+///   (e.g., `"*/15 9-17 * * 1-5"`, `"0,30 8-18/2 1,15 * *"`)
+/// - `matches(minute, hour, day, month, dow) -> bool` (standard cron DOM/DOW semantics)
+/// - `next_fire_minute(epoch_minute) -> Option<i64>` using Hinnant calendar math
+///   with fast month/day/hour jumping across leap years and year boundaries!
+
+// ============================================================================
+// Calendar Helpers (Hinnant Civil Date <-> Epoch Minutes)
+// ============================================================================
+
+const MINS_PER_HOUR: i64 = 60
+const MINS_PER_DAY: i64 = 1440
+
+@sanctuary
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+@sanctuary
+fn days_in_month(year: i64, month: i64) -> i64
+    requires { month >= 1, month <= 12 }
+    ensures { r => r >= 28 && r <= 31 }
+{
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+@sanctuary
+fn floor_div(a: i64, b: i64) -> i64
+    requires { b > 0 }
+{
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+@sanctuary
+fn floor_mod(a: i64, b: i64) -> i64
+    requires { b > 0 }
+    ensures { r => r >= 0 && r < b }
+{
+    let r = a % b
+    let norm = if r < 0 { r + b } else { r }
+    if norm < 0 { 0 } else if norm >= b { b - 1 } else { norm }
+}
+
+@sanctuary
+pub fn civil_to_days(year: i64, month: i64, day: i64) -> i64
+    requires { month >= 1, month <= 12, day >= 1, day <= 31 }
+{
+    let yr = if month <= 2 { year - 1 } else { year }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy, Clone, Eq, Show)
+pub struct CronDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub dow: i64,
+}
+
+@sanctuary
+pub fn epoch_minute_to_dt(epoch_min: i64) -> CronDateTime {
+    let z = floor_div(epoch_min, MINS_PER_DAY)
+    let mod_day = floor_mod(epoch_min, MINS_PER_DAY)
+    let z1 = z + 719468
+    let era = if z1 >= 0 { z1 / 146097 } else { (z1 - 146096) / 146097 }
+    let doe = z1 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    let dow = floor_mod(z + 4, 7)
+    CronDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: mod_day / MINS_PER_HOUR,
+        minute: mod_day % MINS_PER_HOUR,
+        dow: dow,
+    }
+}
+
+@sanctuary
+pub fn dt_to_epoch_minute(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> i64
+    requires { month >= 1, month <= 12, day >= 1, day <= 31, hour >= 0, hour <= 23, minute >= 0, minute <= 59 }
+{
+    civil_to_days(year, month, day) * MINS_PER_DAY + hour * MINS_PER_HOUR + minute
+}
+
+// ============================================================================
+// Cron Field Parsing (Wildcards, Ranges, Steps, Lists)
+// ============================================================================
+
+@sanctuary
+fn parse_uint_str(s: str) -> Result<i64, str> {
+    let cs = s.chars()
+    let n = cs.len().to_i64()
+    if n == 0 {
+        return Result.Err("empty integer in cron field")
+    }
+    let mut acc = 0
+    let mut i = 0
+    while i < n invariant { i >= 0 && acc >= 0 } {
+        let code = cs[i].to_i64()
+        if code < 48 || code > 57 {
+            return Result.Err("non-digit in cron field")
+        }
+        acc = acc * 10 + (code - 48)
+        i += 1
+    }
+    Result.Ok(acc)
+}
+
+@sanctuary
+fn split_by_char(s: str, sep: char) -> Vec<str> {
+    let cs = s.chars()
+    let n = cs.len().to_i64()
+    let mut out: Vec<str> = Vec.new()
+    let mut cur = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        if cs[i] == sep {
+            out.push(cur)
+            cur = ""
+        } else {
+            cur.push_str(cs[i].to_str())
+        }
+        i += 1
+    }
+    out.push(cur)
+    out
+}
+
+@sanctuary
+fn split_ws(s: str) -> Vec<str> {
+    let cs = s.chars()
+    let n = cs.len().to_i64()
+    let mut out: Vec<str> = Vec.new()
+    let mut cur = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let code = cs[i].to_i64()
+        if code == 32 || code == 9 || code == 10 || code == 13 {
+            if !cur.is_empty() {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            cur.push_str(cs[i].to_str())
+        }
+        i += 1
+    }
+    if !cur.is_empty() {
+        out.push(cur)
+    }
+    out
+}
+
+/// Parses one cron field into a 64-bit bitmask of allowed values in `[min_v, max_v]`.
+/// When `allow_sunday_7` is true (day-of-week field), value `7` maps to `0` (Sunday).
+@sanctuary
+fn parse_cron_field(field: str, min_v: i64, max_v: i64, allow_sunday_7: bool) -> Result<i64, str>
+    requires { min_v >= 0, max_v <= 59, min_v <= max_v }
+{
+    let parts = split_by_char(field, ',')
+    let np = parts.len().to_i64()
+    let mut mask = 0
+    let mut p = 0
+    while p < np invariant { p >= 0 } {
+        let item = parts[p]
+        if item.is_empty() {
+            return Result.Err("empty list element in cron field")
+        }
+        let step_parts = split_by_char(item, '/')
+        let ns = step_parts.len().to_i64()
+        if ns > 2 {
+            return Result.Err("invalid multiple '/' in cron field")
+        }
+        let base = step_parts[0]
+        let step = if ns == 2 {
+            let st = match parse_uint_str(step_parts[1]) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            if st <= 0 {
+                return Result.Err("cron step must be > 0")
+            }
+            st
+        } else {
+            1
+        }
+
+        let effective_max = if allow_sunday_7 { 7 } else { max_v }
+        let mut range_lo = min_v
+        let mut range_hi = max_v
+
+        if base == "*" {
+            range_lo = min_v
+            range_hi = max_v
+        } else {
+            let dash_parts = split_by_char(base, '-')
+            let nd = dash_parts.len().to_i64()
+            if nd == 1 {
+                let single: i64 = match parse_uint_str(dash_parts[0]) {
+                    Result.Ok(v) => v,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                if single < min_v || single > effective_max {
+                    return Result.Err("cron value out of range")
+                }
+                range_lo = single
+                range_hi = if ns == 2 { max_v } else { single }
+            } else if nd == 2 {
+                let lo = match parse_uint_str(dash_parts[0]) {
+                    Result.Ok(v) => v,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                let hi = match parse_uint_str(dash_parts[1]) {
+                    Result.Ok(v) => v,
+                    Result.Err(e) => { return Result.Err(e) }
+                }
+                if lo < min_v || hi > effective_max || lo > hi {
+                    return Result.Err("cron range out of bounds or inverted")
+                }
+                range_lo = lo
+                range_hi = hi
+            } else {
+                return Result.Err("invalid range syntax in cron field")
+            }
+        }
+
+        let mut v = range_lo
+        while v <= range_hi {
+            let bit = if allow_sunday_7 && v == 7 { 0 } else { v }
+            mask = mask | (1 << bit)
+            v += step
+        }
+        p += 1
+    }
+    if mask == 0 {
+        return Result.Err("cron field matched no values")
+    }
+    Result.Ok(mask)
+}
+
+// ============================================================================
+// CronExpr & Next-Trigger Scheduler
+// ============================================================================
+
+@derive(Copy, Clone, Eq, Show)
+pub struct CronExpr {
+    pub minute_mask: i64,
+    pub hour_mask: i64,
+    pub dom_mask: i64,
+    pub month_mask: i64,
+    pub dow_mask: i64,
+    pub dom_wildcard: bool,
+    pub dow_wildcard: bool,
+}
+
+@sanctuary
+fn bit_is_set(mask: i64, bit: i64) -> bool {
+    if bit < 0 || bit > 62 {
+        false
+    } else {
+        ((mask >> bit) & 1) != 0
+    }
+}
+
+/// Parses a standard 5-field cron expression: `min hour dom month dow`.
+@sanctuary
+pub fn parse_cron(expr: str) -> Result<CronExpr, str> {
+    let fields = split_ws(expr)
+    if fields.len().to_i64() != 5 {
+        return Result.Err("cron expression must have exactly 5 whitespace-separated fields")
+    }
+    let min_m = match parse_cron_field(fields[0], 0, 59, false) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let hr_m = match parse_cron_field(fields[1], 0, 23, false) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let dom_m = match parse_cron_field(fields[2], 1, 31, false) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let mon_m = match parse_cron_field(fields[3], 1, 12, false) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    let dow_m = match parse_cron_field(fields[4], 0, 6, true) {
+        Result.Ok(m) => m,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    Result.Ok(CronExpr {
+        minute_mask: min_m,
+        hour_mask: hr_m,
+        dom_mask: dom_m,
+        month_mask: mon_m,
+        dow_mask: dow_m,
+        dom_wildcard: fields[2] == "*",
+        dow_wildcard: fields[4] == "*",
+    })
+}
+
+impl CronExpr {
+    /// Checks whether a civil date/time tuple matches this cron schedule.
+    /// Follows standard POSIX/Vixie cron semantics: when BOTH `dom` and `dow`
+    /// are restricted (neither is `*`), a day matches if EITHER `dom` OR `dow` matches.
+    @sanctuary
+    pub fn matches(self, minute: i64, hour: i64, day: i64, month: i64, dow: i64) -> bool {
+        if !bit_is_set(self.minute_mask, minute) { return false }
+        if !bit_is_set(self.hour_mask, hour) { return false }
+        if !bit_is_set(self.month_mask, month) { return false }
+        let norm_dow = if dow == 7 { 0 } else { dow }
+        let dom_ok = bit_is_set(self.dom_mask, day)
+        let dow_ok = bit_is_set(self.dow_mask, norm_dow)
+        if !self.dom_wildcard && !self.dow_wildcard {
+            dom_ok || dow_ok
+        } else {
+            dom_ok && dow_ok
+        }
+    }
+
+    /// Computes the earliest Unix epoch minute STRICTLY AFTER `after_epoch_minute`
+    /// at which this cron expression fires (searches up to 8 years ahead so even
+    /// Feb 29 schedules across non-leap centuries are found cleanly).
+    @sanctuary
+    pub fn next_fire_minute(self, after_epoch_minute: i64) -> Option<i64> {
+        let mut cur = epoch_minute_to_dt(after_epoch_minute + 1)
+        let max_year = cur.year + 8
+        let mut guard = 0
+
+        while cur.year <= max_year && guard < 200000 {
+            guard += 1
+            // 1. Month check
+            if !bit_is_set(self.month_mask, cur.month) {
+                if cur.month == 12 {
+                    cur.year += 1
+                    cur.month = 1
+                } else {
+                    cur.month += 1
+                }
+                cur.day = 1
+                cur.hour = 0
+                cur.minute = 0
+                continue
+            }
+
+            // 2. Day check (DOM & DOW)
+            let dim = days_in_month(cur.year, cur.month)
+            if cur.day > dim {
+                if cur.month == 12 {
+                    cur.year += 1
+                    cur.month = 1
+                } else {
+                    cur.month += 1
+                }
+                cur.day = 1
+                cur.hour = 0
+                cur.minute = 0
+                continue
+            }
+            let z = civil_to_days(cur.year, cur.month, cur.day)
+            let dow = floor_mod(z + 4, 7)
+            let dom_ok = bit_is_set(self.dom_mask, cur.day)
+            let dow_ok = bit_is_set(self.dow_mask, dow)
+            let day_match = if !self.dom_wildcard && !self.dow_wildcard {
+                dom_ok || dow_ok
+            } else {
+                dom_ok && dow_ok
+            }
+            if !day_match {
+                cur.day += 1
+                cur.hour = 0
+                cur.minute = 0
+                continue
+            }
+
+            // 3. Hour check
+            if !bit_is_set(self.hour_mask, cur.hour) {
+                cur.hour += 1
+                cur.minute = 0
+                if cur.hour >= 24 {
+                    cur.day += 1
+                    cur.hour = 0
+                }
+                continue
+            }
+
+            // 4. Minute check
+            if !bit_is_set(self.minute_mask, cur.minute) {
+                cur.minute += 1
+                if cur.minute >= 60 {
+                    cur.minute = 0
+                    cur.hour += 1
+                    if cur.hour >= 24 {
+                        cur.day += 1
+                        cur.hour = 0
+                    }
+                }
+                continue
+            }
+
+            return Option.Some(dt_to_epoch_minute(cur.year, cur.month, cur.day, cur.hour, cur.minute))
+        }
+
+        Option.None
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "cron parse and match wildcards ranges steps lists and weekday 7 alias" {
+    // Every 15 minutes during business hours 09:00-17:59 Monday-Friday
+    let biz = parse_cron("*/15 9-17 * * 1-5").unwrap()
+    assert biz.matches(0, 9, 24, 12, 4)   // Thu 09:00
+    assert biz.matches(15, 12, 24, 12, 4) // Thu 12:15
+    assert biz.matches(45, 17, 25, 12, 5) // Fri 17:45
+    assert !biz.matches(10, 9, 24, 12, 4) // wrong minute
+    assert !biz.matches(0, 18, 24, 12, 4) // outside 9-17
+    assert !biz.matches(0, 9, 26, 12, 6)  // Saturday
+
+    // Lists, ranged steps, and Sunday = 7 alias
+    let sun = parse_cron("5,35 8-14/3 * 1,6,12 7").unwrap()
+    assert sun.matches(5, 8, 20, 12, 0)
+    assert sun.matches(35, 11, 20, 12, 0)
+    assert sun.matches(5, 14, 1, 1, 7)
+    assert !sun.matches(5, 9, 20, 12, 0)
+    assert !sun.matches(5, 8, 20, 2, 0)
+
+    // Invalid expressions rejected
+    assert parse_cron("* * * *").is_err()
+    assert parse_cron("60 * * * *").is_err()
+    assert parse_cron("*/0 * * * *").is_err()
+    assert parse_cron("10-5 * * * *").is_err()
+    assert parse_cron("0 0 32 * *").is_err()
+    assert parse_cron("0 0 * 13 *").is_err()
+}
+
+test "next_fire_minute across weekend rollover and leap day Feb 29" {
+    let biz = parse_cron("*/15 9-17 * * 1-5").unwrap()
+
+    // Friday 2026-12-25 17:45 -> next trigger must skip weekend to Monday 2026-12-28 09:00!
+    let fri_end = dt_to_epoch_minute(2026, 12, 25, 17, 45)
+    let next1 = biz.next_fire_minute(fri_end).unwrap()
+    let dt1 = epoch_minute_to_dt(next1)
+    assert dt1.year == 2026 && dt1.month == 12 && dt1.day == 28
+    assert dt1.hour == 9 && dt1.minute == 0 && dt1.dow == 1
+
+    // Same-day step: 09:00 -> 09:15
+    let next2 = biz.next_fire_minute(next1).unwrap()
+    assert next2 == next1 + 15
+
+    // Leap day schedule: "0 0 29 2 *" starting 2025-01-01 00:00 -> must find 2028-02-29 00:00!
+    let leap = parse_cron("0 0 29 2 *").unwrap()
+    let start_2025 = dt_to_epoch_minute(2025, 1, 1, 0, 0)
+    let next_leap = leap.next_fire_minute(start_2025).unwrap()
+    let ldt = epoch_minute_to_dt(next_leap)
+    assert ldt.year == 2028 && ldt.month == 2 && ldt.day == 29 && ldt.hour == 0 && ldt.minute == 0
+
+    // Impossible date "0 0 31 2 *" returns Option.None cleanly
+    let impossible = parse_cron("0 0 31 2 *").unwrap()
+    assert impossible.next_fire_minute(start_2025).is_none()
+}
+
+test "prop: next_fire_minute is strictly greater, matches, and no earlier minute matches" (seed: u64, mut rng: Tape) {
+    let min_step = rng.range(1, 20)
+    let hr_lo = rng.range(0, 12)
+    let hr_hi = rng.range(hr_lo, 24)
+    let expr_str = "*/" + min_step.to_str() + " " + hr_lo.to_str() + "-" + hr_hi.to_str() + " * * *"
+    let cron = parse_cron(expr_str).unwrap()
+
+    // Pick a base minute in year 2026
+    let base = dt_to_epoch_minute(2026, 6, 15, rng.range(0, 24), rng.range(0, 60))
+    let nxt = cron.next_fire_minute(base).unwrap()
+    assert nxt > base
+    let dt = epoch_minute_to_dt(nxt)
+    assert cron.matches(dt.minute, dt.hour, dt.day, dt.month, dt.dow)
+
+    // Verify minimality: no minute in (base, nxt) matches (sample check when gap <= 120)
+    let mut probe = base + 1
+    let lim = if nxt - base <= 120 { nxt } else { base + 120 }
+    while probe < lim {
+        let pdt = epoch_minute_to_dt(probe)
+        assert !cron.matches(pdt.minute, pdt.hour, pdt.day, pdt.month, pdt.dow)
+        probe += 1
+    }
+}

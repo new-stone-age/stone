@@ -1,0 +1,645 @@
+/// Stone First-Party Package — POSIX USTAR TAR Archive Writer & Reader (`pkg.tar`)
+///
+/// Pure `@sanctuary` POSIX.1-1988 USTAR `.tar` archive codec over `Bytes`:
+/// - Authentic 512-byte header blocks with `"ustar\0"` magic & `"00"` version
+/// - Octal formatting & parsing for `mode`, `uid`, `gid`, `size`, `mtime`, and `chksum`
+/// - Unsigned byte-sum header checksum calculation & strict verification
+/// - 512-byte block alignment padding for every entry payload
+/// - Double-zero (1024-byte) end-of-archive marker
+/// - Regular files (`'0'`), directories (`'5'`), and multi-file roundtrip support
+
+// ============================================================================
+// Constants & Verified Octal / Alignment Helpers (@sanctuary)
+// ============================================================================
+
+pub const TAR_BLOCK_SIZE: i64 = 512
+pub const TAR_TYPE_FILE: i64 = 48 // ASCII '0'
+pub const TAR_TYPE_DIR: i64 = 53  // ASCII '5'
+
+/// Computes the 512-byte padded payload size for `size` bytes.
+@sanctuary
+pub fn padded_size(size: i64) -> i64
+    requires { size >= 0 }
+    ensures { r => r >= size }
+{
+    let rem = size % TAR_BLOCK_SIZE
+    if rem == 0 {
+        size
+    } else {
+        size + (TAR_BLOCK_SIZE - rem)
+    }
+}
+
+/// Computes the number of 512-byte data blocks needed for `size` bytes.
+@sanctuary
+pub fn block_count_for(size: i64) -> i64
+    requires { size >= 0 }
+    ensures { r => r >= 0 }
+{
+    (size + TAR_BLOCK_SIZE - 1) / TAR_BLOCK_SIZE
+}
+
+/// Encodes a non-negative integer as zero-padded octal of exact width `digits`.
+@sanctuary
+pub fn format_octal(val: i64, digits: i64) -> Bytes
+    requires { val >= 0, digits >= 1, digits <= 20 }
+{
+    let mut rev = Bytes.new()
+    let mut cur = val + 0
+    let mut i = 0
+    while i < digits invariant { i >= 0 && i <= digits } {
+        let d = cur % 8
+        rev.push((48 + d).to_u8())
+        cur = cur / 8
+        i += 1
+    }
+    let mut out = Bytes.new()
+    let mut j = digits - 1
+    while j >= 0 invariant { j >= -1 && j < digits } {
+        out.push(rev[j])
+        j -= 1
+    }
+    out
+}
+
+/// Parses an ASCII octal field from `buf[start..start+len]`, ignoring leading/trailing NULs & spaces.
+@sanctuary
+pub fn parse_octal_field(buf: Bytes, start: i64, len: i64) -> Result<i64, str>
+    requires { start >= 0, len >= 0 }
+{
+    let mut i = start + 0
+    let end = start + len
+    // Skip leading spaces and NULs
+    while i < end invariant { i >= start && i <= end } {
+        let b = buf[i].to_i64() & 0xFF
+        if b != 32 && b != 0 {
+            break
+        }
+        i += 1
+    }
+    let mut acc: i64 = 0
+    while i < end invariant { i >= start && i <= end } {
+        let b = buf[i].to_i64() & 0xFF
+        if b == 0 || b == 32 {
+            break
+        }
+        if b < 48 || b > 55 {
+            return Result.Err("tar: invalid octal digit in header")
+        }
+        acc = acc * 8 + (b - 48)
+        i += 1
+    }
+    Result.Ok(acc)
+}
+
+@sanctuary
+fn bytes_eq(a: Bytes, b: Bytes) -> bool {
+    let na = a.len().to_i64()
+    let nb = b.len().to_i64()
+    if na != nb {
+        return false
+    }
+    let mut i = 0
+    while i < na invariant { i >= 0 && i <= na } {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn write_fixed_field_vec(hdr: Vec<i64>, offset: i64, width: i64, content: Bytes) -> Vec<i64>
+    requires { offset >= 0, width >= 0 }
+{
+    let mut out = hdr.clone()
+    let clen = content.len().to_i64()
+    let copy_len = if clen < width { clen } else { width }
+    let mut i = 0
+    while i < copy_len invariant { i >= 0 && i <= copy_len } {
+        out.set(offset + i, content[i].to_i64() & 0xFF)
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn vec_to_bytes(v: Vec<i64>) -> Bytes {
+    let n = v.len().to_i64()
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        out.push((v[i] & 0xFF).to_u8())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn read_cstr_field(buf: Bytes, start: i64, width: i64) -> str
+    requires { start >= 0, width >= 0 }
+{
+    let mut out = ""
+    let mut i = 0
+    while i < width invariant { i >= 0 && i <= width } {
+        let b = buf[start + i].to_i64() & 0xFF
+        if b == 0 {
+            break
+        }
+        if b < 128 {
+            out.push_str(b.to_char().to_str())
+        } else {
+            out.push_str("?")
+        }
+        i += 1
+    }
+    out
+}
+
+/// Computes the standard POSIX TAR unsigned header checksum (bytes 148..156 treated as spaces).
+@sanctuary
+pub fn tar_header_checksum(block: Bytes, offset: i64) -> i64
+    requires { offset >= 0 }
+    ensures { r => r >= 0 }
+{
+    let mut sum: i64 = 0
+    let mut i = 0
+    while i < TAR_BLOCK_SIZE invariant { i >= 0 && i <= TAR_BLOCK_SIZE && sum >= 0 } {
+        if i >= 148 && i < 156 {
+            sum += 32
+        } else {
+            sum += (block[offset + i].to_i64() & 0xFF)
+        }
+        i += 1
+    }
+    sum
+}
+
+@sanctuary
+fn is_zero_block(data: Bytes, offset: i64) -> bool
+    requires { offset >= 0 }
+{
+    let mut i = 0
+    while i < TAR_BLOCK_SIZE invariant { i >= 0 && i <= TAR_BLOCK_SIZE } {
+        if (data[offset + i].to_i64() & 0xFF) != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@sanctuary
+fn bytes_to_utf8(data: Bytes) -> Result<str, str> {
+    let n = data.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        let b0 = data[i].to_i64() & 0xFF
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let cp = (b0 - 192) * 64 + (b1 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else {
+            return Result.Err("tar: invalid UTF-8 byte sequence")
+        }
+    }
+    Result.Ok(out)
+}
+
+// ============================================================================
+// Core TAR Data Structures
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct TarEntry {
+    pub name: str,
+    pub mode: i64,
+    pub uid: i64,
+    pub gid: i64,
+    pub size: i64,
+    pub mtime: i64,
+    pub typeflag: i64,
+    pub uname: str,
+    pub gname: str,
+    pub data: Bytes,
+}
+
+@derive(Clone, Eq, Show)
+pub struct TarWriter {
+    pub buf: Bytes,
+    pub count: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct TarArchive {
+    pub entries: Vec<TarEntry>,
+}
+
+// ============================================================================
+// POSIX USTAR TAR Writer
+// ============================================================================
+
+impl TarWriter {
+    @sanctuary
+    pub fn new() -> TarWriter {
+        TarWriter {
+            buf: Bytes.new(),
+            count: 0,
+        }
+    }
+
+    /// Writes a 512-byte USTAR header block followed by 512-byte padded file payload.
+    pub fn add_entry(
+        mut self,
+        name: str,
+        data: Bytes,
+        mode: i64,
+        mtime: i64,
+        typeflag: i64,
+        uname: str,
+        gname: str,
+    ) -> Result<(), str> {
+        let name_bytes = Bytes.from_str(name)
+        if name_bytes.len().to_i64() > 100 {
+            return Result.Err("tar: filename exceeds 100-byte USTAR name field")
+        }
+        let size = if typeflag == TAR_TYPE_DIR { 0 } else { data.len().to_i64() }
+        if mode < 0 || mtime < 0 || size < 0 {
+            return Result.Err("tar: negative mode/mtime/size")
+        }
+
+        // Allocate zeroed 512-byte header block
+        let mut hdr: Vec<i64> = Vec.new()
+        let mut z = 0
+        while z < TAR_BLOCK_SIZE invariant { z >= 0 && z <= TAR_BLOCK_SIZE } {
+            hdr.push(0)
+            z += 1
+        }
+
+        // Name (0..100)
+        hdr = write_fixed_field_vec(hdr, 0, 100, name_bytes)
+        // Mode (100..108): 7 octal digits + NUL
+        hdr = write_fixed_field_vec(hdr, 100, 7, format_octal(mode, 7))
+        // UID (108..116) & GID (116..124): 0000000\0
+        hdr = write_fixed_field_vec(hdr, 108, 7, format_octal(0, 7))
+        hdr = write_fixed_field_vec(hdr, 116, 7, format_octal(0, 7))
+        // Size (124..136): 11 octal digits + NUL
+        hdr = write_fixed_field_vec(hdr, 124, 11, format_octal(size, 11))
+        // Mtime (136..148): 11 octal digits + NUL
+        hdr = write_fixed_field_vec(hdr, 136, 11, format_octal(mtime, 11))
+        // Typeflag (156)
+        hdr.set(156, typeflag & 0xFF)
+        // USTAR Magic (257..263): "ustar\0"
+        hdr = write_fixed_field_vec(hdr, 257, 5, Bytes.from_str("ustar"))
+        hdr.set(262, 0)
+        // USTAR Version (263..265): "00"
+        hdr.set(263, 48)
+        hdr.set(264, 48)
+        // Uname (265..297) & Gname (297..329)
+        hdr = write_fixed_field_vec(hdr, 265, 31, Bytes.from_str(uname))
+        hdr = write_fixed_field_vec(hdr, 297, 31, Bytes.from_str(gname))
+        // Dev major / minor (329..345)
+        hdr = write_fixed_field_vec(hdr, 329, 7, format_octal(0, 7))
+        hdr = write_fixed_field_vec(hdr, 337, 7, format_octal(0, 7))
+
+        // Header Checksum (148..156): 6 octal digits + NUL + space
+        let hdr_pre = vec_to_bytes(hdr.clone())
+        let chk = tar_header_checksum(hdr_pre, 0)
+        hdr = write_fixed_field_vec(hdr, 148, 6, format_octal(chk, 6))
+        hdr.set(154, 0)
+        hdr.set(155, 32)
+
+        self.buf.extend(vec_to_bytes(hdr))
+
+        if size > 0 {
+            self.buf.extend(data)
+            let pad = padded_size(size) - size
+            let mut p = 0
+            while p < pad invariant { p >= 0 && p <= pad } {
+                self.buf.push(0u8)
+                p += 1
+            }
+        }
+        self.count += 1
+        Result.Ok(())
+    }
+
+    pub fn add_file_bytes(mut self, name: str, data: Bytes, mode: i64, mtime: i64) -> Result<(), str> {
+        self.add_entry(name, data, mode, mtime, TAR_TYPE_FILE, "stone", "stone")
+    }
+
+    pub fn add_file_text(mut self, name: str, content: str, mode: i64, mtime: i64) -> Result<(), str> {
+        self.add_entry(name, Bytes.from_str(content), mode, mtime, TAR_TYPE_FILE, "stone", "stone")
+    }
+
+    pub fn add_dir(mut self, name: str, mode: i64, mtime: i64) -> Result<(), str> {
+        self.add_entry(name, Bytes.new(), mode, mtime, TAR_TYPE_DIR, "stone", "stone")
+    }
+
+    /// Appends two 512-byte all-zero EOF blocks (1024 zero bytes) and returns the TAR archive.
+    @sanctuary
+    pub fn finish(self) -> Bytes {
+        let mut out = self.buf.clone()
+        let mut i = 0
+        while i < 1024 invariant { i >= 0 && i <= 1024 } {
+            out.push(0u8)
+            i += 1
+        }
+        out
+    }
+}
+
+// ============================================================================
+// POSIX USTAR TAR Reader & Verifier
+// ============================================================================
+
+impl TarArchive {
+    /// Parses a POSIX USTAR TAR archive, verifying 512-byte alignment, `"ustar\0"` magic,
+    /// header checksums, and double-zero EOF blocks.
+    @sanctuary
+    pub fn parse(data: Bytes) -> Result<TarArchive, str> {
+        let n = data.len().to_i64()
+        if n < 1024 || (n % TAR_BLOCK_SIZE) != 0 {
+            return Result.Err("tar: archive size must be a multiple of 512 bytes (>= 1024)")
+        }
+
+        let mut entries: Vec<TarEntry> = Vec.new()
+        let mut pos = 0
+        let mut saw_eof = false
+
+        while pos + TAR_BLOCK_SIZE <= n invariant { pos >= 0 && pos <= n } {
+            if is_zero_block(data.clone(), pos) {
+                // Verify second zero EOF block
+                if pos + 2 * TAR_BLOCK_SIZE <= n && is_zero_block(data.clone(), pos + TAR_BLOCK_SIZE) {
+                    saw_eof = true
+                    break
+                } else {
+                    return Result.Err("tar: incomplete EOF marker (expected double zero block)")
+                }
+            }
+
+            // Verify USTAR magic "ustar\0" at bytes 257..263
+            let magic = read_cstr_field(data.clone(), pos + 257, 6)
+            if magic != "ustar" || (data[pos + 262].to_i64() & 0xFF) != 0 {
+                return Result.Err("tar: missing POSIX USTAR magic (\"ustar\\0\")")
+            }
+
+            // Verify header checksum
+            let stored_chk = match parse_octal_field(data.clone(), pos + 148, 8) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let calc_chk = tar_header_checksum(data.clone(), pos)
+            if stored_chk != calc_chk {
+                return Result.Err("tar: header checksum mismatch")
+            }
+
+            let base_name = read_cstr_field(data.clone(), pos, 100)
+            let prefix = read_cstr_field(data.clone(), pos + 345, 155)
+            let full_name = if prefix.is_empty() { base_name } else { "${prefix}/${base_name}" }
+
+            let mode = match parse_octal_field(data.clone(), pos + 100, 8) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let uid = match parse_octal_field(data.clone(), pos + 108, 8) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let gid = match parse_octal_field(data.clone(), pos + 116, 8) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let size = match parse_octal_field(data.clone(), pos + 124, 12) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let mtime = match parse_octal_field(data.clone(), pos + 136, 12) {
+                Result.Ok(v) => v,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            let typeflag = data[pos + 156].to_i64() & 0xFF
+            let uname = read_cstr_field(data.clone(), pos + 265, 32)
+            let gname = read_cstr_field(data.clone(), pos + 297, 32)
+
+            pos += TAR_BLOCK_SIZE
+            let padded = if size < 0 { 0 } else { padded_size(size) }
+            if pos + padded > n {
+                return Result.Err("tar: truncated entry payload")
+            }
+
+            let mut payload = Bytes.new()
+            let mut k = 0
+            while k < size invariant { k >= 0 && k <= size } {
+                payload.push(data[pos + k])
+                k += 1
+            }
+
+            entries.push(TarEntry {
+                name: full_name,
+                mode: mode,
+                uid: uid,
+                gid: gid,
+                size: size,
+                mtime: mtime,
+                typeflag: typeflag,
+                uname: uname,
+                gname: gname,
+                data: payload,
+            })
+
+            pos += padded
+        }
+
+        if !saw_eof {
+            return Result.Err("tar: missing double-zero EOF blocks")
+        }
+
+        Result.Ok(TarArchive { entries: entries })
+    }
+
+    @sanctuary
+    pub fn len(self) -> i64
+        ensures { r => r >= 0 }
+    {
+        let n = self.entries.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+
+    @sanctuary
+    pub fn get(self, name: str) -> Option<TarEntry> {
+        let n = self.entries.len().to_i64()
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let e = self.entries[i]
+            if e.name == name {
+                return Option.Some(e)
+            }
+            i += 1
+        }
+        Option.None
+    }
+
+    @sanctuary
+    pub fn read_text(self, name: str) -> Result<str, str> {
+        match self.get(name) {
+            Option.Some(e) => bytes_to_utf8(e.data),
+            Option.None => Result.Err("tar: entry not found"),
+        }
+    }
+}
+
+// ============================================================================
+// Unit & Property Tests
+// ============================================================================
+
+test "tar octal formatting parsing and 512-byte block alignment" {
+    assert padded_size(0) == 0
+    assert padded_size(1) == 512
+    assert padded_size(512) == 512
+    assert padded_size(513) == 1024
+    assert block_count_for(0) == 0
+    assert block_count_for(512) == 1
+    assert block_count_for(513) == 2
+
+    let oct_mode = format_octal(420, 7) // 0o644 == 420
+    assert bytes_to_utf8(oct_mode.clone()) == Result.Ok("0000644")
+    assert parse_octal_field(oct_mode, 0, 7) == Result.Ok(420)
+
+    let oct_size = format_octal(1048576, 11) // 1 MiB == 0o4000000
+    assert parse_octal_field(oct_size, 0, 11) == Result.Ok(1048576)
+}
+
+test "tar USTAR multi-file archive with directories and exact 512B boundary" {
+    let mut w = TarWriter.new()
+    assert w.add_dir("docs/", 493, 1735000000).is_ok() // 0o755
+    assert w.add_file_text("docs/hello.txt", "Pax et Bonum\n", 420, 1735000001).is_ok() // 0o644
+
+    // Exact 512-byte payload (requires 1 data block, 0 padding bytes)
+    let mut exact512 = Bytes.new()
+    let mut i = 0
+    while i < 512 invariant { i >= 0 && i <= 512 } {
+        exact512.push(((i % 26) + 65).to_u8())
+        i += 1
+    }
+    assert w.add_file_bytes("exact512.bin", exact512.clone(), 384, 1735000002).is_ok()
+
+    let archive = w.finish()
+    // Layout:
+    // dir header (512) + hello hdr (512) + hello data (512) + exact512 hdr (512) + exact512 data (512) + 2 EOF blocks (1024) = 3584 bytes
+    assert archive.len().to_i64() == 3584
+    // Verify USTAR magic at byte 257..263 of first header
+    assert read_cstr_field(archive.clone(), 257, 6) == "ustar"
+    assert archive[262] == 0u8
+    assert archive[263] == 48u8 && archive[264] == 48u8
+
+    let ok = match TarArchive.parse(archive) {
+        Result.Ok(parsed) => {
+            let dir_ok = match parsed.get("docs/") {
+                Option.Some(d) => d.typeflag == TAR_TYPE_DIR && d.mode == 493 && d.size == 0,
+                Option.None => false,
+            }
+            let bin_ok = match parsed.get("exact512.bin") {
+                Option.Some(e) => e.size == 512 && e.mode == 384 && e.mtime == 1735000002 && bytes_eq(e.data, exact512),
+                Option.None => false,
+            }
+            parsed.len() == 3
+                && parsed.read_text("docs/hello.txt") == Result.Ok("Pax et Bonum\n")
+                && dir_ok
+                && bin_ok
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+}
+
+test "tar header checksum tamper detection and magic enforcement" {
+    let mut w = TarWriter.new()
+    assert w.add_file_text("config.toml", "port = 8080\n", 420, 1700000000).is_ok()
+    let raw = w.finish()
+    let n = raw.len().to_i64()
+
+    // Flip 1 bit in filename -> checksum must reject
+    let mut bad_chk = Bytes.new()
+    let mut c = 0
+    while c < n invariant { c >= 0 && c <= n } {
+        if c == 0 {
+            bad_chk.push(((raw[0].to_i64() ^ 0x01) & 0xFF).to_u8())
+        } else {
+            bad_chk.push(raw[c])
+        }
+        c += 1
+    }
+    assert TarArchive.parse(bad_chk).is_err()
+
+    // Truncate EOF double-zero block -> must reject
+    let mut truncated = Bytes.new()
+    let mut i = 0
+    while i < n - 512 invariant { i >= 0 && i <= n } {
+        truncated.push(raw[i])
+        i += 1
+    }
+    assert TarArchive.parse(truncated).is_err()
+}
+
+test "prop: tar lossless multi-file roundtrip" (seed: u64, mut rng: Tape) {
+    let count = rng.range(0, 5)
+    let mut w = TarWriter.new()
+    let mut names: Vec<str> = Vec.new()
+    let mut blobs: Vec<Bytes> = Vec.new()
+
+    let mut i = 0
+    while i < count invariant { i >= 0 && i <= count } {
+        let name = "item_${i}.bin"
+        let sz = rng.range(0, 600)
+        let mut b = Bytes.new()
+        let mut k = 0
+        while k < sz invariant { k >= 0 && k <= sz } {
+            b.push(rng.range(0, 256).to_u8())
+            k += 1
+        }
+        assert w.add_file_bytes(name.clone(), b.clone(), 420, 1735000000 + i).is_ok()
+        names.push(name)
+        blobs.push(b)
+        i += 1
+    }
+
+    let raw = w.finish()
+    assert (raw.len().to_i64() % 512) == 0
+    let ok = match TarArchive.parse(raw) {
+        Result.Ok(arch) => {
+            if arch.len() != count {
+                false
+            } else {
+                let mut good = true
+                let mut j = 0
+                while j < count invariant { j >= 0 && j <= count } {
+                    match arch.get(names[j]) {
+                        Option.Some(e) => {
+                            if !bytes_eq(e.data, blobs[j]) {
+                                good = false
+                            }
+                        }
+                        Option.None => { good = false }
+                    }
+                    j += 1
+                }
+                good
+            }
+        }
+        Result.Err(_) => false,
+    }
+    assert ok
+}

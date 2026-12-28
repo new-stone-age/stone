@@ -1,0 +1,833 @@
+/// Stone First-Party Package — RFC 8949 Binary CBOR (`pkg.cbor`)
+///
+/// Full RFC 8949 Concise Binary Object Representation (CBOR) encoder and
+/// decoder over `Bytes`, supporting:
+/// - Major type 0: unsigned integers (inline, 1/2/4/8-byte big-endian)
+/// - Major type 1: negative integers
+/// - Major type 2: byte strings (`Bytes`)
+/// - Major type 3: UTF-8 text strings (`str`)
+/// - Major type 4: arrays (arbitrary nesting via arena)
+/// - Major type 5: maps (arbitrary key/value nesting)
+/// - Major type 7: `false` (0xf4), `true` (0xf5), `null` (0xf6)
+/// Verified with RFC 8949 Appendix A vectors, Demonstratio contracts,
+/// property-based roundtrip tests, and native `-O3` compilation.
+
+// ============================================================================
+// Arena CBOR Value Model
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub enum CborKind {
+    Int,
+    BytesVal,
+    Text,
+    Array,
+    Map,
+    Bool,
+    Null,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CborNode {
+    pub kind: CborKind,
+    pub int_val: i64,
+    pub bool_val: bool,
+    pub text_val: str,
+    pub bytes_val: Bytes,
+    pub arr_items: Vec<i64>,
+    pub map_keys: Vec<i64>,
+    pub map_vals: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CborDoc {
+    pub nodes: Vec<CborNode>,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CborDecoded {
+    pub doc: CborDoc,
+    pub root: i64,
+}
+
+@derive(Clone, Eq, Show)
+struct DecodeStep {
+    node_id: i64,
+    next_pos: i64,
+}
+
+@derive(Clone, Eq, Show)
+struct HeadStep {
+    major: i64,
+    arg: i64,
+    next_pos: i64,
+}
+
+// ============================================================================
+// Arena Builders & Accessors
+// ============================================================================
+
+impl CborDoc {
+    @sanctuary
+    pub fn new() -> CborDoc {
+        CborDoc { nodes: Vec.new() }
+    }
+
+    pub fn add_int(mut self, v: i64) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.Int,
+            int_val: v,
+            bool_val: false,
+            text_val: "",
+            bytes_val: Bytes.new(),
+            arr_items: Vec.new(),
+            map_keys: Vec.new(),
+            map_vals: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_bytes(mut self, b: Bytes) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.BytesVal,
+            int_val: 0,
+            bool_val: false,
+            text_val: "",
+            bytes_val: b.clone(),
+            arr_items: Vec.new(),
+            map_keys: Vec.new(),
+            map_vals: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_text(mut self, s: str) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.Text,
+            int_val: 0,
+            bool_val: false,
+            text_val: s.clone(),
+            bytes_val: Bytes.new(),
+            arr_items: Vec.new(),
+            map_keys: Vec.new(),
+            map_vals: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_array(mut self, items: Vec<i64>) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.Array,
+            int_val: 0,
+            bool_val: false,
+            text_val: "",
+            bytes_val: Bytes.new(),
+            arr_items: items.clone(),
+            map_keys: Vec.new(),
+            map_vals: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_map(mut self, keys: Vec<i64>, vals: Vec<i64>) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.Map,
+            int_val: 0,
+            bool_val: false,
+            text_val: "",
+            bytes_val: Bytes.new(),
+            arr_items: Vec.new(),
+            map_keys: keys.clone(),
+            map_vals: vals.clone(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_bool(mut self, v: bool) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.Bool,
+            int_val: 0,
+            bool_val: v,
+            text_val: "",
+            bytes_val: Bytes.new(),
+            arr_items: Vec.new(),
+            map_keys: Vec.new(),
+            map_vals: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+
+    pub fn add_null(mut self) -> i64
+        ensures { id => id >= 0 }
+    {
+        let id = self.nodes.len().to_i64()
+        self.nodes.push(CborNode {
+            kind: CborKind.Null,
+            int_val: 0,
+            bool_val: false,
+            text_val: "",
+            bytes_val: Bytes.new(),
+            arr_items: Vec.new(),
+            map_keys: Vec.new(),
+            map_vals: Vec.new(),
+        })
+        if id < 0 { 0 } else { id }
+    }
+}
+
+// ============================================================================
+// RFC 8949 Binary Encoder
+// ============================================================================
+
+fn push_byte(mut out: Bytes, b: i64) {
+    let masked = b % 256
+    let norm = if masked < 0 { masked + 256 } else { masked }
+    out.push(norm.to_u8())
+}
+
+/// Encodes a CBOR major type (`0..=7`) and non-negative integer argument `arg`
+/// using RFC 8949 preferred (shortest deterministic) big-endian encoding.
+fn write_head(mut out: Bytes, major: i64, arg: i64)
+    requires { major >= 0, major <= 7, arg >= 0 }
+{
+    let base = major * 32
+    if arg < 24 {
+        push_byte(mut out, base + arg)
+    } else if arg <= 255 {
+        push_byte(mut out, base + 24)
+        push_byte(mut out, arg)
+    } else if arg <= 65535 {
+        push_byte(mut out, base + 25)
+        push_byte(mut out, arg / 256)
+        push_byte(mut out, arg % 256)
+    } else if arg <= 4294967295 {
+        push_byte(mut out, base + 26)
+        push_byte(mut out, (arg / 16777216) % 256)
+        push_byte(mut out, (arg / 65536) % 256)
+        push_byte(mut out, (arg / 256) % 256)
+        push_byte(mut out, arg % 256)
+    } else {
+        push_byte(mut out, base + 27)
+        push_byte(mut out, (arg / 72057594037927936) % 256)
+        push_byte(mut out, (arg / 281474976710656) % 256)
+        push_byte(mut out, (arg / 1099511627776) % 256)
+        push_byte(mut out, (arg / 4294967296) % 256)
+        push_byte(mut out, (arg / 16777216) % 256)
+        push_byte(mut out, (arg / 65536) % 256)
+        push_byte(mut out, (arg / 256) % 256)
+        push_byte(mut out, arg % 256)
+    }
+}
+
+fn encode_node_into(doc: CborDoc, node_id: i64, mut out: Bytes)
+    requires { node_id >= 0 }
+{
+    if node_id >= doc.nodes.len().to_i64() {
+        push_byte(mut out, 246)
+        return
+    }
+    let node = doc.nodes[node_id]
+    match node.kind {
+        CborKind.Int => {
+            if node.int_val >= 0 {
+                write_head(mut out, 0, node.int_val)
+            } else {
+                let mag = -1 - node.int_val
+                if mag >= 0 {
+                    write_head(mut out, 1, mag)
+                }
+            }
+        }
+        CborKind.BytesVal => {
+            let blen = node.bytes_val.len().to_i64()
+            if blen >= 0 {
+                write_head(mut out, 2, blen)
+                let mut i = 0
+                while i < blen invariant { i >= 0 } {
+                    let b = node.bytes_val[i]
+                    out.push(b)
+                    i += 1
+                }
+            }
+        }
+        CborKind.Text => {
+            let utf8 = Bytes.from_str(node.text_val)
+            let slen = utf8.len().to_i64()
+            if slen >= 0 {
+                write_head(mut out, 3, slen)
+                let mut i = 0
+                while i < slen invariant { i >= 0 } {
+                    let b = utf8[i]
+                    out.push(b)
+                    i += 1
+                }
+            }
+        }
+        CborKind.Array => {
+            let alen = node.arr_items.len().to_i64()
+            if alen >= 0 {
+                write_head(mut out, 4, alen)
+                let mut i = 0
+                while i < alen invariant { i >= 0 } {
+                    let cid = node.arr_items[i]
+                    if cid >= 0 {
+                        encode_node_into(doc, cid, mut out)
+                    }
+                    i += 1
+                }
+            }
+        }
+        CborKind.Map => {
+            let mlen = node.map_keys.len().to_i64()
+            if mlen >= 0 {
+                write_head(mut out, 5, mlen)
+                let mut i = 0
+                while i < mlen invariant { i >= 0 } {
+                    let kid = node.map_keys[i]
+                    let vid = node.map_vals[i]
+                    if kid >= 0 && vid >= 0 {
+                        encode_node_into(doc, kid, mut out)
+                        encode_node_into(doc, vid, mut out)
+                    }
+                    i += 1
+                }
+            }
+        }
+        CborKind.Bool => {
+            if node.bool_val {
+                push_byte(mut out, 245) // 0xf5
+            } else {
+                push_byte(mut out, 244) // 0xf4
+            }
+        }
+        CborKind.Null => {
+            push_byte(mut out, 246) // 0xf6
+        }
+    }
+}
+
+/// Encodes `root` inside `doc` into RFC 8949 binary CBOR `Bytes`.
+pub fn encode_cbor(doc: CborDoc, root: i64) -> Bytes
+    requires { root >= 0 }
+{
+    let mut out = Bytes.new()
+    encode_node_into(doc, root, mut out)
+    out
+}
+
+// ============================================================================
+// RFC 8949 Binary Decoder & UTF-8 Decoder
+// ============================================================================
+
+@sanctuary
+fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
+    requires { start >= 0, len >= 0 }
+{
+    let total = data.len().to_i64()
+    if start + len > total {
+        return Result.Err("truncated UTF-8 text string in CBOR")
+    }
+    let end = start + len
+    let mut out = ""
+    let mut i = start
+    while i < end invariant { i >= start } {
+        let b0 = data[i].to_i64()
+        if b0 < 128 {
+            out.push_str(b0.to_char().to_str())
+            i += 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end {
+                return Result.Err("truncated 2-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64()
+            if b1 < 128 || b1 > 191 {
+                return Result.Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 192) * 64 + (b1 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end {
+                return Result.Err("truncated 3-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64()
+            let b2 = data[i + 2].to_i64()
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
+                return Result.Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end {
+                return Result.Err("truncated 4-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64()
+            let b2 = data[i + 2].to_i64()
+            let b3 = data[i + 3].to_i64()
+            if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
+                return Result.Err("invalid UTF-8 continuation byte")
+            }
+            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            out.push_str(cp.to_char().to_str())
+            i += 4
+        } else {
+            return Result.Err("invalid UTF-8 leading byte in CBOR text string")
+        }
+    }
+    Result.Ok(out)
+}
+
+@sanctuary
+fn read_head(data: Bytes, pos: i64) -> Result<HeadStep, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos >= total {
+        return Result.Err("unexpected end of CBOR stream")
+    }
+    let ib = data[pos].to_i64()
+    let major = ib / 32
+    let ai = ib % 32
+
+    if ai < 24 {
+        return Result.Ok(HeadStep { major: major, arg: ai, next_pos: pos + 1 })
+    }
+    if ai == 24 {
+        if pos + 2 > total {
+            return Result.Err("truncated 1-byte CBOR argument")
+        }
+        let v = data[pos + 1].to_i64()
+        return Result.Ok(HeadStep { major: major, arg: v, next_pos: pos + 2 })
+    }
+    if ai == 25 {
+        if pos + 3 > total {
+            return Result.Err("truncated 2-byte CBOR argument")
+        }
+        let b0 = data[pos + 1].to_i64()
+        let b1 = data[pos + 2].to_i64()
+        let v = b0 * 256 + b1
+        return Result.Ok(HeadStep { major: major, arg: v, next_pos: pos + 3 })
+    }
+    if ai == 26 {
+        if pos + 5 > total {
+            return Result.Err("truncated 4-byte CBOR argument")
+        }
+        let b0 = data[pos + 1].to_i64()
+        let b1 = data[pos + 2].to_i64()
+        let b2 = data[pos + 3].to_i64()
+        let b3 = data[pos + 4].to_i64()
+        let v = ((b0 * 256 + b1) * 256 + b2) * 256 + b3
+        return Result.Ok(HeadStep { major: major, arg: v, next_pos: pos + 5 })
+    }
+    if ai == 27 {
+        if pos + 9 > total {
+            return Result.Err("truncated 8-byte CBOR argument")
+        }
+        let b0 = data[pos + 1].to_i64()
+        if b0 >= 128 {
+            return Result.Err("64-bit CBOR unsigned integer exceeds signed i64 range")
+        }
+        let mut acc: i64 = b0
+        let mut k = 2
+        while k <= 8 invariant { k >= 2 } {
+            acc = acc * 256 + data[pos + k].to_i64()
+            k += 1
+        }
+        return Result.Ok(HeadStep { major: major, arg: acc, next_pos: pos + 9 })
+    }
+    Result.Err("unsupported CBOR additional info: ${ai}")
+}
+
+fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, str>
+    requires { pos >= 0 }
+{
+    let total = data.len().to_i64()
+    if pos >= total {
+        return Result.Err("unexpected end of CBOR input")
+    }
+    let ib = data[pos].to_i64()
+    if ib == 244 {
+        let id = doc.add_bool(false)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: pos + 1 })
+    }
+    if ib == 245 {
+        let id = doc.add_bool(true)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: pos + 1 })
+    }
+    if ib == 246 {
+        let id = doc.add_null()
+        return Result.Ok(DecodeStep { node_id: id, next_pos: pos + 1 })
+    }
+
+    let head = match read_head(data, pos) {
+        Result.Ok(h) => h,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+
+    if head.major == 0 {
+        let id = doc.add_int(head.arg)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: head.next_pos })
+    }
+    if head.major == 1 {
+        let neg_val = -1 - head.arg
+        let id = doc.add_int(neg_val)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: head.next_pos })
+    }
+    if head.major == 2 {
+        let start = head.next_pos + 0
+        let len = head.arg + 0
+        if len < 0 || start + len > total {
+            return Result.Err("truncated CBOR byte string")
+        }
+        let mut bs = Bytes.new()
+        let mut i = 0
+        while i < len invariant { i >= 0 } {
+            bs.push(data[start + i])
+            i += 1
+        }
+        let id = doc.add_bytes(bs)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: start + len })
+    }
+    if head.major == 3 {
+        let start = head.next_pos
+        let len = head.arg
+        if len < 0 || start < 0 || start + len > total {
+            return Result.Err("truncated CBOR text string")
+        }
+        let s = match decode_utf8_slice(data, start, len) {
+            Result.Ok(v) => v,
+            Result.Err(e) => { return Result.Err(e) }
+        }
+        let id = doc.add_text(s)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: start + len })
+    }
+    if head.major == 4 {
+        let count = head.arg + 0
+        let mut cur = head.next_pos + 0
+        let mut items: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < count invariant { i >= 0 } {
+            if cur < 0 {
+                return Result.Err("invalid CBOR cursor")
+            }
+            let step = match decode_node(mut doc, data, cur) {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            items.push(step.node_id)
+            cur = step.next_pos
+            i += 1
+        }
+        let id = doc.add_array(items)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: cur })
+    }
+    if head.major == 5 {
+        let pairs = head.arg + 0
+        let mut cur = head.next_pos + 0
+        let mut keys: Vec<i64> = Vec.new()
+        let mut vals: Vec<i64> = Vec.new()
+        let mut i = 0
+        while i < pairs invariant { i >= 0 } {
+            if cur < 0 {
+                return Result.Err("invalid CBOR cursor")
+            }
+            let kstep = match decode_node(mut doc, data, cur) {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            cur = kstep.next_pos
+            if cur < 0 {
+                return Result.Err("invalid CBOR cursor")
+            }
+            let vstep = match decode_node(mut doc, data, cur) {
+                Result.Ok(s) => s,
+                Result.Err(e) => { return Result.Err(e) }
+            }
+            keys.push(kstep.node_id)
+            vals.push(vstep.node_id)
+            cur = vstep.next_pos
+            i += 1
+        }
+        let id = doc.add_map(keys, vals)
+        return Result.Ok(DecodeStep { node_id: id, next_pos: cur })
+    }
+
+    Result.Err("unsupported CBOR major type ${head.major}")
+}
+
+/// Decodes a single complete RFC 8949 CBOR value from `data`, rejecting trailing bytes.
+pub fn decode_cbor(data: Bytes) -> Result<CborDecoded, str> {
+    let mut doc = CborDoc.new()
+    let step = match decode_node(mut doc, data, 0) {
+        Result.Ok(s) => s,
+        Result.Err(e) => { return Result.Err(e) }
+    }
+    if step.next_pos != data.len().to_i64() {
+        return Result.Err("trailing bytes after CBOR value")
+    }
+    Result.Ok(CborDecoded { doc: doc, root: step.node_id })
+}
+
+/// Recursive structural equality of two CBOR nodes across documents.
+@sanctuary
+pub fn cbor_equal(a: CborDoc, aid: i64, b: CborDoc, bid: i64) -> bool
+    requires { aid >= 0, bid >= 0 }
+{
+    let na = a.nodes[aid]
+    let nb = b.nodes[bid]
+    if na.kind != nb.kind {
+        return false
+    }
+    match na.kind {
+        CborKind.Int => na.int_val == nb.int_val,
+        CborKind.Bool => na.bool_val == nb.bool_val,
+        CborKind.Null => true,
+        CborKind.Text => na.text_val == nb.text_val,
+        CborKind.BytesVal => na.bytes_val == nb.bytes_val,
+        CborKind.Array => {
+            let al = na.arr_items.len().to_i64()
+            if al != nb.arr_items.len().to_i64() {
+                return false
+            }
+            let mut i = 0
+            while i < al invariant { i >= 0 } {
+                let ca = na.arr_items[i]
+                let cb = nb.arr_items[i]
+                if ca < 0 || cb < 0 || !cbor_equal(a, ca, b, cb) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+        CborKind.Map => {
+            let ml = na.map_keys.len().to_i64()
+            if ml != nb.map_keys.len().to_i64() {
+                return false
+            }
+            let mut i = 0
+            while i < ml invariant { i >= 0 } {
+                let ka = na.map_keys[i]
+                let kb = nb.map_keys[i]
+                let va = na.map_vals[i]
+                let vb = nb.map_vals[i]
+                if ka < 0 || kb < 0 || va < 0 || vb < 0 {
+                    return false
+                }
+                if !cbor_equal(a, ka, b, kb) || !cbor_equal(a, va, b, vb) {
+                    return false
+                }
+                i += 1
+            }
+            true
+        }
+    }
+}
+
+@sanctuary
+fn bytes_from_ints(xs: Vec<i64>) -> Bytes {
+    let mut b = Bytes.new()
+    let n = xs.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 } {
+        b.push(xs[i].to_u8())
+        i += 1
+    }
+    b
+}
+
+// ============================================================================
+// Native `-O3` Verification Driver (`main`)
+// ============================================================================
+
+pub fn main() -> u8 {
+    let mut doc = CborDoc.new()
+    let k_a = doc.add_text("a")
+    let v_1 = doc.add_int(1)
+    let k_b = doc.add_text("b")
+    let e2 = doc.add_int(2)
+    let e3 = doc.add_int(-1000)
+    let mut arr: Vec<i64> = Vec.new()
+    arr.push(e2)
+    arr.push(e3)
+    let v_arr = doc.add_array(arr)
+    let k_raw = doc.add_text("raw")
+    let mut raw = Bytes.new()
+    raw.push((1).to_u8())
+    raw.push((2).to_u8())
+    raw.push((255).to_u8())
+    let v_raw = doc.add_bytes(raw)
+    let k_ok = doc.add_text("ok")
+    let v_ok = doc.add_bool(true)
+    let k_nil = doc.add_text("nil")
+    let v_nil = doc.add_null()
+
+    let mut ks: Vec<i64> = Vec.new()
+    let mut vs: Vec<i64> = Vec.new()
+    ks.push(k_a)
+    vs.push(v_1)
+    ks.push(k_b)
+    vs.push(v_arr)
+    ks.push(k_raw)
+    vs.push(v_raw)
+    ks.push(k_ok)
+    vs.push(v_ok)
+    ks.push(k_nil)
+    vs.push(v_nil)
+    let root = doc.add_map(ks, vs)
+
+    let wire = encode_cbor(doc, root)
+    let dec = match decode_cbor(wire) {
+        Result.Ok(d) => d,
+        Result.Err(_) => { return 1 }
+    }
+    if dec.root < 0 {
+        return 2
+    }
+    if !cbor_equal(doc, root, dec.doc, dec.root) {
+        return 3
+    }
+    0
+}
+
+// ============================================================================
+// RFC 8949 Appendix A Vectors & Property Roundtrip Tests
+// ============================================================================
+
+test "cbor rfc 8949 appendix a exact byte vectors" {
+    // 0 -> 0x00
+    let mut d0 = CborDoc.new()
+    let r0 = d0.add_int(0)
+    let b0 = encode_cbor(d0, r0)
+    assert b0.len().to_i64() == 1 && b0[0].to_i64() == 0
+
+    // 24 -> 0x18 0x18
+    let mut d24 = CborDoc.new()
+    let r24 = d24.add_int(24)
+    let b24 = encode_cbor(d24, r24)
+    assert b24.len().to_i64() == 2 && b24[0].to_i64() == 24 && b24[1].to_i64() == 24
+
+    // 1000 -> 0x19 0x03 0xe8
+    let mut d1k = CborDoc.new()
+    let r1k = d1k.add_int(1000)
+    let b1k = encode_cbor(d1k, r1k)
+    assert b1k.len().to_i64() == 3 && b1k[0].to_i64() == 25 && b1k[1].to_i64() == 3 && b1k[2].to_i64() == 232
+
+    // 1000000 -> 0x1a 0x00 0x0f 0x42 0x40
+    let mut d1m = CborDoc.new()
+    let r1m = d1m.add_int(1000000)
+    let b1m = encode_cbor(d1m, r1m)
+    assert b1m.len().to_i64() == 5 && b1m[0].to_i64() == 26 && b1m[2].to_i64() == 15 && b1m[3].to_i64() == 66 && b1m[4].to_i64() == 64
+
+    // -1 -> 0x20, -100 -> 0x38 0x63, -1000 -> 0x39 0x03 0xe7
+    let mut dn1 = CborDoc.new()
+    let rn1 = dn1.add_int(-1)
+    let bn1 = encode_cbor(dn1, rn1)
+    assert bn1.len().to_i64() == 1 && bn1[0].to_i64() == 32
+
+    let mut dn100 = CborDoc.new()
+    let rn100 = dn100.add_int(-100)
+    let bn100 = encode_cbor(dn100, rn100)
+    assert bn100.len().to_i64() == 2 && bn100[0].to_i64() == 56 && bn100[1].to_i64() == 99
+
+    let mut dn1k = CborDoc.new()
+    let rn1k = dn1k.add_int(-1000)
+    let bn1k = encode_cbor(dn1k, rn1k)
+    assert bn1k.len().to_i64() == 3 && bn1k[0].to_i64() == 57 && bn1k[1].to_i64() == 3 && bn1k[2].to_i64() == 231
+
+    // false -> 0xf4, true -> 0xf5, null -> 0xf6
+    let mut df = CborDoc.new()
+    let rf = df.add_bool(false)
+    assert encode_cbor(df, rf)[0].to_i64() == 244
+    let mut dt = CborDoc.new()
+    let rt = dt.add_bool(true)
+    assert encode_cbor(dt, rt)[0].to_i64() == 245
+    let mut dn = CborDoc.new()
+    let rn = dn.add_null()
+    assert encode_cbor(dn, rn)[0].to_i64() == 246
+
+    // {"a": 1, "b": [2, 3]} -> a2 61 61 01 61 62 82 02 03
+    let mut dm = CborDoc.new()
+    let ka = dm.add_text("a")
+    let v1 = dm.add_int(1)
+    let kb = dm.add_text("b")
+    let mut arr: Vec<i64> = Vec.new()
+    arr.push(dm.add_int(2))
+    arr.push(dm.add_int(3))
+    let varr = dm.add_array(arr)
+    let mut ks: Vec<i64> = Vec.new()
+    let mut vs: Vec<i64> = Vec.new()
+    ks.push(ka)
+    vs.push(v1)
+    ks.push(kb)
+    vs.push(varr)
+    let rm = dm.add_map(ks, vs)
+    let bm = encode_cbor(dm, rm)
+    let expected_vec = [162, 97, 97, 1, 97, 98, 130, 2, 3].to_vec()
+    assert bm == bytes_from_ints(expected_vec)
+
+    let dec = decode_cbor(bm).unwrap()
+    assert cbor_equal(dm, rm, dec.doc, dec.root)
+}
+
+test "cbor nested structures byte strings and error handling" {
+    assert main() == 0
+
+    // Truncated & trailing bytes rejected
+    let empty = Bytes.new()
+    assert decode_cbor(empty).is_err()
+
+    let trunc = bytes_from_ints([25, 3].to_vec()) // 2-byte uint missing 2nd byte
+    assert decode_cbor(trunc).is_err()
+
+    let trailing = bytes_from_ints([1, 2].to_vec()) // two values concatenated
+    assert decode_cbor(trailing).is_err()
+}
+
+test "prop: cbor integers text bytes and arrays roundtrip losslessly" (seed: u64, mut rng: Tape) {
+    let mut doc = CborDoc.new()
+    let n = rng.range(1, 8)
+    let mut items: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < n {
+        let kind = rng.range(0, 5)
+        if kind == 0 {
+            let v = rng.range(-100000, 100000)
+            items.push(doc.add_int(v))
+        } else if kind == 1 {
+            items.push(doc.add_bool(rng.next_bool()))
+        } else if kind == 2 {
+            items.push(doc.add_null())
+        } else if kind == 3 {
+            items.push(doc.add_text(rng.next_str(6)))
+        } else {
+            items.push(doc.add_bytes(rng.next_bytes(5)))
+        }
+        i += 1
+    }
+    let root = doc.add_array(items)
+    let encoded = encode_cbor(doc, root)
+    let decoded = decode_cbor(encoded).unwrap()
+    assert cbor_equal(doc, root, decoded.doc, decoded.root)
+    // Deterministic re-encoding produces byte-identical output
+    assert encode_cbor(decoded.doc, decoded.root) == encoded
+}

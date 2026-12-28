@@ -1,0 +1,1433 @@
+/// Scriptorium Suite — `vellum.stone`
+/// Embedded Transactional Key-Value & Relational Table Ledger Engine
+///
+/// Built upon Stone's keyed SipHash-1-3 `Map`, capability-safe `Fs` Write-Ahead
+/// Log (WAL) persistence (`Fs.read_text` / `Fs.write_text` / `Fs.append_text`),
+/// staged write-set transaction isolation (`BEGIN` / `SET` / `INSERT` / `DELETE`
+/// / `COMMIT` / `ROLLBACK`), deterministic prefix & relational table scans,
+/// `COUNT` / `SUM` aggregations, crash-safe WAL replay & checkpoint compaction,
+/// `entrust { MemFs }` unit tests, and a BFS finite-state model check proving
+/// transactional rollback conservation and WAL atomicity.
+
+use canon.text
+
+// ============================================================================
+// Core Data Structures
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct KvEntry {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct TxResult {
+    pub ok: bool,
+    pub message: str,
+    pub affected: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct LedgerStats {
+    pub committed_keys: i64,
+    pub staged_puts: i64,
+    pub staged_deletes: i64,
+    pub in_tx: bool,
+    pub tx_seq: i64,
+    pub committed_txs: i64,
+    pub rolled_back_txs: i64,
+    pub wal_records: i64,
+    pub discarded_torn_txs: i64,
+}
+
+@derive(Clone, Show)
+pub struct VellumLedger {
+    pub committed: Map<str, str>,
+    pub staged_puts: Map<str, str>,
+    pub staged_deletes: Map<str, bool>,
+    pub in_tx: bool,
+    pub tx_seq: i64,
+    pub committed_txs: i64,
+    pub rolled_back_txs: i64,
+    pub wal_records: i64,
+    pub discarded_torn_txs: i64,
+    pub wal_path: str,
+    pub file_backed: bool,
+}
+
+// ============================================================================
+// Pure `@sanctuary` Escaping, Sorting, Parsing & Relational Row Utilities
+// ============================================================================
+
+/// Escapes backslash, tab, newline, and carriage return for single-line WAL records.
+@sanctuary
+pub fn wal_escape(raw: str) -> str {
+    let chars = raw.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else {
+            out.push_str(ch.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Reverses `wal_escape` back into the exact original UTF-8 string.
+@sanctuary
+pub fn wal_unescape(encoded: str) -> str {
+    let chars = encoded.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '\\' && i + 1 < n {
+            let nxt = chars[i + 1]
+            if nxt == '\\' {
+                out.push_str("\\")
+                i += 2
+            } else if nxt == 't' {
+                out.push_str("\t")
+                i += 2
+            } else if nxt == 'n' {
+                out.push_str("\n")
+                i += 2
+            } else if nxt == 'r' {
+                out.push_str("\r")
+                i += 2
+            } else {
+                out.push_str(ch.to_str())
+                i += 1
+            }
+        } else {
+            out.push_str(ch.to_str())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Lexicographical comparison of two strings by Unicode scalar codepoint.
+@sanctuary
+pub fn str_lt(a: str, b: str) -> bool {
+    let ca = a.chars()
+    let cb = b.chars()
+    let na: i64 = ca.len().to_i64()
+    let nb: i64 = cb.len().to_i64()
+    let lim: i64 = if na < nb { na } else { nb }
+    let mut i = 0
+    while i < lim invariant { i >= 0 && i <= lim } {
+        let ka = ca[i].to_i64()
+        let kb = cb[i].to_i64()
+        if ka != kb {
+            return ka < kb
+        }
+        i += 1
+    }
+    na < nb
+}
+
+/// Deterministic lexicographical insertion sort for `Vec<str>` (shields output
+/// from SipHash randomized bucket ordering across runs and platforms).
+@sanctuary
+pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
+    let mut out = xs.clone()
+    let n = out.len().to_i64()
+    let mut i = 1
+    while i < n invariant { i >= 1 } {
+        let key = out[i]
+        let mut j = i
+        while j > 0 && str_lt(key, out[j - 1]) invariant { j >= 0 } {
+            let prev = out[j - 1]
+            out.set(j, prev)
+            j -= 1
+        }
+        out.set(j, key)
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn make_table_key(table: str, row_id: str) -> str {
+    "${table}:${row_id}"
+}
+
+@sanctuary
+pub fn table_prefix(table: str) -> str {
+    "${table}:"
+}
+
+@sanctuary
+pub fn parse_i64_opt(raw: str) -> Option<i64> {
+    match raw.trim().parse_i64() {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Extracts a named field from a `col1=val1|col2=val2` relational row payload.
+@sanctuary
+pub fn extract_field(payload: str, column: str) -> Option<str> {
+    let parts = payload.split("|")
+    let n = parts.len().to_i64()
+    let target_prefix = "${column}="
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let part = parts[i].trim()
+        if part.starts_with(target_prefix) {
+            let chars = part.chars()
+            let pn: i64 = chars.len().to_i64()
+            let pre_len: i64 = target_prefix.chars().len().to_i64()
+            let mut val = ""
+            let mut j = pre_len
+            while j < pn invariant { j >= pre_len } {
+                val.push_str(chars[j].to_str())
+                j += 1
+            }
+            return Option.Some(val)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Parses all `col=val` pairs from a `|`-delimited relational row payload.
+@sanctuary
+pub fn parse_row_fields(payload: str) -> Map<str, str> {
+    let mut fields: Map<str, str> = Map.new()
+    let parts = payload.split("|")
+    let n = parts.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let part = parts[i].trim()
+        let chars = part.chars()
+        let cn = chars.len().to_i64()
+        let mut eq_idx = -1
+        let mut j = 0
+        while j < cn invariant { j >= 0 && j <= cn } {
+            if chars[j] == '=' {
+                eq_idx = j
+                break
+            }
+            j += 1
+        }
+        if eq_idx > 0 {
+            let mut k = ""
+            let mut a = 0
+            while a < eq_idx invariant { a >= 0 && a <= eq_idx } {
+                k.push_str(chars[a].to_str())
+                a += 1
+            }
+            let mut v = ""
+            let mut b = eq_idx + 1
+            while b < cn invariant { b >= eq_idx + 1 } {
+                v.push_str(chars[b].to_str())
+                b += 1
+            }
+            fields.insert(k.trim(), v.trim())
+        }
+        i += 1
+    }
+    fields
+}
+
+/// Splits a command line into tokens, preserving double-quoted substrings.
+@sanctuary
+pub fn split_command_tokens(line: str) -> Vec<str> {
+    let chars = line.chars()
+    let n = chars.len().to_i64()
+    let mut tokens: Vec<str> = Vec.new()
+    let mut cur = ""
+    let mut in_quotes = false
+    let mut has_token = false
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '"' {
+            in_quotes = !in_quotes
+            has_token = true
+        } else if !in_quotes && is_ascii_whitespace(ch) {
+            if has_token {
+                tokens.push(cur)
+                cur = ""
+                has_token = false
+            }
+        } else {
+            cur.push_str(ch.to_str())
+            has_token = true
+        }
+        i += 1
+    }
+    if has_token {
+        tokens.push(cur)
+    }
+    tokens
+}
+
+@sanctuary
+pub fn join_tokens(tokens: Vec<str>, start_idx: i64, sep: str) -> str
+    requires { start_idx >= 0 }
+{
+    let n = tokens.len().to_i64()
+    let mut out = ""
+    let mut i = start_idx
+    while i < n invariant { i >= start_idx } {
+        if i > start_idx {
+            out.push_str(sep)
+        }
+        out.push_str(tokens[i])
+        i += 1
+    }
+    out
+}
+
+/// Builds a deterministic, single-transaction WAL frame ready for `Fs.append_text`.
+@sanctuary
+pub fn build_wal_tx_frame(tx_id: i64, puts: Map<str, str>, deletes: Map<str, bool>) -> str
+    requires { tx_id >= 1 }
+{
+    let mut frame = "TX_BEGIN\t${tx_id}\n"
+    let put_keys = sort_strings(puts.keys())
+    let pn = put_keys.len().to_i64()
+    let mut i = 0
+    while i < pn invariant { i >= 0 && i <= pn } {
+        let k = put_keys[i]
+        let v = puts.get(k).unwrap_or("")
+        frame.push_str("PUT\t${wal_escape(k)}\t${wal_escape(v)}\n")
+        i += 1
+    }
+    let del_keys = sort_strings(deletes.keys())
+    let dn = del_keys.len().to_i64()
+    let mut j = 0
+    while j < dn invariant { j >= 0 && j <= dn } {
+        let k = del_keys[j]
+        frame.push_str("DEL\t${wal_escape(k)}\n")
+        j += 1
+    }
+    frame.push_str("TX_COMMIT\t${tx_id}\n")
+    frame
+}
+
+// ============================================================================
+// In-Memory Transactional Engine (`impl VellumLedger`)
+// ============================================================================
+
+impl VellumLedger {
+    @sanctuary
+    pub fn new_memory() -> VellumLedger {
+        VellumLedger {
+            committed: Map.new(),
+            staged_puts: Map.new(),
+            staged_deletes: Map.new(),
+            in_tx: false,
+            tx_seq: 0,
+            committed_txs: 0,
+            rolled_back_txs: 0,
+            wal_records: 0,
+            discarded_torn_txs: 0,
+            wal_path: "",
+            file_backed: false,
+        }
+    }
+
+    pub fn begin(mut self) -> TxResult {
+        if self.in_tx {
+            return TxResult {
+                ok: false,
+                message: "ERR: transaction already active",
+                affected: 0,
+            }
+        }
+        self.staged_puts.clear()
+        self.staged_deletes.clear()
+        self.in_tx = true
+        TxResult {
+            ok: true,
+            message: "BEGIN tx#${self.tx_seq + 1}",
+            affected: 0,
+        }
+    }
+
+    pub fn set(mut self, key: str, value: str) -> TxResult {
+        if key.is_empty() {
+            return TxResult {
+                ok: false,
+                message: "ERR: key cannot be empty",
+                affected: 0,
+            }
+        }
+        if self.in_tx {
+            self.staged_deletes.remove(key)
+            self.staged_puts.insert(key, value)
+            TxResult {
+                ok: true,
+                message: "STAGED SET",
+                affected: 1,
+            }
+        } else {
+            self.committed.insert(key, value)
+            self.tx_seq += 1
+            self.committed_txs += 1
+            TxResult {
+                ok: true,
+                message: "SET (autocommit tx#${self.tx_seq})",
+                affected: 1,
+            }
+        }
+    }
+
+    pub fn insert_row(mut self, table: str, row_id: str, payload: str) -> TxResult {
+        if table.is_empty() || row_id.is_empty() {
+            return TxResult {
+                ok: false,
+                message: "ERR: table and row_id cannot be empty",
+                affected: 0,
+            }
+        }
+        self.set(make_table_key(table, row_id), payload)
+    }
+
+    pub fn delete(mut self, key: str) -> TxResult {
+        if key.is_empty() {
+            return TxResult {
+                ok: false,
+                message: "ERR: key cannot be empty",
+                affected: 0,
+            }
+        }
+        if self.in_tx {
+            self.staged_puts.remove(key)
+            self.staged_deletes.insert(key, true)
+            TxResult {
+                ok: true,
+                message: "STAGED DELETE",
+                affected: 1,
+            }
+        } else {
+            let existed = self.committed.contains(key)
+            self.committed.remove(key)
+            self.tx_seq += 1
+            self.committed_txs += 1
+            TxResult {
+                ok: true,
+                message: if existed { "DELETED (autocommit)" } else { "DELETE NOOP (not found)" },
+                affected: if existed { 1 } else { 0 },
+            }
+        }
+    }
+
+    pub fn delete_row(mut self, table: str, row_id: str) -> TxResult {
+        self.delete(make_table_key(table, row_id))
+    }
+
+    /// Reads the value visible inside the current context (read-your-own-writes in tx).
+    @sanctuary
+    pub fn get(self, key: str) -> Option<str> {
+        if self.in_tx {
+            if self.staged_deletes.contains(key) {
+                return Option.None
+            }
+            if self.staged_puts.contains(key) {
+                return self.staged_puts.get(key)
+            }
+        }
+        self.committed.get(key)
+    }
+
+    /// Reads strictly from the committed snapshot, ignoring any uncommitted staged writes.
+    @sanctuary
+    pub fn get_committed(self, key: str) -> Option<str> {
+        self.committed.get(key)
+    }
+
+    /// Commits staged writes into the in-memory SipHash `Map` atomically.
+    pub fn commit_memory(mut self) -> TxResult {
+        if !self.in_tx {
+            return TxResult {
+                ok: false,
+                message: "ERR: no active transaction to commit",
+                affected: 0,
+            }
+        }
+        let put_keys = self.staged_puts.keys()
+        let pn = put_keys.len().to_i64()
+        let mut i = 0
+        while i < pn invariant { i >= 0 && i <= pn } {
+            let k = put_keys[i]
+            let v = self.staged_puts.get(k).unwrap_or("")
+            self.committed.insert(k, v)
+            i += 1
+        }
+        let del_keys = self.staged_deletes.keys()
+        let dn = del_keys.len().to_i64()
+        let mut j = 0
+        while j < dn invariant { j >= 0 && j <= dn } {
+            let k = del_keys[j]
+            self.committed.remove(k)
+            j += 1
+        }
+        self.staged_puts.clear()
+        self.staged_deletes.clear()
+        self.in_tx = false
+        self.tx_seq += 1
+        self.committed_txs += 1
+        let total = pn + dn
+        TxResult {
+            ok: true,
+            message: "COMMIT tx#${self.tx_seq} (${pn} puts, ${dn} deletes)",
+            affected: total,
+        }
+    }
+
+    /// Discards all staged writes and tombstones, conserving exact pre-transaction state.
+    pub fn rollback(mut self) -> TxResult {
+        if !self.in_tx {
+            return TxResult {
+                ok: false,
+                message: "ERR: no active transaction to rollback",
+                affected: 0,
+            }
+        }
+        let discarded = self.staged_puts.len().to_i64() + self.staged_deletes.len().to_i64()
+        self.staged_puts.clear()
+        self.staged_deletes.clear()
+        self.in_tx = false
+        self.rolled_back_txs += 1
+        TxResult {
+            ok: true,
+            message: "ROLLBACK (discarded ${discarded} staged ops)",
+            affected: discarded,
+        }
+    }
+
+    /// Deterministic lexicographically sorted prefix scan (respects active tx isolation).
+    @sanctuary
+    pub fn scan_prefix(self, prefix: str) -> Vec<KvEntry> {
+        let mut merged: Map<str, str> = Map.new()
+        let ckeys = self.committed.keys()
+        let cn = ckeys.len().to_i64()
+        let mut i = 0
+        while i < cn invariant { i >= 0 && i <= cn } {
+            let k = ckeys[i]
+            if prefix.is_empty() || k.starts_with(prefix) {
+                merged.insert(k, self.committed.get(k).unwrap_or(""))
+            }
+            i += 1
+        }
+        if self.in_tx {
+            let dkeys = self.staged_deletes.keys()
+            let dn = dkeys.len().to_i64()
+            let mut di = 0
+            while di < dn invariant { di >= 0 && di <= dn } {
+                merged.remove(dkeys[di])
+                di += 1
+            }
+            let pkeys = self.staged_puts.keys()
+            let pn = pkeys.len().to_i64()
+            let mut pi = 0
+            while pi < pn invariant { pi >= 0 && pi <= pn } {
+                let k = pkeys[pi]
+                if prefix.is_empty() || k.starts_with(prefix) {
+                    merged.insert(k, self.staged_puts.get(k).unwrap_or(""))
+                }
+                pi += 1
+            }
+        }
+        let sorted = sort_strings(merged.keys())
+        let sn = sorted.len().to_i64()
+        let mut out: Vec<KvEntry> = Vec.new()
+        let mut s = 0
+        while s < sn invariant { s >= 0 && s <= sn } {
+            let k = sorted[s]
+            out.push(KvEntry {
+                key: k.clone(),
+                value: merged.get(k).unwrap_or(""),
+            })
+            s += 1
+        }
+        out
+    }
+
+    @sanctuary
+    pub fn scan_table(self, table: str) -> Vec<KvEntry> {
+        self.scan_prefix(table_prefix(table))
+    }
+
+    @sanctuary
+    pub fn count_prefix(self, prefix: str) -> i64
+        ensures { r => r >= 0 }
+    {
+        let rows = self.scan_prefix(prefix)
+        let n = rows.len().to_i64()
+        if n < 0 { 0 } else { n }
+    }
+
+    @sanctuary
+    pub fn count_table(self, table: str) -> i64
+        ensures { r => r >= 0 }
+    {
+        self.count_prefix(table_prefix(table))
+    }
+
+    /// Sums integer values across all entries matching `prefix`.
+    @sanctuary
+    pub fn sum_prefix(self, prefix: str) -> i64 {
+        let rows = self.scan_prefix(prefix)
+        let n = rows.len().to_i64()
+        let mut total = 0
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            match parse_i64_opt(rows[i].value) {
+                .Some(v) => { total += v },
+                .None => {},
+            }
+            i += 1
+        }
+        total
+    }
+
+    /// Sums a numeric column across all relational rows in `table`.
+    @sanctuary
+    pub fn sum_table_column(self, table: str, column: str) -> i64 {
+        let rows = self.scan_table(table)
+        let n = rows.len().to_i64()
+        let mut total = 0
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            match extract_field(rows[i].value, column) {
+                .Some(raw_val) => {
+                    match parse_i64_opt(raw_val) {
+                        .Some(num) => { total += num },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            i += 1
+        }
+        total
+    }
+
+    @sanctuary
+    pub fn stats(self) -> LedgerStats {
+        LedgerStats {
+            committed_keys: self.committed.len().to_i64(),
+            staged_puts: self.staged_puts.len().to_i64(),
+            staged_deletes: self.staged_deletes.len().to_i64(),
+            in_tx: self.in_tx,
+            tx_seq: self.tx_seq,
+            committed_txs: self.committed_txs,
+            rolled_back_txs: self.rolled_back_txs,
+            wal_records: self.wal_records,
+            discarded_torn_txs: self.discarded_torn_txs,
+        }
+    }
+}
+
+// ============================================================================
+// Pure `@sanctuary` Crash-Safe WAL Replay Engine
+// ============================================================================
+
+/// Replays a Write-Ahead Log text stream into a fresh `VellumLedger`.
+/// Only transactions terminated by `TX_COMMIT` are applied; any `TX_ROLLBACK`
+/// or incomplete/torn transaction at EOF is cleanly discarded.
+@sanctuary
+pub fn replay_wal_text(wal_text: str) -> VellumLedger {
+    let mut ledger = VellumLedger.new_memory()
+    let lines = wal_text.lines()
+    let n = lines.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let raw = lines[i].trim()
+        if !raw.is_empty() && !raw.starts_with("#") {
+            let cols = raw.split("\t")
+            let cn = cols.len().to_i64()
+            if cn >= 1 {
+                let op = cols[0]
+                if op == "TX_BEGIN" {
+                    if ledger.in_tx {
+                        // Prior transaction never committed (crash before TX_COMMIT)
+                        ledger.staged_puts.clear()
+                        ledger.staged_deletes.clear()
+                        ledger.in_tx = false
+                        ledger.discarded_torn_txs += 1
+                    }
+                    let _ = ledger.begin()
+                    ledger.wal_records += 1
+                } else if op == "PUT" && cn >= 3 && ledger.in_tx {
+                    let k = wal_unescape(cols[1])
+                    let v = wal_unescape(cols[2])
+                    let _ = ledger.set(k, v)
+                    ledger.wal_records += 1
+                } else if op == "DEL" && cn >= 2 && ledger.in_tx {
+                    let k = wal_unescape(cols[1])
+                    let _ = ledger.delete(k)
+                    ledger.wal_records += 1
+                } else if op == "TX_COMMIT" && ledger.in_tx {
+                    let _ = ledger.commit_memory()
+                    ledger.wal_records += 1
+                } else if op == "TX_ROLLBACK" && ledger.in_tx {
+                    let _ = ledger.rollback()
+                    ledger.wal_records += 1
+                }
+            }
+        }
+        i += 1
+    }
+    if ledger.in_tx {
+        // Torn transaction at EOF without TX_COMMIT — discard safely!
+        ledger.staged_puts.clear()
+        ledger.staged_deletes.clear()
+        ledger.in_tx = false
+        ledger.discarded_torn_txs += 1
+    }
+    ledger
+}
+
+// ============================================================================
+// Capability-Safe File-Backed WAL Operations (`needs { Fs } fails { IoError }`)
+// ============================================================================
+
+/// Opens an existing WAL file (replaying committed transactions) or creates a
+/// fresh WAL file if none exists.
+pub fn open_wal_ledger(path: str) -> VellumLedger
+    needs { Fs }
+    fails { IoError }
+{
+    if Fs.exists(path) {
+        let wal_text = Fs.read_text(path)
+        let mut ledger = replay_wal_text(wal_text)
+        ledger.wal_path = path.clone()
+        ledger.file_backed = true
+        ledger
+    } else {
+        Fs.write_text(path, "# SCRIPTORIUM VELLUM WAL v1\n")
+        let mut ledger = VellumLedger.new_memory()
+        ledger.wal_path = path.clone()
+        ledger.file_backed = true
+        ledger
+    }
+}
+
+/// Durably commits an active transaction: appends framed WAL records via
+/// `Fs.append_text` BEFORE mutating the in-memory committed `Map`.
+pub fn commit_durable(mut ledger: VellumLedger) -> TxResult
+    needs { Fs }
+    fails { IoError }
+{
+    if !ledger.in_tx {
+        return TxResult {
+            ok: false,
+            message: "ERR: no active transaction to commit",
+            affected: 0,
+        }
+    }
+    let next_tx_id = ledger.tx_seq + 1
+    let put_count = ledger.staged_puts.len().to_i64()
+    let del_count = ledger.staged_deletes.len().to_i64()
+    if ledger.file_backed {
+        let frame = build_wal_tx_frame(next_tx_id, ledger.staged_puts, ledger.staged_deletes)
+        Fs.append_text(ledger.wal_path, frame)
+        ledger.wal_records += put_count + del_count + 2
+    }
+    ledger.commit_memory()
+}
+
+/// Stages a SET inside an active transaction, or executes a durable autocommit.
+pub fn set_durable(mut ledger: VellumLedger, key: str, value: str) -> TxResult
+    needs { Fs }
+    fails { IoError }
+{
+    if key.is_empty() {
+        return TxResult {
+            ok: false,
+            message: "ERR: key cannot be empty",
+            affected: 0,
+        }
+    }
+    if ledger.in_tx {
+        ledger.set(key, value)
+    } else {
+        let _ = ledger.begin()
+        let _ = ledger.set(key, value)
+        commit_durable(mut ledger)
+    }
+}
+
+/// Stages an INSERT row inside an active transaction, or executes a durable autocommit.
+pub fn insert_row_durable(mut ledger: VellumLedger, table: str, row_id: str, payload: str) -> TxResult
+    needs { Fs }
+    fails { IoError }
+{
+    if table.is_empty() || row_id.is_empty() {
+        return TxResult {
+            ok: false,
+            message: "ERR: table and row_id cannot be empty",
+            affected: 0,
+        }
+    }
+    set_durable(mut ledger, make_table_key(table, row_id), payload)
+}
+
+/// Stages a DELETE inside an active transaction, or executes a durable autocommit.
+pub fn delete_durable(mut ledger: VellumLedger, key: str) -> TxResult
+    needs { Fs }
+    fails { IoError }
+{
+    if key.is_empty() {
+        return TxResult {
+            ok: false,
+            message: "ERR: key cannot be empty",
+            affected: 0,
+        }
+    }
+    if ledger.in_tx {
+        ledger.delete(key)
+    } else {
+        let _ = ledger.begin()
+        let _ = ledger.delete(key)
+        commit_durable(mut ledger)
+    }
+}
+
+/// Compacts the WAL file via `Fs.write_text` into a minimal single-frame snapshot
+/// of the current committed SipHash `Map`.
+pub fn checkpoint_wal(mut ledger: VellumLedger) -> TxResult
+    needs { Fs }
+    fails { IoError }
+{
+    if ledger.in_tx {
+        return TxResult {
+            ok: false,
+            message: "ERR: cannot checkpoint while a transaction is active",
+            affected: 0,
+        }
+    }
+    if !ledger.file_backed {
+        return TxResult {
+            ok: false,
+            message: "ERR: ledger is in-memory only (no WAL path)",
+            affected: 0,
+        }
+    }
+    let empty_dels: Map<str, bool> = Map.new()
+    let live_count = ledger.committed.len().to_i64()
+    let mut snap = "# SCRIPTORIUM VELLUM WAL v1 (CHECKPOINT)\n"
+    if live_count > 0 {
+        snap.push_str(build_wal_tx_frame(1, ledger.committed, empty_dels))
+        ledger.wal_records = live_count + 2
+    } else {
+        ledger.wal_records = 0
+    }
+    Fs.write_text(ledger.wal_path, snap)
+    TxResult {
+        ok: true,
+        message: "CHECKPOINT compacted ${live_count} live keys to ${ledger.wal_path}",
+        affected: live_count,
+    }
+}
+
+// ============================================================================
+// Text Command / Script Executor
+// ============================================================================
+
+/// Executes a single Vellum command line against `ledger` and returns a formatted response line.
+pub fn execute_command(mut ledger: VellumLedger, line: str) -> str
+    needs { Fs }
+    fails { IoError }
+{
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with("--") {
+        return ""
+    }
+    let tokens = split_command_tokens(trimmed)
+    let tn = tokens.len().to_i64()
+    if tn == 0 {
+        return ""
+    }
+    let verb = to_ascii_upper(tokens[0])
+
+    if verb == "BEGIN" {
+        let res = ledger.begin()
+        res.message
+    } else if verb == "COMMIT" {
+        let res = commit_durable(mut ledger)
+        res.message
+    } else if verb == "ROLLBACK" {
+        let res = ledger.rollback()
+        res.message
+    } else if verb == "SET" {
+        if tn < 3 {
+            "ERR: usage: SET <key> <value>"
+        } else {
+            let val = join_tokens(tokens, 2, " ")
+            let res = set_durable(mut ledger, tokens[1], val)
+            res.message
+        }
+    } else if verb == "INSERT" {
+        if tn < 4 {
+            "ERR: usage: INSERT <table> <row_id> <col=val> [...]"
+        } else {
+            let payload = join_tokens(tokens, 3, "|")
+            let res = insert_row_durable(mut ledger, tokens[1], tokens[2], payload)
+            res.message
+        }
+    } else if verb == "DELETE" {
+        if tn == 2 {
+            let res = delete_durable(mut ledger, tokens[1])
+            res.message
+        } else if tn >= 3 {
+            let res = delete_durable(mut ledger, make_table_key(tokens[1], tokens[2]))
+            res.message
+        } else {
+            "ERR: usage: DELETE <key> | DELETE <table> <row_id>"
+        }
+    } else if verb == "GET" {
+        if tn < 2 {
+            "ERR: usage: GET <key>"
+        } else {
+            let k = if tn >= 3 { make_table_key(tokens[1], tokens[2]) } else { tokens[1] }
+            match ledger.get(k) {
+                .Some(v) => "${k} = ${v}",
+                .None => "(nil)",
+            }
+        }
+    } else if verb == "SCAN" {
+        let prefix = if tn >= 2 { tokens[1] } else { "" }
+        let rows = ledger.scan_prefix(prefix)
+        let rn = rows.len().to_i64()
+        let mut out = "SCAN '${prefix}' (${rn} entries)"
+        let mut i = 0
+        while i < rn invariant { i >= 0 && i <= rn } {
+            out.push_str("\n  ${rows[i].key} => ${rows[i].value}")
+            i += 1
+        }
+        out
+    } else if verb == "COUNT" {
+        let prefix = if tn >= 2 { tokens[1] } else { "" }
+        let c = ledger.count_prefix(prefix)
+        "COUNT '${prefix}' = ${c}"
+    } else if verb == "SUM" {
+        if tn == 2 {
+            let s = ledger.sum_prefix(tokens[1])
+            "SUM '${tokens[1]}' = ${s}"
+        } else if tn >= 3 {
+            let s = ledger.sum_table_column(tokens[1], tokens[2])
+            "SUM ${tokens[1]}.${tokens[2]} = ${s}"
+        } else {
+            "ERR: usage: SUM <prefix> | SUM <table> <column>"
+        }
+    } else if verb == "CHECKPOINT" {
+        let res = checkpoint_wal(mut ledger)
+        res.message
+    } else if verb == "STATS" {
+        let st = ledger.stats()
+        "STATS keys=${st.committed_keys} in_tx=${st.in_tx} committed_txs=${st.committed_txs} rollbacks=${st.rolled_back_txs} wal_records=${st.wal_records}"
+    } else {
+        "ERR: unknown command '${verb}'"
+    }
+}
+
+/// Executes a multi-line script of Vellum commands and collects non-empty responses.
+pub fn execute_script(mut ledger: VellumLedger, script: str) -> Vec<str>
+    needs { Fs }
+    fails { IoError }
+{
+    let lines = script.lines()
+    let n = lines.len().to_i64()
+    let mut outputs: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let resp = execute_command(mut ledger, lines[i])
+        if !resp.is_empty() {
+            outputs.push(resp)
+        }
+        i += 1
+    }
+    outputs
+}
+
+// ============================================================================
+// Structured Monastic Ledger Report Formatter (`@sanctuary`)
+// ============================================================================
+
+@sanctuary
+pub fn render_ledger_report(ledger: VellumLedger, heading: str) -> str {
+    let st = ledger.stats()
+    let all = ledger.scan_prefix("")
+    let an = all.len().to_i64()
+
+    let mut out = ""
+    out.push_str("========================================================================\n")
+    out.push_str("  SCRIPTORIUM VELLUM — Embedded Transactional KV & Table Ledger Engine\n")
+    out.push_str("  ${heading}\n")
+    out.push_str("========================================================================\n\n")
+
+    out.push_str("ENGINE STATUS\n")
+    out.push_str("  Storage Backend   : Keyed SipHash-1-3 Map + Framed Write-Ahead Log\n")
+    let wal_label = if ledger.file_backed { ledger.wal_path.clone() } else { "(in-memory only)" }
+    out.push_str("  WAL File          : ${wal_label}\n")
+    out.push_str("  Committed Keys    : ${st.committed_keys}\n")
+    out.push_str("  Active Tx         : ${st.in_tx} (staged puts=${st.staged_puts}, staged deletes=${st.staged_deletes})\n")
+    out.push_str("  Transactions      : ${st.committed_txs} committed, ${st.rolled_back_txs} rolled back\n")
+    out.push_str("  WAL Records       : ${st.wal_records} (torn/uncommitted discarded on replay: ${st.discarded_torn_txs})\n\n")
+
+    out.push_str("COMMITTED LEDGER ENTRIES (${an} rows, lexicographical order)\n")
+    out.push_str("  Key                       Value\n")
+    out.push_str("  ------------------------  --------------------------------------------\n")
+    let mut i = 0
+    while i < an invariant { i >= 0 && i <= an } {
+        let kcol = pad_right(all[i].key, 24, " ")
+        out.push_str("  ${kcol}  ${all[i].value}\n")
+        i += 1
+    }
+
+    let codex_count = ledger.count_table("codices")
+    let codex_folios = ledger.sum_table_column("codices", "folios")
+    let alms_count = ledger.count_table("alms")
+    let alms_total = ledger.sum_table_column("alms", "denarii")
+    if codex_count > 0 || alms_count > 0 {
+        out.push_str("\nRELATIONAL AGGREGATIONS (COUNT / SUM)\n")
+        if codex_count > 0 {
+            out.push_str("  Table 'codices'   : COUNT = ${codex_count} manuscripts, SUM(folios) = ${codex_folios}\n")
+        }
+        if alms_count > 0 {
+            out.push_str("  Table 'alms'      : COUNT = ${alms_count} entries,     SUM(denarii) = ${alms_total}\n")
+        }
+    }
+
+    out.push_str("\n------------------------------------------------------------------------\n")
+    out.push_str("Usage: vellum [--inspect <wal> | --checkpoint <wal> | --wal <wal> <script>]\n")
+    out
+}
+
+// ============================================================================
+// Default Native Showcase Demo & CLI Entry Point
+// ============================================================================
+
+pub fn run_native_demo(wal_path: str) -> str
+    needs { Fs }
+    fails { IoError }
+{
+    // Start with a fresh WAL file for the demonstration
+    if Fs.exists(wal_path) {
+        Fs.remove(wal_path)
+    }
+    let mut db = open_wal_ledger(wal_path)
+    let mut transcript = "TRANSACTION & RECOVERY TRANSCRIPT\n"
+
+    // Tx #1: Seed Abbey metadata and initial Scriptorium codex inventory
+    let r1 = db.begin()
+    transcript.push_str("  [1] ${r1.message}\n")
+    let _ = set_durable(mut db, "abbey:name", "Abbey of Monte Petrae")
+    let _ = set_durable(mut db, "abbey:motto", "Ora et Labora")
+    let _ = insert_row_durable(mut db, "codices", "ms001", "title=Rule of St. Benedict|folios=128|scribe=Fr. Bede")
+    let _ = insert_row_durable(mut db, "codices", "ms002", "title=Psalterium Romanum|folios=240|scribe=Fr. Anselm")
+    let _ = insert_row_durable(mut db, "codices", "ms003", "title=Summa Theologiae Pars I|folios=512|scribe=Fr. Thomas")
+    let _ = insert_row_durable(mut db, "alms", "01", "beneficiary=Hospice of St. Martha|denarii=450")
+    let _ = insert_row_durable(mut db, "alms", "02", "beneficiary=Parish School|denarii=320")
+    // Verify isolation before commit: committed snapshot does not yet see ms001
+    let iso_before = match db.get_committed("codices:ms001") { .Some(_) => "LEAKED", .None => "ISOLATED (nil)" }
+    let r1_commit = commit_durable(mut db)
+    transcript.push_str("  [2] Pre-commit snapshot check: ${iso_before} -> ${r1_commit.message}\n")
+
+    // Tx #2: Stage erroneous changes and DELETE, then ROLLBACK
+    let _ = db.begin()
+    let _ = set_durable(mut db, "abbey:motto", "CORRUPTED MOTTO")
+    let _ = delete_durable(mut db, "codices:ms002")
+    let _ = insert_row_durable(mut db, "alms", "99", "beneficiary=Phantom Entry|denarii=9999")
+    let staged_sum = db.sum_table_column("alms", "denarii")
+    let r2_rb = db.rollback()
+    let restored_sum = db.sum_table_column("alms", "denarii")
+    transcript.push_str("  [3] Staged tx saw alms SUM=${staged_sum} -> ${r2_rb.message} -> restored SUM=${restored_sum}\n")
+
+    // Tx #3: Commit a genuine update & new almsgiving entry, delete obsolete draft
+    let _ = db.begin()
+    let _ = set_durable(mut db, "draft:temp", "obsolete")
+    let _ = insert_row_durable(mut db, "alms", "03", "beneficiary=Monastic Infirmary|denarii=230")
+    let _ = commit_durable(mut db)
+    let _ = delete_durable(mut db, "draft:temp")
+    transcript.push_str("  [4] Committed alms:03 (+230 denarii) and deleted temporary key 'draft:temp'\n")
+
+    // Simulate power failure mid-transaction by appending an uncommitted torn WAL frame
+    Fs.append_text(wal_path, "TX_BEGIN\t999\nPUT\tabbey:name\tTORN_WRITE\nDEL\tcodices:ms001\n")
+    transcript.push_str("  [5] Simulated crash: appended torn uncommitted tx#999 to WAL (no TX_COMMIT)\n")
+
+    // Reopen ledger from disk WAL to verify full crash recovery
+    let mut recovered = open_wal_ledger(wal_path)
+    let rec_st = recovered.stats()
+    transcript.push_str("  [6] WAL Replay recovered ${rec_st.committed_keys} keys, discarded ${rec_st.discarded_torn_txs} torn tx\n")
+
+    // Compact WAL via checkpoint
+    let cp = checkpoint_wal(mut recovered)
+    transcript.push_str("  [7] ${cp.message}\n\n")
+
+    let report = render_ledger_report(recovered, "Default Native Showcase — ACID Transactions & WAL Crash Recovery")
+    report + "\n" + transcript
+}
+
+pub fn main() -> u8 {
+    entrust { LiveStdio, LiveEnv, LiveFs } {
+        let args = Env.args()
+        let argc = args.len().to_i64()
+
+        if argc == 3 && args[1] == "--inspect" {
+            let wal_path = args[2]
+            let code = try {
+                let db = open_wal_ledger(wal_path)
+                Stdio.print(render_ledger_report(db, "WAL Inspection Report"))
+                0
+            } catch {
+                _ => {
+                    Stdio.eprintln("vellum: failed to inspect WAL '${wal_path}'")
+                    1
+                },
+            }
+            return code.to_u8()
+        } else if argc == 3 && args[1] == "--checkpoint" {
+            let wal_path = args[2]
+            let code = try {
+                let mut db = open_wal_ledger(wal_path)
+                let res = checkpoint_wal(mut db)
+                Stdio.println(res.message)
+                0
+            } catch {
+                _ => {
+                    Stdio.eprintln("vellum: failed to checkpoint WAL '${wal_path}'")
+                    1
+                },
+            }
+            return code.to_u8()
+        } else if argc >= 4 && args[1] == "--wal" {
+            let wal_path = args[2]
+            let script_path = args[3]
+            let code = try {
+                let mut db = open_wal_ledger(wal_path)
+                let script = Fs.read_text(script_path)
+                let lines = execute_script(mut db, script)
+                let ln = lines.len().to_i64()
+                let mut i = 0
+                while i < ln invariant { i >= 0 && i <= ln } {
+                    Stdio.println(lines[i])
+                    i += 1
+                }
+                Stdio.print("\n")
+                Stdio.print(render_ledger_report(db, "Script Execution Summary (${script_path})"))
+                0
+            } catch {
+                _ => {
+                    Stdio.eprintln("vellum: I/O error executing '${script_path}' against '${wal_path}'")
+                    1
+                },
+            }
+            return code.to_u8()
+        } else {
+            let demo_wal = "/tmp/scriptorium_vellum_demo.wal"
+            let code = try {
+                let out = run_native_demo(demo_wal)
+                if Fs.exists(demo_wal) {
+                    Fs.remove(demo_wal)
+                }
+                Stdio.print(out)
+                0
+            } catch {
+                _ => {
+                    Stdio.eprintln("vellum: I/O error during native demo")
+                    1
+                },
+            }
+            return code.to_u8()
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Unit & Property Tests (Pure `@sanctuary` + Virtual `entrust { MemFs }`)
+// ============================================================================
+
+test "vellum staged write-set isolation commit and rollback conservation" {
+    let mut db = VellumLedger.new_memory()
+    let _ = db.set("k1", "alpha")
+    let _ = db.set("k2", "beta")
+
+    // Start transaction: overwrite k1, delete k2, insert k3
+    let b = db.begin()
+    assert b.ok
+    assert db.in_tx
+    let _ = db.set("k1", "alpha_staged")
+    let _ = db.delete("k2")
+    let _ = db.set("k3", "gamma_staged")
+
+    // Inside transaction: read-your-own-writes
+    assert db.get("k1") == Option.Some("alpha_staged")
+    assert db.get("k2") == Option.None
+    assert db.get("k3") == Option.Some("gamma_staged")
+
+    // Committed snapshot remains untouched before COMMIT
+    assert db.get_committed("k1") == Option.Some("alpha")
+    assert db.get_committed("k2") == Option.Some("beta")
+    assert db.get_committed("k3") == Option.None
+
+    // Rollback restores exact pre-transaction state
+    let rb = db.rollback()
+    assert rb.ok
+    assert !db.in_tx
+    assert db.get("k1") == Option.Some("alpha")
+    assert db.get("k2") == Option.Some("beta")
+    assert db.get("k3") == Option.None
+
+    // Now commit a real transaction
+    assert db.begin().ok
+    let _ = db.set("k1", "alpha_v2")
+    let _ = db.delete("k2")
+    let _ = db.set("k4", "delta")
+    let cm = db.commit_memory()
+    assert cm.ok
+    assert !db.in_tx
+    assert db.get("k1") == Option.Some("alpha_v2")
+    assert db.get("k2") == Option.None
+    assert db.get("k4") == Option.Some("delta")
+    assert db.stats().committed_keys == 2
+}
+
+test "vellum relational tables prefix scans count and sum aggregations" {
+    let mut db = VellumLedger.new_memory()
+    let _ = db.insert_row("codices", "b02", "title=Psalter|folios=240")
+    let _ = db.insert_row("codices", "a01", "title=Gospels|folios=180")
+    let _ = db.insert_row("codices", "c03", "title=Homilies|folios=80")
+    let _ = db.set("metric:page_a", "15")
+    let _ = db.set("metric:page_b", "25")
+    let _ = db.set("metric:page_c", "60")
+
+    // Deterministic lexicographical scan order despite SipHash Map
+    let rows = db.scan_table("codices")
+    assert rows.len() == 3
+    assert rows[0].key == "codices:a01"
+    assert rows[1].key == "codices:b02"
+    assert rows[2].key == "codices:c03"
+
+    assert db.count_table("codices") == 3
+    assert db.sum_table_column("codices", "folios") == 500
+    assert db.count_prefix("metric:") == 3
+    assert db.sum_prefix("metric:") == 100
+
+    let fields = parse_row_fields(rows[0].value)
+    assert fields.get("title") == Option.Some("Gospels")
+    assert fields.get("folios") == Option.Some("180")
+}
+
+test "vellum memfs wal persistence crash recovery and checkpoint compaction" {
+    entrust { MemFs } {
+        let ok = try {
+            let wal = "vault/scriptorium.wal"
+            let mut db = open_wal_ledger(wal)
+            assert Fs.exists(wal)
+
+            // Committed tx #1
+            assert db.begin().ok
+            let _ = insert_row_durable(mut db, "alms", "01", "item=Bread|denarii=120")
+            let _ = insert_row_durable(mut db, "alms", "02", "item=Oil|denarii=80")
+            let _ = set_durable(mut db, "note:tab", "line1\tcol2\nline2\\end")
+            assert commit_durable(mut db).ok
+
+            // Rolled back tx (must never appear in WAL or recovered state)
+            assert db.begin().ok
+            let _ = delete_durable(mut db, "alms:01")
+            let _ = insert_row_durable(mut db, "alms", "99", "item=Bad|denarii=9000")
+            assert db.rollback().ok
+
+            // Committed tx #2: update alms:02 and add alms:03
+            assert db.begin().ok
+            let _ = insert_row_durable(mut db, "alms", "02", "item=Olive Oil|denarii=100")
+            let _ = insert_row_durable(mut db, "alms", "03", "item=Wax|denarii=50")
+            assert commit_durable(mut db).ok
+
+            // Simulate torn uncommitted transaction appended at crash time
+            Fs.append_text(wal, "TX_BEGIN\t77\nPUT\talms:01\titem=CORRUPT|denarii=1\nDEL\talms:03\n")
+
+            // Recover from WAL into a brand-new ledger
+            let mut rec = open_wal_ledger(wal)
+            assert rec.stats().discarded_torn_txs == 1
+            assert rec.count_table("alms") == 3
+            assert rec.sum_table_column("alms", "denarii") == 270
+            assert rec.get("note:tab") == Option.Some("line1\tcol2\nline2\\end")
+
+            // Compact WAL with checkpoint and verify second reload
+            let cp = checkpoint_wal(mut rec)
+            assert cp.ok
+            assert cp.affected == 4
+            let rec2 = open_wal_ledger(wal)
+            assert rec2.stats().discarded_torn_txs == 0
+            assert rec2.count_table("alms") == 3
+            assert rec2.sum_table_column("alms", "denarii") == 270
+            assert rec2.get("note:tab") == Option.Some("line1\tcol2\nline2\\end")
+            true
+        } catch {
+            _ => false,
+        }
+        assert ok
+    }
+}
+
+test "vellum command script executor with memfs" {
+    entrust { MemFs } {
+        let ok = try {
+            let mut db = open_wal_ledger("vault/cli_test.wal")
+            let mut script = ""
+            script.push_str("# Monastic ledger batch script\n")
+            script.push_str("BEGIN\n")
+            script.push_str("SET chapel:patron \"St. Benedict\"\n")
+            script.push_str("INSERT books b1 title=\"Confessions\" pages=310\n")
+            script.push_str("INSERT books b2 title=\"City of God\" pages=690\n")
+            script.push_str("COMMIT\n")
+            script.push_str("BEGIN\n")
+            script.push_str("DELETE books b1\n")
+            script.push_str("ROLLBACK\n")
+            script.push_str("GET chapel:patron\n")
+            script.push_str("COUNT books:\n")
+            script.push_str("SUM books pages\n")
+
+            let out = execute_script(mut db, script)
+            assert out.len() == 11
+            assert out[8] == "chapel:patron = St. Benedict"
+            assert out[9] == "COUNT 'books:' = 2"
+            assert out[10] == "SUM books.pages = 1000"
+            true
+        } catch {
+            _ => false,
+        }
+        assert ok
+    }
+}
+
+test "vellum wal escape roundtrip and duplicate begin rejection" {
+    let tricky = "a\\b\tc\nd\re\\t\\n"
+    assert wal_unescape(wal_escape(tricky)) == tricky
+
+    let mut db = VellumLedger.new_memory()
+    assert db.begin().ok
+    assert !db.begin().ok
+    assert db.rollback().ok
+    assert !db.rollback().ok
+    assert !db.commit_memory().ok
+}
+
+test "prop: vellum rollback always conserves exact ledger sum and key count" (seed: u64, mut rng: Tape) {
+    let mut db = VellumLedger.new_memory()
+    let v1 = rng.range(1, 500)
+    let v2 = rng.range(1, 500)
+    let v3 = rng.range(1, 500)
+    let _ = db.set("acct:1", "${v1}")
+    let _ = db.set("acct:2", "${v2}")
+    let _ = db.set("acct:3", "${v3}")
+    let base_sum = db.sum_prefix("acct:")
+    let base_count = db.count_prefix("acct:")
+    assert base_sum == v1 + v2 + v3
+    assert base_count == 3
+
+    // Perform arbitrary staged overwrites, inserts, and deletes, then rollback
+    assert db.begin().ok
+    let delta_val = rng.range(1, 1000)
+    let _ = db.set("acct:1", "${delta_val}")
+    let _ = db.delete("acct:2")
+    let _ = db.set("acct:4", "${rng.range(1, 1000)}")
+    assert db.rollback().ok
+
+    assert db.sum_prefix("acct:") == base_sum
+    assert db.count_prefix("acct:") == base_count
+    assert db.get("acct:1") == Option.Some("${v1}")
+    assert db.get("acct:2") == Option.Some("${v2}")
+    assert db.get("acct:3") == Option.Some("${v3}")
+    assert db.get("acct:4") == Option.None
+}
+
+// ============================================================================
+// Finite-State Model Check: Transactional Rollback Conservation & WAL Atomicity
+// ============================================================================
+
+/// Models Vellum's staged transaction isolation, commit atomicity, rollback
+/// conservation, and crash-tail WAL replay recovery over a bounded ledger.
+verify "vellum_tx_rollback_conservation" {
+    state in_tx: bool = false
+    state committed_keys: i64 = 1
+    state committed_sum: i64 = 10
+    state wal_committed_keys: i64 = 1
+    state wal_committed_sum: i64 = 10
+    state staged_key_delta: i64 = 0
+    state staged_sum_delta: i64 = 0
+    state wal_pending_ops: i64 = 0
+    state committed_txs: i64 = 0
+    state rolled_back_txs: i64 = 0
+
+    action begin_tx when !in_tx && committed_txs < 2 && rolled_back_txs < 2 {
+        in_tx = true
+    }
+
+    action stage_put when in_tx && wal_pending_ops < 2 && committed_keys + staged_key_delta < 3 {
+        staged_key_delta += 1
+        staged_sum_delta += 5
+        wal_pending_ops += 1
+    }
+
+    action stage_delete when in_tx && wal_pending_ops < 2 && committed_keys + staged_key_delta > 0 && committed_sum + staged_sum_delta >= 5 {
+        staged_key_delta -= 1
+        staged_sum_delta -= 5
+        wal_pending_ops += 1
+    }
+
+    action commit_tx when in_tx {
+        committed_keys += staged_key_delta
+        committed_sum += staged_sum_delta
+        wal_committed_keys += staged_key_delta
+        wal_committed_sum += staged_sum_delta
+        staged_key_delta = 0
+        staged_sum_delta = 0
+        wal_pending_ops = 0
+        in_tx = false
+        committed_txs += 1
+    }
+
+    action rollback_tx when in_tx {
+        staged_key_delta = 0
+        staged_sum_delta = 0
+        wal_pending_ops = 0
+        in_tx = false
+        rolled_back_txs += 1
+    }
+
+    action crash_and_recover when in_tx {
+        // Crash mid-transaction: uncommitted staged ops & torn WAL ops are discarded;
+        // committed state is restored strictly from the committed WAL.
+        committed_keys = wal_committed_keys
+        committed_sum = wal_committed_sum
+        staged_key_delta = 0
+        staged_sum_delta = 0
+        wal_pending_ops = 0
+        in_tx = false
+    }
+
+    // Core ACID invariants across every reachable state:
+    invariant { committed_keys == wal_committed_keys }
+    invariant { committed_sum == wal_committed_sum }
+    invariant { committed_keys >= 0 && committed_keys <= 3 }
+    invariant { committed_sum >= 0 }
+    invariant { committed_keys + staged_key_delta >= 0 }
+    invariant { committed_sum + staged_sum_delta >= 0 }
+    invariant { in_tx || (staged_key_delta == 0 && staged_sum_delta == 0 && wal_pending_ops == 0) }
+    max_states = 4096
+}
