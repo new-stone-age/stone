@@ -63,9 +63,10 @@ BAR_BLOOD = "#B98352"  # blood-kicad-cli 10.99
 BAR_KICAD = "#5A637A"  # kicad-cli 10.0.9
 
 AUDIT_META = (
-    "Stone 0.2.0 (100% pure self-hosted, 0 Rust files, 3-way LLVM 23 IR fixed point). "
-    "Zero OpenSSL / zero libzstd; NIST KATs, live PQ-TLS 1.3 interop, 55/55 zstd interop, "
-    "and ASan+LSan+UBSan clean. Independent third-party human cryptographic audit pending."
+    "Stone 0.2.0 (100% pure self-hosted compiler and freestanding runtime, 0 .rs / 0 .c / 0 .h, "
+    "double 3-way LLVM 23 IR fixed point). Zero OpenSSL / zero libzstd; 2,695.44 MiB/s AES-NI, "
+    "NIST KATs, live PQ-TLS 1.3 interop, 55/55 zstd interop, 1.01 s 1BRC #1, and ASan+LSan+UBSan clean. "
+    "Independent third-party human cryptographic audit pending."
 )
 
 AA = 3
@@ -442,56 +443,64 @@ def render_hero(backdrop: Path) -> None:
     p.text(rx + w_stone + 22, 193, "0.2", "serif", 102, GOLD)
 
     # Direct plainspoken subtitle
-    p.text(rx, 314, "Pure self-hosted systems language.", "serif_med", 42, SAND, limit=rw)
+    p.text(rx, 314, "Pure self-hosted compiler & runtime.", "serif_med", 42, SAND, limit=rw)
 
     # Architectural gold rule with weighted leading accent
     p.line(rx, 386, rx + rw, 386, GOLD_DIM, 1.2)
     p.rect(rx, 384.5, 96, 3.0, fill=GOLD)
 
-    # Structured 5-item telemetry grid (2x2 + full-width KiCad DRC highlight)
+    # Structured 5-item telemetry grid (2x2 + full-width KiCad & targets highlight)
     col2 = rx + 430
 
-    # Cell 1: Zero Rust
+    # Cell 1: Zero Rust / Zero C
     p.dot(rx + 6, 429, 4.5, OK)
-    p.text(rx + 22, 415, "0 Rust files", "mono_bold", 23, OK)
-    p.text(rx + 22, 448, "100% Stone · 2.86 MB stripped", "body", 18, SUB)
+    p.text(rx + 22, 415, "0 .rs · 0 .c · 0 .h", "mono_bold", 22, OK)
+    p.text(rx + 22, 448, "100% Stone compiler + RT · 4.9 MB", "body", 18, SUB, limit=396)
 
-    # Cell 2: LLVM 23 fixed point
+    # Cell 2: Double 3-way LLVM 23 fixed point
     p.dot(col2 + 6, 429, 4.5, OK)
-    p.text(col2 + 22, 415, "LLVM 23 fixed point", "mono_bold", 23, MILK)
-    p.text(col2 + 22, 448, "seed == stage2 == stage3 · 0 B diff", "mono", 15, OK)
+    p.text(col2 + 22, 415, "Double 3-way LLVM 23", "mono_bold", 22, MILK)
+    p.text(col2 + 22, 448, "compiler + runtime seeds · 0 B diff", "mono", 14.5, OK, limit=384)
 
     p.line(rx, 488, rx + rw, 488, "#1F263B", 1.0)
 
-    # Cell 3: 5 live zero-LLVM targets
+    # Cell 3: 1BRC #1 Overall
     p.dot(rx + 6, 521, 4.5, GOLD)
-    p.text(rx + 22, 507, "5 live zero-LLVM targets", "mono_bold", 23, AMBER)
-    p.text(rx + 22, 540, "Linux · Win11 · macOS (x86_64 + ARM64)", "body", 18, SUB)
+    p.text(rx + 22, 507, "1.01 s 1BRC (#1)", "mono_bold", 22, AMBER)
+    p.text(rx + 22, 540, "13.66 GB/s · 361 KiB · beats C++/Rust", "body", 17.5, SUB, limit=396)
 
-    # Cell 4: 65/65 packages
+    # Cell 4: Pure-Stone AES-NI + PQ-TLS + Zstd
     p.dot(col2 + 6, 521, 4.5, OK)
-    p.text(col2 + 22, 507, "65/65 packages", "mono_bold", 23, OK)
-    p.text(col2 + 22, 540, "canon/ + pkg/ passing · 0 OpenSSL", "body", 18, SUB)
+    p.text(col2 + 22, 507, "2,695 MiB/s AES-NI", "mono_bold", 22, OK)
+    p.text(col2 + 22, 540, "Pure-Stone PQ-TLS 1.3 · 55/55 zstd", "body", 17.5, SUB, limit=384)
 
     p.line(rx, 580, rx + rw, 580, "#1F263B", 1.0)
 
-    # Row 3: KiCad DRC headline benchmark
+    # Row 3: KiCad CLI + OpenGL 3.3 GUI + 5 targets highlight
     p.dot(rx + 6, 614, 4.5, GOLD)
-    p.text(rx + 22, 600, "82.0 ms", "mono_bold", 24, AMBER)
-    p.text(rx + 148, 603, "100k-seg KiCad DRC (--all-rules, 451/451 · 2.09× C++20 -O3)", "body_med", 19, SAND, limit=rw - 150)
+    p.text(rx + 22, 600, "82.0 ms", "mono_bold", 23, AMBER)
+    p.text(
+        rx + 144,
+        603,
+        "KiCad DRC (451/451) · 325.5 ms OpenGL GUI (12.9×) · 5 zero-LLVM targets",
+        "body_med",
+        18,
+        SAND,
+        limit=rw - 146,
+    )
 
     # Full-column aligned build command pill
     p.panel(rx, 668, rw, 62, fill=SLATE, outline=GOLD_DIM, radius=7, left_accent=GOLD)
     p.text(rx + 26, 687, "$", "mono_bold", 22, GOLD)
     p.text(rx + 56, 687, "sh bootstrap/build-standalone.sh", "mono", 22, MILK)
-    p.tracked_text(rx + rw - 26, 692, "ZERO RUST · LLVM 23", "mono_bold", 12.5, SUB, tracking=1.5, right=True)
+    p.tracked_text(rx + rw - 26, 692, "0 RUST · 0 C · LLVM 23", "mono_bold", 12, SUB, tracking=1.4, right=True)
 
     # Bottom footer rule and line
     p.line(68, 804, 1532, 804, "#222A40", 1.0)
     p.text(
         68,
         828,
-        "Ownership without lifetimes  ·  Algebraic effects  ·  Demonstratio prover  ·  Zero GC",
+        "8/8 tests/stone/ (38/38)  ·  65/65 canon+pkg  ·  100/100 hillclimb  ·  Zero GC",
         "body",
         18,
         SUB,
@@ -516,7 +525,7 @@ def render_og(backdrop: Path) -> None:
 
     # Top identity eyebrow on right column (high contrast even at small feed thumbnails)
     p.mark(rx, 58, 36)
-    p.tracked_text(rx + 50, 67, "ZERO-RUST SELF-HOSTED   ·   MIT", "mono_bold", 14, AMBER, tracking=1.8)
+    p.tracked_text(rx + 50, 67, "0 .RS · 0 .C · 0 .H   ·   MIT", "mono_bold", 14, AMBER, tracking=1.8)
 
     # Large bold display headline (baseline-aligned)
     w_s = p.text(rx - 3, 114, "STONE", "serif_bold", 90, MILK)
@@ -524,34 +533,34 @@ def render_og(backdrop: Path) -> None:
 
     # Crisp 2-line punchy subhead readable at small mobile previews
     p.text(rx, 224, "Pure self-hosted", "serif_med", 42, SAND)
-    p.text(rx, 272, "systems language.", "italic", 44, AMBER)
+    p.text(rx, 272, "compiler & runtime.", "italic", 44, AMBER)
 
     # Gold horizontal divider
     p.line(rx, 344, rx + rw, 344, GOLD_DIM, 1.2)
     p.rect(rx, 342.5, 84, 3.0, fill=GOLD)
 
     # Compact high-contrast metrics (2 clean rows with optically centered geometric dots)
-    w1 = p.text(rx, 372, "0 Rust", "mono_bold", 22, OK)
-    p.dot(rx + w1 + 19, 382, 2.4, DIM)
-    w2 = p.text(rx + w1 + 38, 372, "LLVM 23 fixed point", "mono_bold", 22, MILK)
-    p.dot(rx + w1 + 38 + w2 + 19, 382, 2.4, DIM)
-    p.text(rx + w1 + 38 + w2 + 38, 372, "2.86 MB", "mono_bold", 22, AMBER)
+    w1 = p.text(rx, 372, "0 Rust / 0 C", "mono_bold", 21, OK)
+    p.dot(rx + w1 + 17, 382, 2.4, DIM)
+    w2 = p.text(rx + w1 + 34, 372, "Double 3-way LLVM 23", "mono_bold", 21, MILK)
+    p.dot(rx + w1 + 34 + w2 + 17, 382, 2.4, DIM)
+    p.text(rx + w1 + 34 + w2 + 34, 372, "4.9 MB", "mono_bold", 21, AMBER)
 
-    w3 = p.text(rx, 418, "5 live zero-LLVM targets", "body_bold", 20, SAND)
+    w3 = p.text(rx, 418, "1.01 s 1BRC #1", "mono_bold", 19, AMBER)
     p.dot(rx + w3 + 17, 427, 2.4, DIM)
-    w4 = p.text(rx + w3 + 34, 419, "65/65 pkg", "mono_bold", 19, OK)
+    w4 = p.text(rx + w3 + 34, 418, "2,695 MiB/s AES-NI", "mono_bold", 19, OK)
     p.dot(rx + w3 + 34 + w4 + 17, 427, 2.4, DIM)
-    p.text(rx + w3 + 34 + w4 + 34, 419, "82 ms KiCad DRC", "mono_bold", 19, SAND)
+    p.text(rx + w3 + 34 + w4 + 34, 418, "82 ms DRC", "mono_bold", 19, SAND)
 
     # Command strip aligned to full right column width
     p.panel(rx, 480, rw, 56, fill=SLATE, outline=GOLD_DIM, radius=6, left_accent=GOLD)
     p.text(rx + 22, 497, "$", "mono_bold", 19, GOLD)
     p.text(rx + 46, 497, "sh bootstrap/build-standalone.sh", "mono", 19, MILK)
-    p.tracked_text(rx + rw - 20, 501, "ZERO RUST", "mono_bold", 11.5, SUB, tracking=1.4, right=True)
+    p.tracked_text(rx + rw - 20, 501, "0 RUST · 0 C", "mono_bold", 11.5, SUB, tracking=1.4, right=True)
 
     # Bottom metadata anchored under keystone + right
     p.text(56, 566, "github.com/ModularDevLabs/stone", "mono", 16, SUB)
-    p.text(1142, 566, "100.00 / 100.00 scorecard", "mono", 15, OK, right=True)
+    p.text(1142, 566, "5 targets · 65/65 pkg · 100/100", "mono", 15, OK, right=True)
 
     p.save(
         [MEDIA_OUT / "stone_og_card_1200x630.png", ASTRA_OUT / "astra_og_1200x630.png"],
@@ -567,17 +576,17 @@ def render_architecture() -> None:
     p.drafting_bg(grid_step=80, arcs=True)
 
     p.header_bar(
-        "100% SELF-HOSTED   ·   0 RUST FILES   ·   100.00 / 100.00",
+        "100% PURE STONE   ·   0 .RS / 0 .C / 0 .H   ·   100.00 / 100.00",
         tag="ARCHITECTURE",
         y=38,
     )
 
     # Headline row
-    p.text(64, 118, "Compiler & dual-backend pipeline", "serif_semi", 42, MILK)
+    p.text(64, 118, "Compiler, freestanding runtime & dual backends", "serif_semi", 39, MILK)
     p.text(
         1536,
         134,
-        "Zero Rust on PATH · Zero C11 emitted for Stone code · C11 OS/crypto runtime",
+        "0 .rs · 0 .c · 0 .h in compiler, runtime & bootstrap",
         "body",
         18,
         SUB,
@@ -587,19 +596,19 @@ def render_architecture() -> None:
     # Stage 1: Source & Language (x=64..424, y=194..728)
     s1x, s1y, s1w, s1h = 64, 194, 360, 534
     p.panel(s1x, s1y, s1w, s1h, fill=SLATE, outline=HAIR, top_accent=GOLD)
-    p.tracked_text(s1x + 24, s1y + 22, "01  SOURCE & FRONTEND", "mono_bold", 14, GOLD, tracking=1.8)
-    p.text(s1x + 24, s1y + 52, "compiler-stone/", "mono_bold", 27, MILK)
+    p.tracked_text(s1x + 24, s1y + 22, "01  COMPILER & RUNTIME", "mono_bold", 14, GOLD, tracking=1.8)
+    p.text(s1x + 24, s1y + 52, "compiler + runtime/", "mono_bold", 24, MILK)
     p.panel(s1x + 24, s1y + 94, s1w - 48, 36, fill=SLATE_ALT, outline="#244B3A", radius=5)
     p.dot(s1x + 42, s1y + 112, 4.0, OK)
-    p.text(s1x + 58, s1y + 102, "100% Stone · 0 .rs files", "mono_bold", 15, OK)
+    p.text(s1x + 56, s1y + 103, "6 + 14 Stone mods · 0 C / 0 Rust", "mono_bold", 13.5, OK)
 
     s1_rows = [
-        ("Ownership", "Linear types without lifetimes"),
-        ("Effects", "0/1/multi-shot effect / perform"),
-        ("Handlers", "Resumable algebraic handle"),
-        ("Native FFI", 'Direct extern "C" ABI'),
-        ("Memory", "RC-1 + deterministic scope drops"),
-        ("Footprint", "2.42 MB RSS · 0 GC sweeps"),
+        ("Compiler", "compiler-stone/ (6 pure-Stone modules)"),
+        ("Runtime", "runtime/ (14 freestanding Stone modules)"),
+        ("Effects", "0/1/multi-shot effect / perform / handle"),
+        ("Ownership", "Linear types, zero lifetimes + extern \"C\""),
+        ("Crypto/Zstd", "2,695 MiB/s AES-NI · PQ-TLS · 55/55 zstd"),
+        ("Test suites", "8/8 tests/stone/ (38/38 + 3/3 verify)"),
     ]
     ry = s1y + 150
     for idx, (k, v) in enumerate(s1_rows):
@@ -662,17 +671,17 @@ def render_architecture() -> None:
     p.arrow(fmid, 304, fx1 - 4, 304, color=GOLD, width=2.2, head=9.0)
     p.arrow(fmid, 588, fx1 - 4, 588, color=GOLD, width=2.2, head=9.0)
 
-    # Backend A: Direct LLVM 23 IR (x=920..1536, y=194..420)
+    # Backend A: Double 3-Way Direct LLVM 23 IR (x=920..1536, y=194..420)
     b1x, b1y, b1w, b1h = 920, 194, 616, 226
     p.panel(b1x, b1y, b1w, b1h, fill=SLATE, outline=HAIR, top_accent=OK)
-    p.tracked_text(b1x + 24, b1y + 20, "03A  DIRECT LLVM 23 IR BACKEND", "mono_bold", 14, GOLD, tracking=1.8)
+    p.tracked_text(b1x + 24, b1y + 20, "03A  DOUBLE 3-WAY LLVM 23 IR BACKEND", "mono_bold", 14, GOLD, tracking=1.6)
     p.text(b1x + b1w - 24, b1y + 19, "0 B DIFF", "mono_bold", 15, OK, right=True)
 
     b1_rows = [
-        ("3-way fixed point", "seed.ll == stage2.ll == stage3.ll", OK),
-        ("IR footprint", "16,395,634 B · 814 fns · SHA a91972fa...", MILK),
-        ("Stripped binary", "2.86 MB (15.7× smaller than blood 0.0.20)", AMBER),
-        ("Wasm32 micro", "201–282 B Wasm32 modules · LLVM 23", SAND),
+        ("Compiler seed", "18,380,117 B · 835 fns · SHA 78b72cb3...", OK),
+        ("Runtime seed", "3,885,739 B · 872 fns · SHA 2606e67a...", OK),
+        ("3-OS RT seeds", "Linux 550K · macOS 544/549K · Win 552K", SAND),
+        ("Stripped bin", "4.9 MB (9.2× smaller than blood 0.0.20)", AMBER),
     ]
     ry = b1y + 58
     for label, val, col in b1_rows:
@@ -717,18 +726,18 @@ def render_architecture() -> None:
     p.text(
         220,
         774,
-        "Seed: pure LLVM 23 IR (bootstrap/stonec_seed.ll.gz). runtime/stone_rt.c supplies C11 OS/crypto primitives; zero C11 emitted for Stone code.",
+        "Seeds: 100% pure LLVM 23 IR (stonec_seed.ll.gz 1.9 MB + 4 OS runtime seeds 544–552 KB). Zero .rs, zero .c, zero .h in compiler, runtime & bootstrap.",
         "body",
-        18,
+        17.5,
         SAND,
         limit=1316,
     )
     p.text(
         220,
         806,
-        "Crypto & Zstd: 0 OpenSSL · 0 libzstd · 998.4 MiB/s AES-NI · live PQ-TLS 1.3 · 55/55 zstd interop. Independent third-party human crypto audit pending.",
+        "Crypto & Zstd: 100% pure Stone (runtime/crypto+zstd.stone) · 2,695.44/3,246.39 MiB/s AES-NI · PQ-TLS 1.3 · 55/55 zstd. Independent third-party human crypto audit pending.",
         "body",
-        18,
+        16.5,
         SUB,
         limit=1316,
     )
@@ -752,7 +761,7 @@ def render_announcement() -> None:
         y=38,
     )
 
-    p.text(64, 114, "Stone 0.2.0: Pure self-hosted release overview", "serif_semi", 42, MILK)
+    p.text(64, 114, "Stone 0.2.0: 100% pure self-hosted compiler & runtime", "serif_semi", 42, MILK)
 
     # 2x2 Quadrant Grid (each card 724x270, 24px gap)
     cw, ch = 724, 270
@@ -765,64 +774,64 @@ def render_announcement() -> None:
             x_left,
             y_top,
             "01",
-            "Zero-Rust LLVM 23 Fixed Point",
-            "0 .rs files",
+            "Double 3-Way LLVM 23 Fixed Point",
+            "0 .rs · 0 .c · 0 .h",
             OK,
-            "2.86 MB",
+            "4.9 MB",
             AMBER,
             [
-                ("3-way fixed point", "seed.ll == stage2.ll == stage3.ll (0 B diff)"),
-                ("IR verification", "16,395,634 B · 814 fns · SHA-256 a91972fa..."),
-                ("Compiler footprint", "2.86 MB stripped (15.7× smaller than blood 0.0.20)"),
-                ("Suite & scorecard", "65/65 canon/ + pkg/ passing · 100.00 / 100.00"),
+                ("Compiler seed", "1.9 MB gz (18.38 MB raw, 835 fns) · 78b72cb3..."),
+                ("Runtime seed", "550 KB gz (3.89 MB raw, 872 fns) · 2606e67a..."),
+                ("3-OS RT seeds", "Linux 550K · macOS 544/549K · Win 552K · 0 B diff"),
+                ("Footprint & gates", "4.9 MB (9.2× < blood) · 8/8 suites · 65/65 pkg"),
             ],
         ),
         (
             x_right,
             y_top,
             "02",
-            "5 Live OS & Arch Native Targets",
-            "5 targets",
+            "1BRC #1 & 5 Zero-LLVM Targets",
+            "1.01 s 1BRC #1",
             AMBER,
-            "env -i",
+            "5 targets",
             OK,
             [
-                ("Zero external tools", "No clang, gcc, ld, link.exe, or Xcode on PATH"),
-                ("Linux ELF64", "x86_64 2,081 B (hello 1,598 B) · ARM64 2,920 B"),
-                ("Windows 11 PE32+", "3,072 B · KERNEL32 + VirtualAlloc · Win11 26300 ok"),
-                ("macOS Mach-O", "x86_64 4,244 B · ARM64 16,628 B · codesign valid"),
+                ("1BRC (1B rows)", "1.01 s median (1.00 s min) · 13.66 GB/s · 361 KiB"),
+                ("1BRC rivals", "Beats C++20 1.166 s · Rust 1.526 s · DuckDB 12.79 s"),
+                ("Zero-LLVM ELF/PE", "Linux x64 2,081 B · ARM64 2,920 B · Win11 3,072 B"),
+                ("Zero-LLVM macOS", "x86_64 4,244 B · ARM64 16,628 B · env -i codesign"),
             ],
         ),
         (
             x_left,
             y_bot,
             "03",
-            'Algebraic Effects & extern "C"',
-            "0 GC sweeps",
+            "KiCad 10 CLI/FFI & OpenGL GUI",
+            "82.0 ms DRC",
             OK,
-            "2.42 MB RSS",
-            SAND,
+            "325.5 ms GUI",
+            AMBER,
             [
-                ("Algebraic effects", "Resumable 0/1/multi-shot effect / perform / handle"),
-                ("Ownership model", "Linear types without lifetime annotations"),
-                ("Static checking", "Demonstratio prover + BFS verify model checker"),
-                ("Systems interop", 'Direct extern "C" FFI + RC-1 scope drops'),
+                ("Headless CLI/FFI", "81.97 ms T3 DRC · 11.10 ms T4 ERC · 46.68 MB RSS"),
+                ("OpenGL 3.3 GUI", "325.5 ms open+DRC+frame (12.9× vs KiCad 4.20 s)"),
+                ("Stripped sizes", "965 KB CLI · 378 KB .so · 973 KB OpenGL GUI"),
+                ("Effects & prover", "Multi-shot effects · Demonstratio · 3/3 BFS verify"),
             ],
         ),
         (
             x_right,
             y_bot,
             "04",
-            "PQ-TLS 1.3, Zstd & Sanitizers",
-            "998.4 MiB/s",
+            "Pure-Stone AES-NI, PQ-TLS & Zstd",
+            "2,695 MiB/s",
             AMBER,
-            "55/55 zstd",
+            "3,246 dec",
             OK,
             [
-                ("Zero C crypto deps", "0 OpenSSL · 0 libzstd · native AES-NI engine"),
-                ("Live PQ-TLS 1.3", "example.com (200) · cloudflare.com (301)"),
-                ("Compression interop", "55/55 bidirectional zstd CLI tests passing"),
-                ("Memory safety runs", "ASan + LSan + UBSan clean (0 errors, 0 leaks)"),
+                ("AES-NI + PCLMUL", "2,695.44 enc / 3,246.39 MiB/s dec (2.7× prior C)"),
+                ("Zero C crypto deps", "0 OpenSSL · 0 libzstd · runtime/crypto+zstd.stone"),
+                ("Live PQ-TLS 1.3", "ML-KEM-768 · example.com (200) · cloudflare (301)"),
+                ("Zstd & sanitizers", "55/55 zstd CLI (-1..-19) · ASan+LSan+UBSan clean"),
             ],
         ),
     ]
@@ -852,18 +861,18 @@ def render_announcement() -> None:
     p.text(
         556,
         801,
-        "Runtime boundary: runtime/stone_rt.c supplies C11 OS/crypto primitives; zero C11 emitted for Stone code.",
+        "Pure-Stone stack: compiler-stone/ (6 mods) + runtime/ (14 freestanding mods) — 0 .rs, 0 .c, 0 .h in compiler, runtime & bootstrap.",
         "body",
-        17,
+        16,
         SAND,
         limit=980,
     )
     p.text(
         556,
         831,
-        "Audit status: NIST KATs, live TLS 1.3, and sanitizer runs pass; independent third-party human crypto audit pending (SECURITY.md).",
+        "Audit status: NIST KATs, live PQ-TLS 1.3, 55/55 zstd & sanitizers pass; independent third-party human crypto audit pending (SECURITY.md).",
         "body",
-        17,
+        15.5,
         SUB,
         limit=980,
     )
@@ -948,7 +957,7 @@ def render_kicad_benchmark() -> None:
     p.drafting_bg(grid_step=80, arcs=True)
 
     p.header_bar(
-        "14-MODULE KICAD 10 ENGINE   ·   LOWER IS BETTER",
+        "KICAD 10 CLI/FFI + OPENGL 3.3 GUI   ·   LOWER IS BETTER",
         tag="PORTS / STONE-KICAD",
         y=38,
     )
@@ -957,10 +966,11 @@ def render_kicad_benchmark() -> None:
     p.text(
         64,
         158,
-        "Zones, .kicad_dru custom rules, STEP/VRML 3D exports, and .kicad_sym/.kicad_mod libraries.",
+        "Headless CLI/FFI (zones, .kicad_dru, STEP/VRML) + native OpenGL 3.3 Desktop GUI (325.5 ms open+DRC+first frame · 12.9× KiCad).",
         "body",
-        19,
+        18.5,
         SAND,
+        limit=1472,
     )
 
     cw, ch = 724, 274
@@ -1085,24 +1095,24 @@ def render_kicad_benchmark() -> None:
 
     # Bottom Honest-Scope Footer
     p.line(64, 792, 1536, 792, GOLD_DIM, 1.2)
-    p.tracked_text(64, 816, "SCOPE", "mono_bold", 14, AMBER, tracking=1.8)
+    p.tracked_text(64, 816, "GUI & PARITY", "mono_bold", 13, AMBER, tracking=1.4)
     p.text(
-        166,
+        214,
         812,
-        "stone-kicad (ports/stone-kicad/) is a headless CLI and C FFI engine, not KiCad's wxWidgets/OpenGL desktop GUI.",
+        "ports/stone-kicad/ ships both the headless CLI/FFI engine (965 KB CLI / 378 KB .so) and a native OpenGL 3.3 desktop GUI (973 KB stripped).",
         "body",
-        18,
+        17.5,
         SAND,
-        limit=1370,
+        limit=1322,
     )
     p.text(
-        166,
+        214,
         842,
-        "Rule parity verified against KiCad 10: 451/451 T3 DRC checks and 595/595 T4 ERC checks exact.",
+        "OpenGL 3.3 GUI: 325.5 ms open+DRC+first frame vs KiCad 10.0.9 at 4.20 s (12.9× faster). Rule parity: 451/451 T3 DRC & 595/595 T4 ERC exact.",
         "body",
         17,
         SUB,
-        limit=1370,
+        limit=1322,
     )
 
     p.save(
@@ -1119,12 +1129,12 @@ def render_ecosystem() -> None:
     p.drafting_bg(grid_step=80, arcs=True)
 
     p.header_bar(
-        "65/65 VERIFIED   ·   0 OPENSSL   ·   0 LIBZSTD",
+        "65/65 VERIFIED   ·   0 .RS / 0 .C / 0 .H   ·   0 OPENSSL",
         tag="ECOSYSTEM & OUTPUTS",
         y=38,
     )
 
-    p.text(64, 110, "Compiled in Stone: native renders, packages, and Wasm32", "serif_semi", 39, MILK)
+    p.text(64, 110, "Compiled in Stone: native renders, 1BRC #1, packages & Wasm32", "serif_semi", 39, MILK)
 
     # Top Triptych: 3 exact 16:10 native Petra renders (474x296 each, 25px gutter)
     tw, th = 474, 296
@@ -1172,27 +1182,27 @@ def render_ecosystem() -> None:
     rw = 1536 - rx
     sh = 130
 
-    # Top right card: basilica-net
+    # Top right card: 1BRC #1 Overall
     p.panel(rx, by, rw, sh, fill=SLATE, outline=HAIR, left_accent=OK)
-    p.tracked_text(rx + 24, by + 16, "NATIVE HTTP SERVER", "mono_bold", 13, GOLD, tracking=1.6)
-    p.text(rx + 24, by + 42, "basilica-net", "mono_bold", 21, MILK)
-    p.text(rx + rw - 24, by + 41, "42,990 req/s", "mono_bold", 22, OK, right=True)
-    p.text(rx + 24, by + 85, "Compiled native Stone server · 0 GC sweeps · 2.42 MB RSS", "body", 15.5, SUB, limit=rw - 48)
+    p.tracked_text(rx + 24, by + 16, "1BRC #1 OVERALL", "mono_bold", 13, GOLD, tracking=1.6)
+    p.text(rx + 24, by + 42, "stone_1brc", "mono_bold", 21, MILK)
+    p.text(rx + rw - 24, by + 41, "1.01 s median", "mono_bold", 22, OK, right=True)
+    p.text(rx + 24, by + 85, "13.66 GB/s · 361 KiB · beats C++20 1.17 s & Rust 1.53 s", "body", 15, SUB, limit=rw - 48)
 
-    # Bottom right card: sanctum-playable
+    # Bottom right card: Wasm32 & basilica-net
     by2 = by + sh + 22
     p.panel(rx, by2, rw, sh, fill=SLATE, outline=HAIR, left_accent=GOLD)
-    p.tracked_text(rx + 24, by2 + 16, "WEBASSEMBLY TARGET", "mono_bold", 13, GOLD, tracking=1.6)
-    p.text(rx + 24, by2 + 42, "sanctum-playable", "mono_bold", 21, MILK)
-    p.text(rx + rw - 24, by2 + 41, "6,330 B Wasm32", "mono_bold", 22, AMBER, right=True)
-    p.text(rx + 24, by2 + 85, "Playable Wasm32 demo · 201–282 B minimal Wasm32 modules", "body", 15.5, SUB, limit=rw - 48)
+    p.tracked_text(rx + 24, by2 + 16, "WASM32 & NATIVE HTTP", "mono_bold", 13, GOLD, tracking=1.6)
+    p.text(rx + 24, by2 + 42, "sanctum / basilica", "mono_bold", 20, MILK)
+    p.text(rx + rw - 24, by2 + 41, "6,330 B Wasm", "mono_bold", 21, AMBER, right=True)
+    p.text(rx + 24, by2 + 85, "201–282 B Wasm32 · basilica-net 42,990 req/s · 2.42 MB", "body", 15, SUB, limit=rw - 48)
 
     # Footer
     p.line(64, 828, 1536, 828, HAIR, 1.0)
     p.text(
         64,
         848,
-        "Built with Stone 0.2.0 (0 Rust files · LLVM 23 fixed point · 2.86 MB stripped compiler)",
+        "Built with Stone 0.2.0 (0 .rs / 0 .c / 0 .h · double 3-way LLVM 23 · 4.9 MB stripped)",
         "mono",
         14.5,
         SUB,

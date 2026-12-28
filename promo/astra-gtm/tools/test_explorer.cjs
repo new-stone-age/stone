@@ -94,7 +94,7 @@ async function run(){
     await page.locator("#bench-data summary").click();
     for (const key of ["tls","kem","aes","zstd"]) {
       await select("stack-options",key);
-      const expected = {tls:"X25519MLKEM768",kem:"1,184 B",aes:"998.43 MiB/s",zstd:"55 of 55"};
+      const expected = {tls:"X25519MLKEM768",kem:"1,184 B",aes:"2,695.44 MiB/s",zstd:"55 of 55"};
       assert.ok((await read("stack-content")).includes(expected[key]));
       assert.match(await page.locator(".notice").textContent(),/audit is pending/);
       for(const url of await page.locator("#stack-content a").evaluateAll(links=>links.map(a=>a.href))) testLink(url);

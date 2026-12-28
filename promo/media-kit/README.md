@@ -1,6 +1,6 @@
 # Stone 0.2.0 Media Kit
 
-Press assets, verified engineering measurements, brand guidelines, and launch materials for **Stone 0.2.0** (`github.com/ModularDevLabs/stone`), a 100% self-hosted, zero-GC systems programming language from ModularDevLabs.
+Press assets, verified engineering measurements, brand guidelines, and launch materials for **Stone 0.2.0** (`github.com/ModularDevLabs/stone`), a 100% pure self-hosted, zero-GC systems programming language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) from ModularDevLabs.
 
 Tagline: **Stone: Systems software built to last.** / **Carved in Stone.**
 
@@ -10,7 +10,7 @@ Tagline: **Stone: Systems software built to last.** / **Carved in Stone.**
 |---|---|
 | [PRESS_RELEASE.md](PRESS_RELEASE.md) | Launch press release, technical fact sheet, and copy-paste verification commands for Stone 0.2.0 |
 | [COMMERCIAL_STORYBOARD.md](COMMERCIAL_STORYBOARD.md) | 45-second 6-scene shot list for `promo/stone_commercial.mp4`, audio cue sheet, and voiceover script |
-| [FOUNDER_FAQ.md](FOUNDER_FAQ.md) | Direct answers to sceptical engineering questions on zero-Rust self-hosting, `runtime/stone_rt.c`, zero-LLVM targets, `stone-kicad`, algebraic effects, Blood/Rust comparisons, and crypto audit status |
+| [FOUNDER_FAQ.md](FOUNDER_FAQ.md) | Direct answers to sceptical engineering questions on zero-Rust/zero-C pure-Stone self-hosting, the 14-module freestanding runtime & 3-OS seeds, #1 overall 1BRC, `stone-kicad` CLI/FFI + Native OpenGL 3.3 GUI, zero-LLVM targets, algebraic effects, Blood/Rust comparisons, and crypto audit status |
 | [SOCIAL_PLAYBOOK.md](SOCIAL_PLAYBOOK.md) | Launch-day timing and copy for Show HN, X/Twitter, Lobsters, `r/ProgrammingLanguages`, `r/systems`, LinkedIn, and short-form video hooks |
 | [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md) | Color palette, typography, keystone mark rules (`assets/icon.svg`), and editorial voice |
 | [../LAUNCH_KIT.md](../LAUNCH_KIT.md) | Master launch index linking the site, commercial, showcases, and media kit |
@@ -42,54 +42,59 @@ Every render below came from compiled Stone binaries inside this repository with
 - `assets/showcase/sanctum_playable.png`: `opus/sanctum-playable` (6,330 B WASM32 build and 186.5 FPS TrueColor terminal engine)
 
 Additional engineering showcases in the repository:
-- `ports/stone-kicad/`: 14-module headless KiCad 10 PCB/schematic DRC, ERC, Gerber, Drill, SVG, and 3D STEP/VRML engine
-- `tests/stone/`: Pure-Stone regression suites covering core language, algebraic effects, `extern "C"` FFI, PQ-TLS 1.3/Zstd, memory, and BFS `verify` models
+- `bench/1brc/stone_1brc.stone`: One Billion Row Challenge — #1 overall (`1.01 s` median / `1.00 s` min, `13.66 GB/s`, `990M rows/s`, `361 KiB` stripped, 5/5 exact SHA-256)
+- `ports/stone-kicad/`: 14-module headless KiCad 10 PCB/schematic DRC, ERC, Gerber, Drill, SVG, and 3D STEP/VRML engine + Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets; `325.5 ms` T3 open+DRC+render vs `pcbnew` `4.20 s`, `12.9×` faster)
+- `tests/stone/`: `8/8` pure-Stone regression suites (`38/38` tests + `3/3` BFS `verify` models) covering core language, algebraic effects, `extern "C"` FFI, freestanding pointers, SIMD/bitops, PQ-TLS 1.3/Zstd, memory, and BFS `verify` models
 - `suites/basilica-net/`: `basilica-net` HTTP/1.1 router (`42,990 req/s` at flat `8.5 MB` RSS)
 - `pkg/pqc/`: Pure-Stone NIST FIPS 202/203 ML-KEM-768 and WOTS+/XMSS post-quantum package
 - `pkg/gpu/` + `pkg/shader/`: WebGPU-style 3D rasterizer pipeline and Khronos SPIR-V binary emitter
 
 ## Verified Quick Facts (Stone 0.2.0)
 
-All numbers below come from local verification gates recorded in `docs/KICAD_BENCHMARK_RESULTS.md` and `docs/HILL_CLIMB_LOG.md`, tested with zero Rust installed on `PATH`.
+All numbers below come from live local verification gates (`docs/KICAD_BENCHMARK_RESULTS.md`, `docs/HILL_CLIMB_LOG.md`, `bench/1brc/README.md`), tested with `0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap.
 
 | Area | Verified Metric |
 |---|---|
-| Compiler & License | 100% pure self-hosted in Stone (`compiler-stone/`: `main.stone`, `arm64.stone`, `driver.stone`, `fmt.stone`, `lint.stone`, `lsp.stone`), `0` `.rs` files, `0` Rust dependency, `2.86 MB` stripped binary (`15.7x` smaller than `blood 0.0.20`), MIT License |
-| 3-Way LLVM 23 Fixed Point | `sh bootstrap/build-standalone.sh` (~90s) from `bootstrap/stonec_seed.ll.gz` (`1.7 MB` gz, `16,395,634 B` LLVM 23 IR, `814` functions) + `runtime/stone_rt.c` (`654 KB` OS/crypto runtime; zero C11 emitted for Stone code). `seed.ll == stage2.ll == stage3.ll` (`0 B` diff, SHA-256 `a91972faab99f30df16ddeb59aa45bcb68bde23708ab91c0be5d54daf10cfb20`) |
-| Verification Gates | `bash compiler-stone/bootstrap.sh` (`8/8` stages), `python3 bench/hillclimb.py` (`100.00 / 100.00`), incremental check cache `1.5 ms`, `wasm32` output `201-282 B`, `65/65` `canon/` (5) + `pkg/` (60) modules passing `stone test` (`0` failures), pure-Stone regression suites in `tests/stone/` |
+| Compiler, Runtime & License | 100% pure self-hosted compiler (`compiler-stone/`: 6 Stone modules `main.stone`, `arm64.stone`, `driver.stone`, `fmt.stone`, `lint.stone`, `lsp.stone`) + 100% pure-Stone freestanding runtime (`runtime/`: 14 modules `rt.stone`, `ffi.stone`, `mem.stone`, `val.stone`, `obj.stone`, `str.stone`, `vec.stone`, `map.stone`, `offices.stone`, `parallel.stone`, `json.stone`, `net_media.stone`, `crypto.stone`, `zstd.stone`); `0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `4.9 MB` stripped compiler (`9.2×` smaller than `blood 0.0.20` at `45.0 MB`); MIT License |
+| Double 3-Way LLVM 23 Fixed Point & 3-OS Seeds | `sh bootstrap/build-standalone.sh` (`0 B` diff): compiler seed `bootstrap/stonec_seed.ll.gz` (`1.9 MB` gz, `18,380,117 B` raw, `835` fns) `seed.ll == stage2.ll == stage3.ll` (SHA-256 `78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9`) + Linux runtime seed `bootstrap/stone_rt_seed.ll.gz` (`550 KB` gz, `3,885,739 B` raw, `872` fns) `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` (SHA-256 `2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e`); cross-OS runtime seeds `stone_rt_seed_macos_arm64.ll.gz` (`544 KB`), `stone_rt_seed_macos_x64.ll.gz` (`549 KB`), `stone_rt_seed_windows.ll.gz` (`552 KB`) all cross-compiled & OS-import verified to Mach-O / COFF `.obj` with zero POSIX leaks on Windows |
+| Verification Gates | `8/8` `tests/stone/*.stone` suites (`38/38` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) + `pkg/` (60) modules passing `stone test` (`0` failures), `100.00 / 100.00` `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, `bash compiler-stone/bootstrap.sh` (`8/8` stages) |
 | Language Features | Compile-time ownership and linear types without lifetime annotations; resumable 0-shot, single-shot, and true multi-shot algebraic effect handlers (`effect`/`perform`/`handle ... with`); capability offices/stewards (`office`, `steward`, `entrust`, `@sanctuary`, virtual-root `MemFs`, nested `FixedClock`); first-class `extern "C" { fn ... }` FFI; `Demonstratio` static contract prover; exhaustive BFS `verify` model checker |
+| One Billion Row Challenge (`bench/1brc/stone_1brc.stone`) — #1 Overall | `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in **`1.01 s` median** (**`1.00 s` min**, **`13.66 GB/s`**, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` Peak RSS, `361 KiB` stripped, 5/5 exact SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`); beats original AVX2 C++20 (`1.787 s`, `1.77×`), original AVX2 Rust (`1.799 s`, `1.78×`), strict `MADV_DONTNEED`-parity AVX2 C++20 (`1.166 s`, `1.15×`), strict-parity AVX2 Rust (`1.526 s`, `1.51×`), and DuckDB 2.0.1 (`12.789 s`, `12.7×`) |
 | 5 Live Zero-LLVM Native Targets (`env -i`) | Direct machine code with zero `clang`, `gcc`, `ld`, `link.exe`, or Xcode supporting `f64`, structs, dynamic `Vec<i64>`, and OOB trap `EXIT=101`: Linux `x86_64` ELF64 (`1,598 B` `native_hello` / `2,081 B` full), Linux `ARM64` ELF64 (`2,920 B` full, `625` insns, `0` invalid opcodes, live via `qemu-aarch64-static`), Windows 11 `x86_64` PE32+ (`2,560 B` / `3,072 B` w/ `VirtualAlloc`, live on Win11 Build 26300), macOS `x86_64` Mach-O (`4,244 B`, live on macOS 26.7.4 `25G429`, Apple `codesign --verify --verbose=4` `valid on disk`), Apple Silicon `ARM64` Mach-O (`16,628 B`, `codesign --verify --verbose=4` `valid on disk`, `4/4` SHA-256 slots) |
-| 14-Module KiCad 10 Clean Sweep (`ports/stone-kicad/`) | Zones, `.kicad_dru` custom rules DSL, 3D STEP AP214 (`17.84 ms`) & VRML 2.0 (`17.89 ms`), `.kicad_sym`/`.kicad_mod` libraries, Gerbers (`20.50 ms`), Drill (`16.77 ms`), SVG (`14.98 ms` 3-layer / `17.33 ms` full). `16/16` default Oracle Parity + `12/12` exact `--all-rules` parity (`451/451` T3 DRC in `81.97 ms` vs C++20 `160.59 ms`, Blood `503.63 ms`, KiCad `6,194 ms`; `595/595` T4 ERC in `11.10 ms` vs C++20 `20.01 ms`, Blood `58.76 ms`), `46.68 MB` peak RSS, `965 KB` stripped CLI / `378 KB` `.so`, ASan+LSan+UBSan clean |
-| Post-Quantum Crypto, TLS 1.3 & Zstd | Zero OpenSSL, zero `libzstd`: x86-64 AES-NI `998.43 MiB/s`, ML-KEM-768, WOTS+/XMSS, SHA3-256, live HTTPS PQ-TLS 1.3 (`example.com` HTTP 200, `cloudflare.com` HTTP 301), `55/55` bidirectional `zstd` CLI interop (`-1`..`-19`), ASan+LSan+UBSan clean |
+| KiCad 10 Headless CLI/FFI + Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/`) | Headless CLI/FFI (`16/16` default + `12/12` exact `--all-rules` parity): `451/451` T3 DRC in `81.97 ms` vs C++20 `160.59 ms`, Blood `503.63 ms`, KiCad `6,194 ms`; `595/595` T4 ERC in `11.10 ms`; `46.68 MB` peak RSS; `965 KB` CLI / `378 KB` `.so`; STEP AP214 (`17.84 ms`), VRML 2.0 (`17.89 ms`), Gerbers (`20.50 ms`), Drill (`16.77 ms`), SVG (`14.98 ms` / `17.33 ms`). Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets): opens 100k-track T3 PCB + runs 451 DRC rules + renders first 1280×720 frame in **`325.5 ms`** (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster) |
+| Pure-Stone Hardware AES-NI, PQ Crypto, TLS 1.3 & Zstd | `100%` pure Stone (`runtime/crypto.stone`, `runtime/zstd.stone`, `pkg/pqc/`), zero OpenSSL, zero `libzstd`: LLVM 23 inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ (`cpuid` dispatch + portable fallback) at **`2,695.44 MiB/s`** raw AES-256-GCM encrypt (`2.7×` faster than retired C runtime) and **`3,246.39 MiB/s`** decrypt; FIPS 203 ML-KEM-768, WOTS+/XMSS, FIPS 202 SHA3-256, live HTTPS PQ-TLS 1.3 (`example.com` HTTP 200, `cloudflare.com` HTTP 301), `55/55` bidirectional `zstd` CLI interop (`-1`..`-19`), ASan+LSan+UBSan clean |
 | Memory Runtime | Deterministic RC-1 + statement/scope drops (64 MiB cycle fallback): `2.42 MB` peak RSS and `0` GC sweeps across 200k allocation churn |
 
 ## Honest Boundaries
 
 Keep these three scope boundaries intact whenever quoting Stone 0.2.0:
 
-1. **Cryptographic audit status:** Stone's self-contained cryptography and TLS 1.3 pass NIST FIPS 202/203 and SP 800-38D Known Answer Tests, live public internet interop (`example.com`, `cloudflare.com`), and ASan+LSan+UBSan checks, and have not yet undergone an independent third-party human cryptographic audit (see `SECURITY.md`).
-2. **Runtime library boundary:** Stone compiles Stone source directly to LLVM 23 IR (or direct machine code via `emit-*`) and emits zero C11 for Stone code. `runtime/stone_rt.c` (`654 KB`) is Stone's C11 OS, memory, crypto, TLS, and Zstd runtime library linked into full LLVM-compiled binaries.
-3. **`stone-kicad` scope:** `ports/stone-kicad/` is a headless CLI and C-FFI engine for PCB/schematic DRC, ERC, and fabrication/3D export. It does not replace KiCad's wxWidgets/OpenGL desktop GUI.
+1. **Cryptographic audit status:** Stone's 100% pure-Stone cryptography and TLS 1.3 pass NIST FIPS 202/203 and SP 800-38D Known Answer Tests, live public internet interop (`example.com`, `cloudflare.com`), and ASan+LSan+UBSan checks, and have not yet undergone an independent third-party human cryptographic audit (see `SECURITY.md`).
+2. **Freestanding runtime & OS ABI boundary:** Stone has **zero `.rs`, zero `.c`, and zero `.h` files** in its compiler, runtime, and bootstrap. Its 14-module freestanding runtime (`runtime/*.stone`) compiles directly to LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
+3. **`stone-kicad` scope:** `ports/stone-kicad/` ships both a 14-module headless CLI/C-FFI engine (DRC, ERC, fabrication & 3D export) and a pure-Stone Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets) that opens 100k-track PCBs, runs 451 DRC rules, and renders in `325.5 ms` — targeting fast PCB viewing, verification, and export rather than replacing KiCad's entire interactive schematic/PCB authoring suite.
 
-## Reproduce Locally (Zero Rust Required)
+## Reproduce Locally (Zero Rust, Zero C/H Runtime)
 
 ```sh
 git clone https://github.com/ModularDevLabs/stone && cd stone
 
-# 1. Pure LLVM 23 3-way fixed-point bootstrap (~90s, zero Rust on PATH)
+# 1. Double 3-way pure LLVM 23 fixed-point bootstrap (compiler + runtime, 0 B diff)
 sh bootstrap/build-standalone.sh
 
 # 2. 8-stage self-hosted compiler verification gate
 bash compiler-stone/bootstrap.sh
 
-# 3. 100.00 / 100.00 pure-Stone soundness, proof, cache, and perf scorecard
+# 3. 100.00 / 100.00 pure-Stone soundness, proof, cache (1.9 ms), and wasm32 (201 B) scorecard
 python3 bench/hillclimb.py
 
-# 4. Run pure-Stone test suites
+# 4. Run 8/8 pure-Stone test suites (38/38 tests + 3/3 BFS verify models)
 ./bootstrap/bin/stone test tests/stone/core_language.stone
 ./bootstrap/bin/stone test tests/stone/algebraic_effects.stone
 ./bootstrap/bin/stone test tests/stone/extern_c_ffi.stone
+./bootstrap/bin/stone test tests/stone/freestanding_ptr.stone
+./bootstrap/bin/stone test tests/stone/simd_bitops_inline.stone
 ./bootstrap/bin/stone test tests/stone/crypto_tls_zstd.stone
+./bootstrap/bin/stone test tests/stone/memory_and_perf.stone
 ./bootstrap/bin/stone verify tests/stone/verify_models.stone
 
 # 5. Direct zero-LLVM executables under an empty environment (env -i)

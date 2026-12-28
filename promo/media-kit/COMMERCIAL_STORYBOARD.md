@@ -2,6 +2,8 @@
 
 Production shot list, audio cue sheet, and voiceover script for `promo/stone_commercial.mp4` (`1920x1080`, 16:9, 45.0 seconds; poster frame at `promo/stone_commercial_poster.png`).
 
+> **Note:** This storyboard documents the rendered `promo/stone_commercial.mp4` video from the initial `v0.2.0` cut (prior to deleting `runtime/stone_rt.c`). For the latest live-verified numbers — 100% pure-Stone 14-module runtime (`0` `.c` files), `2,695.44 MiB/s` pure-Stone AES-NI, `#1` `1.01 s` 1BRC, and native OpenGL 3.3 `stone-kicad-gui` (`325.5 ms`) — see [README.md](../../README.md) and [site/index.html](../../site/index.html).
+
 Palette follows [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md): Obsidian Slate (`#0B0E1D`), Masonry Slate (`#131830`), Raw Limestone (`#F6F1E6`), Carved Stone (`#DFD7C5`), Chiseled Gold (`#E2B64C`), and Verified Emerald (`#5FD394`).
 
 ## Production Specs

@@ -1,6 +1,6 @@
 # Stone Compiler Architecture
 
-Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs` files, `0` `Cargo.toml`, `0` `Cargo.lock`). The compiler lives in `compiler-stone/` as six pure-Stone modules, lowers Stone ASTs directly to LLVM 23 IR (zero C11 is emitted for Stone source code), links against the standalone `runtime/stone_rt.c` OS/crypto runtime library, and also embeds five zero-LLVM direct machine-code backends for `x86_64` and `ARM64`.
+Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` `Cargo.lock` in compiler, runtime, or bootstrap). The compiler lives in `compiler-stone/` as 6 pure-Stone modules, the freestanding runtime lives in `runtime/` as 14 pure-Stone modules, and the compiler lowers Stone ASTs directly to LLVM 23 IR (calling OS system libraries directly via `extern "C"` with compile-time `Ptr.target_os()` / `Ptr.target_arch()` branch pruning) while also embedding 5 zero-LLVM direct machine-code backends for `x86_64` and `ARM64`.
 
 ---
 
@@ -8,9 +8,9 @@ Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs` files, `0` `Cargo.toml`, `
 
 | Module | Responsibilities |
 |---|---|
-| `compiler-stone/main.stone` | Lexer (nested `/* */`, `${expr}` string interpolation, `"""..."""` multiline strings), flat-arena parser, multi-module loader, type/covenant checker, `extern "C"` FFI + `@sanctuary` transitive purity checker, capability office/steward verifier (`MemFs`, `FixedClock`), resumable 0/1/multi-shot algebraic effect handler lowering (`effect`/`perform`/`handle ... with`), CFG ownership/linear/NLL verifier, Demonstratio static prover, bounded BFS `verify` model checker, auto C11/C++20 `.h` header generator, optimizing direct LLVM 23 IR emitter (native & `wasm32`), zero-LLVM x86-64 ELF64 / PE32+ / Mach-O emitter, and `stone` CLI. |
+| `compiler-stone/main.stone` | Lexer (nested `/* */`, `${expr}` string interpolation, `"""..."""` multiline strings), flat-arena parser, multi-module loader, type/covenant checker, `extern "C"` FFI + `@sanctuary` transitive purity checker, capability office/steward verifier (`MemFs`, `FixedClock`), resumable 0/1/multi-shot algebraic effect handler lowering (`effect`/`perform`/`handle ... with`), CFG ownership/linear/NLL verifier, Demonstratio static prover, bounded BFS `verify` model checker, auto C11/C++20 `.h` header generator, optimizing direct LLVM 23 IR emitter (native & `wasm32`, compile-time `Ptr.target_os()`/`Ptr.target_arch()` pruning, inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ intrinsics, and `--no-cycle-gc` wired natively into `@main` via `stone_ll_set_no_cycle_gc(true)`), zero-LLVM x86-64 ELF64 / PE32+ / Mach-O emitter, and `stone` CLI. |
 | `compiler-stone/arm64.stone` | Direct zero-LLVM AArch64 (`ARM64`) instruction encoder (ARMv8 scalar `f64` FP, structs, dynamic `Vec<i64>` via `mmap` with OOB trap `EXIT=101`, Demonstratio div-check elision) emitting static Linux `aarch64` ELF64 and ad-hoc SHA-256 signed Apple Silicon Mach-O (`LC_CODE_SIGNATURE`). |
-| `compiler-stone/driver.stone` | Native LLVM 23 build/run/test driver (`llvm-as`, `llvm-link`, `opt`, `llc`, `llvm-ar`, `wasm-ld`, `clang`), cached `runtime/stone_rt.c` bitcode/object builder, and content-addressed incremental check cache (`1.5 ms` cached hit). |
+| `compiler-stone/driver.stone` | Native LLVM 23 build/run/test driver (`llvm-as`, `llvm-link`, `opt`, `llc`, `llvm-ar`, `wasm-ld`, `clang`), cached 14-module pure-Stone `runtime/rt.stone` (`--no-runtime`) bitcode/object builder (zero `.c`/`.h` files), and content-addressed incremental check cache (`1.9 ms` cached hit). |
 | `compiler-stone/fmt.stone` | Deterministic, idempotent, comment-preserving source formatter (`stone fmt [--check]`). |
 | `compiler-stone/lint.stone` | Comment- and string-aware static linter (`stone lint [--json]`). |
 | `compiler-stone/lsp.stone` | JSON-RPC 2.0 Language Server over stdio (`stone lsp` — diagnostics, hover, document symbols). |
@@ -27,7 +27,7 @@ Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs` files, `0` `Cargo.toml`, `
          |                          (nested /* */, ${expr}, """...""", full AST arenas)
          v
   [2. Module Loader & Check Cache]  compiler-stone/main.stone + driver.stone
-         |                          (use imports, canon/ + pkg/, 1.5 ms incremental check cache)
+         |                          (use imports, canon/ + pkg/, 1.9 ms incremental check cache)
          v
   [3. Type, Covenant & FFI Check]   compiler-stone/main.stone
          |                          (local inference, generics, @derive, operators, extern "C")
@@ -48,45 +48,51 @@ Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs` files, `0` `Cargo.toml`, `
          v                                                    v
   [7a. Direct LLVM 23 IR Backend]                    [7b. Zero-LLVM Direct Machine Code]
     compiler-stone/main.stone + driver.stone           compiler-stone/main.stone (x86_64)
-    - Emits pure LLVM 23 IR (0 C11 for Stone)          compiler-stone/arm64.stone (ARM64)
-    - Links cached `runtime/stone_rt.c` bitcode        - `env -i`: 0 clang, 0 gcc, 0 ld,
-    - `stone build` (exe, .so/.dylib/.dll, .a,           0 link.exe, 0 Xcode
-      --emit-header .h, 201-282 B wasm32)              - Linux x86_64 & ARM64 ELF64
-    - `stone run` & native `stone test`                - Windows 11 x86_64 PE32+ (.exe)
-    - ASan / UBSan / TSan flags supported              - macOS x86_64 & ARM64 Mach-O
-                                                         (ad-hoc SHA-256 LC_CODE_SIGNATURE)
+    - Emits pure LLVM 23 IR (0 .c/.h files)            compiler-stone/arm64.stone (ARM64)
+    - Links cached pure-Stone runtime/*.stone          - `env -i`: 0 clang, 0 gcc, 0 ld,
+      bitcode (`--no-runtime`)                           0 link.exe, 0 Xcode
+    - `stone build` (exe, .so/.dylib/.dll, .a,         - Linux x86_64 & ARM64 ELF64
+      --emit-header .h, 201 B wasm32)                  - Windows 11 x86_64 PE32+ (.exe)
+    - `stone run` & native `stone test`                - macOS x86_64 & ARM64 Mach-O
+    - ASan / UBSan / TSan flags supported                (ad-hoc SHA-256 LC_CODE_SIGNATURE)
 ```
 
 ---
 
-## Pure LLVM 23 IR Bootstrap & 3-Way Fixed Point
+## Pure LLVM 23 IR Bootstrap & DOUBLE 3-Way Fixed Point
 
-Stone bootstraps without Rust or Cargo from a checked-in pure LLVM 23 IR seed:
+Stone bootstraps without Rust, Cargo, or C files from checked-in pure LLVM 23 IR seeds for **BOTH** the compiler and the pure-Stone runtime:
 
-1. **Seed (`bootstrap/stonec_seed.ll.gz`)**: `1.7 MB` gzipped (`16,395,634 B` uncompressed, `814` functions), produced directly by `compiler-stone/main.stone`.
-2. **Stage 1**: `bootstrap/build-standalone.sh` (or `bootstrap\build-standalone.ps1` on Windows 11) decompresses `seed.ll`, compiles `runtime/stone_rt.c` once to LLVM bitcode (`stone_rt.bc`), links `seed.ll + stone_rt.bc` with `llvm-as` / `llvm-link` / `opt -O3` / `llc`, and produces `stone-stage1`.
-3. **Stage 2**: `stone-stage1 emit-llvm compiler-stone/main.stone stage2.ll` compiles the compiler sources from scratch into `stage2.ll` and links `stone-stage2`.
-4. **Stage 3 & Identity Check**: `stone-stage2 emit-llvm compiler-stone/main.stone stage3.ll` compiles the compiler again and checks `diff` and `sha256sum` across all three IR artifacts:
+1. **Compiler Seed (`bootstrap/stonec_seed.ll.gz`)**: `1.9 MB` gzipped (`18,380,117 B` raw, `835` functions), produced directly by `compiler-stone/main.stone`.
+2. **Linux Runtime Seed (`bootstrap/stone_rt_seed.ll.gz`)**: `550 KB` gzipped (`3,885,739 B` raw, `872` functions), produced directly from `runtime/rt.stone` (`--no-runtime`).
+3. **Cross-OS Runtime Seeds** (all cross-compiled & OS-import verified via `llvm-as`/`llvm-link`/`opt`/`llc` to native Mach-O / COFF `.obj`):
+   - `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`544 KB` gz, `aarch64-apple-darwin`, `61` clean `libSystem` imports)
+   - `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`549 KB` gz, `x86_64-apple-darwin`, `61` clean `libSystem` + `$INODE64` imports)
+   - `bootstrap/stone_rt_seed_windows.ll.gz` (`552 KB` gz, `x86_64-pc-windows-msvc`, `66` clean UCRT/Kernel32/Advapi32/Winsock2 imports, `0` POSIX leaks)
+4. **Stage 1 → Stage 2 → Stage 3 Identity Check**: `bootstrap/build-standalone.sh` (or `bootstrap\build-standalone.ps1` on Windows 11) links `seed.ll` + the OS runtime seed with `llvm-as` / `llvm-link` / `opt -O3` / `llc` into `stone-stage1`, then compiles both `compiler-stone/main.stone` and `runtime/rt.stone` (`--no-runtime`) through Stage 2 and Stage 3 and verifies `0 B` diff across all six IR artifacts:
 
 ```text
-a91972faab99f30df16ddeb59aa45bcb68bde23708ab91c0be5d54daf10cfb20  seed.ll    (16,395,634 B, 814 fns)
-a91972faab99f30df16ddeb59aa45bcb68bde23708ab91c0be5d54daf10cfb20  stage2.ll  (16,395,634 B, 814 fns)
-a91972faab99f30df16ddeb59aa45bcb68bde23708ab91c0be5d54daf10cfb20  stage3.ll  (16,395,634 B, 814 fns)
+78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9  seed.ll      (18,380,117 B, 835 fns)
+78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9  stage2.ll    (18,380,117 B, 835 fns)
+78b72cb371e0a45b1cd70fc447495c02f3c75ab118b2ee57fe6552cba47a3da9  stage3.ll    (18,380,117 B, 835 fns)
+2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e  rt_seed.ll   (3,885,739 B, 872 fns)
+2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e  stage2_rt.ll (3,885,739 B, 872 fns)
+2606e67ab4828c8dcbf1ec5624ea90d9055116fbdf33e7e9d6a71743d857dd8e  stage3_rt.ll (3,885,739 B, 872 fns)
 ```
 
-The final stripped `stone` binary is **`2.86 MB`** (`2,999,800 B`, `15.7×` smaller than `blood 0.0.20`). Full zero-Rust verification runs in ~90 seconds via `sh bootstrap/build-standalone.sh`, and `bash compiler-stone/bootstrap.sh` executes all `8/8` stages (fixed point, compiler + core tests, multi-file LLVM app, `< 1 KB` `wasm32`, 5 zero-LLVM native targets, and `ports/stone-kicad/`).
+The final stripped `bootstrap/bin/stone` binary is **`4.9 MB`** (`9.2×` smaller than `blood 0.0.20` at `45.0 MB`). Full zero-Rust, zero-C verification runs via `sh bootstrap/build-standalone.sh`, and `bash compiler-stone/bootstrap.sh` executes all `8/8` stages (DOUBLE fixed point, compiler + core tests, multi-file LLVM app, `201 B` `wasm32`, 5 zero-LLVM native targets, and `ports/stone-kicad/`).
 
 ---
 
-## Standalone Runtime Library (`runtime/stone_rt.c`)
+## Pure-Stone Freestanding Runtime (`runtime/`)
 
-Stone emits zero C11 for Stone user or compiler code; all Stone source lowers directly to LLVM 23 IR (or direct x86-64/ARM64 machine code). `runtime/stone_rt.c` (`654 KB`) is a standalone C11 OS, memory, concurrency, cryptography, and compression runtime library compiled once to cached LLVM bitcode by `driver.stone` and linked into LLVM builds:
+Stone's entire runtime is written in **100% freestanding Stone** (`0` `.c`, `0` `.h`, `0` `.rs` files) across 14 modules in `runtime/`: `rt.stone`, `ffi.stone`, `mem.stone`, `val.stone`, `obj.stone`, `str.stone`, `vec.stone`, `map.stone`, `offices.stone`, `parallel.stone`, `json.stone`, `net_media.stone`, `crypto.stone`, and `zstd.stone`. Following the Rust/Zig/Go/Blood OS-ABI model, `runtime/ffi.stone` calls OS `libc`/`libm`/`libpthread` (Linux), `libSystem` (macOS ARM64/x86-64), and UCRT/Kernel32/Advapi32/Winsock2 (Windows 11) directly via `extern "C"` with compile-time `Ptr.target_os()` / `Ptr.target_arch()` branch pruning. `driver.stone` compiles `runtime/rt.stone` (`--no-runtime`) once to cached LLVM bitcode and links it into LLVM builds:
 
-- **Memory Management**: Deterministic RC-1 reference counting and compiler-inserted scope drops, paired with an optional 64 MiB tracing mark-and-sweep cycle fallback (`2.42 MB` peak RSS and measured `0` GC sweeps across 200k churn; acyclic binaries can pass `--no-cycle-gc`).
-- **Hash Maps & Sets**: Default `Map` and `Set` use 128-bit keyed SipHash-1-3 seeded from the OS CSPRNG at process initialization.
-- **Steward Sandboxes**: Thread-local virtual-root `MemFs` path resolver (32 nested scopes, clamping `..` traversal at the sandbox root) and thread-local `FixedClock` stack (32 nested scopes).
-- **Zero-Dependency Crypto, PQ-TLS 1.3 & Zstd**: Links only `libc` and `libm` (zero OpenSSL, zero `libzstd`), providing inline x86-64 AES-NI + PCLMULQDQ (`998.43 MiB/s`), NIST FIPS 203 ML-KEM-768, WOTS+/XMSS, NIST FIPS 202 SHA3-256, RFC 8446 hybrid PQ-TLS 1.3 (`X25519MLKEM768`), and RFC 8878 Zstandard (`55/55` bidirectional `zstd` CLI interop). Audited under ASan + LSan + UBSan (`0` errors, `0` leaks); independent third-party human cryptographic audit pending (`SECURITY.md`).
-- **Parallelism**: Work-stealing `Parallel.reduce_i64`, `Parallel.reduce_f64`, and `Parallel.chunk_collect` over `pthread` / Win32 threads.
+- **Memory Management (`mem.stone`, `val.stone`, `obj.stone`)**: Deterministic RC-1 reference counting and compiler-inserted scope drops, paired with an optional 64 MiB tracing mark-and-sweep cycle fallback (`2.42 MB` peak RSS and measured `0` GC sweeps across 200k churn; acyclic binaries can pass `--no-cycle-gc`, wired natively into `@main` via `stone_ll_set_no_cycle_gc(true)`).
+- **Hash Maps & Sets (`map.stone`)**: Default `Map` and `Set` use 128-bit keyed SipHash-1-3 seeded from the OS CSPRNG at process initialization.
+- **Steward Sandboxes (`offices.stone`)**: Thread-local virtual-root `MemFs` path resolver (`stone_ll_memfs_resolve`, 32 nested scopes, clamping `..` traversal at the sandbox root) and thread-local `FixedClock` stack (32 nested scopes).
+- **Zero-Dependency Pure-Stone Crypto, PQ-TLS 1.3 & Zstd (`crypto.stone`, `net_media.stone`, `zstd.stone`)**: Zero OpenSSL, zero `libzstd`. Uses inline LLVM 23 x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ intrinsics (`Ptr.cpu_has_aesni()` runtime `cpuid` dispatch + portable software fallback) achieving **`2,695.44 MiB/s` raw AES-256-GCM encrypt** and **`3,246.39 MiB/s` raw decrypt** (256 MiB, `2.7×` faster than the retired C runtime; `307.58 MiB/s` high-level hex-string API), alongside NIST FIPS 202/203/SP 800-38D KATs (SHA3-256, ML-KEM-768, AES-256-GCM), WOTS+/XMSS, RFC 8446 hybrid PQ-TLS 1.3 (`X25519MLKEM768`, tested live against `example.com` HTTP 200 and `cloudflare.com` HTTP 301), and RFC 8878 Zstandard (`55/55` bidirectional `zstd` CLI interop across `-1`..`-19`). Independent third-party human cryptographic audit pending (`SECURITY.md`).
+- **Parallelism (`parallel.stone`)**: Work-stealing `Parallel.reduce_i64`, `Parallel.reduce_f64`, and `Parallel.chunk_collect` over `pthread` / Win32 threads.
 
 ---
 
@@ -106,15 +112,15 @@ Both `main.stone` (`x86_64`) and `arm64.stone` (`ARM64`) emit standalone, execut
 
 ## Verification Gates & Hill-Climbing Fitness Rubric
 
-Every release passes all zero-Rust verification gates:
-- `sh bootstrap/build-standalone.sh` (90s, 3-way LLVM 23 fixed point)
+Every release passes all zero-Rust, zero-C verification gates:
+- `sh bootstrap/build-standalone.sh` (DOUBLE 3-way LLVM 23 fixed point, `0 B` diff)
 - `bash compiler-stone/bootstrap.sh` (`8/8` stages)
 - `65/65` `canon/` (5) + `pkg/` (60) modules passing `stone test` (`0` failures)
-- Pure-Stone regression suites in `tests/stone/` (`core_language`, `algebraic_effects`, `crypto_tls_zstd`, `memory_and_perf`, `verify_models`, `extern_c_ffi`)
+- `8/8` pure-Stone suites in `tests/stone/*.stone` (`38/38` tests + `3/3` BFS `verify` models: `core_language`, `algebraic_effects`, `crypto_tls_zstd`, `memory_and_perf`, `verify_models`, `extern_c_ffi`, `freestanding_ptr`, `simd_bitops_inline`)
 - 14-module `ports/stone-kicad/` headless CLI/FFI benchmark and parity suite (`16/16` default + `12/12` `--all-rules` parity, ASan+LSan+UBSan clean; see `docs/KICAD_BENCHMARK_RESULTS.md`)
 - `python3 bench/hillclimb.py` (**`100.00 / 100.00`**, logged in `docs/HILL_CLIMB_LOG.md`):
   1. **Correctness & Front-End (20 pts)**: Lexer, parser, typeck, generics, closures, covenants, derives, imports.
   2. **Ownership & Linearity Soundness (25 pts)**: Adversarial must-reject suite (use-after-move, double-move, partial-move, live-view conflict, dangling view return, aliased `mut`, linear leak, linear double-consume, sanctuary escape) plus ergonomic must-accept cases.
   3. **Effects & Demonstratio Static Proofs (15 pts)**: Office/steward wiring, algebraic effect handlers, failure exhaustiveness, and static proof rate (`0%` false proofs).
-  4. **Native & WASM Performance (20 pts)**: Native LLVM 23 benchmark timings, proof-elision checks, `< 1 KB` `wasm32` output (`201–282 B`), and `1.5 ms` incremental check latency.
+  4. **Native & WASM Performance (20 pts)**: Native LLVM 23 benchmark timings, proof-elision checks, `< 1 KB` `wasm32` output (`201 B`), and `1.9 ms` incremental check latency.
   5. **Suites & Petra Engine Integration (20 pts)**: End-to-end `stone build --release` and execution across `cathedral-cli`, `scriptorium`, `basilica-net`, and `engine/petra`.
