@@ -40,6 +40,7 @@ const CR_PK_UNKNOWN: i64 = 0
 const CR_PK_RSA: i64     = 1
 const CR_PK_EC_P256: i64 = 2
 const CR_PK_EC_P384: i64 = 3
+const CR_PK_RSA_PSS: i64 = 4
 
 const CR_X509_KU_DIGITAL_SIG: i64   = 1
 const CR_X509_KU_KEY_CERT_SIGN: i64 = 32
@@ -666,6 +667,7 @@ fn cr_keccak_f1600(st: ptr) {
         Ptr.write_u64(st, 0, Ptr.read_u64(st, 0) ^ Ptr.read_u64(rc, round * 8))
         round += 1
     }
+    cr_secure_zero(bc, 40)
 }
 
 // KeccakSponge layout (216 bytes): state[25] (0..200), rate (200), pos (208)
@@ -1241,6 +1243,7 @@ fn cr_gcm_derive_j0(h_hi: u64, h_lo: u64, iv: ptr, iv_len: i64, j0: ptr) {
         cr_gcm_gf128_mul(Ptr.read_u64(y_hl, 0), Ptr.read_u64(y_hl, 8) ^ nbits, h_hi, h_lo, y_hl)
         cr_put_be64(j0, 0, Ptr.read_u64(y_hl, 0))
         cr_put_be64(j0, 8, Ptr.read_u64(y_hl, 8))
+        cr_secure_zero(y_hl, 16)
     }
 }
 
@@ -1263,6 +1266,7 @@ fn cr_gcm_compute_tag(rk: ptr, nr: i64, h_hi: u64, h_lo: u64, j0: ptr, aad: ptr,
         Ptr.write_u8(tag, i, Ptr.read_u8(s, i) ^ Ptr.read_u8(ej0, i))
         i += 1
     }
+    cr_secure_zero(y_hl, 16)
     cr_secure_zero(ej0, 16)
     cr_secure_zero(s, 16)
 }
@@ -1794,6 +1798,8 @@ fn cr_mlkem_kpke_encrypt(ek: ptr, m: ptr, r: ptr, ct: ptr) -> bool {
     cr_secure_zero(y_hat, 1536)
     cr_secure_zero(e1, 1536)
     cr_secure_zero(e2, 512)
+    cr_secure_zero(u, 512)
+    cr_secure_zero(v, 512)
     cr_secure_zero(mu, 512)
     true
 }
@@ -2289,6 +2295,8 @@ fn cr_gf_pack(o: ptr, n: ptr) {
         Ptr.write_u8(o, 2 * i + 1, ((ti >> 8u64) & 0xffu64) as i64)
         i += 1
     }
+    cr_secure_zero(m, 128)
+    cr_secure_zero(t, 128)
 }
 
 fn cr_gf_unpack(o: ptr, n: ptr) {
@@ -2337,6 +2345,7 @@ fn cr_gf_mul(o: ptr, a: ptr, b: ptr) {
         i += 1
     }
     Ptr.memcpy(o, t, 128)
+    cr_secure_zero(t, 248)
     cr_gf_car(o)
     cr_gf_car(o)
 }
@@ -2357,6 +2366,7 @@ fn cr_gf_inv(o: ptr, i_in: ptr) {
         a -= 1
     }
     Ptr.memcpy(o, c, 128)
+    cr_secure_zero(c, 128)
 }
 
 fn cr_x25519(out: ptr, scalar: ptr, point: ptr) {
@@ -2417,6 +2427,13 @@ fn cr_x25519(out: ptr, scalar: ptr, point: ptr) {
     cr_gf_mul(a, a, c)
     cr_gf_pack(out, a)
     cr_secure_zero(z, 32)
+    cr_secure_zero(x, 128)
+    cr_secure_zero(a, 128)
+    cr_secure_zero(b, 128)
+    cr_secure_zero(c, 128)
+    cr_secure_zero(d, 128)
+    cr_secure_zero(e, 128)
+    cr_secure_zero(f, 128)
 }
 
 fn cr_x25519_public_key(pk: ptr, sk: ptr) {
@@ -3226,7 +3243,16 @@ fn cr_x509_parse_time(t: ptr, epoch_slot: ptr) -> bool {
     } else {
         return false
     }
-    if mon < 1 || mon > 12 || day < 1 || day > 31 || hr > 23 || mn > 59 || sc > 60 { return false }
+    if mon < 1 || mon > 12 || hr > 23 || mn > 59 || sc > 59 { return false }
+    if tag == 0x18 && year < 1950 { return false }
+    let mut max_day: i64 = 31
+    if mon == 4 || mon == 6 || mon == 9 || mon == 11 {
+        max_day = 30
+    } else if mon == 2 {
+        let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        max_day = if is_leap { 29 } else { 28 }
+    }
+    if day < 1 || day > max_day { return false }
     let days = cr_days_from_civil(year, mon, day)
     Ptr.write_i64(epoch_slot, 0, days * 86400 + hr * 3600 + mn * 60 + sc)
     true
@@ -3548,7 +3574,15 @@ fn cr_x509_parse(der: ptr, der_len: i64, cert: ptr) -> bool {
     if !cr_der_expect(ac, 0x06, pk_oid) { return false }
 
     if cr_der_oid_eq(pk_oid, Ptr.add(o, 176), 9) || cr_der_oid_eq(pk_oid, Ptr.add(o, 96), 9) {
-        if cr_der_oid_eq(pk_oid, Ptr.add(o, 176), 9) && !cr_der_consume_opt_null(ac) { return false }
+        let is_rsa_pss_key = cr_der_oid_eq(pk_oid, Ptr.add(o, 96), 9)
+        if !is_rsa_pss_key {
+            if !cr_der_consume_opt_null(ac) { return false }
+        } else if Ptr.read_i64(ac, CR_CUR_LEN) > 0 {
+            let pss_a = Ptr.stack_buf(8)
+            let pss_h = Ptr.stack_buf(8)
+            let pss_s = Ptr.stack_buf(8)
+            if !cr_x509_parse_sig_alg(pk_alg, pss_a, pss_h, pss_s) { return false }
+        }
         Ptr.write_ptr(rk, CR_CUR_P, Ptr.add(pkb_v, 1))
         Ptr.write_i64(rk, CR_CUR_LEN, pkb_l - 1)
         if !cr_der_expect(rk, 0x30, rseq) || Ptr.read_i64(rk, CR_CUR_LEN) != 0 { return false }
@@ -3559,7 +3593,7 @@ fn cr_x509_parse(der: ptr, der_len: i64, cert: ptr) -> bool {
         }
         if !cr_der_parse_uint(rn, Ptr.add(cert, CR_CERT_RSA_N), Ptr.add(cert, CR_CERT_RSA_N_LEN)) { return false }
         if !cr_der_parse_uint(re, Ptr.add(cert, CR_CERT_RSA_E), Ptr.add(cert, CR_CERT_RSA_E_LEN)) { return false }
-        Ptr.write_i64(cert, CR_CERT_PK_TYPE, CR_PK_RSA)
+        Ptr.write_i64(cert, CR_CERT_PK_TYPE, if is_rsa_pss_key { CR_PK_RSA_PSS } else { CR_PK_RSA })
     } else if cr_der_oid_eq(pk_oid, Ptr.add(o, 192), 7) {
         if cr_der_expect(ac, 0x06, curve_oid) && Ptr.read_i64(ac, CR_CUR_LEN) == 0 {
             if cr_der_oid_eq(curve_oid, Ptr.add(o, 208), 8) && (pkb_l - 1) == 65 {
@@ -3714,6 +3748,9 @@ fn cr_x509_parse(der: ptr, der_len: i64, cert: ptr) -> bool {
                             Ptr.write_i64(cert, CR_CERT_EKU_SA, 1)
                         }
                     }
+                } else if cr_der_oid_eq3(eoid, 0x55, 0x1d, 0x1e) {
+                    // NameConstraints (2.5.29.30): fail-closed even when marked non-critical
+                    return false
                 } else if is_crit {
                     return false
                 }
@@ -3750,7 +3787,7 @@ fn cr_x509_verify_cert_sig(child: ptr, issuer: ptr) -> bool {
         return cr_rsa_verify_pkcs1(Ptr.read_ptr(issuer, CR_CERT_RSA_N), Ptr.read_i64(issuer, CR_CERT_RSA_N_LEN), Ptr.read_ptr(issuer, CR_CERT_RSA_E), Ptr.read_i64(issuer, CR_CERT_RSA_E_LEN), 64, digest, sig, sig_len)
     }
     if alg == CR_SIG_RSA_PSS {
-        if pk_type != CR_PK_RSA { return false }
+        if pk_type != CR_PK_RSA && pk_type != CR_PK_RSA_PSS { return false }
         let hlen = Ptr.read_i64(child, CR_CERT_PSS_HLEN)
         if hlen != 32 && hlen != 48 && hlen != 64 { return false }
         cr_tls_hash(hlen, tbs, tbs_len, digest)
@@ -4210,6 +4247,54 @@ fn cr_dn_equal(a: ptr, alen: i64, b: ptr, blen: i64) -> bool {
     alen == blen && alen > 0 && rt_memcmp(a, b, alen) == 0
 }
 
+fn cr_x509_verify_dfs(cur: ptr, chain: ptr, chain_len: i64, visited_mask: i64, depth: i64, trust: ptr, now_epoch: i64) -> bool {
+    if depth >= 10 { return false }
+    let root = Ptr.stack_buf(528)
+    let trust_certs = Ptr.read_ptr(trust, CR_CA_CERTS)
+    let trust_cnt = Ptr.read_i64(trust, CR_CA_COUNT)
+    // Step A: check trusted OS root CAs
+    let mut t: i64 = 0
+    while t < trust_cnt {
+        let td = Ptr.read_ptr(trust_certs, t * 16)
+        let tl = Ptr.read_i64(trust_certs, t * 16 + 8)
+        if cr_x509_parse(td, tl, root) {
+            if cr_dn_equal(Ptr.read_ptr(root, CR_CERT_SUB_DER), Ptr.read_i64(root, CR_CERT_SUB_LEN), Ptr.read_ptr(cur, CR_CERT_ISS_DER), Ptr.read_i64(cur, CR_CERT_ISS_LEN)) {
+                let ok_time = now_epoch >= Ptr.read_i64(root, CR_CERT_NOT_BEFORE) && now_epoch <= Ptr.read_i64(root, CR_CERT_NOT_AFTER)
+                let ok_bc = Ptr.read_i64(root, CR_CERT_HAS_BC) == 0 || Ptr.read_i64(root, CR_CERT_IS_CA) != 0
+                let ok_ku = Ptr.read_i64(root, CR_CERT_HAS_KU) == 0 || (Ptr.read_i64(root, CR_CERT_KU) & CR_X509_KU_KEY_CERT_SIGN) != 0
+                let ok_eku = Ptr.read_i64(root, CR_CERT_HAS_EKU) == 0 || Ptr.read_i64(root, CR_CERT_EKU_SA) != 0
+                let ok_pl = Ptr.read_i64(root, CR_CERT_HAS_PL) == 0 || Ptr.read_i64(root, CR_CERT_PATHLEN) >= depth
+                if ok_time && ok_bc && ok_ku && ok_eku && ok_pl && cr_x509_verify_cert_sig(cur, root) {
+                    return true
+                }
+            }
+        }
+        t += 1
+    }
+    // Step B: backtracking DFS across server-supplied intermediates (handles cross-signed chains)
+    let mut i: i64 = 1
+    while i < chain_len && i < 16 {
+        let bit: i64 = 1 << i
+        if (visited_mask & bit) == 0 {
+            let cand = Ptr.add(chain, i * CR_CERT_SIZE)
+            if cr_dn_equal(Ptr.read_ptr(cand, CR_CERT_SUB_DER), Ptr.read_i64(cand, CR_CERT_SUB_LEN), Ptr.read_ptr(cur, CR_CERT_ISS_DER), Ptr.read_i64(cur, CR_CERT_ISS_LEN)) {
+                let ok_time = now_epoch >= Ptr.read_i64(cand, CR_CERT_NOT_BEFORE) && now_epoch <= Ptr.read_i64(cand, CR_CERT_NOT_AFTER)
+                let ok_bc = Ptr.read_i64(cand, CR_CERT_HAS_BC) != 0 && Ptr.read_i64(cand, CR_CERT_IS_CA) != 0
+                let ok_ku = Ptr.read_i64(cand, CR_CERT_HAS_KU) == 0 || (Ptr.read_i64(cand, CR_CERT_KU) & CR_X509_KU_KEY_CERT_SIGN) != 0
+                let ok_eku = Ptr.read_i64(cand, CR_CERT_HAS_EKU) == 0 || Ptr.read_i64(cand, CR_CERT_EKU_SA) != 0
+                let ok_pl = Ptr.read_i64(cand, CR_CERT_HAS_PL) == 0 || Ptr.read_i64(cand, CR_CERT_PATHLEN) >= depth
+                if ok_time && ok_bc && ok_ku && ok_eku && ok_pl && cr_x509_verify_cert_sig(cur, cand) {
+                    if cr_x509_verify_dfs(cand, chain, chain_len, visited_mask | bit, depth + 1, trust, now_epoch) {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 fn cr_x509_verify_chain(chain: ptr, chain_len: i64, hostname: ptr, trust: ptr, now_epoch: i64, err_slot: ptr) -> bool {
     if chain_len <= 0 {
         Ptr.write_ptr(err_slot, 0, Ptr.cstr("empty server certificate chain"))
@@ -4233,66 +4318,10 @@ fn cr_x509_verify_chain(chain: ptr, chain_len: i64, hostname: ptr, trust: ptr, n
         return false
     }
 
-    let visited = Ptr.stack_buf(16)
-    Ptr.memset(visited, 0, 16)
-    Ptr.write_u8(visited, 0, 1)
-    let root = Ptr.stack_buf(528)
-
-    let trust_certs = Ptr.read_ptr(trust, CR_CA_CERTS)
-    let trust_cnt = Ptr.read_i64(trust, CR_CA_COUNT)
-    let mut cur = leaf
-    let mut depth: i64 = 0
-    while depth < 10 {
-        // Step A: check trusted OS root CAs
-        let mut t: i64 = 0
-        while t < trust_cnt {
-            let td = Ptr.read_ptr(trust_certs, t * 16)
-            let tl = Ptr.read_i64(trust_certs, t * 16 + 8)
-            if cr_x509_parse(td, tl, root) {
-                if cr_dn_equal(Ptr.read_ptr(root, CR_CERT_SUB_DER), Ptr.read_i64(root, CR_CERT_SUB_LEN), Ptr.read_ptr(cur, CR_CERT_ISS_DER), Ptr.read_i64(cur, CR_CERT_ISS_LEN)) {
-                    let ok_time = now_epoch >= Ptr.read_i64(root, CR_CERT_NOT_BEFORE) && now_epoch <= Ptr.read_i64(root, CR_CERT_NOT_AFTER)
-                    let ok_bc = Ptr.read_i64(root, CR_CERT_HAS_BC) == 0 || Ptr.read_i64(root, CR_CERT_IS_CA) != 0
-                    let ok_ku = Ptr.read_i64(root, CR_CERT_HAS_KU) == 0 || (Ptr.read_i64(root, CR_CERT_KU) & CR_X509_KU_KEY_CERT_SIGN) != 0
-                    let ok_eku = Ptr.read_i64(root, CR_CERT_HAS_EKU) == 0 || Ptr.read_i64(root, CR_CERT_EKU_SA) != 0
-                    let ok_pl = Ptr.read_i64(root, CR_CERT_HAS_PL) == 0 || Ptr.read_i64(root, CR_CERT_PATHLEN) >= depth
-                    if ok_time && ok_bc && ok_ku && ok_eku && ok_pl && cr_x509_verify_cert_sig(cur, root) {
-                        return true
-                    }
-                }
-            }
-            t += 1
-        }
-        // Step B: find intermediate in server chain
-        let mut next_issuer = Ptr.null()
-        let mut next_idx: i64 = 0
-        let mut i: i64 = 1
-        while i < chain_len && i < 16 {
-            if Ptr.read_u8(visited, i) == 0 {
-                let cand = Ptr.add(chain, i * CR_CERT_SIZE)
-                if cr_dn_equal(Ptr.read_ptr(cand, CR_CERT_SUB_DER), Ptr.read_i64(cand, CR_CERT_SUB_LEN), Ptr.read_ptr(cur, CR_CERT_ISS_DER), Ptr.read_i64(cur, CR_CERT_ISS_LEN)) {
-                    let ok_time = now_epoch >= Ptr.read_i64(cand, CR_CERT_NOT_BEFORE) && now_epoch <= Ptr.read_i64(cand, CR_CERT_NOT_AFTER)
-                    let ok_bc = Ptr.read_i64(cand, CR_CERT_HAS_BC) != 0 && Ptr.read_i64(cand, CR_CERT_IS_CA) != 0
-                    let ok_ku = Ptr.read_i64(cand, CR_CERT_HAS_KU) == 0 || (Ptr.read_i64(cand, CR_CERT_KU) & CR_X509_KU_KEY_CERT_SIGN) != 0
-                    let ok_eku = Ptr.read_i64(cand, CR_CERT_HAS_EKU) == 0 || Ptr.read_i64(cand, CR_CERT_EKU_SA) != 0
-                    let ok_pl = Ptr.read_i64(cand, CR_CERT_HAS_PL) == 0 || Ptr.read_i64(cand, CR_CERT_PATHLEN) >= depth
-                    if ok_time && ok_bc && ok_ku && ok_eku && ok_pl && cr_x509_verify_cert_sig(cur, cand) {
-                        next_issuer = cand
-                        next_idx = i
-                        break
-                    }
-                }
-            }
-            i += 1
-        }
-        if Ptr.is_null(next_issuer) {
-            Ptr.write_ptr(err_slot, 0, Ptr.cstr("certificate chain untrusted or invalid issuer signature"))
-            return false
-        }
-        Ptr.write_u8(visited, next_idx, 1)
-        cur = next_issuer
-        depth += 1
+    if cr_x509_verify_dfs(leaf, chain, chain_len, 1, 0, trust, now_epoch) {
+        return true
     }
-    Ptr.write_ptr(err_slot, 0, Ptr.cstr("certificate chain exceeded maximum depth"))
+    Ptr.write_ptr(err_slot, 0, Ptr.cstr("certificate chain untrusted or invalid issuer signature"))
     false
 }
 
@@ -4412,6 +4441,7 @@ fn cr_tls_send_encrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_sl
     } else {
         cr_aes128_gcm_encrypt_raw(key, nonce, 12, rec, 5, plain, inner_len, Ptr.add(rec, 5), Ptr.add(rec, 5 + inner_len))
     }
+    cr_secure_zero(nonce, 12)
     let ok = if enc_ok { cr_tls_send_all(fd, rec, 5 + rec_payload) } else { false }
     cr_secure_zero(plain, inner_len)
     free(plain)
@@ -4481,6 +4511,7 @@ fn cr_tls_recv_decrypted_record(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_sl
         } else {
             cr_aes128_gcm_decrypt_raw(key, nonce, 12, hdr, 5, raw, ct_len, Ptr.add(raw, ct_len), pt_out)
         }
+        cr_secure_zero(nonce, 12)
         if !dec_ok {
             Ptr.write_ptr(err_slot, 0, Ptr.cstr("TLS 1.3 AES-GCM record authentication failed"))
             return -1
@@ -4702,6 +4733,10 @@ fn cr_tls_read_plaintext_hs_msg(fd: i64, hs_buf: ptr, mtype_slot: ptr, msg_slot:
         let rlen = Ptr.read_i64(rlen_slot, 0)
         let h0 = Ptr.read_u8(hdr, 0)
         if h0 == 0x14 {
+            if Ptr.read_i64(hs_buf, CR_TB_LEN) > 0 {
+                Ptr.write_ptr(err_slot, 0, Ptr.cstr("ChangeCipherSpec interleaved with plaintext handshake fragment"))
+                return false
+            }
             if rlen != 1 || Ptr.read_u8(raw, 0) != 0x01 {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("malformed plaintext ChangeCipherSpec record"))
                 return false
@@ -4764,7 +4799,8 @@ fn cr_tls_read_encrypted_hs_msg(fd: i64, key_len: i64, key: ptr, iv: ptr, seq_sl
                 return true
             }
         }
-        let rc = cr_tls_recv_decrypted_record(fd, key_len, key, iv, seq_slot, itype_slot, pt, plen_slot, true, err_slot)
+        let allow_ccs = Ptr.read_i64(hs_buf, CR_TB_LEN) == 0
+        let rc = cr_tls_recv_decrypted_record(fd, key_len, key, iv, seq_slot, itype_slot, pt, plen_slot, allow_ccs, err_slot)
         if rc <= 0 { return false }
         let itype = Ptr.read_i64(itype_slot, 0)
         let plen = Ptr.read_i64(plen_slot, 0)
@@ -4858,7 +4894,23 @@ fn cr_tls_connect_tcp(host: ptr, port: i64, err_slot: ptr) -> i64 {
     Ptr.write_i32(hints, 8, CR_SOCK_STREAM as i64)
     let res_slot = Ptr.stack_buf(8)
     Ptr.write_ptr(res_slot, 0, Ptr.null())
-    if getaddrinfo(host, port_s, hints, res_slot) != 0 {
+    let mut use_host = host
+    let mut host_alloc = Ptr.null()
+    let hlen = rt_cstrlen(host)
+    if hlen >= 2 && Ptr.read_u8(host, 0) == 91 && Ptr.read_u8(host, hlen - 1) == 93 {
+        let blen = hlen - 2
+        if blen <= 0 {
+            Ptr.write_ptr(err_slot, 0, Ptr.cstr("DNS resolution failed"))
+            return -1
+        }
+        host_alloc = rt_alloc(blen + 1)
+        Ptr.memcpy(host_alloc, Ptr.add(host, 1), blen)
+        Ptr.write_u8(host_alloc, blen, 0)
+        use_host = host_alloc
+    }
+    let gai = getaddrinfo(use_host, port_s, hints, res_slot)
+    if !Ptr.is_null(host_alloc) { free(host_alloc) }
+    if gai != 0 {
         Ptr.write_ptr(err_slot, 0, Ptr.cstr("DNS resolution failed"))
         return -1
     }
@@ -5090,26 +5142,22 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
             Ptr.write_ptr(err_slot, 0, Ptr.cstr("trailing bytes in ServerHello extensions"))
             return false
         }
-        if !saw_tls13 || Ptr.is_null(ks_data) {
+        if !saw_tls13 {
             free(sh)
-            Ptr.write_ptr(err_slot, 0, Ptr.cstr("ServerHello missing TLS 1.3 supported_versions or key_share"))
+            Ptr.write_ptr(err_slot, 0, Ptr.cstr("ServerHello missing TLS 1.3 supported_versions"))
             return false
         }
         if is_hrr {
-            if did_hrr || ks_len != 2 || cookie_len == 0 || Ptr.read_i64(hs_plain, CR_TB_LEN) != 0 {
+            // CH1 already offered every supported group (0x11EC + 0x001D), so per RFC 8446 §4.1.4
+            // a valid HRR MUST NOT request a key_share change and MUST carry a non-empty cookie.
+            if did_hrr || !Ptr.is_null(ks_data) || cookie_len == 0 || Ptr.read_i64(hs_plain, CR_TB_LEN) != 0 {
                 free(sh)
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected or malformed HelloRetryRequest"))
                 return false
             }
             did_hrr = true
-            let req_group = (Ptr.read_u8(ks_data, 0) << 8) | Ptr.read_u8(ks_data, 1)
-            if req_group != 0x11ec && req_group != 0x001d {
-                free(sh)
-                Ptr.write_ptr(err_slot, 0, Ptr.cstr("HRR requested unsupported group"))
-                return false
-            }
             hrr_cs = cs
-            hrr_grp = req_group
+            hrr_grp = 0
             cr_tls_hash(hash_len, Ptr.read_ptr(transcript, CR_TB_DATA), Ptr.read_i64(transcript, CR_TB_LEN), ch1_hash)
             Ptr.write_i64(transcript, CR_TB_LEN, 0)
             Ptr.write_u8(mh_hdr, 0, 0xfe)
@@ -5124,7 +5172,7 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
                 return false
             }
             Ptr.memset(ch, 0, 24)
-            let ch2_ok = cr_tls_build_client_hello(ch, crand, sid, sni_host, mlkem_ek, x_pk, req_group, cookie, cookie_len)
+            let ch2_ok = cr_tls_build_client_hello(ch, crand, sid, sni_host, mlkem_ek, x_pk, 0, cookie, cookie_len)
             free(sh)
             if !ch2_ok
                 || !cr_tbuf_append(transcript, Ptr.read_ptr(ch, CR_TB_DATA), Ptr.read_i64(ch, CR_TB_LEN))
@@ -5138,13 +5186,13 @@ fn cr_tls13_run_server_hello(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
         }
 
         // Normal ServerHello key_share
-        if ks_len < 4 {
+        if Ptr.is_null(ks_data) || ks_len < 4 {
             free(sh)
-            Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated ServerHello key_share"))
+            Ptr.write_ptr(err_slot, 0, Ptr.cstr("ServerHello missing or truncated key_share"))
             return false
         }
         let sel_group = (Ptr.read_u8(ks_data, 0) << 8) | Ptr.read_u8(ks_data, 1)
-        if did_hrr && sel_group != hrr_grp {
+        if did_hrr && hrr_grp != 0 && sel_group != hrr_grp {
             free(sh)
             Ptr.write_ptr(err_slot, 0, Ptr.cstr("ServerHello changed key_share group after HRR"))
             return false
@@ -5297,11 +5345,37 @@ fn cr_tls13_run_encrypted_hs(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
             if 6 + ee_ext_len != mlen { free(msg); Ptr.write_ptr(err_slot, 0, Ptr.cstr("malformed EncryptedExtensions length")); return false }
             let mut ep = Ptr.add(msg, 6)
             let mut erem = ee_ext_len
+            let sent_sni = !Ptr.is_null(sni_host) && Ptr.read_u8(sni_host, 0) != 0 && !cr_tls_is_ip_literal_len(sni_host, rt_cstrlen(sni_host))
+            let mut saw_ee_sni = false
+            let mut saw_ee_alpn = false
             while erem >= 4 {
+                let eet = (Ptr.read_u8(ep, 0) << 8) | Ptr.read_u8(ep, 1)
                 let eel = (Ptr.read_u8(ep, 2) << 8) | Ptr.read_u8(ep, 3)
                 ep = Ptr.add(ep, 4)
                 erem -= 4
                 if eel > erem { free(msg); Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated EncryptedExtensions entry")); return false }
+                if eet == 0x0000 {
+                    if !sent_sni || saw_ee_sni || eel != 0 {
+                        free(msg)
+                        Ptr.write_ptr(err_slot, 0, Ptr.cstr("invalid or unsolicited server_name in EncryptedExtensions"))
+                        return false
+                    }
+                    saw_ee_sni = true
+                } else if eet == 0x0010 {
+                    if saw_ee_alpn || eel != 11
+                        || ((Ptr.read_u8(ep, 0) << 8) | Ptr.read_u8(ep, 1)) != 9
+                        || Ptr.read_u8(ep, 2) != 8
+                        || rt_memcmp(Ptr.add(ep, 3), Ptr.cstr("http/1.1"), 8) != 0 {
+                        free(msg)
+                        Ptr.write_ptr(err_slot, 0, Ptr.cstr("invalid or unsupported ALPN in EncryptedExtensions"))
+                        return false
+                    }
+                    saw_ee_alpn = true
+                } else {
+                    free(msg)
+                    Ptr.write_ptr(err_slot, 0, Ptr.cstr("unsolicited or forbidden extension in EncryptedExtensions"))
+                    return false
+                }
                 ep = Ptr.add(ep, eel)
                 erem -= eel
             }
@@ -5348,8 +5422,7 @@ fn cr_tls13_run_encrypted_hs(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
                 if rem < 2 { Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated Certificate extensions")); parse_ok = false; break }
                 let elen = (Ptr.read_u8(p, 0) << 8) | Ptr.read_u8(p, 1)
                 p = Ptr.add(p, 2); rem -= 2
-                if elen > rem { Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated Certificate extension payload")); parse_ok = false; break }
-                p = Ptr.add(p, elen); rem -= elen
+                if elen != 0 { Ptr.write_ptr(err_slot, 0, Ptr.cstr("unsolicited CertificateEntry extension")); parse_ok = false; break }
                 if chain_len < 16 {
                     if !cr_x509_parse(cder, clen, Ptr.add(chain, chain_len * CR_CERT_SIZE)) {
                         Ptr.write_ptr(err_slot, 0, Ptr.cstr("failed to parse X.509 certificate"))
@@ -5468,7 +5541,7 @@ fn cr_tls13_run_encrypted_hs(ctx: ptr, sni_host: ptr, err_slot: ptr) -> bool {
     true
 }
 
-fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> bool {
+fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, port: i64, path: ptr, err_slot: ptr) -> bool {
     let fd = Ptr.read_i64(ctx, CR_TC_FD)
     let hash_len = Ptr.read_i64(ctx, CR_TC_HASH_LEN)
     let key_len = Ptr.read_i64(ctx, CR_TC_KEY_LEN)
@@ -5486,14 +5559,30 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
     Ptr.write_u64(c_seq, 0, 0u64)
     Ptr.write_u64(s_seq, 0, 0u64)
 
-    // Build HTTP/1.1 GET request
+    // Build HTTP/1.1 GET request (bracket IPv6 literals and append :port when != 443)
     let req = Ptr.stack_buf(24)
+    let port_s = Ptr.stack_buf(16)
     Ptr.memset(req, 0, 24)
-    let ok_req = cr_tbuf_append(req, Ptr.cstr("GET "), 4)
+    let mut bh = sni_host
+    let mut bh_len = rt_cstrlen(sni_host)
+    if bh_len >= 2 && Ptr.read_u8(bh, 0) == 91 && Ptr.read_u8(bh, bh_len - 1) == 93 {
+        bh = Ptr.add(bh, 1)
+        bh_len -= 2
+    }
+    let is_v6 = cr_memchr(bh, 58, bh_len) >= 0
+    let mut ok_req = cr_tbuf_append(req, Ptr.cstr("GET "), 4)
         && cr_tbuf_append(req, path, rt_cstrlen(path))
         && cr_tbuf_append(req, Ptr.cstr(" HTTP/1.1\r\nHost: "), 17)
-        && cr_tbuf_append(req, sni_host, rt_cstrlen(sni_host))
-        && cr_tbuf_append(req, Ptr.cstr("\r\nConnection: close\r\nUser-Agent: Stone-TLS13-PQ/0.2\r\nAccept: */*\r\n\r\n"), 68)
+    if ok_req && is_v6 { ok_req = cr_tbuf_append(req, Ptr.cstr("["), 1) }
+    if ok_req { ok_req = cr_tbuf_append(req, bh, bh_len) }
+    if ok_req && is_v6 { ok_req = cr_tbuf_append(req, Ptr.cstr("]"), 1) }
+    if ok_req && port != 443 {
+        cr_u64_to_dec(port_s, port)
+        ok_req = cr_tbuf_append(req, Ptr.cstr(":"), 1) && cr_tbuf_append(req, port_s, rt_cstrlen(port_s))
+    }
+    if ok_req {
+        ok_req = cr_tbuf_append(req, Ptr.cstr("\r\nConnection: close\r\nUser-Agent: Stone-TLS13-PQ/0.2\r\nAccept: */*\r\n\r\n"), 68)
+    }
     let req_len = Ptr.read_i64(req, CR_TB_LEN)
     if !ok_req || req_len <= 0 || req_len >= 2048 {
         cr_tbuf_free(req)
@@ -5515,29 +5604,32 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
     let mut saw_close_notify = false
     let mut empty_app_count: i64 = 0
     let mut post_hs_records: i64 = 0
+    let mut loop_ok = true
 
     while true {
         let rc = cr_tls_recv_decrypted_record(fd, key_len, s_ap_key, s_ap_iv, s_seq, itype_slot, pt, plen_slot, false, err_slot)
         if rc == 0 {
             if !saw_close_notify {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected EOF without TLS close_notify"))
-                return false
+                loop_ok = false
             }
             break
         }
-        if rc < 0 { return false }
+        if rc < 0 { loop_ok = false; break }
         let itype = Ptr.read_i64(itype_slot, 0)
         let plen = Ptr.read_i64(plen_slot, 0)
         if itype == 0x16 {
-            if plen == 0 { Ptr.write_ptr(err_slot, 0, Ptr.cstr("zero-length post-handshake record")); return false }
+            if plen == 0 { Ptr.write_ptr(err_slot, 0, Ptr.cstr("zero-length post-handshake record")); loop_ok = false; break }
             post_hs_records += 1
             if post_hs_records > 64 || Ptr.read_i64(post_hs, CR_TB_LEN) + plen > 65536 {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("excessive post-handshake data"))
-                return false
+                loop_ok = false
+                break
             }
             if !cr_tbuf_append(post_hs, pt, plen) {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("out of memory reading post-handshake message"))
-                return false
+                loop_ok = false
+                break
             }
             while Ptr.read_i64(post_hs, CR_TB_LEN) >= 4 {
                 let phd = Ptr.read_ptr(post_hs, CR_TB_DATA)
@@ -5545,7 +5637,7 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                 let ph_type = Ptr.read_u8(phd, 0)
                 let ph_body = (Ptr.read_u8(phd, 1) << 16) | (Ptr.read_u8(phd, 2) << 8) | Ptr.read_u8(phd, 3)
                 let ph_total = 4 + ph_body
-                if ph_total > 65536 { Ptr.write_ptr(err_slot, 0, Ptr.cstr("post-handshake message too large")); return false }
+                if ph_total > 65536 { Ptr.write_ptr(err_slot, 0, Ptr.cstr("post-handshake message too large")); loop_ok = false; break }
                 if phl < ph_total { break }
                 if ph_type == 0x04 {
                     let rem = phl - ph_total
@@ -5554,12 +5646,14 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                 } else if ph_type == 0x18 {
                     if ph_body != 1 || Ptr.read_u8(phd, 4) > 1 {
                         Ptr.write_ptr(err_slot, 0, Ptr.cstr("malformed TLS 1.3 KeyUpdate"))
-                        return false
+                        loop_ok = false
+                        break
                     }
                     let req_upd = Ptr.read_u8(phd, 4)
                     if phl != ph_total {
                         Ptr.write_ptr(err_slot, 0, Ptr.cstr("trailing post-handshake bytes across KeyUpdate"))
-                        return false
+                        loop_ok = false
+                        break
                     }
                     Ptr.write_i64(post_hs, CR_TB_LEN, 0)
                     let ku_ok = cr_tls_hkdf_expand_label(hash_len, s_ap_sec, Ptr.cstr("traffic upd"), Ptr.null(), 0, next_sec, hash_len)
@@ -5568,7 +5662,8 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                     if !ku_ok {
                         cr_secure_zero(next_sec, 48)
                         Ptr.write_ptr(err_slot, 0, Ptr.cstr("TLS 1.3 server KeyUpdate derivation failed"))
-                        return false
+                        loop_ok = false
+                        break
                     }
                     Ptr.memcpy(s_ap_sec, next_sec, hash_len)
                     cr_secure_zero(next_sec, 48)
@@ -5577,7 +5672,8 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                         cr_write_u8_table8(c_ku, 0, 0x18, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
                         if !cr_tls_send_encrypted_record(fd, key_len, c_ap_key, c_ap_iv, c_seq, 0x16, c_ku, 5) {
                             Ptr.write_ptr(err_slot, 0, Ptr.cstr("failed to send client KeyUpdate"))
-                            return false
+                            loop_ok = false
+                            break
                         }
                         let cku_ok = cr_tls_hkdf_expand_label(hash_len, c_ap_sec, Ptr.cstr("traffic upd"), Ptr.null(), 0, next_sec, hash_len)
                             && cr_tls_hkdf_expand_label(hash_len, next_sec, Ptr.cstr("key"), Ptr.null(), 0, c_ap_key, key_len)
@@ -5585,7 +5681,8 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                         if !cku_ok {
                             cr_secure_zero(next_sec, 48)
                             Ptr.write_ptr(err_slot, 0, Ptr.cstr("TLS 1.3 client KeyUpdate derivation failed"))
-                            return false
+                            loop_ok = false
+                            break
                         }
                         Ptr.memcpy(c_ap_sec, next_sec, hash_len)
                         cr_secure_zero(next_sec, 48)
@@ -5593,47 +5690,58 @@ fn cr_tls13_run_http_get(ctx: ptr, sni_host: ptr, path: ptr, err_slot: ptr) -> b
                     }
                 } else {
                     Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected post-handshake message"))
-                    return false
+                    loop_ok = false
+                    break
                 }
             }
+            if !loop_ok { break }
         } else if itype == 0x17 {
             if Ptr.read_i64(post_hs, CR_TB_LEN) != 0 {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("application data interleaved with incomplete post-handshake message"))
-                return false
+                loop_ok = false
+                break
             }
             if plen == 0 {
                 empty_app_count += 1
                 if empty_app_count > 16 {
                     Ptr.write_ptr(err_slot, 0, Ptr.cstr("too many consecutive empty application data records"))
-                    return false
+                    loop_ok = false
+                    break
                 }
                 continue
             }
             empty_app_count = 0
             if plen > 4194304 || Ptr.read_i64(http_resp, CR_TB_LEN) > 4194304 - plen {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("HTTP response exceeded 4 MiB limit"))
-                return false
+                loop_ok = false
+                break
             }
             if !cr_tbuf_append(http_resp, pt, plen) {
                 Ptr.write_ptr(err_slot, 0, Ptr.cstr("out of memory reading HTTP response"))
-                return false
+                loop_ok = false
+                break
             }
         } else if itype == 0x15 {
-            if plen == 2 && Ptr.read_u8(pt, 1) == 0x00 {
+            if plen == 2 && Ptr.read_u8(pt, 0) == 0x01 && Ptr.read_u8(pt, 1) == 0x00 {
                 if Ptr.read_i64(post_hs, CR_TB_LEN) != 0 {
                     Ptr.write_ptr(err_slot, 0, Ptr.cstr("truncated post-handshake message before close_notify"))
-                    return false
+                    loop_ok = false
+                    break
                 }
                 saw_close_notify = true
                 break
             }
             Ptr.write_ptr(err_slot, 0, Ptr.cstr("peer sent application TLS alert"))
-            return false
+            loop_ok = false
+            break
         } else {
             Ptr.write_ptr(err_slot, 0, Ptr.cstr("unexpected inner TLS content type"))
-            return false
+            loop_ok = false
+            break
         }
     }
+    cr_secure_zero(pt, 16640)
+    if !loop_ok { return false }
     if Ptr.read_i64(http_resp, CR_TB_LEN) == 0 {
         Ptr.write_ptr(err_slot, 0, Ptr.cstr("empty HTTP response from TLS peer"))
         return false
@@ -5653,13 +5761,28 @@ fn cr_tls13_https_get_raw(host: ptr, port: i64, path: ptr, out_data_slot: ptr, o
         return false
     }
 
+    let mut eff_host = host
+    let mut host_unbr = Ptr.null()
+    let raw_hlen = rt_cstrlen(host)
+    if raw_hlen >= 2 && Ptr.read_u8(host, 0) == 91 && Ptr.read_u8(host, raw_hlen - 1) == 93 {
+        let blen = raw_hlen - 2
+        if blen <= 0 {
+            Ptr.write_ptr(err_slot, 0, Ptr.cstr("invalid TLS or HTTP request parameters"))
+            return false
+        }
+        host_unbr = rt_alloc(blen + 1)
+        Ptr.memcpy(host_unbr, Ptr.add(host, 1), blen)
+        Ptr.write_u8(host_unbr, blen, 0)
+        eff_host = host_unbr
+    }
+
     let ctx = rt_alloc_zero(CR_TC_SIZE)
     Ptr.write_i64(ctx, CR_TC_FD, -1)
     let trust = Ptr.add(ctx, CR_TC_TRUST)
 
     let mut ok = cr_ca_store_load_os(trust, err_slot)
     if ok {
-        let fd = cr_tls_connect_tcp(host, port, err_slot)
+        let fd = cr_tls_connect_tcp(eff_host, port, err_slot)
         if fd < 0 {
             ok = false
         } else {
@@ -5688,9 +5811,9 @@ fn cr_tls13_https_get_raw(host: ptr, port: i64, path: ptr, out_data_slot: ptr, o
         }
     }
 
-    if ok { ok = cr_tls13_run_server_hello(ctx, host, err_slot) }
-    if ok { ok = cr_tls13_run_encrypted_hs(ctx, host, err_slot) }
-    if ok { ok = cr_tls13_run_http_get(ctx, host, path, err_slot) }
+    if ok { ok = cr_tls13_run_server_hello(ctx, eff_host, err_slot) }
+    if ok { ok = cr_tls13_run_encrypted_hs(ctx, eff_host, err_slot) }
+    if ok { ok = cr_tls13_run_http_get(ctx, eff_host, port, path, err_slot) }
 
     if ok {
         let http_resp = Ptr.add(ctx, CR_TC_HTTP_RESP)
@@ -5707,13 +5830,18 @@ fn cr_tls13_https_get_raw(host: ptr, port: i64, path: ptr, out_data_slot: ptr, o
     cr_tbuf_free(Ptr.add(ctx, CR_TC_TRANSCRIPT))
     cr_tbuf_free(Ptr.add(ctx, CR_TC_HS_PLAIN))
     cr_tbuf_free(Ptr.add(ctx, CR_TC_HS_ENC))
-    cr_tbuf_free(Ptr.add(ctx, CR_TC_POST_HS))
+    let ph_buf = Ptr.add(ctx, CR_TC_POST_HS)
+    let ph_data = Ptr.read_ptr(ph_buf, CR_TB_DATA)
+    let ph_cap = Ptr.read_i64(ph_buf, CR_TB_CAP)
+    if !Ptr.is_null(ph_data) && ph_cap > 0 { cr_secure_zero(ph_data, ph_cap) }
+    cr_tbuf_free(ph_buf)
     cr_tbuf_free(Ptr.add(ctx, CR_TC_HTTP_RESP))
     cr_ca_store_free(trust)
     let fd_close = Ptr.read_i64(ctx, CR_TC_FD)
     if fd_close >= 0 { os_sock_close(fd_close) }
     cr_secure_zero(ctx, CR_TC_SIZE)
     free(ctx)
+    if !Ptr.is_null(host_unbr) { free(host_unbr) }
     ok
 }
 
@@ -5831,6 +5959,7 @@ fn stone_ll_crypto_mlkem768_encaps(out: ptr, pk_hex: ptr) {
     }
     let m = Ptr.stack_buf(32)
     if !rt_random_bytes(m, 32) {
+        cr_secure_zero(m, 32)
         free(pk)
         cr_throw_err(Ptr.cstr("CryptoError"), Ptr.cstr("ML-KEM-768: OS CSPRNG failed"))
         return
@@ -6082,6 +6211,7 @@ fn stone_ll_crypto_random_hex(out: ptr, nbytes: i64) {
         return
     }
     if !rt_random_bytes(buf, nbytes) {
+        cr_secure_zero(buf, nbytes)
         free(buf)
         cr_throw_err(Ptr.cstr("CryptoError"), Ptr.cstr("OS CSPRNG failed"))
         return
@@ -6115,6 +6245,7 @@ fn stone_ll_tls_loopback_handshake(out: ptr, payload: ptr) {
 
     let entropy = Ptr.stack_buf(192)
     if !rt_random_bytes(entropy, 192) {
+        cr_secure_zero(entropy, 192)
         cr_throw_err(Ptr.cstr("TlsError"), Ptr.cstr("PQ-TLS 1.3: OS CSPRNG failed"))
         return
     }

@@ -436,5 +436,378 @@ test "Crypto NUL rejection, PQ-TLS loopback, and Zstd >128 KiB window descriptor
             assert dec == (123456789 + j).to_str()
             j += 1
         }
+
+        // 5. Round 2: Zstd forged FCS (Raw block & RLE block exceeding declared FCS=4) rejected mid-frame
+        let raw_over_fcs = try {
+            let _ = Zstd.decompress_hex("28b52ffd200481000041414141414141414141414141414141")
+            false
+        } catch {
+            ZstdError => true,
+            _ => false,
+        }
+        assert raw_over_fcs
+
+        let rle_over_fcs = try {
+            let _ = Zstd.decompress_hex("28b52ffd2004431f0041")
+            false
+        } catch {
+            ZstdError => true,
+            _ => false,
+        }
+        assert rle_over_fcs
     }
 }
+
+// ============================================================================
+// Round 2 Hostile Audit Regression Helpers & Tests
+// ============================================================================
+
+effect R2Tick {
+    fn next() -> i64
+}
+
+effect R2Scale {
+    fn mul(x: i64) -> i64
+}
+
+struct R2Holder {
+    label: str,
+    count: i64,
+}
+
+fn r2_make_opt(mut hits: i64) -> Option<i64> {
+    hits += 1
+    Option.Some(42)
+}
+
+fn r2_next_idx(mut hits: i64) -> i64 {
+    hits += 1
+    1
+}
+
+fn r2_add_ten(mut x: i64) {
+    x += 10
+}
+
+fn r2_bump_zero(mut d: i64) -> bool {
+    d = 0
+    true
+}
+
+fn r2_return_in_try(do_early: bool) -> i64 {
+    let v = try {
+        if do_early {
+            return 777
+        }
+        audit_fail_alpha()
+    } catch {
+        ErrAlpha => {
+            return 888
+        },
+        _ => -1,
+    }
+    v
+}
+
+fn r2_return_in_coalesce(do_early: bool) -> i64 {
+    let v = (if do_early { return 555 } else { audit_fail_alpha() }) ?? 123
+    v
+}
+
+fn r2_return_in_entrust() -> i64 {
+    entrust { FixedClock(7777) } {
+        assert Clock.now_ms() == 7777
+        return 42
+    }
+}
+
+fn r2_eff_mutate(mut x: i64) -> i64 {
+    let t = perform R2Tick.next()
+    x += t
+    x
+}
+
+test "Round 2: JSON strict RFC 3629 UTF-8, exact i64/u64 vs f64 ordering, Vec.resize CoW, and Tape ranges" {
+    entrust { Host, MemFs } {
+        // 1. Raw invalid UTF-8 bytes inside JSON strings rejected with JsonError
+        let mut raw_ff = Bytes.new()
+        raw_ff.push(34u8)
+        raw_ff.push(255u8)
+        raw_ff.push(34u8)
+        Fs.write_bytes("r2_bad_ff.json", raw_ff)
+        let s_ff = Fs.read_text("r2_bad_ff.json")
+        assert audit_json_throws(s_ff)
+
+        let mut raw_overlong = Bytes.new()
+        raw_overlong.push(34u8)
+        raw_overlong.push(192u8)
+        raw_overlong.push(175u8)
+        raw_overlong.push(34u8)
+        Fs.write_bytes("r2_bad_overlong.json", raw_overlong)
+        let s_overlong = Fs.read_text("r2_bad_overlong.json")
+        assert audit_json_throws(s_overlong)
+
+        let mut raw_surr = Bytes.new()
+        raw_surr.push(34u8)
+        raw_surr.push(237u8)
+        raw_surr.push(160u8)
+        raw_surr.push(128u8)
+        raw_surr.push(34u8)
+        Fs.write_bytes("r2_bad_surr.json", raw_surr)
+        let s_surr = Fs.read_text("r2_bad_surr.json")
+        assert audit_json_throws(s_surr)
+
+        // Valid multi-byte UTF-8 still decodes cleanly
+        let ok_utf8 = Json.decode("\"Stone 🪨 αβγ\"")
+        assert ok_utf8 == "Stone 🪨 αβγ"
+
+        // 2. Exact dynamic i64/u64 vs f64 ordering (no 53-bit double precision collapse)
+        let i_hi = Json.decode("9007199254740993")
+        let f_lo = Json.decode("9007199254740992.0")
+        assert i_hi > f_lo
+        assert i_hi >= f_lo
+        assert f_lo < i_hi
+        assert f_lo <= i_hi
+        assert !(i_hi < f_lo)
+        assert !(i_hi <= f_lo)
+
+        let i_neg = Json.decode("-9007199254740993")
+        let f_neg = Json.decode("-9007199254740992.0")
+        assert i_neg < f_neg
+        assert f_neg > i_neg
+
+        let u_max = Json.decode("18446744073709551615")
+        let f_2p64 = Json.decode("18446744073709551616.0")
+        assert u_max < f_2p64
+        assert f_2p64 > u_max
+
+        // 3. SV_F64VEC .contains(NaN) must be false per IEEE 754
+        let nan = 0.0 / 0.0
+        let mut fv: Vec<f64> = Vec.new()
+        fv.push(1.5)
+        fv.push(nan)
+        fv.push(2.5)
+        assert fv.contains(1.5)
+        assert !fv.contains(nan)
+
+        // 4. Vec.resize per-slot CoW isolation + Vec.map/fold closure safety
+        let seed_s = "ab" + "cd"
+        let mut sv: Vec<str> = Vec.new()
+        sv.resize(4, seed_s)
+        sv[0].push_str("!")
+        assert sv[0] == "abcd!"
+        assert sv[1] == "abcd"
+        assert sv[2] == "abcd"
+        assert sv[3] == "abcd"
+        assert seed_s == "abcd"
+
+        let mut nums: Vec<i64> = Vec.new()
+        nums.push(1)
+        nums.push(2)
+        nums.push(3)
+        let mapped = nums.map(|x| x * 10 + 1)
+        assert mapped.len() == 3
+        assert mapped[0] == 11
+        assert mapped[2] == 31
+        let folded = mapped.fold(0, |acc, x| acc + x)
+        assert folded == 63
+
+        // 5. Tape rejection-sampled bounded ranges stay in bounds and work across large spans
+        let mut rng = Tape.new(123456789u64)
+        let mut ti = 0
+        while ti < 64 invariant { ti >= 0 && ti <= 64 } {
+            let r1 = rng.range_i64(-10, 10)
+            assert r1 >= -10 && r1 < 10
+            let r2 = rng.range_inclusive(5, 9)
+            assert r2 >= 5 && r2 <= 9
+            let r3 = rng.range_u64(100u64, 1000u64)
+            assert r3 >= 100u64 && r3 < 1000u64
+            ti += 1
+        }
+
+        // 6. IPv6 URL bracket parsing & case-insensitive HTTP:// scheme
+        let v6_port_err = try {
+            let _ = Net.http_get("HTTP://[::1]:99999/test")
+            false
+        } catch {
+            NetError => true,
+            _ => false,
+        }
+        assert v6_port_err
+    }
+}
+
+test "Round 2: Single-eval is/push_str/mut-writeback, control-flow across try/entrust, and Demonstratio soundness" {
+    // 1. EK_IS evaluates scrutinee exactly once
+    let mut is_hits = 0
+    let mut is_matched = false
+    if r2_make_opt(mut is_hits) is Option.Some(v) && v == 42 {
+        is_matched = true
+    }
+    assert is_matched
+    assert is_hits == 1
+
+    // 2. Self-append push_str(s.slice_bytes(0, n)) without UAF, plus single-eval receiver
+    let mut self_s = "Stone" + "!"
+    self_s.push_str(self_s.slice_bytes(0, 5))
+    assert self_s == "Stone!Stone"
+
+    let mut xs: Vec<str> = Vec.new()
+    xs.push("zero" + "")
+    xs.push("one" + "")
+    xs.push("two" + "")
+    let mut idx_hits = 0
+    xs[r2_next_idx(mut idx_hits)].push_str("_ok")
+    assert idx_hits == 1
+    assert xs[1] == "one_ok"
+
+    // 3. Narrow-width mut argument & single-eval mut writeback on Vec index
+    let mut small: u8 = 5u8
+    r2_add_ten(mut small)
+    assert small == 15u8
+
+    let mut vi: Vec<i64> = Vec.new()
+    vi.push(100)
+    vi.push(200)
+    vi.push(300)
+    let mut wb_hits = 0
+    r2_add_ten(mut vi[r2_next_idx(mut wb_hits)])
+    assert wb_hits == 1
+    assert vi[1] == 210
+
+    // 4. return, break, and continue inside try/catch and ??
+    assert r2_return_in_try(true) == 777
+    assert r2_return_in_try(false) == 888
+    assert r2_return_in_coalesce(true) == 555
+    assert r2_return_in_coalesce(false) == 123
+
+    let mut loop_sum = 0
+    let mut li = 0
+    while li < 10 invariant { li >= 0 && li <= 10 } {
+        li += 1
+        let got = try {
+            if li == 3 { continue }
+            if li == 6 { break }
+            li * 10
+        } catch {
+            _ => -1000,
+        }
+        loop_sum += got
+    }
+    // Adds 10 + 20 + (skip 3) + 40 + 50, then breaks at 6 => 120
+    assert loop_sum == 120
+
+    // 5. entrust steward cleanup on early return, break, and exception unwind
+    entrust { FixedClock(1234) } {
+        assert Clock.now_ms() == 1234
+        assert r2_return_in_entrust() == 42
+        assert Clock.now_ms() == 1234
+
+        let mut bi = 0
+        while bi < 3 invariant { bi >= 0 && bi <= 3 } {
+            bi += 1
+            entrust { FixedClock(5555) } {
+                assert Clock.now_ms() == 5555
+                break
+            }
+        }
+        assert Clock.now_ms() == 1234
+
+        let unwound = try {
+            entrust { FixedClock(6666) } {
+                assert Clock.now_ms() == 6666
+                audit_fail_alpha()
+            }
+        } catch {
+            ErrAlpha => 99,
+            _ => -1,
+        }
+        assert unwound == 99
+        assert Clock.now_ms() == 1234
+    }
+
+    // 6. Demonstratio soundness: u8 wrapping 256 -> 0 is NOT proven nonzero, and && LHS mutation invalidates outer facts
+    let wrap_u8: u8 = 256u8
+    assert wrap_u8 == 0u8
+    let mut d = 7
+    if d > 0 {
+        if r2_bump_zero(mut d) && d > 0 {
+            assert false
+        }
+        assert d == 0
+        let safe_q = if d != 0 { 100 / d } else { -9 }
+        assert safe_q == -9
+    }
+}
+
+test "Round 2: Algebraic effects TLS parallel safety, exception unwind, nested handle, tuple, mut, field/index assign, while" {
+    // 1. Thread-local handler isolation across Parallel.reduce_i64
+    entrust { Parallel } {
+        let total = Parallel.reduce_i64(0, 64, |i| {
+            handle {
+                let a = perform R2Tick.next()
+                let b = perform R2Tick.next()
+                a + b
+            } with {
+                R2Tick.next(resume) => resume(i + 1)
+            }
+        })
+        // Sum_{i=0..63} 2*(i+1) = 2 * (64*65/2) = 4160
+        assert total == 4160
+    }
+
+    // 2. Handler slot restored cleanly when an exception unwinds out of inner handle
+    let outer_ok = handle {
+        let caught = try {
+            handle {
+                let _ = perform R2Tick.next()
+                let _ = audit_fail_alpha()
+                0
+            } with {
+                R2Tick.next(resume) => resume(999)
+            }
+        } catch {
+            ErrAlpha => 1,
+            _ => 0,
+        }
+        assert caught == 1
+        // Outer handler MUST still be active (returns 7, NOT 999 or corrupted)!
+        perform R2Tick.next()
+    } with {
+        R2Tick.next(resume) => resume(7)
+    }
+    assert outer_ok == 7
+
+    // 3. Nested handle + tuple + mut arg + struct field & Vec index assign + while cond & break/continue
+    let mut counter = 0
+    let complex = handle {
+        handle {
+            let mut h = R2Holder { label: "r2", count: 1 }
+            let mut arr: Vec<i64> = Vec.new()
+            arr.push(10)
+            arr.push(20)
+            let pair = (perform R2Tick.next(), perform R2Scale.mul(3))
+            h.count = match pair { (p0, p1) => p0 + p1 }
+            arr[0] = r2_eff_mutate(mut h.count)
+            let mut sum = 0
+            let mut tick_v = 0
+            while { tick_v = perform R2Tick.next(); tick_v <= 6 } {
+                if tick_v == 4 { continue }
+                if tick_v == 6 { break }
+                sum += tick_v
+            }
+            arr[0] + sum
+        } with {
+            R2Scale.mul(x, resume) => resume(x * 10)
+        }
+    } with {
+        R2Tick.next(resume) => {
+            counter += 1
+            resume(counter)
+        }
+    }
+    // pair = (1, 30) -> h.count = 31 -> r2_eff_mutate performs tick (2), h.count = 33 -> arr[0] = 33
+    // while ticks: 3 (sum+=3 -> 3), 4 (continue), 5 (sum+=5 -> 8), 6 (break) => 33 + 8 = 41
+    assert complex == 41
+}
+

@@ -341,6 +341,9 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
         return false
     }
     if (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR {
+        let mut subs = Ptr.null()
+        let mut sub_len: i64 = 0
+        let mut sub_cap: i64 = 0
         if Ptr.target_os() == OS_WINDOWS {
             let pat = rt_alloc(pl + 4)
             Ptr.memcpy(pat, use_path, pl)
@@ -360,35 +363,51 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
                         Ptr.memcpy(sub, use_path, pl)
                         Ptr.write_u8(sub, pl, 92)
                         Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
-                        let _ = of_rm_rf_cstr(sub)
-                        free(sub)
+                        if sub_len >= sub_cap {
+                            let nc = if sub_cap > 0 { sub_cap * 2 } else { 16 }
+                            subs = rt_realloc(subs, nc * 8)
+                            sub_cap = nc
+                        }
+                        Ptr.write_ptr(subs, sub_len * 8, sub)
+                        sub_len += 1
                     }
                     more = FindNextFileA(h, fdata) != 0
                 }
                 let _ = FindClose(h)
             }
-            res = os_rmdir(use_path) == 0
-            if !Ptr.is_null(trimmed) { free(trimmed) }
-            return res
-        }
-        let d = opendir(use_path)
-        if !Ptr.is_null(d) {
-            let d_off = of_posix_dname_off()
-            while true {
-                let ent = of_posix_readdir(d)
-                if Ptr.is_null(ent) { break }
-                let dname = Ptr.add(ent, d_off)
-                if of_is_dot_or_dotdot(dname) { continue }
-                let nl = rt_cstrlen(dname)
-                let sub = rt_alloc(pl + nl + 2)
-                Ptr.memcpy(sub, use_path, pl)
-                Ptr.write_u8(sub, pl, 47)
-                Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
-                let _ = of_rm_rf_cstr(sub)
-                free(sub)
+        } else {
+            let d = opendir(use_path)
+            if !Ptr.is_null(d) {
+                let d_off = of_posix_dname_off()
+                while true {
+                    let ent = of_posix_readdir(d)
+                    if Ptr.is_null(ent) { break }
+                    let dname = Ptr.add(ent, d_off)
+                    if of_is_dot_or_dotdot(dname) { continue }
+                    let nl = rt_cstrlen(dname)
+                    let sub = rt_alloc(pl + nl + 2)
+                    Ptr.memcpy(sub, use_path, pl)
+                    Ptr.write_u8(sub, pl, 47)
+                    Ptr.memcpy(Ptr.add(sub, pl + 1), dname, nl + 1)
+                    if sub_len >= sub_cap {
+                        let nc = if sub_cap > 0 { sub_cap * 2 } else { 16 }
+                        subs = rt_realloc(subs, nc * 8)
+                        sub_cap = nc
+                    }
+                    Ptr.write_ptr(subs, sub_len * 8, sub)
+                    sub_len += 1
+                }
+                let _ = closedir(d)
             }
-            let _ = closedir(d)
         }
+        let mut si: i64 = 0
+        while si < sub_len {
+            let sub = Ptr.read_ptr(subs, si * 8)
+            let _ = of_rm_rf_cstr(sub)
+            free(sub)
+            si += 1
+        }
+        if !Ptr.is_null(subs) { free(subs) }
         res = os_rmdir(use_path) == 0
         if !Ptr.is_null(trimmed) { free(trimmed) }
         return res
@@ -454,11 +473,10 @@ fn of_wait_exit_code(pid: i32) -> i64 {
     let status_buf = Ptr.stack_buf(8)
     Ptr.write_i32(status_buf, 0, 0)
     let mut wr: i32 = -1
-    let mut retries: i64 = 0
-    while retries < 64 {
+    while true {
         wr = waitpid(pid, status_buf, 0)
-        if wr >= 0 { break }
-        retries += 1
+        if wr < 0 && os_posix_is_eintr() { continue }
+        break
     }
     if wr != pid {
         return -1
@@ -604,6 +622,37 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         pos += slen
     }
     Ptr.write_u8(out_buf, pos, 0)
+    if pos > base_pos {
+        let mut scan = base_pos
+        let link_probe = Ptr.stack_buf(16)
+        while scan < pos {
+            while scan < pos && of_is_sep(Ptr.read_u8(out_buf, scan)) {
+                scan += 1
+            }
+            if scan >= pos { break }
+            while scan < pos && !of_is_sep(Ptr.read_u8(out_buf, scan)) {
+                scan += 1
+            }
+            let saved = Ptr.read_u8(out_buf, scan)
+            Ptr.write_u8(out_buf, scan, 0)
+            let mut is_link = false
+            if Ptr.target_os() == OS_WINDOWS {
+                let attrs = GetFileAttributesA(out_buf)
+                if attrs != -1 && (attrs & 1024) != 0 {
+                    is_link = true
+                }
+            } else {
+                if readlink(out_buf, link_probe, 16) >= 0 {
+                    is_link = true
+                }
+            }
+            Ptr.write_u8(out_buf, scan, saved)
+            if is_link {
+                of_throw_cstr(Ptr.cstr("MemFs: symlink escape denied"))
+                return out_buf
+            }
+        }
+    }
     out_buf
 }
 
@@ -1077,6 +1126,7 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
     let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
     if Ptr.target_os() == OS_WINDOWS {
         let pl = rt_cstrlen(rp)
+        if pl <= 0 { return }
         let pat = rt_alloc(pl + 4)
         Ptr.memcpy(pat, rp, pl)
         Ptr.write_u8(pat, pl, 92)
@@ -1205,6 +1255,36 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
     let tmp_k = Ptr.stack_buf(16)
     let sval = Ptr.stack_buf(16)
     let k = of_val_to_cstr(name, tmp_k)
+    if Ptr.target_os() == OS_WINDOWS {
+        let sbuf = Ptr.stack_buf(512)
+        let n = GetEnvironmentVariableA(k, sbuf, 512) as i64
+        if n == 0 {
+            if GetLastError() == 203 {
+                stone_ll_none(out)
+            } else {
+                stone_ll_str_new(sval, Ptr.cstr(""), 0)
+                stone_ll_some(out, sval)
+            }
+            return
+        }
+        if n < 512 {
+            stone_ll_str_new(sval, sbuf, n)
+            stone_ll_some(out, sval)
+            return
+        }
+        let dbuf = rt_alloc(n + 1)
+        let got = GetEnvironmentVariableA(k, dbuf, (n + 1) as i32) as i64
+        if got == 0 && GetLastError() == 203 {
+            free(dbuf)
+            stone_ll_none(out)
+            return
+        }
+        let rlen = if got > n { n } else { got }
+        stone_ll_str_new(sval, dbuf, rlen)
+        free(dbuf)
+        stone_ll_some(out, sval)
+        return
+    }
     let v = getenv(k)
     if Ptr.is_null(v) {
         stone_ll_none(out)
@@ -1552,10 +1632,15 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
         if pipe(pipefd) == 0 {
             let rfd = Ptr.read_i32(pipefd, 0) as i32
             let wfd = Ptr.read_i32(pipefd, 4) as i32
+            os_set_cloexec(rfd)
+            os_set_cloexec(wfd)
             let _ = fflush(Ptr.null())
             let pid = fork()
             if pid == 0 {
                 let _ = close(rfd)
+                if wfd == 1 || wfd == 2 {
+                    let _ = fcntl(wfd, 2, 0)
+                }
                 let _ = dup2(wfd, 1)
                 let _ = dup2(wfd, 2)
                 if wfd != 1 && wfd != 2 {
@@ -1565,21 +1650,21 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
                 _exit(127)
             } else if pid > 0 {
                 let _ = close(wfd)
-                let mut retries: i64 = 0
                 while true {
                     if len + 4096 > cap {
                         cap = cap * 2
                         buf = rt_realloc(buf, cap)
                     }
-                    let n = read(rfd, Ptr.add(buf, len), cap - len - 1)
+                    let mut want = cap - len - 1
+                    if want > 1073741824 { want = 1073741824 }
+                    let n = read(rfd, Ptr.add(buf, len), want)
                     if n > 0 {
                         len += n
-                        retries = 0
                     } else if n == 0 {
                         break
                     } else {
-                        retries += 1
-                        if retries >= 4 { break }
+                        if os_posix_is_eintr() { continue }
+                        break
                     }
                 }
                 let _ = close(rfd)
@@ -1674,21 +1759,31 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
     ((r >> 11u64) as f64) * (1.0 / 9007199254740992.0)
 }
 
+fn of_tape_bounded_u64(t: ptr, span: u64) -> u64 {
+    if span <= 1u64 { return 0u64 }
+    let threshold: u64 = (0u64 - span) % span
+    while true {
+        let r: u64 = stone_ll_tape_next_u64(t) as u64
+        if r >= threshold {
+            return r % span
+        }
+    }
+    0u64
+}
+
 @export fn stone_ll_tape_range_i64(t: ptr, lo: i64, hi: i64) -> i64 {
     if Ptr.is_null(t) || hi <= lo { return lo }
     let span: u64 = (hi as u64) - (lo as u64)
-    let r: u64 = stone_ll_tape_next_u64(t) as u64
-    ((lo as u64) + (r % span)) as i64
+    ((lo as u64) + of_tape_bounded_u64(t, span)) as i64
 }
 
 @export fn stone_ll_tape_range_inclusive(t: ptr, lo: i64, hi: i64) -> i64 {
     if Ptr.is_null(t) || hi <= lo { return lo }
     let diff: u64 = (hi as u64) - (lo as u64)
-    let r: u64 = stone_ll_tape_next_u64(t) as u64
     if diff == 0xFFFFFFFFFFFFFFFFu64 {
-        return r as i64
+        return stone_ll_tape_next_u64(t)
     }
-    ((lo as u64) + (r % (diff + 1u64))) as i64
+    ((lo as u64) + of_tape_bounded_u64(t, diff + 1u64)) as i64
 }
 
 @export fn stone_ll_tape_range_u64(t: ptr, lo: i64, hi: i64) -> i64 {
@@ -1696,14 +1791,12 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
     let uhi: u64 = hi as u64
     if Ptr.is_null(t) || uhi <= ulo { return lo }
     let span: u64 = uhi - ulo
-    let r: u64 = stone_ll_tape_next_u64(t) as u64
-    (ulo + (r % span)) as i64
+    (ulo + of_tape_bounded_u64(t, span)) as i64
 }
 
 @export fn stone_ll_tape_choose_index(t: ptr, n: i64) -> i64 {
     if Ptr.is_null(t) || n <= 1 { return 0 }
-    let r: u64 = stone_ll_tape_next_u64(t) as u64
-    (r % (n as u64)) as i64
+    of_tape_bounded_u64(t, n as u64) as i64
 }
 
 @export fn stone_ll_tape_choose(out: ptr, t: ptr, vec: ptr) {
@@ -1728,7 +1821,7 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
         rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on empty array\n"))
         exit(1)
     }
-    let idx: i64 = ((stone_ll_tape_next_u64(t) as u64) % (len as u64)) as i64
+    let idx: i64 = of_tape_bounded_u64(t, len as u64) as i64
     stone_ll_vec_get_checked(out, vec, idx)
 }
 
@@ -1775,7 +1868,7 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
     let cap = if n > 0 { n } else { 0 }
     let len: i64 = if cap > 0 {
         let cap_u: u64 = (cap as u64) + 1u64
-        ((stone_ll_tape_next_u64(t) as u64) % cap_u) as i64
+        of_tape_bounded_u64(t, cap_u) as i64
     } else {
         0
     }
@@ -1792,7 +1885,7 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
     let buf = rt_alloc(len + 1)
     let mut i: i64 = 0
     while i < len {
-        let idx = ((stone_ll_tape_next_u64(t) as u64) % alen) as i64
+        let idx = of_tape_bounded_u64(t, alen) as i64
         Ptr.write_u8(buf, i, Ptr.read_u8(alpha, idx))
         i += 1
     }

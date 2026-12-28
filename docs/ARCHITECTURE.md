@@ -63,21 +63,21 @@ Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs`, `0` `.c`, `0` `.h`, `0` `
 
 Stone bootstraps without Rust, Cargo, or C files from checked-in pure LLVM 23 IR seeds for **BOTH** the compiler and the pure-Stone runtime:
 
-1. **Compiler Seed (`bootstrap/stonec_seed.ll.gz`)**: `2.0 MB` gzipped (`18,719,606 B` raw, `843` functions), produced directly by `compiler-stone/main.stone`.
-2. **Linux Runtime Seed (`bootstrap/stone_rt_seed.ll.gz`)**: `584 KB` gzipped (`4,130,927 B` raw, `910` functions), produced directly from `runtime/rt.stone` (`--no-runtime`).
+1. **Compiler Seed (`bootstrap/stonec_seed.ll.gz`)**: `2.1 MB` gzipped (`20,175,714 B` raw, `859` functions), produced directly by `compiler-stone/main.stone`.
+2. **Linux Runtime Seed (`bootstrap/stone_rt_seed.ll.gz`)**: `603 KB` gzipped (`4,255,298 B` raw, `928` functions), produced directly from `runtime/rt.stone` (`--no-runtime`).
 3. **Cross-OS Runtime Seeds** (all cross-compiled & OS-import verified via `llvm-as`/`llvm-link`/`opt`/`llc` to native Mach-O / COFF `.obj`):
-   - `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`580 KB` gz, `aarch64-apple-darwin`, `61` clean `libSystem` imports)
-   - `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`584 KB` gz, `x86_64-apple-darwin`, `61` clean `libSystem` + `$INODE64` imports)
-   - `bootstrap/stone_rt_seed_windows.ll.gz` (`589 KB` gz, `x86_64-pc-windows-msvc`, `66` clean UCRT/Kernel32/Advapi32/Winsock2 imports, `0` POSIX leaks)
+   - `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`598 KB` gz, `aarch64-apple-darwin`, `63` clean `libSystem` imports)
+   - `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`603 KB` gz, `x86_64-apple-darwin`, `62` clean `libSystem` + `$INODE64` imports)
+   - `bootstrap/stone_rt_seed_windows.ll.gz` (`608 KB` gz, `x86_64-pc-windows-msvc`, `71` clean UCRT/Kernel32/Advapi32/Winsock2 imports, `0` POSIX leaks)
 4. **Stage 1 → Stage 2 → Stage 3 Identity Check**: `bootstrap/build-standalone.sh` (or `bootstrap\build-standalone.ps1` on Windows 11) links `seed.ll` + the OS runtime seed with `llvm-as` / `llvm-link` / `opt -O3` / `llc` into `stone-stage1`, then compiles both `compiler-stone/main.stone` and `runtime/rt.stone` (`--no-runtime`) through Stage 2 and Stage 3 and verifies `0 B` diff across all six IR artifacts:
 
 ```text
-4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  seed.ll      (18,719,606 B, 843 fns)
-4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  stage2.ll    (18,719,606 B, 843 fns)
-4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  stage3.ll    (18,719,606 B, 843 fns)
-83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  rt_seed.ll   (4,130,927 B, 910 fns)
-83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  stage2_rt.ll (4,130,927 B, 910 fns)
-83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  stage3_rt.ll (4,130,927 B, 910 fns)
+2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  seed.ll      (20,175,714 B, 859 fns)
+2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage2.ll    (20,175,714 B, 859 fns)
+2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage3.ll    (20,175,714 B, 859 fns)
+3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  rt_seed.ll   (4,255,298 B, 928 fns)
+3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage2_rt.ll (4,255,298 B, 928 fns)
+3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage3_rt.ll (4,255,298 B, 928 fns)
 ```
 
 The final stripped `bootstrap/bin/stone` binary is **`4.9 MB`** (`9.2×` smaller than `blood 0.0.20` at `45.0 MB`). Full zero-Rust, zero-C verification runs via `sh bootstrap/build-standalone.sh`, and `bash compiler-stone/bootstrap.sh` executes all `8/8` stages (DOUBLE fixed point, compiler + core tests, multi-file LLVM app, `201 B` `wasm32`, 5 zero-LLVM native targets, and `ports/stone-kicad/`).

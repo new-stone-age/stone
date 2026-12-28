@@ -70,7 +70,10 @@ try {
     & $Stage1 check --no-cache $Src; if ($LASTEXITCODE -ne 0) { throw "stage1 check failed" }
     & $Stage1 emit-llvm --no-runtime --target $TargetTriple $RtSrc $Stage2RtLl; if ($LASTEXITCODE -ne 0) { throw "stage1 emit-llvm runtime failed" }
     & $Stage1 emit-llvm --target $TargetTriple $Src $Stage2Ll; if ($LASTEXITCODE -ne 0) { throw "stage1 emit-llvm failed" }
-    New-Item -ItemType Directory -Path (Split-Path -Parent $OutBin) -Force | Out-Null
+    $OutDir = Split-Path -Parent $OutBin
+    if (-not [string]::IsNullOrWhiteSpace($OutDir)) {
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    }
     Invoke-LlvmLinkExe $Stage2Ll $Stage2RtLl $OutBin $TmpDir
     & $OutBin version; if ($LASTEXITCODE -ne 0) { throw "stage2 version failed" }
 

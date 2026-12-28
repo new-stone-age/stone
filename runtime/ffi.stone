@@ -194,7 +194,10 @@ pub extern "C" {
     fn _longjmp(env: ptr, val: i32)
     fn fflush(stream: ptr) -> i32
     fn getrandom(buf: ptr, buflen: i64, flags: i32) -> i64
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32
+    fn __errno_location() -> ptr
     // macOS Darwin libSystem additions
+    fn __error() -> ptr
     fn arc4random_buf(buf: ptr, nbytes: i64)
     fn _NSGetExecutablePath(buf: ptr, bufsize: ptr) -> i32
     fn darwin_stat64(path: ptr, buf: ptr) -> i32
@@ -234,6 +237,9 @@ pub extern "C" {
     fn ReadFile(h: ptr, buf: ptr, n: i32, got: ptr, ov: ptr) -> i32
     fn GetStdHandle(nstd: i32) -> ptr
     fn GetFileAttributesA(path: ptr) -> i32
+    fn SetEnvironmentVariableA(name: ptr, val: ptr) -> i32
+    fn GetEnvironmentVariableA(name: ptr, buf: ptr, size: i32) -> i32
+    fn GetLastError() -> i32
     fn SystemFunction036(buf: ptr, len: i32) -> u8
     fn CertOpenSystemStoreA(hprov: ptr, store_name: ptr) -> ptr
     fn CertEnumCertificatesInStore(hstore: ptr, prev_ctx: ptr) -> ptr
@@ -422,22 +428,49 @@ pub fn os_close(fd: i32) -> i32 {
     close(fd)
 }
 
+pub fn os_posix_is_eintr() -> bool {
+    if Ptr.target_os() == OS_WINDOWS { return false }
+    if Ptr.target_os() == OS_MACOS {
+        let ep = __error()
+        return !Ptr.is_null(ep) && Ptr.read_i32(ep, 0) == 4
+    }
+    let ep = __errno_location()
+    !Ptr.is_null(ep) && Ptr.read_i32(ep, 0) == 4
+}
+
+pub fn os_set_cloexec(fd: i32) {
+    if Ptr.target_os() == OS_WINDOWS { return }
+    if fd >= 0 {
+        let _ = fcntl(fd, 2, 1)
+    }
+}
+
 pub fn os_read(fd: i32, buf: ptr, count: i64) -> i64 {
     if count <= 0 { return 0 }
+    let chunk = if count > 1073741824 { 1073741824 } else { count }
     if Ptr.target_os() == OS_WINDOWS {
-        let chunk = if count > 1073741824 { 1073741824 } else { count }
         return _read(fd, buf, chunk as i32) as i64
     }
-    read(fd, buf, count)
+    while true {
+        let r = read(fd, buf, chunk)
+        if r < 0 && os_posix_is_eintr() { continue }
+        return r
+    }
+    -1
 }
 
 pub fn os_write(fd: i32, buf: ptr, count: i64) -> i64 {
     if count <= 0 { return 0 }
+    let chunk = if count > 1073741824 { 1073741824 } else { count }
     if Ptr.target_os() == OS_WINDOWS {
-        let chunk = if count > 1073741824 { 1073741824 } else { count }
         return _write(fd, buf, chunk as i32) as i64
     }
-    write(fd, buf, count)
+    while true {
+        let w = write(fd, buf, chunk)
+        if w < 0 && os_posix_is_eintr() { continue }
+        return w
+    }
+    -1
 }
 
 pub fn os_lseek(fd: i32, off: i64, whence: i32) -> i64 {
@@ -491,7 +524,13 @@ pub fn os_getpid() -> i32 {
 
 pub fn os_setenv(k: ptr, v: ptr) {
     if Ptr.target_os() == OS_WINDOWS {
-        let _ = _putenv_s(k, v)
+        if Ptr.is_null(v) || Ptr.read_u8(v, 0) == 0 {
+            let _ = _putenv_s(k, Ptr.cstr(""))
+            let _ = SetEnvironmentVariableA(k, Ptr.cstr(""))
+        } else {
+            let _ = _putenv_s(k, v)
+            let _ = SetEnvironmentVariableA(k, v)
+        }
         return
     }
     let _ = setenv(k, v, 1)
@@ -501,7 +540,25 @@ pub fn os_setenv(k: ptr, v: ptr) {
 pub fn os_stat_info(path: ptr, out_info: ptr) -> bool {
     if Ptr.target_os() == OS_WINDOWS {
         let st = Ptr.stack_buf(64)
-        if _stat64(path, st) != 0 { return false }
+        let mut use_p = path
+        let mut tmp_p = Ptr.null()
+        let mut pl = rt_cstrlen(path)
+        let orig_pl = pl
+        while pl > 1 {
+            let last = Ptr.read_u8(path, pl - 1)
+            if last != 47 && last != 92 { break }
+            if pl == 3 && Ptr.read_u8(path, 1) == 58 { break }
+            pl -= 1
+        }
+        if pl != orig_pl {
+            tmp_p = rt_alloc(pl + 1)
+            Ptr.memcpy(tmp_p, path, pl)
+            Ptr.write_u8(tmp_p, pl, 0)
+            use_p = tmp_p
+        }
+        let rc = _stat64(use_p, st)
+        if !Ptr.is_null(tmp_p) { free(tmp_p) }
+        if rc != 0 { return false }
         Ptr.write_i64(out_info, 0, Ptr.read_u16(st, 6))
         Ptr.write_i64(out_info, 8, Ptr.read_i64(st, 24))
         Ptr.write_i64(out_info, 16, Ptr.read_i64(st, 40) * 1000000000)
@@ -604,9 +661,13 @@ pub fn os_sleep_ms(ms: i64) {
         return
     }
     let req = Ptr.stack_buf(16)
+    let rem = Ptr.stack_buf(16)
     Ptr.write_i64(req, 0, ms / 1000)
     Ptr.write_i64(req, 8, (ms % 1000) * 1000000)
-    let _ = nanosleep(req, Ptr.null())
+    while nanosleep(req, rem) != 0 && os_posix_is_eintr() {
+        Ptr.write_i64(req, 0, Ptr.read_i64(rem, 0))
+        Ptr.write_i64(req, 8, Ptr.read_i64(rem, 8))
+    }
 }
 
 pub fn os_sock_ensure_init() {
@@ -721,21 +782,21 @@ pub fn os_sock_connect(s: i64, addr: ptr, addrlen: i32) -> i32 {
 
 pub fn os_sock_send(s: i64, buf: ptr, len: i64, nosignal: bool) -> i64 {
     if len <= 0 { return 0 }
+    let chunk = if len > 1073741824 { 1073741824 } else { len }
     if Ptr.target_os() == OS_WINDOWS {
-        let chunk = if len > 1073741824 { 1073741824 } else { len }
         return win_send(s, buf, chunk as i32, 0) as i64
     }
     let flags: i32 = if nosignal && Ptr.target_os() == OS_LINUX { 16384 } else { 0 }
-    send(s as i32, buf, len, flags)
+    send(s as i32, buf, chunk, flags)
 }
 
 pub fn os_sock_recv(s: i64, buf: ptr, len: i64) -> i64 {
     if len <= 0 { return 0 }
+    let chunk = if len > 1073741824 { 1073741824 } else { len }
     if Ptr.target_os() == OS_WINDOWS {
-        let chunk = if len > 1073741824 { 1073741824 } else { len }
         return win_recv(s, buf, chunk as i32, 0) as i64
     }
-    recv(s as i32, buf, len, 0)
+    recv(s as i32, buf, chunk, 0)
 }
 
 pub fn os_sock_close(s: i64) {

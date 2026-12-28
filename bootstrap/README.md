@@ -4,12 +4,12 @@ Build, verify, and run Stone's **100% pure self-hosted compiler (`stone` v0.2.0,
 
 ## Contents
 
-- [`stonec_seed.ll.gz`](stonec_seed.ll.gz) — Deterministic pure LLVM 23 IR compiler seed (`2.0 MB` gzipped, `18,719,606 B` raw, `843` functions), emitted directly by `compiler-stone/main.stone` and bit-for-bit identical to Stage 2 & Stage 3 (`seed.ll == stage2.ll == stage3.ll`).
-- [`stone_rt_seed.ll.gz`](stone_rt_seed.ll.gz) — Deterministic pure LLVM 23 IR Linux x86-64 runtime seed (`584 KB` gzipped, `4,130,927 B` raw, `910` functions), emitted directly from the 14 pure-Stone freestanding modules (`runtime/rt.stone`, `--no-runtime`) and bit-for-bit identical to Stage 2 & Stage 3 (`rt_seed.ll == stage2_rt.ll == stage3_rt.ll`).
-- [`stone_rt_seed_linux_arm64.ll.gz`](stone_rt_seed_linux_arm64.ll.gz) — Cross-compiled & OS-import verified Linux ARM64 runtime seed (`580 KB` gzipped, `4,099,652 B` raw, `aarch64-unknown-linux-gnu`, native ELF `.o` verified via `llvm-as`/`opt`/`llc`).
-- [`stone_rt_seed_macos_arm64.ll.gz`](stone_rt_seed_macos_arm64.ll.gz) — Cross-compiled & OS-import verified macOS Apple Silicon runtime seed (`580 KB` gzipped, `4,097,935 B` raw, `aarch64-apple-darwin`, variadic `@open` + clean `libSystem` imports, native Mach-O `.o` verified via `llvm-as`/`opt`/`llc`).
-- [`stone_rt_seed_macos_x64.ll.gz`](stone_rt_seed_macos_x64.ll.gz) — Cross-compiled & OS-import verified macOS x86-64 runtime seed (`584 KB` gzipped, `4,129,270 B` raw, `x86_64-apple-darwin`, clean `libSystem` + `$INODE64` imports, native Mach-O `.o` verified via `llvm-as`/`opt`/`llc`).
-- [`stone_rt_seed_windows.ll.gz`](stone_rt_seed_windows.ll.gz) — Cross-compiled & OS-import verified Windows 11 runtime seed (`589 KB` gzipped, `4,154,794 B` raw, `x86_64-pc-windows-msvc`, clean UCRT/Kernel32/Advapi32/Crypt32/Winsock2 imports, `0` POSIX leaks, native COFF `.obj` verified via `llvm-as`/`opt`/`llc`).
+- [`stonec_seed.ll.gz`](stonec_seed.ll.gz) — Deterministic pure LLVM 23 IR compiler seed (`2.1 MB` gzipped, `20,175,714 B` raw, `859` functions), emitted directly by `compiler-stone/main.stone` and bit-for-bit identical to Stage 2 & Stage 3 (`seed.ll == stage2.ll == stage3.ll`).
+- [`stone_rt_seed.ll.gz`](stone_rt_seed.ll.gz) — Deterministic pure LLVM 23 IR Linux x86-64 runtime seed (`603 KB` gzipped, `4,255,298 B` raw, `928` functions), emitted directly from the 14 pure-Stone freestanding modules (`runtime/rt.stone`, `--no-runtime`) and bit-for-bit identical to Stage 2 & Stage 3 (`rt_seed.ll == stage2_rt.ll == stage3_rt.ll`).
+- [`stone_rt_seed_linux_arm64.ll.gz`](stone_rt_seed_linux_arm64.ll.gz) — Cross-compiled & OS-import verified Linux ARM64 runtime seed (`598 KB` gzipped, `4,099,652 B` raw, `aarch64-unknown-linux-gnu`, native ELF `.o` verified via `llvm-as`/`opt`/`llc`).
+- [`stone_rt_seed_macos_arm64.ll.gz`](stone_rt_seed_macos_arm64.ll.gz) — Cross-compiled & OS-import verified macOS Apple Silicon runtime seed (`598 KB` gzipped, `4,097,935 B` raw, `aarch64-apple-darwin`, variadic `@open` + clean `libSystem` imports, native Mach-O `.o` verified via `llvm-as`/`opt`/`llc`).
+- [`stone_rt_seed_macos_x64.ll.gz`](stone_rt_seed_macos_x64.ll.gz) — Cross-compiled & OS-import verified macOS x86-64 runtime seed (`603 KB` gzipped, `4,129,270 B` raw, `x86_64-apple-darwin`, clean `libSystem` + `$INODE64` imports, native Mach-O `.o` verified via `llvm-as`/`opt`/`llc`).
+- [`stone_rt_seed_windows.ll.gz`](stone_rt_seed_windows.ll.gz) — Cross-compiled & OS-import verified Windows 11 runtime seed (`608 KB` gzipped, `4,154,794 B` raw, `x86_64-pc-windows-msvc`, clean UCRT/Kernel32/Advapi32/Crypt32/Winsock2 imports, `0` POSIX leaks, native COFF `.obj` verified via `llvm-as`/`opt`/`llc`).
 - [`build-standalone.sh`](build-standalone.sh) — Zero-Rust, Zero-C 5-step POSIX `sh` LLVM 23 bootstrap for **Linux and macOS** (DOUBLE 3-way LLVM 23 fixed-point proof + direct LLVM/Wasm32 + zero-LLVM x86-64 ELF64, PE32+, and Mach-O verification).
 - [`build-standalone.ps1`](build-standalone.ps1) — Zero-Rust, Zero-C PowerShell LLVM bootstrap for **Windows 11**.
 - [`stone-standalone`](stone-standalone) — Direct wrapper forwarding to `bootstrap/bin/stone`.
@@ -48,10 +48,10 @@ powershell -ExecutionPolicy Bypass -File bootstrap\build-standalone.ps1
 Every bootstrap run verifies bit-for-bit LLVM 23 IR identity (`0 B` diff) for **BOTH** the compiler AND the runtime, with OS system libraries (`libc`/`libm`/`libpthread` on Linux, `libSystem` on macOS, UCRT/Kernel32/Advapi32/Winsock2 on Windows 11) called directly via `extern "C"` and compile-time `Ptr.target_os()` / `Ptr.target_arch()` branch pruning:
 
 ```text
-4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  seed.ll      (18,719,606 B, 843 fns)
-4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  stage2.ll    (18,719,606 B, 843 fns)
-4267a66f96e5d2111238d5fd2fe6e7bd536f9441c6de36e071c0f83512ad3bd8  stage3.ll    (18,719,606 B, 843 fns)
-83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  rt_seed.ll   (4,130,927 B, 910 fns)
-83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  stage2_rt.ll (4,130,927 B, 910 fns)
-83a6ef9179bff64d625d81b7299d23029cdb82cbda17b33b60086a7bccf91f27  stage3_rt.ll (4,130,927 B, 910 fns)
+2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  seed.ll      (20,175,714 B, 859 fns)
+2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage2.ll    (20,175,714 B, 859 fns)
+2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage3.ll    (20,175,714 B, 859 fns)
+3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  rt_seed.ll   (4,255,298 B, 928 fns)
+3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage2_rt.ll (4,255,298 B, 928 fns)
+3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage3_rt.ll (4,255,298 B, 928 fns)
 ```

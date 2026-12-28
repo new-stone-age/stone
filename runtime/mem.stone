@@ -91,6 +91,10 @@ fn mm_gc_wl() -> ptr {
     Ptr.global_slot("mm_gc_wl", 24)
 }
 
+fn mm_gc_unlinked() -> ptr {
+    Ptr.global_slot("mm_gc_unlinked", 24)
+}
+
 fn mm_cli_args() -> ptr {
     Ptr.global_slot("mm_cli_args", 16)
 }
@@ -466,6 +470,24 @@ fn mm_gc_mark_obj(obj: ptr) {
     if Ptr.is_null(obj) { return }
     if Ptr.read_u8(obj, HDR_MARKED) != 0 { return }
     Ptr.write_u8(obj, HDR_MARKED, 1)
+    if Ptr.read_u8(obj, HDR_LINKED) == 0 {
+        let ul = mm_gc_unlinked()
+        let ulen = Ptr.read_i64(ul, MM_STK_TOP)
+        let ucap = Ptr.read_i64(ul, MM_STK_CAP)
+        let mut udata = Ptr.read_ptr(ul, MM_STK_DATA)
+        if ulen >= ucap {
+            let new_ucap = if ucap > 0 { ucap * 2 } else { 256 }
+            udata = if Ptr.is_null(udata) {
+                rt_alloc(new_ucap * 8)
+            } else {
+                rt_realloc(udata, new_ucap * 8)
+            }
+            Ptr.write_ptr(ul, MM_STK_DATA, udata)
+            Ptr.write_i64(ul, MM_STK_CAP, new_ucap)
+        }
+        Ptr.write_ptr(udata, ulen * 8, obj)
+        Ptr.write_i64(ul, MM_STK_TOP, ulen + 1)
+    }
     let kind = Ptr.read_u8(obj, HDR_KIND)
     if kind == GC_STR || kind == GC_BYTES || kind == GC_RANGE || kind == GC_F64VEC || kind == GC_I64VEC || kind == GC_PODVEC {
         return
@@ -600,8 +622,7 @@ fn mm_clone_bytes(out: ptr, src_obj: ptr) {
     Ptr.write_i64(nb, BUF_LEN, len)
     Ptr.write_i64(nb, BUF_CAP, cap)
     Ptr.write_u8(nb, BYTES_MMAP, 0)
-    Ptr.write_i64(nb, HDR_BYTES, BYTES_SIZE + cap)
-    stone_ll_gc_track_bytes(cap)
+    stone_ll_gc_adjust_bytes(nb, 0, BYTES_SIZE + cap)
     rt_val_set_ptr(out, SV_BYTES, nb)
 }
 
@@ -620,8 +641,7 @@ fn mm_clone_i64vec(out: ptr, src_obj: ptr) {
     Ptr.write_ptr(nv, BUF_DATA, ndata)
     Ptr.write_i64(nv, BUF_LEN, len)
     Ptr.write_i64(nv, BUF_CAP, cap)
-    Ptr.write_i64(nv, HDR_BYTES, BUF_SIZE + bytes)
-    stone_ll_gc_track_bytes(bytes)
+    stone_ll_gc_adjust_bytes(nv, 0, BUF_SIZE + bytes)
     rt_val_set_ptr(out, SV_I64VEC, nv)
 }
 
@@ -640,8 +660,7 @@ fn mm_clone_f64vec(out: ptr, src_obj: ptr) {
     Ptr.write_ptr(nv, BUF_DATA, ndata)
     Ptr.write_i64(nv, BUF_LEN, len)
     Ptr.write_i64(nv, BUF_CAP, cap)
-    Ptr.write_i64(nv, HDR_BYTES, BUF_SIZE + bytes)
-    stone_ll_gc_track_bytes(bytes)
+    stone_ll_gc_adjust_bytes(nv, 0, BUF_SIZE + bytes)
     rt_val_set_ptr(out, SV_F64VEC, nv)
 }
 
@@ -666,8 +685,7 @@ fn mm_clone_podvec(out: ptr, src_obj: ptr) {
     Ptr.write_ptr(np, POD_DATA, ndata)
     Ptr.write_i64(np, POD_LEN, len)
     Ptr.write_i64(np, POD_CAP, cap)
-    Ptr.write_i64(np, HDR_BYTES, POD_SIZE + bytes)
-    stone_ll_gc_track_bytes(bytes)
+    stone_ll_gc_adjust_bytes(np, 0, POD_SIZE + bytes)
     rt_val_set_ptr(out, SV_PODVEC, np)
 }
 
@@ -689,8 +707,7 @@ fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
     Ptr.write_ptr(nv, BUF_DATA, ndata)
     Ptr.write_i64(nv, BUF_LEN, len)
     Ptr.write_i64(nv, BUF_CAP, cap)
-    Ptr.write_i64(nv, HDR_BYTES, BUF_SIZE + bytes)
-    stone_ll_gc_track_bytes(bytes)
+    stone_ll_gc_adjust_bytes(nv, 0, BUF_SIZE + bytes)
     rt_val_set_ptr(out, SV_VEC, nv)
     ndata
 }
@@ -740,10 +757,11 @@ fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
 
 @export fn stone_ll_gc_adjust_bytes(obj: ptr, old_bytes: i64, new_bytes: i64) {
     if Ptr.is_null(obj) { return }
+    let prev_bytes = Ptr.read_i64(obj, HDR_BYTES)
     let nb = if new_bytes < HDR_SIZE { HDR_SIZE } else { new_bytes }
     Ptr.write_i64(obj, HDR_BYTES, nb)
-    if Ptr.read_u8(obj, HDR_LINKED) != 0 && nb != old_bytes {
-        stone_ll_gc_track_bytes(nb - old_bytes)
+    if Ptr.read_u8(obj, HDR_LINKED) != 0 && nb != prev_bytes {
+        stone_ll_gc_track_bytes(nb - prev_bytes)
     }
 }
 
@@ -1052,6 +1070,21 @@ fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
         }
         cur = next
     }
+    // Clear HDR_MARKED on all marked unlinked objects so subsequent GC cycles traverse them!
+    let ul = mm_gc_unlinked()
+    let ulen = Ptr.read_i64(ul, MM_STK_TOP)
+    let udata = Ptr.read_ptr(ul, MM_STK_DATA)
+    if !Ptr.is_null(udata) {
+        let mut ui: i64 = 0
+        while ui < ulen {
+            let uobj = Ptr.read_ptr(udata, ui * 8)
+            if !Ptr.is_null(uobj) {
+                Ptr.write_u8(uobj, HDR_MARKED, 0)
+            }
+            ui += 1
+        }
+    }
+    Ptr.write_i64(ul, MM_STK_TOP, 0)
     Ptr.atomic_store_i64(Ptr.add(st, MM_GC_BYTES), surviving_bytes)
     Ptr.write_i64(st, MM_GC_OBJS, surviving_objs)
     let doubled = if surviving_bytes > 4611686018427387903 { 9223372036854775807 } else { surviving_bytes * 2 }
