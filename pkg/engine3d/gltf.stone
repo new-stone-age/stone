@@ -1,0 +1,382 @@
+/// Solstice's portable Blender exchange profile. One baked, indexed triangle
+/// primitive per GLB. Positions, normals, and tangents are float32. Optional
+/// colour and _PART attributes modulate pigment and drive local animation.
+/// The reader knows nothing about filenames or the landscape. It validates
+/// the whole asset before handing off any byte range to the graphics driver.
+use png
+use jpeg
+
+pub struct Accessor {
+    pub offset: i64,
+    pub stride: i64,
+    pub count: i64,
+    pub width: i64,
+    pub component: i64,
+    pub normalized: bool,
+}
+
+pub struct PbrFactors {
+    pub red: f64, pub green: f64, pub blue: f64, pub alpha: f64,
+    pub rough: f64, pub metallic: f64, pub occlusion: f64, pub normal: f64,
+}
+
+pub fn white_material() -> PbrFactors {
+    PbrFactors { red: 1.0,green: 1.0,blue: 1.0,alpha: 1.0,
+                 rough: 1.0,metallic: 1.0,occlusion: 1.0,normal: 1.0 }
+}
+
+pub struct Glb {
+    pub factors: PbrFactors,
+    pub binary: Bytes,
+    pub streams: Vec<Accessor>,
+    pub indices: Accessor,
+    pub pigment: Pixels,
+    pub normal: Pixels,
+    pub orm: Pixels,
+    pub occlusion: Pixels,
+    pub cutoff: f64,
+}
+
+// Json.decode returns heterogeneous Stone values. Re-encode just the child
+// being visited. This keeps array/object access typed without relying on
+// physical JSON order, whitespace, or a text search for property names.
+fn member(json: str, key: str) -> str {
+    if !json.starts_with("{") { return "" }
+    let obj = Json.decode(json)
+    match obj.get(key) { .Some(value) => Json.encode(value), _ => "" }
+}
+
+fn elements(json: str) -> Vec<str> {
+    let mut items: Vec<str> = Vec.new()
+    if json.starts_with("[") {
+        let a = Json.decode(json)
+        let n = a.len().to_i64()
+        let mut i = 0
+        while i < n {
+            items.push(Json.encode(a[i]))
+            i += 1
+        }
+    }
+    items
+}
+
+fn item(items: Vec<str>, index: i64) -> str {
+    if index < 0 || index >= items.len().to_i64() { "" } else { items[index] }
+}
+
+// Byte counts and indices must be exact, non-negative integers. Limit every
+// scalar to u32 so multiplying a count by a stride cannot overflow an i64.
+fn unsigned(json: str, absent: i64) -> i64 {
+    let n = json.len().to_i64()
+    if n == 0 { return absent }
+    if n > 10 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < n {
+        let ch = json.byte(i).to_i64()
+        if ch < 48 || ch > 57 { return -1 }
+        v = v*10+ch-48
+        i += 1
+    }
+    if v > 4294967295 { -1 } else { v }
+}
+
+fn field(json: str, key: str, absent: i64) -> i64 {
+    unsigned(member(json,key),absent)
+}
+
+fn span(buffer_view: str, size: i64) -> Result<(i64,i64),str> {
+    let start = field(buffer_view,"byteOffset",0)
+    let bytes = field(buffer_view,"byteLength",-1)
+    if field(buffer_view,"buffer",-1) != 0 || start < 0 || bytes < 1 || start+bytes > size {
+        return .Err("GLB bufferView outside BIN")
+    }
+    .Ok((start,bytes))
+}
+
+fn no_stream() -> Accessor {
+    Accessor { offset: 0, stride: 0, count: 0, width: 0, component: 0, normalized: false }
+}
+
+fn stream(acc: str, views: Vec<str>, size: i64, semantic: str) -> Result<Accessor,str> {
+    if acc.is_empty() || !member(acc,"sparse").is_empty() { return .Err("Missing or sparse "+semantic) }
+    let component = field(acc,"componentType",-1)
+    let count = field(acc,"count",-1)
+    let shape = member(acc,"type")
+    let width = if shape == "\"SCALAR\"" { 1 } else if shape == "\"VEC2\"" { 2 }
+        else if shape == "\"VEC3\"" { 3 } else if shape == "\"VEC4\"" { 4 } else { 0 }
+    let bpc = if component == 5121 { 1 } else if component == 5123 { 2 }
+        else if component == 5125 || component == 5126 { 4 } else { 0 }
+    let norm = member(acc,"normalized") == "true"
+    let buffer_view = item(views,field(acc,"bufferView",-1))
+    let (start,bytes) = span(buffer_view,size)?
+    let off = field(acc,"byteOffset",0)
+    let stride = field(buffer_view,"byteStride",width*bpc)
+    let indexing = semantic == "indices"
+    if count < 1 || count > 4194304 || width == 0 || bpc == 0 || off < 0 ||
+       stride < width*bpc || stride > 252 || stride % bpc != 0 || (start+off) % bpc != 0 ||
+       off+(count-1)*stride+width*bpc > bytes {
+        return .Err("Invalid glTF range for "+semantic)
+    }
+    if indexing {
+        if component == 5126 || norm || width != 1 || stride != bpc || count%3 != 0 {
+            return .Err("Only packed unsigned triangle indices are supported")
+        }
+    } else if semantic == "COLOR_0" || semantic == "TEXCOORD_0" {
+        let valid_width = if semantic == "COLOR_0" { width == 3 || width == 4 } else { width == 2 }
+        let valid_type = if component == 5126 { !norm } else { norm && bpc <= 2 }
+        if !valid_width || !valid_type {
+            return .Err("Invalid "+semantic)
+        }
+    } else {
+        let expected = if semantic == "_PART" { 1 }
+            else if semantic == "TANGENT" { 4 } else { 3 }
+        if width != expected || component != 5126 || norm { return .Err("Expected float "+semantic) }
+    }
+    .Ok(Accessor { offset: start+off, stride: stride, count: count, width: width,
+                   component: component, normalized: norm })
+}
+
+fn valid_indices(binary: Bytes, indices: Accessor, vertices: i64) -> bool {
+    // stream() proved the entire index range lies in the buffer.
+    let p = Ptr.from_i64(binary.as_ptr())
+    let mut pos = indices.offset
+    let end = pos+indices.stride*indices.count
+    while pos < end {
+        let idx = if indices.stride == 1 { Ptr.read_u8(p,pos) }
+            else if indices.stride == 2 { Ptr.read_u16(p,pos) } else { Ptr.read_u32(p,pos) }
+        if idx >= vertices { return false }
+        pos += indices.stride
+    }
+    true
+}
+
+fn flat_map(normal: bool) -> Pixels {
+    let mut data = Bytes.new()
+    data.push_i32_le(if normal { 0xffff8080 } else { 0xffffffff })
+    Pixels { width: 1, height: 1, channels: 4, data: data }
+}
+
+fn texture_pixels(info: str, textures: Vec<str>, images: Vec<str>, views: Vec<str>,
+                  bin: Bytes, normal: bool) -> Result<Pixels,str> {
+    if info.is_empty() { return .Ok(flat_map(normal)) }
+    if field(info,"texCoord",0) != 0 { return .Err("Material must use UV0") }
+    let tex = item(textures,field(info,"index",-1))
+    let source = item(images,field(tex,"source",-1))
+    let mime = member(source,"mimeType")
+    let buffer_view = item(views,field(source,"bufferView",-1))
+    let (off,len) = span(buffer_view,bin.len().to_i64())?
+    if mime == "\"image/png\"" { return png_decode(bin.slice(off,off+len)) }
+    if mime == "\"image/jpeg\"" { return jpeg_decode(bin.slice(off,off+len)) }
+    .Err("Use embedded PNG or baseline JPEG")
+}
+
+fn factor(raw: str, fallback: f64, bounded: bool) -> Result<f64,str> {
+    if raw.is_empty() { return .Ok(fallback) }
+    let c = raw.byte(0).to_i64()
+    if c != 45 && (c < 48 || c > 57) { return .Err("Invalid material factor") }
+    let value = Json.decode(raw).to_f64()
+    if bounded && (value < 0.0 || value > 1.0) { return .Err("Factor outside unit range") }
+    .Ok(value)
+}
+
+fn material_factors(mat: str, pbr: str) -> Result<PbrFactors,str> {
+    let mut f = white_material()
+    let colour = member(pbr,"baseColorFactor")
+    if !colour.is_empty() {
+        let v = elements(colour)
+        if v.len().to_i64() != 4 { return .Err("Expected RGBA baseColorFactor") }
+        f.red = factor(v[0],1.0,true)?
+        f.green = factor(v[1],1.0,true)?
+        f.blue = factor(v[2],1.0,true)?
+        f.alpha = factor(v[3],1.0,true)?
+    }
+    f.rough = factor(member(pbr,"roughnessFactor"),1.0,true)?
+    f.metallic = factor(member(pbr,"metallicFactor"),1.0,true)?
+    f.occlusion = factor(member(member(mat,"occlusionTexture"),"strength"),1.0,true)?
+    f.normal = factor(member(member(mat,"normalTexture"),"scale"),1.0,false)?
+    .Ok(f)
+}
+
+pub fn decode_glb(bytes: Bytes) -> Result<Glb,str> {
+    decode_glb_detail(bytes,false)
+}
+
+/// The optional primitive extra names an ordinary glTF index accessor. All
+/// vertex attributes and materials stay shared with the full mesh.
+pub fn decode_glb_detail(bytes: Bytes, reduced: bool) -> Result<Glb,str> {
+    let n = bytes.len().to_i64()
+    if n < 36 || n > 67108864 || bytes.read_u32_le(0) != 0x46546c67 ||
+       bytes.read_u32_le(4) != 2 || bytes.read_u32_le(8) != n || bytes.read_u32_le(16) != 0x4e4f534a {
+        return .Err("Expected glTF 2.0 binary header")
+    }
+    let len = bytes.read_u32_le(12)
+    let off = 20+len
+    if len < 4 || len > 262144 || len%4 != 0 || off+8 > n ||
+       bytes.read_u32_le(off+4) != 0x004e4942 || bytes.read_u32_le(off) != n-off-8 || n%4 != 0 {
+        return .Err("Invalid GLB chunks")
+    }
+    let root = match bytes.slice(20,off).to_utf8() {
+        .Ok(text) => text.trim(),
+        _ => { return .Err("Non-UTF8 GLB manifest") },
+    }
+    let valid = try { let _ = Json.decode(root); true } catch { _ => false }
+    if !valid || member(member(root,"asset"),"version") != "\"2.0\"" { return .Err("Invalid glTF manifest") }
+    if elements(member(root,"extensionsRequired")).len().to_i64() > 0 {
+        return .Err("Required glTF extension is outside the baked mesh profile")
+    }
+    let buffers = elements(member(root,"buffers"))
+    let buf = item(buffers,0)
+    let size = field(buf,"byteLength",-1)
+    if buffers.len().to_i64() != 1 || !member(buf,"uri").is_empty() || size < 1 ||
+       size > n-off-8 || n-off-8-size > 3 {
+        return .Err("Expected one embedded glTF buffer")
+    }
+    let nodes = elements(member(root,"nodes"))
+    let node = item(nodes,0)
+    if nodes.len().to_i64() != 1 || field(node,"mesh",-1) != 0 || !member(node,"matrix").is_empty() ||
+       !member(node,"translation").is_empty() || !member(node,"rotation").is_empty() ||
+       !member(node,"scale").is_empty() || !member(node,"skin").is_empty() {
+        return .Err("Join the mesh and apply object transforms before export")
+    }
+    let meshes = elements(member(root,"meshes"))
+    let primitives = elements(member(item(meshes,0),"primitives"))
+    let prim = item(primitives,0)
+    if meshes.len().to_i64() != 1 || primitives.len().to_i64() != 1 || field(prim,"mode",4) != 4 {
+        return .Err("Expected a single triangle primitive")
+    }
+    let attrs = member(prim,"attributes")
+    let views = elements(member(root,"bufferViews"))
+    let accs = elements(member(root,"accessors"))
+    let semantics: Vec<str> = ["POSITION","NORMAL","TEXCOORD_0","TANGENT","COLOR_0","_PART"]
+    let mut streams: Vec<Accessor> = Vec.new()
+    let mut vertices = 0
+    let mut i = 0
+    while i < 6 {
+        let key = semantics[i]
+        let value = member(attrs,key)
+        if i >= 4 && value.is_empty() {
+            streams.push(no_stream())
+        } else {
+            let attr = stream(item(accs,unsigned(value,-1)),views,size,key)?
+            if i == 0 { vertices = attr.count }
+            if attr.count != vertices { return .Err("Vertex attribute count mismatch") }
+            streams.push(attr)
+        }
+        i += 1
+    }
+    let mut indices = stream(item(accs,field(prim,"indices",-1)),views,size,"indices")?
+    let bin = bytes.slice(off+8,off+8+size)
+    if !valid_indices(bin,indices,vertices) { return .Err("Index exceeds vertex count") }
+    let lod = member(member(prim,"extras"),"solsticeLowIndices")
+    if reduced && !lod.is_empty() {
+        indices = stream(item(accs,unsigned(lod,-1)),views,size,"indices")?
+        if !valid_indices(bin,indices,vertices) { return .Err("LOD index exceeds vertex count") }
+    }
+    let mats = elements(member(root,"materials"))
+    let mat = item(mats,field(prim,"material",-1))
+    if !member(prim,"material").is_empty() && mat.is_empty() {
+        return .Err("Invalid primitive material index")
+    }
+    if member(mat,"alphaMode") == "\"BLEND\"" { return .Err("Use OPAQUE or MASK materials") }
+    let pbr = member(mat,"pbrMetallicRoughness")
+    let factors = material_factors(mat,pbr)?
+    let textures = elements(member(root,"textures"))
+    let images = elements(member(root,"images"))
+    let pigment = texture_pixels(member(pbr,"baseColorTexture"),textures,images,views,bin,false)?
+    let normal = texture_pixels(member(mat,"normalTexture"),textures,images,views,bin,true)?
+    let metal = member(pbr,"metallicRoughnessTexture")
+    let orm = texture_pixels(metal,textures,images,views,bin,false)?
+    let ao = member(mat,"occlusionTexture")
+    // A zero-width map tells the uploader to reuse the R channel in ORM.
+    let occlusion = if !metal.is_empty() && field(ao,"index",-1) == field(metal,"index",-2) {
+        Pixels { width: 0, height: 0, channels: 0, data: Bytes.new() }
+    } else {
+        texture_pixels(ao,textures,images,views,bin,false)?
+    }
+    let mut cutoff = 0.0
+    if member(mat,"alphaMode") == "\"MASK\"" {
+        let alpha = member(mat,"alphaCutoff")
+        let alpha_cut = factor(alpha,0.5,true)?
+        cutoff = if factors.alpha > 0.0 { alpha_cut/factors.alpha } else if alpha_cut > 0.0 { 2.0 } else { 0.0 }
+    }
+    .Ok(Glb { factors: factors, binary: bin, streams: streams, indices: indices, pigment: pigment, normal: normal,
+              orm: orm, occlusion: occlusion, cutoff: cutoff })
+}
+
+test "GLB header rejects truncation, non-glTF and forged lengths" {
+    assert decode_glb(Bytes.zeros(11)).is_err()
+    let mut b = Bytes.zeros(48)
+    b.write_i32_le(0,0x46546c67)
+    b.write_i32_le(4,2)
+    b.write_i32_le(8,48)
+    b.write_i32_le(12,0xfffffffc)
+    b.write_i32_le(16,0x4e4f534a)
+    assert decode_glb(b).is_err()
+}
+
+test "GLB interleaving, bounds, normalization and index validation" {
+    let views: Vec<str> = ["{\"buffer\":0,\"byteStride\":24,\"byteLength\":48}"]
+    let pos = "{\"type\":\"VEC3\",\"componentType\":5126,\"bufferView\":0,\"byteOffset\":12,\"count\":2}"
+    assert stream(pos,views,48,"POSITION").is_ok()
+    assert stream(pos,views,47,"POSITION").is_err()
+    assert stream(pos,views,48,"TANGENT").is_err()
+    let data = "abc".as_bytes()
+    let spec = Accessor { offset: 0, stride: 1, count: 3, width: 1, component: 5121, normalized: false }
+    assert valid_indices(data,spec,100)
+    assert !valid_indices(data,spec,99)
+}
+
+test "normalized UV and PBR scalar factors honor glTF defaults and ranges" {
+    let views: Vec<str> = ["{\"buffer\":0,\"byteStride\":4,\"byteLength\":8}"]
+    let uv = "{\"type\":\"VEC2\",\"componentType\":5123,\"normalized\":true,\"bufferView\":0,\"count\":2}"
+    assert stream(uv,views,8,"TEXCOORD_0").is_ok()
+    assert stream(uv,views,8,"COLOR_0").is_err()
+    let pbr = "{\"baseColorFactor\":[0.2,0.5,1,0.6],\"roughnessFactor\":0.73,\"metallicFactor\":0}"
+    let mat = "{\"normalTexture\":{\"scale\":1.1},\"occlusionTexture\":{\"strength\":0.7}}"
+    match material_factors(mat,pbr) {
+        .Ok(f) => {
+            assert f.red == 0.2 && f.blue == 1.0 && f.alpha == 0.6
+            assert f.rough == 0.73 && f.metallic == 0.0
+            assert f.normal == 1.1 && f.occlusion == 0.7
+        },
+        .Err(_) => { assert false },
+    }
+    assert material_factors("","{\"baseColorFactor\":[1,1,1]}").is_err()
+    assert material_factors("","{\"roughnessFactor\":1.1}").is_err()
+    assert material_factors("","{\"metallicFactor\":false}").is_err()
+}
+
+test "Blender mammoth round trip keeps tangents, animation parts and packed occlusion" {
+    entrust { Host } {
+        let dir = if Fs.is_file("assets/mammoth.glb") { "assets/" } else { "opus/stone-age-3d/assets/" }
+        let data = Fs.read_bytes(dir+"mammoth.glb") ?? Bytes.new()
+        match decode_glb(data) {
+            .Ok(model) => {
+                assert model.streams[0].count > 10000 && model.indices.count > 60000
+                assert model.streams[3].width == 4 && model.streams[5].width == 1
+                assert model.streams[4].normalized
+                assert model.pigment.width == 768 && model.pigment.height == 512
+                assert model.normal.width == 768 && model.orm.width == 768
+                assert model.pigment.channels == 4 && model.occlusion.width == 0
+                assert model.cutoff > 0.37 && model.cutoff < 0.39
+            },
+            .Err(_) => { assert false },
+        }
+    }
+}
+
+test "an optional coarse index accessor keeps the full PBR vertex layout" {
+    entrust { Host } {
+        let dir = if Fs.is_file("assets/spruce.glb") { "assets/" } else { "opus/stone-age-3d/assets/" }
+        let data = Fs.read_bytes(dir+"spruce.glb") ?? Bytes.new()
+        match decode_glb_detail(data,true) {
+            .Ok(model) => {
+                assert model.streams[0].count > 4000
+                assert model.indices.count == 482*3
+                assert model.pigment.width == 256
+            },
+            .Err(_) => { assert false },
+        }
+    }
+}

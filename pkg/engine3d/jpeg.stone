@@ -1,0 +1,437 @@
+/// Baseline 8-bit sequential JPEG textures. Includes interleaved 4:4:4,
+/// 4:2:2 and 4:2:0, grayscale, byte stuffing and restart intervals. One
+/// 16 by 16 tile per channel is enough even for a 4096 by 4096 texture.
+use png
+
+struct JpegReader {
+    data: ptr, pos: i64, end: i64, bits: i64, left: i64, failed: bool,
+}
+
+struct JpegPlane {
+    id: i64, cols: i64, rows: i64, quant: i64, dc: i64, ac: i64,
+}
+
+fn jpeg_u16(p: ptr, at: i64) -> i64 {
+    (Ptr.read_u8(p,at)<<8) | Ptr.read_u8(p,at+1)
+}
+
+fn jpeg_bits(mut r: JpegReader, n: i64) -> i64 {
+    while r.left < n {
+        if r.pos >= r.end { r.failed = true; return 0 }
+        let b = Ptr.read_u8(r.data,r.pos)
+        r.pos += 1
+        if b == 255 {
+            if r.pos >= r.end || Ptr.read_u8(r.data,r.pos) != 0 {
+                r.failed = true
+                return 0
+            }
+            r.pos += 1
+        }
+        r.bits = ((r.bits & ((1 << r.left)-1)) << 8) | b
+        r.left += 8
+    }
+    r.left -= n
+    (r.bits >> r.left) & ((1 << n)-1)
+}
+
+/// The first valid code, exclusive limit, and symbol offset for each length.
+/// A table consumes at most 16*12 + 256 bytes of its 512-byte allocation.
+fn jpeg_table(data: ptr, begin: i64, end: i64, table: ptr) -> i64 {
+    if begin+16 > end { return -1 }
+    let mut next = 0
+    let mut at = 0
+    for i in 0..16 {
+        let size = Ptr.read_u8(data,begin+i)
+        let lim = next+size
+        if lim > (2<<i) || at+size > 256 { return -1 }
+        Ptr.write_i32(table,i*12,next)
+        Ptr.write_i32(table,i*12+4,lim)
+        Ptr.write_i32(table,i*12+8,at)
+        next = lim*2
+        at += size
+    }
+    if at == 0 || begin+16+at > end { return -1 }
+    Ptr.memcpy(Ptr.add(table,192),Ptr.add(data,begin+16),at)
+    begin+16+at
+}
+
+fn jpeg_symbol(mut r: JpegReader, table: ptr) -> i64 {
+    let mut code = 0
+    for i in 0..16 {
+        code = code*2+jpeg_bits(mut r,1)
+        if r.failed { return -1 }
+        let first = Ptr.read_u32(table,12*i)
+        let last = Ptr.read_u32(table,12*i+4)
+        if code >= first && code < last {
+            let index = Ptr.read_u32(table,12*i+8)+code-first
+            return Ptr.read_u8(table,192+index)
+        }
+    }
+    -1
+}
+
+fn jpeg_delta(mut r: JpegReader, size: i64) -> i64 {
+    if size == 0 { return 0 }
+    let raw = jpeg_bits(mut r,size)
+    if raw < (1 << (size-1)) { raw+1-(1 << size) } else { raw }
+}
+
+fn jpeg_byte(value: f64) -> i64 {
+    if value <= 0.0 { 0 } else if value >= 255.0 { 255 } else { (value+0.5).to_i64() }
+}
+
+fn jpeg_basis(basis: ptr) {
+    for x in 0..8 {
+        for u in 0..8 {
+            let c = if u == 0 { 0.3535533905932738 } else { 0.5 }
+            let phase = ((2*x+1)*u).to_f64()*0.19634954084936207
+            Ptr.write_f64(basis,(x*8+u)*8,c*phase.cos())
+        }
+    }
+}
+
+fn jpeg_idct(basis: ptr, coef: ptr, temp: ptr, dst: ptr) {
+    // Inverse DCT as two separable 8-point transforms.
+    for v in 0..8 {
+        for x in 0..8 {
+            let mut sample = 0.0
+            for u in 0..8 {
+                sample += Ptr.read_f64(basis,(8*x+u)*8)*Ptr.read_f64(coef,(8*v+u)*8)
+            }
+            Ptr.write_f64(temp,(8*v+x)*8,sample)
+        }
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sample = 128.0
+            for v in 0..8 {
+                sample += Ptr.read_f64(basis,(8*y+v)*8)*Ptr.read_f64(temp,(8*v+x)*8)
+            }
+            Ptr.write_u8(dst,y*16+x,jpeg_byte(sample))
+        }
+    }
+}
+
+/// Return the updated DC predictor or a sentinel outside its permitted range.
+fn jpeg_block(mut r: JpegReader, dc: ptr, ac: ptr, previous: i64, quant: ptr,
+              order: ptr, basis: ptr, coef: ptr, temp: ptr, dst: ptr) -> i64 {
+    let size = jpeg_symbol(mut r,dc)
+    if size < 0 || size > 11 { return 65536 }
+    let pred = previous+jpeg_delta(mut r,size)
+    if pred < -32768 || pred > 32767 || r.failed { return 65536 }
+    let zero = (pred*Ptr.read_u8(quant,0)).to_f64()
+    Ptr.memset(coef,0,512)
+    Ptr.write_f64(coef,0,zero)
+    let mut k = 1
+    while k < 64 {
+        let pair = jpeg_symbol(mut r,ac)
+        if pair < 0 { return 65536 }
+        if pair == 0 { break }
+        if pair == 240 {
+            k += 16
+            if k > 64 { return 65536 }
+            continue
+        }
+        k += pair >> 4
+        let bits = pair & 15
+        if bits == 0 || bits > 10 || k >= 64 { return 65536 }
+        let value = jpeg_delta(mut r,bits)*Ptr.read_u8(quant,k)
+        if r.failed { return 65536 }
+        Ptr.write_f64(coef,Ptr.read_u8(order,k)*8,value.to_f64())
+        k += 1
+    }
+    if k == 1 {
+        let constant = jpeg_byte(zero*0.125+128.0)
+        for row in 0..8 { Ptr.memset(Ptr.add(dst,row*16),constant,8) }
+    } else { jpeg_idct(basis,coef,temp,dst) }
+    pred
+}
+
+fn jpeg_marker(mut r: JpegReader, expected: i64) -> bool {
+    r.left = 0
+    if r.pos >= r.end || Ptr.read_u8(r.data,r.pos) != 255 { return false }
+    while r.pos < r.end && Ptr.read_u8(r.data,r.pos) == 255 { r.pos += 1 }
+    if r.pos >= r.end || Ptr.read_u8(r.data,r.pos) != expected { return false }
+    r.pos += 1
+    true
+}
+
+/// Chroma samples are centred between pairs of luma samples. Use the
+/// neighbouring tile across MCU boundaries to avoid 8-pixel colour seams.
+fn jpeg_chroma(data: ptr, x: i64, y: i64, w: i64, h: i64, sx: i64, sy: i64) -> i64 {
+    let a = x/sx
+    let b = y/sy
+    let mut u = a
+    let mut v = b
+    if sx == 2 {
+        if x%2 == 0 && a > 0 { u = a-1 }
+        if x%2 == 1 && a+1 < w { u = a+1 }
+    }
+    if sy == 2 {
+        if y%2 == 0 && b > 0 { v = b-1 }
+        if y%2 == 1 && b+1 < h { v = b+1 }
+    }
+    let p = 3*Ptr.read_u8(data,b*w+a)+Ptr.read_u8(data,b*w+u)
+    let q = 3*Ptr.read_u8(data,v*w+a)+Ptr.read_u8(data,v*w+u)
+    (3*p+q+8)>>4
+}
+
+fn jpeg_scan(mut r: JpegReader, width: i64, height: i64, planes: Vec<JpegPlane>, interval: i64,
+             tables: ptr, quant: ptr) -> Result<Pixels,str> {
+    let zigzag: Vec<i64> = [
+         0, 1, 8,16, 9, 2, 3,10,17,24,32,25,18,11, 4, 5,
+        12,19,26,33,40,48,41,34,27,20,13, 6, 7,14,21,28,
+        35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,
+        58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63,
+    ]
+    let order = Ptr.stack_buf(64)
+    for i in 0..64 { Ptr.write_u8(order,i,zigzag[i]) }
+    let basis = Ptr.stack_buf(512)
+    let temp = Ptr.stack_buf(512)
+    let coef = Ptr.stack_buf(512)
+    let tile = Ptr.stack_buf(768)
+    jpeg_basis(basis)
+    let n = planes.len().to_i64()
+    let cols = planes[0].cols
+    let rows = planes[0].rows
+    if n == 1 && (cols != 1 || rows != 1) { return .Err("Grayscale JPEG sampling") }
+    if n == 3 && (planes[1].cols != 1 || planes[1].rows != 1 ||
+                  planes[2].cols != 1 || planes[2].rows != 1) {
+        return .Err("Unsupported JPEG sampling pattern")
+    }
+    let rgb = n == 3 && planes[0].id == 82 && planes[1].id == 71 && planes[2].id == 66
+    let mut predictors: Vec<i64> = [0,0,0]
+    let cw = (width+cols-1)/cols
+    let ch = (height+rows-1)/rows
+    let chroma_planes = Bytes.zeros(if n == 1 { 1 } else { 2*cw*ch })
+    let u_plane = Ptr.from_i64(chroma_planes.as_ptr())
+    let v_plane = if n == 1 { u_plane } else { Ptr.add(u_plane,cw*ch) }
+    let pixels = Bytes.zeros(width*height*3)
+    let out = Ptr.from_i64(pixels.as_ptr())
+    let mut index = 0
+    let mut restart = 0
+    let mut my = 0
+    while my < height {
+        let mut mx = 0
+        while mx < width {
+            if interval > 0 && index > 0 && index%interval == 0 {
+                if !jpeg_marker(mut r,208+restart) { return .Err("JPEG restart marker") }
+                restart = (restart+1)%8
+                for i in 0..3 { predictors[i] = 0 }
+            }
+            for i in 0..n {
+                let c = planes[i]
+                let dc = Ptr.add(tables,c.dc*512)
+                let ac = Ptr.add(tables,(4+c.ac)*512)
+                let q = Ptr.add(quant,c.quant*64)
+                for j in 0..c.rows {
+                    for k in 0..c.cols {
+                        let dst = Ptr.add(tile,i*256+j*128+k*8)
+                        let pred = jpeg_block(mut r,dc,ac,predictors[i],q,order,basis,coef,temp,dst)
+                        if pred == 65536 { return .Err("Invalid JPEG block") }
+                        predictors[i] = pred
+                    }
+                }
+            }
+            for j in 0..(rows*8) {
+                if my+j >= height { break }
+                for k in 0..(cols*8) {
+                    if mx+k >= width { break }
+                    let pos = ((my+j)*width+mx+k)*3
+                    let luma = Ptr.read_u8(tile,j*16+k)
+                    if n == 1 {
+                        Ptr.memset(Ptr.add(out,pos),luma,3)
+                    } else {
+                        Ptr.write_u8(out,pos,luma)
+                        if j%rows == 0 && k%cols == 0 {
+                            let source = (j/rows)*16+k/cols
+                            let sample = ((my+j)/rows)*cw+(mx+k)/cols
+                            Ptr.write_u8(u_plane,sample,Ptr.read_u8(tile,256+source))
+                            Ptr.write_u8(v_plane,sample,Ptr.read_u8(tile,512+source))
+                        }
+                    }
+                }
+            }
+            index += 1
+            mx += cols*8
+        }
+        my += rows*8
+    }
+    if !jpeg_marker(mut r,217) { return .Err("Missing JPEG EOI") }
+    if n == 3 {
+        for j in 0..height {
+            for i in 0..width {
+                let pos = (j*width+i)*3
+                let cb = jpeg_chroma(u_plane,i,j,cw,ch,cols,rows)
+                let cr = jpeg_chroma(v_plane,i,j,cw,ch,cols,rows)
+                if rgb {
+                    Ptr.write_u8(out,pos+1,cb)
+                    Ptr.write_u8(out,pos+2,cr)
+                } else {
+                    let y = Ptr.read_u8(out,pos).to_f64()
+                    let u = cb.to_f64()-128.0
+                    let v = cr.to_f64()-128.0
+                    Ptr.write_u8(out,pos,jpeg_byte(y+1.402*v))
+                    Ptr.write_u8(out,pos+1,jpeg_byte(y-0.344136*u-0.714136*v))
+                    Ptr.write_u8(out,pos+2,jpeg_byte(y+1.772*u))
+                }
+            }
+        }
+    }
+    .Ok(Pixels { width: width,height: height,channels: 3,data: pixels })
+}
+
+pub fn jpeg_decode(bytes: Bytes) -> Result<Pixels,str> {
+    let data = Ptr.from_i64(bytes.as_ptr())
+    let limit = bytes.len().to_i64()
+    if limit < 16 || limit > 33554432 || jpeg_u16(data,0) != 65496 {
+        return .Err("Invalid JPEG signature or size")
+    }
+    let quant = Ptr.stack_buf(256)
+    let tables = Ptr.stack_buf(4096)
+    let mut quant_mask = 0
+    let mut code_mask = 0
+    let mut width = 0
+    let mut height = 0
+    let mut interval = 0
+    let mut planes: Vec<JpegPlane> = Vec.new()
+    let mut pos = 2
+    while pos+4 <= limit {
+        if Ptr.read_u8(data,pos) != 255 { return .Err("Expected JPEG marker") }
+        while pos < limit && Ptr.read_u8(data,pos) == 255 { pos += 1 }
+        if pos+3 > limit { return .Err("Truncated JPEG marker") }
+        let tag = Ptr.read_u8(data,pos)
+        let size = jpeg_u16(data,pos+1)
+        let end = pos+1+size
+        if size < 2 || end > limit { return .Err("Truncated JPEG segment") }
+        pos += 3
+        if tag == 219 {
+            while pos < end {
+                let id = Ptr.read_u8(data,pos)
+                if id > 3 || pos+65 > end { return .Err("Invalid JPEG quantization table") }
+                for i in 0..64 {
+                    let q = Ptr.read_u8(data,pos+1+i)
+                    if q == 0 { return .Err("Zero JPEG quantization step") }
+                    Ptr.write_u8(quant,id*64+i,q)
+                }
+                quant_mask = quant_mask | (1 << id)
+                pos += 65
+            }
+        } else if tag == 196 {
+            while pos < end {
+                let spec = Ptr.read_u8(data,pos)
+                if (spec >> 4) > 1 || (spec & 15) > 3 { return .Err("Invalid JPEG code selector") }
+                let id = (spec >> 4)*4+(spec & 15)
+                pos = jpeg_table(data,pos+1,end,Ptr.add(tables,id*512))
+                if pos < 0 { return .Err("Invalid JPEG code table") }
+                code_mask = code_mask | (1 << id)
+            }
+        } else if tag == 221 {
+            if size != 4 { return .Err("Invalid JPEG DRI") }
+            interval = jpeg_u16(data,pos)
+        } else if tag == 192 {
+            if width != 0 || pos+6 > end || Ptr.read_u8(data,pos) != 8 {
+                return .Err("Expected 8-bit JPEG SOF0")
+            }
+            height = jpeg_u16(data,pos+1)
+            width = jpeg_u16(data,pos+3)
+            let n = Ptr.read_u8(data,pos+5)
+            if width < 1 || width > 4096 || height < 1 || height > 4096 ||
+               (n != 1 && n != 3) || pos+6+3*n != end {
+                return .Err("JPEG dimensions or channels")
+            }
+            for i in 0..n {
+                let at = pos+6+i*3
+                let sampling = Ptr.read_u8(data,at+1)
+                let h = sampling >> 4
+                let v = sampling & 15
+                let q = Ptr.read_u8(data,at+2)
+                if h < 1 || v < 1 || h > 2 || v > 2 || q >= 4 {
+                    return .Err("Invalid JPEG frame component")
+                }
+                planes.push(JpegPlane { id: Ptr.read_u8(data,at),cols: h,rows: v,quant: q,dc: 0,ac: 0 })
+            }
+        } else if tag == 218 {
+            let n = planes.len().to_i64()
+            if n == 0 || size != 6+2*n || Ptr.read_u8(data,pos) != n ||
+               Ptr.read_u8(data,end-3) != 0 || Ptr.read_u8(data,end-2) != 63 ||
+               Ptr.read_u8(data,end-1) != 0 {
+                return .Err("Expected one interleaved JPEG scan")
+            }
+            for i in 0..n {
+                let id = Ptr.read_u8(data,pos+1+2*i)
+                let spec = Ptr.read_u8(data,pos+2+2*i)
+                let dc = spec >> 4
+                let ac = spec & 15
+                if id != planes[i].id || dc > 3 || ac > 3 ||
+                   (quant_mask & (1 << planes[i].quant)) == 0 ||
+                   (code_mask & (1 << dc)) == 0 || (code_mask & (16 << ac)) == 0 {
+                    return .Err("Missing JPEG table or unexpected scan order")
+                }
+                planes[i].dc = dc
+                planes[i].ac = ac
+            }
+            let mut r = JpegReader { data: data,pos: end,end: limit,bits: 0,left: 0,failed: false }
+            return jpeg_scan(mut r,width,height,planes,interval,tables,quant)
+        } else if tag != 254 && (tag < 224 || tag > 239) {
+            return .Err("Use baseline sequential JPEG or PNG")
+        }
+        pos = end
+    }
+    .Err("Missing JPEG scan")
+}
+
+fn gray_frame() -> Bytes {
+    // A single 8x8 grayscale block. Both 1-bit Huffman tables map 0 to 0
+    // (no DC difference, then end of AC). The decoded grey must be 128.
+    let mut b = Bytes.new()
+    let start: Vec<i64> = [255,216,255,219,0,67,0]
+    for i in 0..start.len().to_i64() { b.push(start[i].to_u8()) }
+    for i in 0..64 { b.push(1u8) }
+    let header: Vec<i64> = [255,192,0,11,8,0,8,0,8,1,1,17,0,255,196,0,38]
+    for i in 0..header.len().to_i64() { b.push(header[i].to_u8()) }
+    for i in 0..2 {
+        b.push((i*16).to_u8())
+        b.push(1u8)
+        for j in 0..16 { b.push(0u8) }
+    }
+    let tail: Vec<i64> = [255,218,0,8,1,1,0,0,63,0,63,255,217]
+    for i in 0..tail.len().to_i64() { b.push(tail[i].to_u8()) }
+    b
+}
+
+test "baseline JPEG grayscale DC block" {
+    match jpeg_decode(gray_frame()) {
+        .Ok(pic) => {
+            assert pic.width == 8 && pic.height == 8 && pic.channels == 3
+            for i in 0..192 { assert pic.data.byte(i) == 128u8 }
+        },
+        .Err(_) => { assert false },
+    }
+}
+
+test "JPEG truncation at every offset fails closed" {
+    let b = gray_frame()
+    for i in 0..b.len().to_i64() {
+        match jpeg_decode(b.slice(0,i)) {
+            .Ok(_) => { assert false },
+            .Err(_) => {},
+        }
+    }
+}
+
+test "restart intervals reset predictors and validate the sequence number" {
+    let original = gray_frame()
+    let mut fixture = original.slice(0,124)
+    let p = Ptr.from_i64(fixture.as_ptr())
+    Ptr.write_u8(p,79,16)
+    let split: Vec<i64> = [255,221,0,4,0,1]
+    for i in 0..6 { fixture.push(split[i].to_u8()) }
+    fixture.extend(original.slice(124,135))
+    fixture.push(255u8)
+    fixture.push(208u8)
+    fixture.extend(original.slice(134,137))
+    assert jpeg_decode(fixture).is_ok()
+    Ptr.write_u8(Ptr.from_i64(fixture.as_ptr()),142,211)
+    assert jpeg_decode(fixture).is_err()
+}

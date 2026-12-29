@@ -1,0 +1,381 @@
+/// pkg/engine3d — Reusable 100% pure-Stone 3D PBR + glTF 2.0 game engine core.
+///
+/// Zero C libraries, zero Rust, zero GC sweeps:
+/// - Binary glTF 2.0 (.glb) + embedded PNG/JPEG PBR map loader (`gltf`, `png`, `jpeg`)
+/// - Column-major OpenGL 3.3 / WebGL2 linear algebra (`Vec3`, `Mat4`, `Transform`)
+/// - Perspective orbit camera, ray unprojection, and 6-plane frustum culling (`culling`)
+/// - Ray-AABB picking & sphere-sphere collision resolution
+/// - Instanced `Scene3D` entity registry with GPU-ready 48-byte instance batch packing
+use png
+use jpeg
+use gltf
+use culling
+
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+@sanctuary
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+@sanctuary
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+@sanctuary
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+@sanctuary
+pub fn vec3_scale(a: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@sanctuary
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@sanctuary
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@sanctuary
+pub fn vec3_len(a: Vec3) -> f64 {
+    (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+}
+
+@sanctuary
+pub fn vec3_norm(a: Vec3) -> Vec3 {
+    let l = vec3_len(a)
+    if l < 0.00000001 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    Vec3 { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+// Column-major 4x4 f32 matrix packed into 64 Bytes (ready for glUniformMatrix4fv).
+pub fn mat4_zero() -> Bytes {
+    let mut b = Bytes.with_capacity(64)
+    let mut i = 0
+    while i < 16 {
+        b.push_f32_le(0.0)
+        i += 1
+    }
+    b
+}
+
+pub fn mat4_identity() -> Bytes {
+    let mut b = mat4_zero()
+    b.write_f32_le(0, 1.0)
+    b.write_f32_le(20, 1.0)
+    b.write_f32_le(40, 1.0)
+    b.write_f32_le(60, 1.0)
+    b
+}
+
+pub fn mat4_mul(a: Bytes, b: Bytes) -> Bytes {
+    let mut out = mat4_zero()
+    let mut col = 0
+    while col < 4 {
+        let mut row = 0
+        while row < 4 {
+            let mut sum = 0.0
+            let mut k = 0
+            while k < 4 {
+                let av = a.read_f32_le((k * 4 + row) * 4)
+                let bv = b.read_f32_le((col * 4 + k) * 4)
+                sum += av * bv
+                k += 1
+            }
+            out.write_f32_le((col * 4 + row) * 4, sum)
+            row += 1
+        }
+        col += 1
+    }
+    out
+}
+
+pub fn mat4_perspective(fov_y_rad: f64, aspect: f64, near_z: f64, far_z: f64) -> Bytes {
+    let mut m = mat4_zero()
+    let f = 1.0 / (fov_y_rad * 0.5).tan()
+    let inv_nf = 1.0 / (near_z - far_z)
+    m.write_f32_le(0, f / aspect)
+    m.write_f32_le(20, f)
+    m.write_f32_le(40, (far_z + near_z) * inv_nf)
+    m.write_f32_le(44, -1.0)
+    m.write_f32_le(56, 2.0 * far_z * near_z * inv_nf)
+    m
+}
+
+pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Bytes {
+    let f = vec3_norm(vec3_sub(target, eye))
+    let s = vec3_norm(vec3_cross(f, up))
+    let u = vec3_cross(s, f)
+    let mut m = mat4_identity()
+    m.write_f32_le(0, s.x)
+    m.write_f32_le(16, s.y)
+    m.write_f32_le(32, s.z)
+    m.write_f32_le(48, -vec3_dot(s, eye))
+
+    m.write_f32_le(4, u.x)
+    m.write_f32_le(20, u.y)
+    m.write_f32_le(36, u.z)
+    m.write_f32_le(52, -vec3_dot(u, eye))
+
+    m.write_f32_le(8, -f.x)
+    m.write_f32_le(24, -f.y)
+    m.write_f32_le(40, -f.z)
+    m.write_f32_le(56, vec3_dot(f, eye))
+    m
+}
+
+pub struct OrbitCamera {
+    pub target: Vec3,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub dist: f64,
+    pub fov_rad: f64,
+    pub near_z: f64,
+    pub far_z: f64,
+}
+
+@sanctuary
+pub fn orbit_camera(target: Vec3, yaw: f64, pitch: f64, dist: f64) -> OrbitCamera {
+    OrbitCamera {
+        target: target,
+        yaw: yaw,
+        pitch: pitch,
+        dist: dist,
+        fov_rad: 0.85,
+        near_z: 0.1,
+        far_z: 300.0,
+    }
+}
+
+@sanctuary
+pub fn orbit_eye(cam: OrbitCamera) -> Vec3 {
+    let cp = cam.pitch.cos()
+    Vec3 {
+        x: cam.target.x + cam.dist * cp * cam.yaw.sin(),
+        y: cam.target.y + cam.dist * cam.pitch.sin(),
+        z: cam.target.z + cam.dist * cp * cam.yaw.cos(),
+    }
+}
+
+pub fn orbit_view_proj(cam: OrbitCamera, aspect: f64) -> Bytes {
+    let eye = orbit_eye(cam)
+    let vm = mat4_look_at(eye, cam.target, vec3(0.0, 1.0, 0.0))
+    let proj = mat4_perspective(cam.fov_rad, aspect, cam.near_z, cam.far_z)
+    mat4_mul(proj, vm)
+}
+
+pub struct Aabb {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+@sanctuary
+pub fn aabb_from_center(c: Vec3, half: Vec3) -> Aabb {
+    Aabb { min: vec3_sub(c, half), max: vec3_add(c, half) }
+}
+
+@sanctuary
+fn min_f(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@sanctuary
+fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@sanctuary
+pub fn ray_hits_aabb(orig: Vec3, dir: Vec3, box_a: Aabb) -> bool {
+    let mut tmin = -1000000.0
+    let mut tmax = 1000000.0
+
+    if dir.x.abs() > 0.00000001 {
+        let tx1 = (box_a.min.x - orig.x) / dir.x
+        let tx2 = (box_a.max.x - orig.x) / dir.x
+        tmin = max_f(tmin, min_f(tx1, tx2))
+        tmax = min_f(tmax, max_f(tx1, tx2))
+    } else if orig.x < box_a.min.x || orig.x > box_a.max.x {
+        return false
+    }
+
+    if dir.y.abs() > 0.00000001 {
+        let ty1 = (box_a.min.y - orig.y) / dir.y
+        let ty2 = (box_a.max.y - orig.y) / dir.y
+        tmin = max_f(tmin, min_f(ty1, ty2))
+        tmax = min_f(tmax, max_f(ty1, ty2))
+    } else if orig.y < box_a.min.y || orig.y > box_a.max.y {
+        return false
+    }
+
+    if dir.z.abs() > 0.00000001 {
+        let tz1 = (box_a.min.z - orig.z) / dir.z
+        let tz2 = (box_a.max.z - orig.z) / dir.z
+        tmin = max_f(tmin, min_f(tz1, tz2))
+        tmax = min_f(tmax, max_f(tz1, tz2))
+    } else if orig.z < box_a.min.z || orig.z > box_a.max.z {
+        return false
+    }
+
+    tmax >= max_f(tmin, 0.0)
+}
+
+pub struct SphereCollider {
+    pub center: Vec3,
+    pub radius: f64,
+}
+
+@sanctuary
+pub fn spheres_overlap(a: SphereCollider, b: SphereCollider) -> bool {
+    let d = vec3_sub(b.center, a.center)
+    let r = a.radius + b.radius
+    vec3_dot(d, d) < r * r
+}
+
+@sanctuary
+pub fn resolve_sphere_push(a: SphereCollider, b: SphereCollider) -> Vec3 {
+    let d = vec3_sub(a.center, b.center)
+    let dist = vec3_len(d)
+    let min_d = a.radius + b.radius
+    if dist >= min_d {
+        return vec3(0.0, 0.0, 0.0)
+    }
+    let dir = if dist < 0.000001 { vec3(1.0, 0.0, 0.0) } else { vec3_scale(d, 1.0 / dist) }
+    vec3_scale(dir, min_d - dist)
+}
+
+pub struct Entity3D {
+    pub asset_id: i64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub scale: f64,
+    pub yaw: f64,
+    pub phase: f64,
+    pub tint: f64,
+}
+
+pub struct Scene3D {
+    pub entities: Vec<Entity3D>,
+}
+
+pub fn scene_new() -> Scene3D {
+    Scene3D { entities: Vec.new() }
+}
+
+pub fn scene_spawn(mut sc: Scene3D, asset_id: i64, pos: Vec3, scale: f64, yaw: f64) {
+    sc.entities.push(Entity3D {
+        asset_id: asset_id,
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        scale: scale,
+        yaw: yaw,
+        phase: 0.0,
+        tint: 1.0,
+    })
+}
+
+// Pack all instances of `asset_id` into the 48-byte-per-instance layout consumed
+// by `culling.visible_batch` and instanced OpenGL 3.3 vertex attributes.
+pub fn scene_pack_instances(sc: Scene3D, asset_id: i64) -> Bytes {
+    let n = sc.entities.len().to_i64()
+    let mut out = Bytes.with_capacity(n * 48)
+    let mut i = 0
+    while i < n {
+        let e = sc.entities[i]
+        if e.asset_id == asset_id {
+            out.push_f32_le(e.x)
+            out.push_f32_le(e.y)
+            out.push_f32_le(e.z)
+            out.push_f32_le(e.scale)
+            out.push_f32_le(e.yaw)
+            out.push_f32_le(e.phase)
+            out.push_f32_le(e.tint)
+            out.push_f32_le(0.0)
+            out.push_f32_le(1.0)
+            out.push_f32_le(1.0)
+            out.push_f32_le(1.0)
+            out.push_f32_le(1.0)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn scene_visible_instances(sc: Scene3D, asset_id: i64, vp: Bytes, local_center_y: f64, local_radius: f64) -> Bytes {
+    let planes = clip_planes(vp)
+    let packed = scene_pack_instances(sc, asset_id)
+    visible_batch(planes, packed, local_center_y, local_radius)
+}
+
+pub fn load_glb_file(path: str) -> Result<Glb, str> needs { Fs } {
+    let raw = Fs.read_bytes(path) ?? Bytes.new()
+    if raw.len().to_i64() < 20 {
+        return .Err("GLB file missing or truncated: " + path)
+    }
+    decode_glb(raw)
+}
+
+test "Vec3, Mat4, OrbitCamera, and frustum culling" {
+    let a = vec3(1.0, 0.0, 0.0)
+    let b = vec3(0.0, 1.0, 0.0)
+    let c = vec3_cross(a, b)
+    assert (c.z - 1.0).abs() < 0.0001
+
+    let cam = orbit_camera(vec3(0.0, 0.0, 0.0), 0.0, 0.25, 10.0)
+    let vp = orbit_view_proj(cam, 16.0 / 9.0)
+    assert vp.len().to_i64() == 64
+
+    let mut sc = scene_new()
+    scene_spawn(sc, 0, vec3(0.0, 0.0, 0.0), 1.0, 0.0)      // right in front of camera
+    scene_spawn(sc, 0, vec3(0.0, 0.0, 400.0), 1.0, 0.0)    // behind far plane / camera
+    let vis = scene_visible_instances(sc, 0, vp, 0.5, 1.0)
+    assert vis.len().to_i64() == 48
+}
+
+test "Ray-AABB picking and sphere collision separation" {
+    let box_a = aabb_from_center(vec3(0.0, 1.0, -5.0), vec3(1.0, 1.0, 1.0))
+    assert ray_hits_aabb(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, -1.0), box_a)
+    assert !ray_hits_aabb(vec3(5.0, 1.0, 0.0), vec3(0.0, 0.0, -1.0), box_a)
+
+    let s1 = SphereCollider { center: vec3(0.0, 0.0, 0.0), radius: 1.0 }
+    let s2 = SphereCollider { center: vec3(1.5, 0.0, 0.0), radius: 1.0 }
+    assert spheres_overlap(s1, s2)
+    let push = resolve_sphere_push(s1, s2)
+    assert (push.x + 0.5).abs() < 0.0001
+}
+
+test "Reusable engine3d loads real Blender 5.2.0 LTS .glb PBR asset" {
+    entrust { Host } {
+        let p = if Fs.is_file("opus/stone-age-3d/assets/boulder.glb") {
+            "opus/stone-age-3d/assets/boulder.glb"
+        } else {
+            "../../opus/stone-age-3d/assets/boulder.glb"
+        }
+        match load_glb_file(p) {
+            .Ok(glb) => {
+                assert glb.streams[0].count > 100
+                assert glb.indices.count > 300
+                assert glb.pigment.width > 0 && glb.pigment.height > 0
+            },
+            .Err(_) => { assert false },
+        }
+    }
+}

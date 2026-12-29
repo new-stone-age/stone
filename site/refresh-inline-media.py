@@ -33,6 +33,7 @@ SOLSTICE_PNGS = {
     "sanctuary": ROOT / "assets/showcase/solstice3d_sanctuary.png",
     "camp":      ROOT / "assets/showcase/solstice3d_camp.png",
 }
+FILM_POSTER = ROOT / "promo/stone_commercial_poster.png"
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 
@@ -122,6 +123,14 @@ def main() -> None:
     if not shot_pat.search(html):
         raise RuntimeError("Could not locate SOLSTICE_SHOTS declaration in site/index.html")
     html = shot_pat.sub(lambda m: m.group(1) + shots_json + m.group(2), html, count=1)
+
+    if FILM_POSTER.is_file():
+        poster_uri = encode_webp_uri(FILM_POSTER, max_w=1280, quality=82)
+        p_pat = re.compile(r'(var\s+FILM_POSTER_URI\s*=\s*")[^"]*(")')
+        if not p_pat.search(html):
+            raise RuntimeError("Could not locate FILM_POSTER_URI declaration in site/index.html")
+        html = p_pat.sub(lambda m: m.group(1) + poster_uri + m.group(2), html, count=1)
+        print(f"Embedded FILM_POSTER_URI: {FILM_POSTER.relative_to(ROOT)} ({len(poster_uri):,} B webp URI)")
 
     index_path.write_text(html, encoding="utf-8")
     print(f"Updated {index_path.relative_to(ROOT)} ({index_path.stat().st_size:,} B total)")
