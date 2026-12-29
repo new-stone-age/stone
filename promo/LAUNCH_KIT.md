@@ -10,6 +10,7 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
 
 | Asset | Path | Notes |
 |---|---|---|
+| Getting Started Guide | [`../docs/GETTING_STARTED.md`](../docs/GETTING_STARTED.md) | 10-minute copy-paste walkthrough (bootstrap, Hello World, ownership, `Demonstratio`, `try`/`catch`, `office`/`steward`, multi-shot effects, `verify`, CLI cheat sheet) |
 | Flagship Website | [`../site/index.html`](../site/index.html) | Main Stone 0.2.0 site with 5 interactive compiler sandboxes (`../site/llms.txt` for LLM/agent discovery) |
 | Static Launch Hub | [`index.html`](index.html) | Single-page Stone 0.2.0 launch overview, asset gallery, 1BRC #1, KiCad 10 CLI/FFI + OpenGL 3.3 GUI, and quickstart commands |
 | KiCad 10 Benchmark Card (16:9) | [`stone_kicad_benchmark_card.png`](stone_kicad_benchmark_card.png) | KiCad 10 benchmark comparison vs C++20 `-O3`, `blood-kicad-cli`, and `kicad-cli 10.0.9` |

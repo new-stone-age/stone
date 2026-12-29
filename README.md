@@ -67,6 +67,8 @@ See [`docs/KICAD_BENCHMARK_RESULTS.md`](docs/KICAD_BENCHMARK_RESULTS.md) for met
 
 ## Quick Start (Zero Rust, Zero C, Zero Cargo)
 
+> **New to Stone?** Follow the 10-minute copy-paste walkthrough in **[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)** (installation, Hello World, ownership, `Demonstratio` proofs, typed `try`/`catch`, `MemFs`/`FixedClock`/custom capability offices, multi-shot algebraic effects, `verify`, and CLI cheat sheet).
+
 ### 1. Bootstrap the Pure-Stone Compiler (Linux, macOS, and Windows 11)
 
 Build and fixed-point verify Stone's compiler (`bootstrap/bin/stone`, `5.7 MB` stripped) and 14-module pure-Stone freestanding runtime (`runtime/*.stone`) directly from the LLVM 23 IR seeds (`bootstrap/stonec_seed.ll.gz` + OS runtime seeds: `stone_rt_seed.ll.gz`, `stone_rt_seed_macos_arm64.ll.gz`, `stone_rt_seed_macos_x64.ll.gz`, `stone_rt_seed_windows.ll.gz`). Zero `.rs`, zero `.c`, and zero `.h` files in compiler, runtime, or bootstrap:
@@ -90,6 +92,7 @@ sh bootstrap/build-standalone.sh
 ./bootstrap/bin/stone test tests/stone/extern_c_ffi.stone
 ./bootstrap/bin/stone test tests/stone/freestanding_ptr.stone
 ./bootstrap/bin/stone test tests/stone/simd_bitops_inline.stone
+./bootstrap/bin/stone test tests/stone/audit_regressions.stone
 ./bootstrap/bin/stone verify tests/stone/verify_models.stone
 bash compiler-stone/bootstrap.sh        # 8/8 stages (fixed point, tests, WASM, x64+ARM64, stone-kicad)
 python3 bench/hillclimb.py              # 100.00 / 100.00 pure-Stone scorecard (201 B wasm32, 1.9 ms check)
