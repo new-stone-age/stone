@@ -1,6 +1,6 @@
 # Stone 0.2.0 — Launch Kit
 
-Launch index for **Stone 0.2.0** (*Stone — Systems software built to last. Carved in Stone.*), published by ModularDevLabs under the MIT License at `https://github.com/ModularDevLabs/stone`.
+Launch index for **Stone 0.2.0** (*Welcome to the New Stone Age. Systems software built to last. Carved in Stone.*), published by ModularDevLabs under the MIT License at `https://github.com/ModularDevLabs/stone`.
 
 Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0` `.c`, `0` `.h` across compiler, runtime, and bootstrap) on Linux x86-64, Linux ARM64 (`qemu-aarch64-static`), Windows 11 Home (Build 26300), and macOS 26.7.4 (`25G429`): `sh bootstrap/build-standalone.sh` (double 3-way bit-for-bit LLVM 23 IR fixed point), `bash compiler-stone/bootstrap.sh` (`8/8` stages), `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `65/65` `canon/` + `pkg/` tests via `./bootstrap/bin/stone test`, `python3 bench/hillclimb.py` (`100.00 / 100.00`), `bench/1brc/stone_1brc.stone` (#1 overall), and `ports/stone-kicad/` (headless CLI/FFI + Native OpenGL 3.3 Desktop GUI).
 
@@ -10,8 +10,8 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
 
 | Asset | Path | Notes |
 |---|---|---|
-| Getting Started Guide | [`../docs/GETTING_STARTED.md`](../docs/GETTING_STARTED.md) | 10-minute copy-paste walkthrough (bootstrap, Hello World, ownership, `Demonstratio`, `try`/`catch`, `office`/`steward`, multi-shot effects, `verify`, CLI cheat sheet) |
-| Flagship Website | [`../site/index.html`](../site/index.html) | Main Stone 0.2.0 site with 5 interactive compiler sandboxes (`../site/llms.txt` for LLM/agent discovery) |
+| Getting Started Guide (Web + MD) | [`../site/getting-started.html`](../site/getting-started.html) · [`../docs/GETTING_STARTED.md`](../docs/GETTING_STARTED.md) | 10-minute copy-paste walkthrough (running `.stone` vs native apps, `bootstrap/install.sh`, Hello World, ownership, `Demonstratio`, `try`/`catch`, `office`/`steward`, multi-shot effects, `verify`, CLI cheat sheet) |
+| Flagship Website | [`../site/index.html`](../site/index.html) | Editorial obsidian/paper Stone 0.2.0 launch site with interactive benchmarks, on-page Getting Started, Demonstratio slider, BFS `verify`, offices/effects, lifetime comparison, and 5-target byte inspector (`../site/llms.txt` for AI agents) |
 | Static Launch Hub | [`index.html`](index.html) | Single-page Stone 0.2.0 launch overview, asset gallery, 1BRC #1, KiCad 10 CLI/FFI + OpenGL 3.3 GUI, and quickstart commands |
 | KiCad 10 Benchmark Card (16:9) | [`stone_kicad_benchmark_card.png`](stone_kicad_benchmark_card.png) | KiCad 10 benchmark comparison vs C++20 `-O3`, `blood-kicad-cli`, and `kicad-cli 10.0.9` |
 | 45s 1080p Commercial | [`stone_commercial.mp4`](stone_commercial.mp4) | 6-scene HD launch film; poster at [`stone_commercial_poster.png`](stone_commercial_poster.png) |
@@ -83,6 +83,7 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
 
 ## Tagline Bank
 
+- **Hero motto:** `Welcome to the New Stone Age.`
 - **Primary tagline:** `Stone — Systems software built to last.`
 - **Short mark:** `Carved in Stone.`
 - **GitHub description:** `100% pure self-hosted systems language & freestanding runtime (0 .rs, 0 .c, 0 .h; pure LLVM 23 IR). #1 1BRC (1.01 s), 5 zero-LLVM targets, KiCad 10 CLI/FFI + OpenGL 3.3 GUI (325.5 ms), 2,695 MiB/s pure-Stone AES-NI + PQ-TLS 1.3, algebraic effects, Demonstratio proofs, and 65/65 modules.`

@@ -2,7 +2,7 @@
 
 Press assets, verified engineering measurements, brand guidelines, and launch materials for **Stone 0.2.0** (`github.com/ModularDevLabs/stone`), a 100% pure self-hosted, zero-GC systems programming language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) from ModularDevLabs.
 
-Tagline: **Stone: Systems software built to last.** / **Carved in Stone.**
+Tagline: **Welcome to the New Stone Age.** / **Systems software built to last. Carved in Stone.**
 
 ## Contents
 
@@ -19,7 +19,8 @@ Tagline: **Stone: Systems software built to last.** / **Carved in Stone.**
 ## Visual and Web Assets
 
 ### Flagship Web and Video
-- `site/index.html`: Flagship launch site
+- `site/index.html`: Flagship editorial launch site
+- `site/getting-started.html`: Interactive 10-minute Getting Started web guide
 - `site/llms.txt`: Machine-readable technical summary for indexing and tooling
 - `promo/stone_commercial.mp4`: 45-second 1080p HD launch commercial
 - `promo/stone_commercial_poster.png`: Static poster frame for video embeds

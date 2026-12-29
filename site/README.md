@@ -1,6 +1,6 @@
 # Stone 0.2.0 Flagship Website (`site/`)
 
-Self-contained static website for Stone 0.2.0 (`site/index.html`) and a plain-text onboarding reference for coding agents (`site/llms.txt`). No build step, CDN, or tracking scripts are required.
+Self-contained static website for Stone 0.2.0 (`site/index.html`), full interactive Getting Started guide (`site/getting-started.html`), and a plain-text onboarding reference for coding agents (`site/llms.txt`). No build step, CDN, or tracking scripts are required.
 
 ## Local Preview
 
@@ -25,5 +25,6 @@ python3 -m http.server 8000
 
 ## Contents
 
-- `site/index.html`: Full interactive site with Obsidian Slate and Raw Limestone themes, launch film player, 5 interactive compiler sandboxes (Demonstratio prover, algebraic effect handlers and `extern "C"` FFI, RC-1 ownership stepper, BFS `verify` explorer, and 5-target zero-LLVM binary inspector), 14-module KiCad 10 clean sweep benchmarks, Petra showcases, searchable 65-module catalog, 6-module self-hosted compiler breakdown, and media kit links.
-- `site/llms.txt`: Single-fetch plain-text reference for AI coding agents covering zero-Rust LLVM 23 bootstrap commands, 5 zero-LLVM targets, syntax, effects, `extern "C"`, KiCad 10 benchmarks, `65/65` modules, and security disclosures.
+- `site/index.html`: Editorial obsidian/paper flagship launch site (*Welcome to the New Stone Age. Carved in Stone.*) with interactive hero contour field, hairline command bar, 1BRC/KiCad/OpenGL/AES-NI/size benchmarks, on-page Getting Started walkthrough, Demonstratio divisor slider & x86-64 diff, BFS `verify` graph explorer, offices & multi-shot algebraic effects, Stone vs Rust lifetime comparison + CFG ownership stepper, 5-target zero-LLVM byte-map inspector, double LLVM 23 fixed-point breakdown, native OpenGL/Petra/WASM/film showcase, and searchable 65-module index.
+- `site/getting-started.html`: Dedicated web version of the 10-minute Getting Started guide covering running `.stone` files vs building double-clickable native apps, `bootstrap/install.sh [--desktop]`, all 7 live-verified code examples with copy buttons, CLI cheat sheet, and browser WASM showcases.
+- `site/llms.txt`: Single-fetch plain-text reference for AI coding agents covering zero-Rust/zero-C LLVM 23 bootstrap commands, 5 zero-LLVM targets, syntax, effects, `extern "C"`, KiCad 10 benchmarks, `65/65` modules, and security disclosures.

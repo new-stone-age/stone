@@ -6,6 +6,7 @@ Visual identity, color tokens, typography, emblem standards, and editorial voice
 
 - **Name:** Stone (capitalized as a proper noun in prose; CLI binaries and subcommands use lowercase `stone` and `stonec`).
 - **Taglines:**
+  - Hero motto: `Welcome to the New Stone Age.`
   - Primary: `Stone — Systems software built to last.`
   - Short mark: `Carved in Stone.`
 - **Emblem:** Faceted architectural keystone (`assets/icon.svg`, `viewBox="0 0 128 128"`).

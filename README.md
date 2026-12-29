@@ -4,7 +4,7 @@
 
 # Stone
 
-**Systems software built to last. Carved in Stone.**
+**Welcome to the New Stone Age.** *Systems software built to last. Carved in Stone.*
 
 A memory-safe, statically verified, Post-Quantum, 100% pure self-hosted systems programming language (`0` `.rs`, `0` `.c`, `0` `.h`, `0` Cargo files in compiler, runtime, or bootstrap). Stone compiles directly to LLVM 23 IR (native executables, `.so`/`.dylib`/`.dll`, `.a`, auto C11/C++20 headers, and `201 B` WebAssembly `wasm32`) and ships **5 live-verified zero-LLVM direct machine-code backends** for Linux (`x86_64` and `ARM64`), Windows 11 (`x86_64`), and macOS (`x86_64` and Apple Silicon `ARM64`) with zero `clang`, `gcc`, `ld`, `link.exe`, or Xcode required. Ships with resumable algebraic effect handlers, first-class `extern "C"` FFI, self-contained pure-Stone Post-Quantum Cryptography (ML-KEM-768, WOTS+/XMSS, hardware AES-NI + 4-way Karatsuba PCLMULQDQ, live PQ-TLS 1.3, RFC 8878 Zstandard), 5 Standard Canon modules, 60 first-party packages, 3 native suites, the Petra 2D/2.5D/3D engine, and a 14-module KiCad 10 headless CLI/FFI port.
 
@@ -67,7 +67,7 @@ See [`docs/KICAD_BENCHMARK_RESULTS.md`](docs/KICAD_BENCHMARK_RESULTS.md) for met
 
 ## Quick Start (Zero Rust, Zero C, Zero Cargo)
 
-> **New to Stone?** Follow the 10-minute copy-paste walkthrough in **[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)** (installation, Hello World, ownership, `Demonstratio` proofs, typed `try`/`catch`, `MemFs`/`FixedClock`/custom capability offices, multi-shot algebraic effects, `verify`, and CLI cheat sheet).
+> **New to Stone?** Follow the 10-minute copy-paste walkthrough in **[`site/getting-started.html`](site/getting-started.html)** or **[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)** (running `.stone` files vs building standalone native apps, `sh bootstrap/install.sh [--desktop]`, Hello World, ownership, `Demonstratio` proofs, typed `try`/`catch`, `MemFs`/`FixedClock`/custom capability offices, multi-shot algebraic effects, `verify`, and CLI cheat sheet).
 
 ### 1. Bootstrap the Pure-Stone Compiler (Linux, macOS, and Windows 11)
 
@@ -157,7 +157,7 @@ All three renders below come directly from compiled native Stone `-O3` binaries 
 - **Security Policy & Disclosures:** [`SECURITY.md`](SECURITY.md)
 - **KiCad 10 Benchmark Report:** [`docs/KICAD_BENCHMARK_RESULTS.md`](docs/KICAD_BENCHMARK_RESULTS.md)
 - **Language & Compiler Docs:** [`docs/LANGUAGE_SPEC.md`](docs/LANGUAGE_SPEC.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/HILL_CLIMB_LOG.md`](docs/HILL_CLIMB_LOG.md)
-- **Flagship Website:** [`site/index.html`](site/index.html) · [`site/llms.txt`](site/llms.txt)
+- **Flagship Website & Web Guide:** [`site/index.html`](site/index.html) · [`site/getting-started.html`](site/getting-started.html) · [`site/llms.txt`](site/llms.txt)
 - **45-Second Launch Commercial (1080p HD):** [`promo/stone_commercial.mp4`](promo/stone_commercial.mp4)
 - **Go-To-Market Media Kit:** [`promo/media-kit/README.md`](promo/media-kit/README.md) · [`promo/LAUNCH_KIT.md`](promo/LAUNCH_KIT.md)
 

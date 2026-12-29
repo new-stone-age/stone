@@ -1,6 +1,20 @@
 # Getting Started with Stone (0.2.0)
 
-Stone is a memory-safe, statically verified, 100% pure self-hosted systems programming language (`0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap). This guide takes you from a fresh clone to writing, testing, formally verifying, and compiling native & WebAssembly programs in about 10 minutes.
+**Welcome to the New Stone Age.**
+
+Stone is a memory-safe, statically verified, 100% pure self-hosted systems programming language (`0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap). This guide takes you from a fresh clone to writing, running, compiling standalone native apps, testing, formally verifying, and shipping WebAssembly programs in about 10 minutes. Also available as a styled web guide in [`site/getting-started.html`](../site/getting-started.html).
+
+---
+
+## 0. How Do I Run Stone Programs on My Computer?
+
+A `.stone` file is **source code** (like `.rs`, `.c`, or `.go`), so double-clicking it opens a text editor by default. There are three ways to run Stone programs:
+
+1. **Run while developing (terminal):** `stone run myapp.stone` compiles and runs it immediately.
+2. **Build a double-clickable standalone native app:** `stone build --release myapp.stone -o myapp` (or `myapp.exe` on Windows) produces a normal native executable that anyone can double-click or ship with **zero Stone compiler installed**.
+3. **Click-to-open offline browser apps (WebAssembly):** Double-click [`opus/astra-opus/web/index.html`](../opus/astra-opus/web/index.html), [`opus/lithophone/web/index.html`](../opus/lithophone/web/index.html), or [`opus/sanctum-playable/web/index.html`](../opus/sanctum-playable/web/index.html) to run Stone WASM apps directly in your browser.
+
+> **Want double-clicking a `.stone` file on Linux to run it?** Run `sh bootstrap/install.sh --desktop` once. That installs `stone` into `~/.local/bin/stone` and registers a desktop launcher so clicking a `.stone` file runs it in a terminal window automatically (while keeping your editor in *Open With*).
 
 ---
 
@@ -28,11 +42,11 @@ powershell -ExecutionPolicy Bypass -File bootstrap\build-standalone.ps1
 
 This builds `.\bootstrap\bin\stone.exe` and proves the Windows fixed point and PE32+ codegen.
 
-### Put `stone` on your `PATH` (optional)
+### Put `stone` on your `PATH` (recommended)
 
 ```sh
-# Linux / macOS
-export PATH="$PWD/bootstrap/bin:$PATH"
+# Linux / macOS — installs ~/.local/bin/stone (add --desktop on Linux for click-to-run .stone files)
+sh bootstrap/install.sh
 stone version
 ```
 
