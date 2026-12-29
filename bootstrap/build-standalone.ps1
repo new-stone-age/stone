@@ -48,7 +48,7 @@ function Invoke-LlvmLinkExe([string]$LlFile, [string]$RtLl, [string]$OutExe, [st
     & llvm-link.exe "$stem.bc" "$stem.rt.bc" -o "$stem.linked.bc"; if ($LASTEXITCODE -ne 0) { throw "llvm-link failed" }
     & opt.exe -O3 "$stem.linked.bc" -o "$stem.opt.bc"; if ($LASTEXITCODE -ne 0) { throw "opt failed" }
     & llc.exe -O3 "-mtriple=$TargetTriple" -filetype=obj "$stem.opt.bc" -o "$stem.obj"; if ($LASTEXITCODE -ne 0) { throw "llc failed" }
-    & clang.exe -O3 "$stem.obj" -lws2_32 -ladvapi32 -lcrypt32 -o $OutExe; if ($LASTEXITCODE -ne 0) { throw "clang link failed" }
+    & clang.exe -O3 "$stem.obj" -Wl,/STACK:16777216 -lws2_32 -ladvapi32 -lcrypt32 -o $OutExe; if ($LASTEXITCODE -ne 0) { throw "clang link failed (exit=$LASTEXITCODE)" }
 }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("stone-standalone-" + [System.Guid]::NewGuid().ToString("N"))
@@ -67,9 +67,9 @@ try {
 
     $Stage2RtLl = Join-Path $TmpDir "stage2_rt.ll"
     $Stage2Ll   = Join-Path $TmpDir "stage2.ll"
-    & $Stage1 check --no-cache $Src; if ($LASTEXITCODE -ne 0) { throw "stage1 check failed" }
-    & $Stage1 emit-llvm --no-runtime --target $TargetTriple $RtSrc $Stage2RtLl; if ($LASTEXITCODE -ne 0) { throw "stage1 emit-llvm runtime failed" }
-    & $Stage1 emit-llvm --target $TargetTriple $Src $Stage2Ll; if ($LASTEXITCODE -ne 0) { throw "stage1 emit-llvm failed" }
+    & $Stage1 check --no-cache $Src; if ($LASTEXITCODE -ne 0) { throw ("stage1 check failed (exit={0} / 0x{1:X8})" -f $LASTEXITCODE, ([uint32]$LASTEXITCODE)) }
+    & $Stage1 emit-llvm --no-runtime --target $TargetTriple $RtSrc $Stage2RtLl; if ($LASTEXITCODE -ne 0) { throw ("stage1 emit-llvm runtime failed (exit={0} / 0x{1:X8})" -f $LASTEXITCODE, ([uint32]$LASTEXITCODE)) }
+    & $Stage1 emit-llvm --target $TargetTriple $Src $Stage2Ll; if ($LASTEXITCODE -ne 0) { throw ("stage1 emit-llvm failed (exit={0} / 0x{1:X8})" -f $LASTEXITCODE, ([uint32]$LASTEXITCODE)) }
     $OutDir = Split-Path -Parent $OutBin
     if (-not [string]::IsNullOrWhiteSpace($OutDir)) {
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
