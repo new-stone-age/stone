@@ -189,13 +189,13 @@ extern "C" {
 
 Link native C libraries with `--link <lib>` (e.g., `stone build --release --link glfw --link GL app.stone -o app`). Export Stone as a C shared library with `--emit shared --emit-header api.h`.
 
-## 4. Standard Canon (`canon/`) & 60 First-Party Packages (`pkg/`)
+## 4. Standard Canon (`canon/`) & 61 First-Party Packages (`pkg/`)
 
-All 65 modules are in-tree with zero external package managers:
+All 66 modules are in-tree with zero external package managers:
 - **Canon (5):** `canon/{collections, liturgy, math, text, verify}`
 - **PQ Crypto & Net (12):** `pkg/{pqc, crypto, tls, quic, http, grpc, proto, jsonrpc, jwt, ratelimit, otel, metrics}`
 - **Databases & Data (11):** `pkg/{sql, kv, pg, redis, arrow, parquet, cache, bitmap, trie, sketch, graph}`
-- **GPU, UI & Media (10):** `pkg/{gpu, shader, ui, image, audio, svg, tui, ansi, color, noise}`
+- **3D, GPU, UI & Media (11):** `pkg/{engine3d, gpu, shader, ui, image, audio, svg, tui, ansi, color, noise}`
 - **Archives & Docs (16):** `pkg/{compress, lz4, zip, tar, cbor, msgpack, toml, yaml, csv, xml, semver, pdf, md, mermaid, git, syntax}`
 - **Math, Text & Ops (11):** `pkg/{regex, diff, fuzzy, decimal, rational, blas, kmeans, time, schedule, log, pool}`
 
@@ -203,5 +203,5 @@ All 65 modules are in-tree with zero external package managers:
 
 - Compact agent overview: `site/llms.txt` · Full reference: `site/llms-full.txt`
 - 10-minute guide: `docs/GETTING_STARTED.md` · Language spec: `docs/LANGUAGE_SPEC.md` · Architecture: `docs/ARCHITECTURE.md`
-- Security & audit status (crypto/PQ-TLS pending third-party human audit): `SECURITY.md`
+- Security & audit status (cryptography and PQ-TLS have not been independently audited): `SECURITY.md`
 - MCP server for interactive checking/testing/verification: `python3 tools/stone-mcp.py`

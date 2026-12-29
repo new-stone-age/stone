@@ -14,7 +14,10 @@ use engine3d
 
 pub fn main() -> i64 {
     entrust { Host } {
-        let model = load_glb_file("opus/stone-age-3d/assets/boulder.glb")
+        match load_glb_file("opus/stone-age-3d/assets/boulder.glb") {
+            .Ok(glb) => { Stdio.println("indices=${glb.indices.count}") },
+            .Err(msg) => { Stdio.println(msg); return 1 },
+        }
         let cam = orbit_camera(vec3(0.0, 0.0, 0.0), 0.6, 0.25, 14.0)
         let vp = orbit_view_proj(cam, 16.0 / 9.0)
 
