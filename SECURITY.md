@@ -49,7 +49,7 @@ Stone ships a 100% pure-Stone self-contained runtime cryptography, PQ-TLS 1.3, a
 
 ### What Is Not Yet Completed
 
-- **Independent Third-Party Human Cryptographic Audit (Pending):** Stone's cryptography and PQ-TLS 1.3 implementations have not undergone an independent third-party human cryptographic audit. Apply appropriate caution before deploying unaudited cryptographic code in high-stakes production systems.
+- **Unaudited Cryptography:** Stone's cryptography and PQ-TLS 1.3 implementations have **not been audited** by an independent third-party human cryptographer (no audit has been engaged). Do not rely on the built-in cryptography or PQ-TLS in production security-critical systems.
 - **Physical Side-Channel Audit:** Hardware AES-NI + PCLMULQDQ applies on x86-64 CPUs exposing those instructions; other targets execute the portable software path. Side-channel resistance has not been externally audited on physical hardware.
 
 ---
