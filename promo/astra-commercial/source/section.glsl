@@ -1,248 +1,240 @@
 #version 330 core
-// Section view. Dimensions in object units, with the lens shifted in image space.
-// All of the surfaces in this pass are analytic. No lighting baked into stills.
+// Carved in Stone. All dimensions below are in units of half a monolith.
+// Screen UVs start at the upper left so GL readback is ready for compositing.
 uniform vec2 resolution;
-uniform ivec3 steps;
-uniform int shot;                  // 0 hero, 1 paper, 2 plates, 3 speed, 4 night, 5 end
-uniform sampler2D mineral;
-uniform float seconds;
-uniform vec2 center;               // object centre in the 1920 x 1080 design
-uniform mat3 toObject;
-uniform float radius;              // half height in design pixels
-uniform float spread;
-uniform float tracing;
-uniform float focus;
-uniform float sweep;
-uniform float opacity;
+uniform ivec4 iterations;
+uniform ivec2 layers;
+uniform float time;
+uniform float azimuth;
+uniform float elevation;
+uniform float distanceToStone;
+uniform vec2 centre;
+uniform vec2 sun;
+uniform float solarRadius;
+uniform float spill;
+uniform float reveal;
+uniform float negativeSpace;
+uniform sampler2D field;
 out vec4 frag;
 
-const float PI=3.141592654;
-const vec3 brass=vec3(1.,.724,.288);
-const vec3 ink=vec3(.032,.045,.085);
-float sat(float a) { return clamp(a,0.,1.); }
-float sqr(float a) { return a*a; }
-float band(float a, float r) { return 1.-smoothstep(.0,r,abs(a)); }
-float speckle(vec2 p) {
+const vec3 ground = vec3(8,8,9)/255.;
+const vec3 ink = vec3(244,244,246)/255.;
+const vec3 blue = vec3(0,47,167)/255.;
+const vec3 edge = vec3(19,68,216)/255.;
+const vec3 lightBlue = vec3(91,132,255)/255.;
+const mat2 turn = mat2(.8,.6,-.6,.8);
+float sat(float f) { return clamp(f,0.,1.); }
+float sq(float f) { return f*f; }
+float line(float d,float r) { return 1.-smoothstep(0.,r,abs(d)); }
+
+float grain(vec2 p) {
     vec3 a=fract(vec3(p.xyx)*vec3(.1031,.11369,.13787));
     a+=dot(a,a.yzx+19.19);
     return fract((a.x+a.y)*a.z);
 }
-mat2 rot(float a) { return mat2(cos(a),sin(a),-sin(a),cos(a)); }
+float noise(vec2 p) {
+    vec2 i=floor(p), f=fract(p);
+    f=f*f*(3.-2.*f);
+    return textureLod(field,(i+f+.5)/1024.,0.).r;
+}
+float stone(vec2 p) {return textureLod(field,p,0.).g;}
+float fbm(vec2 p) {
+    float f=0., a=.52;
+    for(int i=0;i<layers.x;++i) {
+        f+=a*noise(p);
+        p=turn*p*2.07+vec2(13.2,61.);
+        a*=.495;
+    }
+    return f;
+}
 
+// A tapered slab in the exact proportions of the launch wordmark. A pair of
+// negative volumes cut a diamond and a narrow mortise through its front face.
+float diamond(vec2 q) {
+    return dot(abs(q-vec2(0.,1./6.)),normalize(vec2(3.,2.)))-.208013;
+}
+float slot(vec2 q) {return max(abs(q.x)-1./12.,abs(q.y+.5625)-.1875);}
 float bevel(float a,float b,float r) {
     vec2 q=vec2(a,b)+r;
-    return min(max(q.x,q.y),0.)+length(max(q,0.))-r;
+    return min(0.,max(q.x,q.y))+length(max(q,0.))-r;
 }
-float wedge(vec2 p) {
-    return max(abs(p.y)-1.,(abs(p.x)-.70588-.17647*p.y)*.98478);
-}
-float notch(vec2 p, vec2 b) {
-    p.x=abs(p.x);
-    return length(p-b*sat(dot(p,b)/dot(b,b)));
-}
-
-// Layer codes are shared by the subject, its exploded view and the shadow ray.
-vec2 section(vec3 p) {
-    float w=wedge(p.xy), z=p.z;
-    float zz=z-spread;
-    float front=bevel(w,max(.196-zz,zz-.515+.044*abs(p.x)),.016);
-    // Two engraved channels with inset floors in different materials.
-    if (zz>.31 && abs(p.x)<.57 && p.y>-.5 && p.y<.68) {
-        float hi=notch(p.xy-vec2(0,.573),vec2(.457,-.290))-.064;
-        float lo=notch(p.xy-vec2(0,-.006),vec2(.376,-.288))-.054;
-        front=max(front,min(zz-.441,-min(hi,lo)));
+float block(vec3 p) {
+    vec3 q=vec3((abs(p.x)-.479167-.104167*p.y)*.99462,abs(p.y)-1.,abs(p.z)-.245);
+    float body=bevel(bevel(q.x,q.y,.025),q.z,.022);
+    // Worn chamfers, mineral inclusions and irregular edges at two scales.
+    if (body<.085) {
+        vec2 uv=p.xy+p.z*vec2(.68,.54);
+        float wear=max(max(min(q.x,q.y),min(q.y,q.z)),min(q.x,q.z));
+        float chip=smoothstep(-.065,.0,wear);
+        float n=stone(uv*.55+.1);
+        float v=stone(turn*uv*1.96);
+        body+=(.4-n)*.008+(.42-v)*.0022+
+              chip*(.013+.070*max(.0,.53-n)+.038*max(0.,v-.51));
+        body=max(body,min(-diamond(p.xy)+.007,p.z-.173));
+        body=max(body,min(-slot(p.xy),p.z-.098));
     }
-    vec2 object=vec2(front,1.);
-    // Thin rim, dark structural plate, satin metal core and a stone back.
-    float d=bevel(w+.014,abs(zz-.171)-.020,.006);
-    if (d<object.x) object=vec2(d,2.);
-    d=bevel(w+.004,abs(z)-.134,.016);
-    if (d<object.x) object=vec2(d,3.);
-    d=bevel(w+.010,abs(z+.160)-.019,.006);
-    if (d<object.x) object=vec2(d,2.);
-    zz=z+spread;
-    d=bevel(w+.008,abs(zz+.315)-.117,.014);
-    if (d<object.x) object=vec2(d,4.);
-    d=bevel(w+.014,abs(zz+.458)-.021,.006);
-    if (d<object.x) object=vec2(d,2.);
-    d=bevel(w+.010,abs(zz+.537)-.042,.011);
-    if (d<object.x) object=vec2(d,3.);
-    return object;
+    return body;
 }
-vec3 normalAt(vec3 p) {
-    vec2 e=vec2(.00082,0);
-    return normalize(vec3(section(p+e.xyy).x-section(p-e.xyy).x,
-                          section(p+e.yxy).x-section(p-e.yxy).x,
-                          section(p+e.yyx).x-section(p-e.yyx).x));
+vec3 normal(vec3 p,float e) {
+    vec2 d=vec2(e,0.);
+    return normalize(vec3(block(p+d.xyy)-block(p-d.xyy),
+                          block(p+d.yxy)-block(p-d.yxy),
+                          block(p+d.yyx)-block(p-d.yyx)));
 }
-float ambient(vec3 p,vec3 n) {
-    float occ=0.,w=.56, h=.014;
-    for(int i=0;i<steps.x;i++) {
-        occ+=w*sat(1.-section(p+h*n).x/h);
-        h*=2.25; w*=.70;
-    }
-    return 1.-.87*sat(occ);
-}
-float shade(vec3 p, vec3 l) {
-    float d=.006, v=1.;
-    for (int i=0;i<steps.y;i++) {
-        float h=section(p+d*l).x;
-        v=min(v,5.3*h/d);
-        if(v<.015 || d>1.7) break;
-        d+=clamp(h,.006,.17);
+float shadow(vec3 p,vec3 l) {
+    float v=1., d=.003;
+    for(int i=0;i<iterations.z;i++) {
+        float h=block(p+d*l);
+        v=min(v,8.*h/d);
+        if(v<.02 || d>.45) break;
+        d+=clamp(h,.004,.12);
     }
     return sat(v);
 }
-// Three scaled UV projections get rid of seams on a bevel. The texture carries
-// two gradient components, a long-wave colour variation and a fine pore mask.
-vec4 cut(vec3 p,vec3 n,float level) {
-    vec3 w=pow(abs(n),vec3(7.));
-    w/=max(.001,w.x+w.y+w.z);
-    return w.z*textureLod(mineral,p.xy*.474,level)
-          +w.x*textureLod(mineral,p.zy*.474+.4,level)
-          +w.y*textureLod(mineral,p.xz*.474+.7,level);
-}
-vec3 metalEnvironment(vec3 r) {
-    vec3 a=vec3(.24,.207,.146);
-    a+=vec3(.86,.82,.79)*smoothstep(-.13,.78,r.y);
-    a+=vec3(1.80,1.64,1.41)*band(r.x+.43*r.y-.54,.28);
-    a+=vec3(.62,.71,.93)*band(r.x-.19*r.z+.65,.34);
-    a+=vec3(1.6,1.53,1.3)*band(r.y+.22*r.x+.52,.10);
-    return a;
-}
-vec3 material(vec3 p, vec3 ray, float id) {
-    vec3 n=normalAt(p), v=-ray;
-    float depth=p.z-spread;
-    bool recess=id==1. && depth<.445 && depth>.43 && n.z>.67;
-    bool gold=id==2. || (recess && p.y<.12);
-    bool slate=id==3. || (recess && !gold);
-    float lod=max(0.,log2(980./radius));
-    vec4 stone=cut(p,n,lod), fleck=cut(p*4.3,n,lod+1.72);
-    vec2 b=(stone.rg-.5)*.38+(fleck.rg-.5)*.30;
-    vec3 perturb=b.x*normalize(vec3(n.z+.003,n.x,n.y))+
-                 b.y*normalize(vec3(n.y,n.z+.003,n.x));
-    vec3 N=normalize(n+perturb*(gold?.14:(slate?.46:1.)));
-    vec3 light=toObject*normalize(vec3(-.78+.32*sweep,.92,.68+.26*sweep));
-    vec3 edge=toObject*normalize(vec3(.92,.70,-.66));
-    vec3 fill=toObject*normalize(vec3(.83,.26,.28));
-    float ao=ambient(p,n);
-    float key=sat(dot(N,light))*(.15+.85*shade(p+n*.0018,light));
-    float rim=sat(dot(N,edge));
-    float F=pow(1.-sat(dot(v,N)),4.);
-    vec3 refl=transpose(toObject)*reflect(ray,N);
-    float grain=1.0+ .24*(stone.b-.5)+.088*(fleck.b-.5)-.43*stone.a-.25*fleck.a;
-    vec3 K=vec3(1.0,.917,.78);
-    vec3 cool=vec3(.62,.72,.96);
-    vec3 lum=(.24+.18*N.y)*vec3(.90,.88,.86)+1.04*K*key+
-             .43*cool*sat(dot(N,fill))+.26*rim*K;
-    vec3 base=id==1.?vec3(.79,.72,.606):vec3(.56,.538,.489);
-    if(slate) base=vec3(.041,.052,.081);
-    vec3 rgb=pow(max(.001*vec3(1.),base*lum*grain*grain*ao),vec3(.585));
-    float spec=pow(sat(dot(reflect(ray,N),light)),52.);
-    rgb+=K*(.10*spec+.16*F)+cool*.07*rim;
-    // Flag the key light with a travelling diagonal shadow on the lower face.
-    float wash=smoothstep(-1.10,.62,p.y-.48*p.x+.38*sweep);
-    rgb*=mix(vec3(.53,.57,.67),vec3(1.03,1.,.994),wash);
-    if(id==1. && p.x>.0 && n.z>.8) rgb*=vec3(.9,.912,.928);
-    if(gold) {
-        vec3 env=metalEnvironment(refl);
-        float stripe=band(refl.x+.52*refl.y-1.6*sweep,.22);
-        rgb=(vec3(.83,.598,.238)*(env*.78+(.16+.53*key))+
-            vec3(.28,.25,.19)*(stripe+F))*mix(ao,1.,.54);
-        rgb+=vec3(.34,.29,.18)*pow(sat(dot(reflect(ray,N),light)),80.);
-        rgb*=.88+.21*fleck.b;
+float occlusion(vec3 p,vec3 n) {
+    float h=.008, k=.5, sum=0.;
+    for(int i=0;i<iterations.w;i++) {
+        sum+=k*sat(1.-block(p+n*h)/h);
+        k*=.68;
+        h*=2.3;
     }
-    if(recess && !gold) rgb*=.37;
-    if(recess && gold) rgb=max(vec3(.64,.39,.081),rgb*vec3(.95,.88,.73));
-    // Expose a precision line drawing by sweeping a section plane through it.
-    float scan=tracing-1.15*p.x+.12*p.y-.48*p.z;
-    if(scan>-.025) {
-        float f=abs(dot(n,v));
-        float borders=band(wedge(p.xy),.012)+band(abs(p.z)-.134,.008)*float(abs(n.z)<.85)
-                     +band(p.z-spread-.515+.044*abs(p.x),.007)*float(n.z<.9)
-                     +band(abs(p.z+spread+.315)-.118,.008)*float(abs(n.z)<.9);
-        float hatch=band(fract((p.y+p.x*.20)*34.)-.5,.055);
-        vec3 wire=ink*1.5+vec3(.19,.21,.27)*f*.12+brass*(.12*hatch+.05);
-        wire+=brass*sat(borders+F+.70*float(recess)+.34*float(gold)*float(abs(n.z)<.82));
-        rgb=mix(rgb,wire,smoothstep(-.015,.015,scan));
-        rgb+=band(scan,.04)*brass;
+    return 1.-.87*sat(sum);
+}
+vec3 face(vec3 p,vec3 ray) {
+    vec3 n=normal(p,.0025);
+    vec3 light=normalize(vec3(-.84+.15*spill,.75,.29+.33*spill));
+    vec3 rim=normalize(vec3(.62,.37,-.87));
+    vec2 uv=p.xy+vec2(.44,.15)*p.z;
+    float a=stone(uv*.72), b=stone(uv*2.11), c=stone(uv*4.6);
+    float cut=diamond(p.xy);
+    if(cut<.006 && p.z<.177 && n.z>.9) {
+        // The setting, lip and flat enamel inlay are separate surfaces.
+        vec3 pigment=mix(blue,edge,.20+.54*sat(.6+p.y-abs(p.x)*1.8));
+        pigment=mix(pigment,blue,smoothstep(-.001,.004,p.x));
+        pigment=mix(pigment,lightBlue,line(cut+.005,.006)*.86);
+        float glint=line(p.y+.57*p.x-.69+1.22*fract(time*.072+.09),.07);
+        return mix(ground,pigment*(.96+.09*b)+.18*glint*edge,reveal);
     }
-    return min(rgb,vec3(1.));
+    if(slot(p.xy)<.003 && p.z<.110) return ground*.6;
+    vec3 fine=normal(p,.00073);
+    float pore=(1.-smoothstep(.05,.25,b))*.42+(1.-smoothstep(.03,.27,c))*.72;
+    vec3 N=normalize(mix(n,fine,.25)+vec3(a-.5,b-.5,c-.5)*.22);
+    float ao=occlusion(p,n);
+    float direct=sat(dot(N,light))*mix(.12,1.,shadow(p+n*.0024,light));
+    float bounce=.07+.06*(.5+.5*N.y);
+    float fleck=clamp(.62+.47*a+.29*b+.18*c-.82*pore,.18,1.42);
+    float sky=pow(sat(dot(reflect(ray,N),light)),12.);
+    float diagonal=smoothstep(-.87,.72,p.y-.69*p.x+.48*spill);
+    float albedo=.63*fleck*mix(.37,1.12,diagonal);
+    float stratum=fbm((uv+p.x*.12)*vec2(4.1,8.2)+vec2(1.,2.));
+    albedo*=.80+.37*stratum+.13*line(stratum-.37,.045);
+    vec3 rgb=ink*(albedo*(bounce+direct*.97)+sky*.23)*ao;
+    rgb*=.32+.68*smoothstep(-1.06,-.19,p.y);
+    float fresnel=pow(1.-sat(dot(-ray,n)),3.);
+    rgb+=.14*ink*fresnel;
+    float side=sat(dot(N,rim));
+    rgb+=edge*fleck*(.09*side+.42*side*side*sat(p.y+.82)+.46*fresnel*side);
+    if(cut<.012 && p.z>.147) rgb+=edge*.28*reveal;
+    if(slot(p.xy)<.01 && p.z<.244) rgb*=.24;
+    rgb+=edge*(.07*exp(-max(.0,cut)*15.)+.025)*reveal;
+    return rgb;
 }
 
-
-// The fan of survey lines is a screen-space drawing that stays behind the stone.
-vec3 studio(vec2 px) {
-    vec2 uv=px/vec2(1920.,1080.);
-    vec2 a=(px-center)/1080.;
-    float t=seconds;
-    vec4 m=textureLod(mineral,px/2410.,.8);
-    float paper=(m.z-.5)*.08-.022*m.a;
-    if(shot==1) {
-        float falloff=.037*length(uv-vec2(.27,.24));
-        return vec3(.971,.956,.916)+.67*paper-falloff;
-    }
-    if(shot==3) {
-        return mix(vec3(.975,.815,.440),vec3(.903,.686,.255),uv.y*.45+uv.x*.28)
-             +.48*paper;
-    }
-    vec3 bg=mix(vec3(.033,.043,.081),vec3(.065,.083,.137),
-                smoothstep(.07,.96,1.-uv.y));
-    vec2 q=a;
-    q=rot(.27)*q;
-    bg+=vec3(.079,.107,.156)*exp(-2.8*dot(q,q));
-    float d=abs(q.y-.46*q.x+.19-.046*sin(t*.79));
-    bg+=vec3(.031,.030,.026)*(band(d,.34)+.7*band(d,.105))*sat(uv.x*1.17);
-    bg*=1.-.38*smoothstep(.37,1.22,length(uv-.5));
-    bg+=.44*paper;
-    if(shot==0 || shot==2 || shot==5) {
-        float theta=atan(q.y,q.x);
-        float rad=length(q)*(1.+.045*cos(4.*theta-.48*t)+.072*sin(3.*theta+.42*t));
-        float depth=rad-.045*sin(theta-.25*t);
-        float phase=(depth+.008*t)*39.;
-        float edge=abs(fract(phase)-.5);
-        float amp=smoothstep(.08,.30,rad)*(1.-smoothstep(.51,.86,rad));
-        float brightness=.09+.35*(.5+.5*cos(3.*theta-1.27*t+7.*rad));
-        float level=1.-smoothstep(.0,.066,edge);
-        float shine=band(fract(.064*phase+.06*t)-.5,.06);
-        float fade=(shot==5) ? (1.-smoothstep(.26,.67,uv.y)):1.;
-        if(shot==2) fade=1.-smoothstep(798.,941.,px.x);
-        if(shot==0) fade=.22+.78*smoothstep(740.,1120.,px.x);
-        bg+=amp*level*brass*(brightness*.56+shine*.21)*fade;
-        // A travelling notch, never a registration target.
-        float dots=band(fract(theta*86./PI)-.5,.155)*band(rad-.444,.006);
-        bg+=dots*brass*(.11+.34*band(theta-.5*sin(t),.45))*fade;
-        bg*=1.-.80*exp(-sqr((a.y-.401)*16.)-sqr(a.x*3.7))*focus;
-        bg+=vec3(.047,.039,.025)*exp(-sqr((a.y-.413)*5.)-sqr(a.x*2.1));
-    }
-    if(shot==4) bg+=vec3(.049,.043,.029)*exp(-4.*dot(q,q));
-    return bg;
+// A ridged height field under the slab. The shadow is projected along the key
+// direction. Slopes and grazing specular highlights move with the eye.
+float heightAt(vec2 p) {
+    float ridge=stone(p*.109+.49);
+    float amplitude=.045+.115*smoothstep(.12,2.9,length(p));
+    return -.984+amplitude*(ridge-.49)
+            +.012*(stone(p*.395)-.49)+.004*(stone(p*1.21)-.45);
 }
-vec3 trace(vec2 px,vec3 bg) {
-    if(opacity<.0001) return bg;
-    vec2 uv=(px-center)*vec2(1.,-1.)/radius;
-    float lens=6.8;
-    vec3 origin=toObject*vec3(0.,0.,lens);
-    vec3 ray=toObject*normalize(vec3(uv,-lens));
-    float start=dot(origin,ray);
-    float disc=start*start-dot(origin,origin)+sqr(1.55+spread);
-    if(disc<0.) return bg;
-    float d=-start-sqrt(disc), end=-start+sqrt(disc);
-    for(int i=0;i<steps.z;i++){
-        vec3 p=origin+d*ray;
-        vec2 hit=section(p);
-        if(hit.x<.00046) return mix(bg,material(p,ray,hit.y),opacity);
-        d+=.94*hit.x;
-        if(d>end) break;
+vec3 floorLight(vec3 ro,vec3 rd,vec3 haze,float limit) {
+    if(rd.y>-.009) return haze;
+    float d=max(0.,(-.82-ro.y)/rd.y);
+    if(d>min(limit,22.)) return haze;
+    for(int i=0;i<iterations.y;i++) {
+        vec3 p=ro+rd*d;
+        float h=p.y-heightAt(p.xz);
+        if(h<.001 || d>limit || d>22.) break;
+        d+=max(.002,.83*h/(.29-rd.y));
     }
-    return bg;
+    if(d>limit || d>22.) return haze;
+    vec3 p=ro+rd*d;
+    vec2 e=vec2(max(.0031,.0015*d),0.);
+    vec3 N=normalize(vec3(heightAt(p.xz-e)-heightAt(p.xz+e),2.*e.x,
+                          heightAt(p.xz-e.yx)-heightAt(p.xz+e.yx)));
+    vec3 light=normalize(vec3(-.84,.23,.45));
+    float k=sat(dot(light,N));
+    float glint=pow(sat(dot(reflect(rd,N),normalize(vec3(-.3,.44,-.81)))),7.);
+    float grit=.26*stone(p.xz*.92)+.72*stone(p.xz*.136);
+    float lightMask=smoothstep(.1,1.,length((p.xz-vec2(.65,-.27))*vec2(.52,1.)));
+    vec3 rock=ground*.8+ink*grit*(.03+.19*k*k+.55*glint)*lightMask;
+    float contact=smoothstep(.24,.71,length(p.xz));
+    rock+=blue*(.03+.44*glint+.09*k)*contact*(1.-smoothstep(-1.2,2.5,p.z));
+    return mix(rock*(.52+.48*contact),haze,smoothstep(6.,21.,d));
+}
+
+// Receding basalt ridges and a low circular pool of Klein blue.
+vec3 sky(vec2 px,vec3 rd) {
+    vec2 q=(px-sun)/1080.;
+    float r=length(q), d=r-solarRadius;
+    float dust=fbm(.0019*px+time*vec2(.030,-.007));
+    float atmosphere=exp(-sq((rd.y-.04)*3.9)-sq(q.x*1.9));
+    vec3 rgb=ground+ink*(.026+.052*dust)*exp(-2.3*r);
+    rgb+=ink*atmosphere*(.078+.22*dust)+blue*.30*exp(-max(d,.0)*9.);
+    float rad=smoothstep(-.23,.32,-q.y);
+    vec3 disc=mix(blue,edge,.54*rad+.17*dust);
+    rgb=mix(rgb,disc,(1.-smoothstep(-.0005,.0005,d))*reveal);
+    rgb+=lightBlue*line(d,.0018)*.63*reveal;
+    vec2 star=px*.024+vec2(time*.068,time*.036);
+    vec2 offset=vec2(grain(floor(star)),grain(floor(star)-29.))*.87+.065;
+    float spark=line(length(fract(star)-offset),.038)*smoothstep(.52,.97,offset.y);
+    rgb+=ink*spark*sat(rd.y*3.5)*smoothstep(.003,.09,d)*.62;
+    float shade=.56+.44*cos(atan(q.y,q.x)-.29*time);
+    rgb+=lightBlue*(.45*line(d-.017,.0012)+.2*line(d-.026,.001))*shade*reveal;
+    for(int j=0;j<layers.y;j++) {
+        float k=float(j);
+        vec2 uv=vec2(rd.x*3.1+7.53*k+.009*time,rd.y*2.4+12.*k);
+        float n=fbm(uv);
+        float fracture=abs(noise(uv*12.)-.5)*.035+abs(noise(uv*23.)-.5)*.016;
+        float ridge=-.094+.325*n-.036*k+.053*abs(q.x)+fracture;
+        float h=ridge-rd.y;
+        if(h>0.) {
+            float z=fbm(uv*vec2(5.6,1.)+vec2(h*7.,-h*4.2));
+            z=sat(.44+1.75*(z-.5)+.38*(stone(uv*vec2(.83,.18))-.5));
+            float snow=sat((z-.5)*6.)*exp(-h*22.);
+            vec3 mountain=mix(ground,ink,(.095+.21*z+.26*snow)/(1.+1.34*k));
+            mountain+=blue*(.12+.46*rad)*exp(-sq(2.25*q.x))/(1.+.63*k);
+            rgb=mix(rgb,mountain,smoothstep(0.,.0013,h));
+        }
+    }
+    return rgb;
 }
 void main() {
-    // Pixel coordinates have their origin in the upper left, as does the CPU pass.
-    vec2 p=(gl_FragCoord.xy/resolution)*vec2(1920.,1080.);
-    vec3 bg=studio(p);
-    vec3 rgb=trace(p,bg);
-    float g=speckle(floor(p*1.003)+mod(floor(seconds*15.),128.)*vec2(92.,158.))-.5;
-    frag=vec4(rgb+.013*g,1.);
+    vec2 px=gl_FragCoord.xy/resolution*vec2(1920.,1080.);
+    vec2 st=(px-centre)*vec2(1.,-1.)/1080.;
+    vec3 ro=distanceToStone*vec3(sin(azimuth)*cos(elevation),sin(elevation),cos(azimuth)*cos(elevation));
+    vec3 f=normalize(-ro),right=normalize(cross(f,vec3(0,1,0))),up=cross(right,f);
+    vec3 rd=normalize(f*1.61+right*st.x+up*st.y);
+    vec3 bg=sky(px,rd);
+    float d0=dot(ro,rd);
+    float hit=d0*d0-dot(ro,ro)+1.53;
+    float nearest=1.e5;
+    if (hit>0.) {
+        float d=max(.0,-d0-sqrt(hit));
+        for(int i=0;i<iterations.x;i++) {
+            vec3 p=ro+d*rd;
+            float h=block(p);
+            if(h<.00042) {nearest=d; break;}
+            d+=.82*h;
+            if(d>-d0+sqrt(hit)) break;
+        }
+    }
+    if (nearest<1.e4) bg=face(ro+nearest*rd,rd);
+    vec3 rgb=floorLight(ro,rd,bg,nearest);
+    // Flag the left or right side of the set to leave space for the type.
+    float clear=smoothstep(360.,1240.,negativeSpace>0.?px.x:1920.-px.x);
+    rgb=mix(ground,rgb,mix(1.,clear*clear,abs(negativeSpace)));
+    float g=grain(floor(px*1.27))-.5;
+    frag=vec4(clamp(rgb+.013*g,0.,1.),1.);
 }
-
