@@ -157,7 +157,8 @@ All three renders below come directly from compiled native Stone `-O3` binaries 
 - **Security Policy & Disclosures:** [`SECURITY.md`](SECURITY.md)
 - **KiCad 10 Benchmark Report:** [`docs/KICAD_BENCHMARK_RESULTS.md`](docs/KICAD_BENCHMARK_RESULTS.md)
 - **Language & Compiler Docs:** [`docs/LANGUAGE_SPEC.md`](docs/LANGUAGE_SPEC.md) · [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/HILL_CLIMB_LOG.md`](docs/HILL_CLIMB_LOG.md)
-- **Flagship Website & Web Guide:** [`site/index.html`](site/index.html) · [`site/getting-started.html`](site/getting-started.html) · [`site/llms.txt`](site/llms.txt)
+- **AI Agent Skill, MCP Server & LLM References:** [`SKILL.md`](SKILL.md) · [`AGENTS.md`](AGENTS.md) · [`tools/stone-mcp.py`](tools/stone-mcp.py) · [`site/llms.txt`](site/llms.txt) · [`site/llms-full.txt`](site/llms-full.txt)
+- **Flagship Website & Web Guide:** [`site/index.html`](site/index.html) · [`site/getting-started.html`](site/getting-started.html)
 - **45-Second Launch Commercial (1080p HD):** [`promo/stone_commercial.mp4`](promo/stone_commercial.mp4)
 - **Go-To-Market Media Kit:** [`promo/media-kit/README.md`](promo/media-kit/README.md) · [`promo/LAUNCH_KIT.md`](promo/LAUNCH_KIT.md)
 
