@@ -59,16 +59,21 @@ See [`docs/KICAD_BENCHMARK_RESULTS.md`](docs/KICAD_BENCHMARK_RESULTS.md) for met
 | :---: | :---: | :---: |
 | ![stone-kicad-gui 2D 100k tracks](assets/showcase/kicad_gui_t3_2d.png) | ![stone-kicad-gui 3D PCB](assets/showcase/kicad_gui_t2_3d.png) | ![stone-kicad-gui Schematic ERC](assets/showcase/kicad_gui_t4_sch.png) |
 
-### SOLSTICE 3D — Pure-Stone 3D Stone Age Simulation (`opus/stone-age-3d/`)
+### SOLSTICE 3D — Pure-Stone 3D Engine & Blender glTF 2.0 PBR Showcase (`opus/stone-age-3d/`)
 
-[`opus/stone-age-3d/`](opus/stone-age-3d/README.md) is Stone's playable 3D magnum opus written **100% in Stone (`0 .c`, `0 .h`, `0 .rs`)**:
-- **Native OpenGL 3.3 Core + GLFW3 desktop executable (`667 KB` stripped)**: Direct `extern "C"` linkage to `libglfw` and `libGL` (`src/{gl,world,mesh,main}.stone`) with a procedural Paleolithic valley, glacial river, solstice sunset + emerald-gold Northern Aurora sky dome, 6 flickering 3D hearth point lights, autonomous tribe villagers with night torches, woolly mammoths & elk, Stonehenge trilithon arches, interactive orbit + first-person walk controls, and a 1-draw-call GPU HUD.
-- **Playable offline Browser Edition ([`opus/stone-age-3d/web/index.html`](opus/stone-age-3d/web/index.html))**: Driven by a **`12,176 B` zero-import `wasm32` kernel** (`stone build --release --emit wasm src/wasm_sim.stone`) + WebGL2 3D renderer.
-- **Formally checked**: `stone verify` proves `solstice_tribe_safety` across **`1,560` reachable states (`0` violations)** alongside `10` `Demonstratio` static proofs and `3` passing unit tests.
+[`opus/stone-age-3d/`](opus/stone-age-3d/README.md) is Stone's playable 3D Stone Age world written **100% in Stone (`0 .c`, `0 .h`, `0 .rs`)**:
+- **Pure-Stone glTF 2.0 (`.glb`) + PNG + JPEG PBR Asset Pipeline**: Loads 8 original sculpted Blender 5.2.0 LTS `.glb` assets (`8.72 MB`, `72,606` triangles, `24` embedded PBR maps: `baseColor`, `normalMap`, `metallicRoughness`, `emissive`) via pure-Stone `src/{gltf,gltf_gpu,png,jpeg}.stone` with zero C asset libraries, plus a reproducible Blender generator ([`assets_src/build_blender_assets.py`](opus/stone-age-3d/assets_src/build_blender_assets.py)).
+- **Native OpenGL 3.3 Core + GLFW3 desktop executable**: Direct `extern "C"` linkage to `libglfw` and `libGL` featuring HDR rendering, SSAO, directional and firelight shadows, reflected glacial water, emerald-violet Northern Aurora, atmospheric lighting, animated woolly mammoths & stags, and interactive village construction.
+- **Playable offline Browser Edition ([`opus/stone-age-3d/web/index.html`](opus/stone-age-3d/web/index.html))**: Driven by a **`16,726 B` zero-import `wasm32` kernel** (`stone build --release --emit wasm src/wasm_sim.stone`) + WebGL2 renderer with all 8 Blender models.
+- **Formally checked**: `stone verify` proves `solstice_tribe_safety` across **`1,560` reachable states (`0` violations)** alongside **`116` `Demonstratio` static proofs** and **`21/21` passing unit tests**.
 
-| **Aurora Night (OpenGL 3.3 · 4× MSAA)** | **Ember Dusk (OpenGL 3.3 · 4× MSAA)** | **Solstice Day (OpenGL 3.3 · 4× MSAA)** |
+| **Aurora Night (OpenGL 3.3 · HDR + SSAO)** | **Ember Dusk (OpenGL 3.3 · HDR + SSAO)** | **Solstice Day (OpenGL 3.3 · HDR + SSAO)** |
 | :---: | :---: | :---: |
 | ![SOLSTICE 3D Aurora Night](assets/showcase/solstice3d_night.png) | ![SOLSTICE 3D Ember Dusk](assets/showcase/solstice3d_dusk.png) | ![SOLSTICE 3D Solstice Day](assets/showcase/solstice3d_day.png) |
+
+| **Woolly Mammoth (Blender `.glb` PBR)** | **Solstice Sanctuary (Blender `.glb` PBR)** | **Firelit Camp (HDR + Fire Shadows)** |
+| :---: | :---: | :---: |
+| ![SOLSTICE 3D Woolly Mammoth](assets/showcase/solstice3d_mammoth.png) | ![SOLSTICE 3D Sanctuary](assets/showcase/solstice3d_sanctuary.png) | ![SOLSTICE 3D Firelit Camp](assets/showcase/solstice3d_camp.png) |
 
 ### One Billion Row Challenge (`bench/1brc/`)
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Embed real zero-import Stone WASM binaries into site/index.html and validate all site pages.
+"""Embed real zero-import Stone WASM binaries + SOLSTICE 3D WebP renders into site/index.html
+and validate all site pages.
 
 Usage:
     python3 site/refresh-inline-media.py
@@ -8,10 +9,13 @@ from __future__ import annotations
 
 import base64
 from html.parser import HTMLParser
+from io import BytesIO
 import json
 from pathlib import Path
 import re
 import subprocess
+
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "site"
@@ -19,6 +23,15 @@ SITE = ROOT / "site"
 WASM_ASSETS = {
     "WASM_FIRST_LIGHT_B64": ROOT / "opus/astra-opus/web/first_light.wasm",
     "WASM_LITHOPHONE_B64":  ROOT / "opus/lithophone/web/lithophone_kernel.wasm",
+}
+
+SOLSTICE_PNGS = {
+    "dusk":      ROOT / "assets/showcase/solstice3d_dusk.png",
+    "night":     ROOT / "assets/showcase/solstice3d_night.png",
+    "day":       ROOT / "assets/showcase/solstice3d_day.png",
+    "mammoth":   ROOT / "assets/showcase/solstice3d_mammoth.png",
+    "sanctuary": ROOT / "assets/showcase/solstice3d_sanctuary.png",
+    "camp":      ROOT / "assets/showcase/solstice3d_camp.png",
 }
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
@@ -70,6 +83,20 @@ def validate_html(path: Path) -> None:
     print(f"OK {path.name}: {p.tags} tags balanced, {len(p.ids)} unique IDs, {len(p.scripts)} scripts valid")
 
 
+def encode_webp_uri(path: Path, max_w: int = 1280, quality: int = 84) -> str:
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing showcase image: {path}")
+    with Image.open(path) as img:
+        img = img.convert("RGB")
+        if img.width > max_w:
+            h = round(img.height * (max_w / img.width))
+            img = img.resize((max_w, h), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        img.save(buf, format="WEBP", quality=quality, method=6)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/webp;base64,{b64}"
+
+
 def main() -> None:
     index_path = SITE / "index.html"
     html = index_path.read_text(encoding="utf-8")
@@ -85,13 +112,23 @@ def main() -> None:
         html = pat.sub(lambda m: m.group(1) + b64 + m.group(2), html, count=1)
         print(f"Embedded {var_name}: {wasm_path.relative_to(ROOT)} ({len(raw):,} B -> {len(b64):,} B b64)")
 
+    shots: dict[str, str] = {}
+    for key, png_path in SOLSTICE_PNGS.items():
+        uri = encode_webp_uri(png_path)
+        shots[key] = uri
+        print(f"Embedded SOLSTICE_SHOTS.{key}: {png_path.relative_to(ROOT)} ({len(uri):,} B webp URI)")
+    shots_json = json.dumps(shots, separators=(",", ":"))
+    shot_pat = re.compile(r"(var\s+SOLSTICE_SHOTS\s*=\s*)(?:__SOLSTICE_SHOTS_JSON__|\{[^\n]*\})(;)")
+    if not shot_pat.search(html):
+        raise RuntimeError("Could not locate SOLSTICE_SHOTS declaration in site/index.html")
+    html = shot_pat.sub(lambda m: m.group(1) + shots_json + m.group(2), html, count=1)
+
     index_path.write_text(html, encoding="utf-8")
     print(f"Updated {index_path.relative_to(ROOT)} ({index_path.stat().st_size:,} B total)")
 
     for name in ("index.html", "getting-started.html", "charter.html"):
         validate_html(SITE / name)
 
-    # Verify both embedded WASM binaries instantiate cleanly with zero host imports in Node
     subprocess.run(
         [
             "node",

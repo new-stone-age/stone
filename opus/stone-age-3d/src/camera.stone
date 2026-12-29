@@ -1,0 +1,130 @@
+/// Shared camera basis for projection, procedural sky, reflection and picking.
+use world
+use gl
+
+pub struct Camera {
+    pub cx: f64,
+    pub cy: f64,
+    pub cz: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub dist: f64,
+    pub fov: f64,
+    pub first_person: bool,
+    pub fp_x: f64,
+    pub fp_z: f64,
+    pub fp_yaw: f64,
+    pub fp_pitch: f64,
+}
+
+pub struct Lens {
+    pub ex: f64, pub ey: f64, pub ez: f64,
+    pub fx: f64, pub fy: f64, pub fz: f64,
+    pub rx: f64, pub rz: f64,
+    pub ux: f64, pub uy: f64, pub uz: f64,
+    pub aspect: f64, pub tangent: f64,
+    pub vp: Bytes,
+}
+
+pub fn camera_new() -> Camera {
+    Camera { cx: -3.14, cy: 5.52, cz: -2.95, yaw: 0.689, pitch: -0.021, dist: 23.5,
+             fov: 0.856, first_person: false, fp_x: 2.95, fp_z: 7.54,
+             fp_yaw: 3.65, fp_pitch: 0.055 }
+}
+
+pub fn camera_shot(mut cam: Camera, name: str, w: SimWorld) {
+    cam.first_person = false
+    if name == "mammoth" {
+        let bull = w.beasts[0]
+        cam.cx = bull.x + 0.92; cam.cz = bull.z
+        cam.cy = terrain_height(bull.x,bull.z)+2.61
+        cam.yaw = 0.84; cam.pitch = -0.07; cam.dist = 11.5; cam.fov = 0.65
+    } else if name == "sanctuary" {
+        cam.cx = -13.5; cam.cz = -13.5; cam.cy = 8.29
+        cam.yaw = 0.719; cam.pitch = -0.152; cam.dist = 16.3; cam.fov = 0.891
+    } else if name == "river" {
+        cam.cx = -2.35; cam.cz = -0.65
+        if w.time_of_day < 0.20 || w.time_of_day >= 0.86 {
+            cam.cy = 6.2; cam.yaw = 0.324; cam.pitch = -0.105; cam.dist = 28.8; cam.fov = 0.901
+        } else {
+            cam.cy = 5.0; cam.yaw = 0.31; cam.pitch = 0.004; cam.dist = 29.1; cam.fov = 0.811
+        }
+    } else if name == "camp" {
+        cam.cx = -0.52; cam.cz = -0.77; cam.cy = 3.86
+        cam.yaw = 0.67; cam.pitch = -0.063; cam.dist = 12.8; cam.fov = 0.975
+    } else {
+        let reset = camera_new()
+        cam.cx = reset.cx; cam.cy = reset.cy; cam.cz = reset.cz
+        cam.yaw = reset.yaw; cam.pitch = reset.pitch; cam.dist = reset.dist; cam.fov = reset.fov
+    }
+}
+
+pub fn camera_lens(cam: Camera, aspect: f64, mirror: bool) -> Lens {
+    let yaw = if cam.first_person { cam.fp_yaw+3.14159265359 } else { cam.yaw }
+    let pitch = if cam.first_person { -cam.fp_pitch } else { cam.pitch }
+    let sx = yaw.sin()
+    let cz = yaw.cos()
+    let ex = if cam.first_person { cam.fp_x } else { cam.cx+sx*pitch.cos()*cam.dist }
+    let ez = if cam.first_person { cam.fp_z } else { cam.cz+cz*pitch.cos()*cam.dist }
+    let ground = clampf(terrain_height(ex,ez),0.0,85.0)
+    let eye = if cam.first_person { ground+1.73 } else { cam.cy+pitch.sin()*cam.dist }
+    let height = if eye < ground+0.45 { ground+0.45 } else { eye }
+    let ey = if mirror { -height } else { height }
+    let epsilon = if cam.first_person { pitch } else { (height-cam.cy).atan2(cam.dist*pitch.cos()) }
+    let angle = if mirror { -epsilon } else { epsilon }
+    let fx = -sx*angle.cos()
+    let fy = -angle.sin()
+    let fz = -cz*angle.cos()
+    let proj = mat4_perspective(cam.fov,aspect,0.18,290.0)
+    let basis = mat4_look_at(ex,ey,ez,ex+fx,ey+fy,ez+fz,0.0,1.0,0.0)
+    Lens { ex: ex, ey: ey, ez: ez, fx: fx, fy: fy, fz: fz, rx: cz, rz: -sx,
+           ux: sx*fy, uy: angle.cos(), uz: cz*fy, aspect: aspect,
+           tangent: (cam.fov*0.5).tan(), vp: mat4_mul(proj,basis) }
+}
+
+/// Unproject a cursor (normalized window coordinates with top-left origin).
+/// The first terrain crossing wins even when several ridges overlap.
+pub fn pick_ground(l: Lens, mx: f64, my: f64) -> (f64,f64) {
+    let a = (2.0*mx-1.0)*l.aspect*l.tangent
+    let b = (1.0-2.0*my)*l.tangent
+    let dx = l.fx+l.rx*a+l.ux*b
+    let dy = l.fy+l.uy*b
+    let dz = l.fz+l.rz*a+l.uz*b
+    let mut t = 0.32
+    while t < 85.0 {
+        let x = l.ex+t*dx
+        let z = l.ez+t*dz
+        let h = terrain_height(x,z)
+        if l.ey+t*dy < h || l.ey+t*dy <= 0.0 {
+            let mut near = t-0.32
+            let mut far = t
+            for i in 0..8 {
+                let m = (near+far)*0.5
+                let y = terrain_height(l.ex+m*dx,l.ez+m*dz)
+                if l.ey+m*dy < y || l.ey+m*dy <= 0.0 { far = m } else { near = m }
+            }
+            return (l.ex+far*dx,l.ez+far*dz)
+        }
+        t += 0.32
+    }
+    (100.0,100.0)
+}
+
+/// Follow the shortest yaw arc when switching viewpoints, including a switch
+/// from a hand-orbited view that has passed the zero angle several times.
+fn turn(a: f64, b: f64, t: f64) -> f64 {
+    a+(b-a).sin().atan2((b-a).cos())*t
+}
+
+pub fn camera_ease(a: Camera, b: Camera, dt: f64) -> Camera {
+    if a.first_person != b.first_person { return b }
+    let t = 1.0-1.0/(1.0+dt*(14.4+dt*121.0))
+    Camera {
+        cx: lerpf(a.cx,b.cx,t), cy: lerpf(a.cy,b.cy,t), cz: lerpf(a.cz,b.cz,t),
+        yaw: turn(a.yaw,b.yaw,t), pitch: lerpf(a.pitch,b.pitch,t),
+        dist: lerpf(a.dist,b.dist,t), fov: lerpf(a.fov,b.fov,t),
+        fp_x: lerpf(a.fp_x,b.fp_x,t), fp_z: lerpf(a.fp_z,b.fp_z,t),
+        fp_yaw: turn(a.fp_yaw,b.fp_yaw,t), fp_pitch: lerpf(a.fp_pitch,b.fp_pitch,t),
+        first_person: b.first_person,
+    }
+}

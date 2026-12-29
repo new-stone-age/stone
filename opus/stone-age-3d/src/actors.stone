@@ -1,0 +1,188 @@
+/// Scene-to-GPU bridge. Per-instance data is shared by all views of the
+/// frame, including both lights' six shadow faces and the reflected camera.
+use world
+use placement
+use culling
+use gl
+use gltf
+use gltf_gpu
+
+pub struct Actors {
+    pub models: Vec<Model>,
+    pub available: i64,
+    pub forest: Bytes,
+    pub stones: Bytes,
+}
+
+fn asset_from(path: str, fast: bool) -> Model needs { Fs, Stdio } {
+    if !Fs.is_file(path) {
+        Stdio.eprintln("solstice: missing "+path+", using procedural mesh")
+        return empty_model()
+    }
+    let data = Fs.read_bytes(path) ?? Bytes.new()
+    match decode_glb_detail(data,fast) {
+        .Ok(asset) => {
+            let result = gltf_upload(asset)
+            let error = glGetError()
+            if error != 0 {
+                gltf_destroy(result)
+                Stdio.eprintln("solstice: GL upload error "+error.to_str()+" in "+path)
+                return empty_model()
+            }
+            Stdio.println("  "+path+"   "+(asset.indices.count/3).to_str()+" triangles, "+
+                asset.pigment.width.to_str()+"x"+asset.pigment.height.to_str()+" PBR")
+            result
+        },
+        .Err(reason) => {
+            Stdio.eprintln("solstice: "+path+" ("+reason+"), using procedural mesh")
+            empty_model()
+        },
+    }
+}
+
+fn model_names() -> Vec<str> {
+    ["","mammoth","stag","hunter","spruce","lodge","monolith","trilithon","boulder"]
+}
+
+fn model_dir(dir: str) -> bool needs { Fs } {
+    if !Fs.is_dir(dir) { return false }
+    let names = model_names()
+    for k in 1..names.len().to_i64() {
+        if Fs.is_file(dir+"/"+names[k]+".glb") { return true }
+    }
+    false
+}
+
+pub fn asset_directory(exe: str) -> str needs { Fs } {
+    let mut i = exe.len().to_i64()
+    while i > 0 && exe.byte(i-1) != 47u8 && exe.byte(i-1) != 92u8 { i -= 1 }
+    let local = exe.slice_bytes(0,i)+"../assets"
+    if model_dir(local) { return local }
+    if model_dir("assets") { return "assets" }
+    if model_dir("../assets") { return "../assets" }
+    "opus/stone-age-3d/assets"
+}
+
+pub fn actors_load(w: SimWorld, directory: str, fast: bool) -> Actors needs { Fs, Stdio } {
+    let names = model_names()
+    let mut models: Vec<Model> = Vec.new()
+    let mut available = 0
+    models.push(empty_model())
+    for k in 1..9 {
+        let model = if directory.is_empty() { empty_model() } else { asset_from(directory+"/"+names[k]+".glb",fast) }
+        if model.count > 0 { available = available | (1 << k) }
+        models.push(model)
+    }
+    let forest = if has_model(available,MODEL_SPRUCE) { forest_instances(w) } else { Bytes.new() }
+    let stones = if has_model(available,MODEL_BOULDER) { rock_instances(w) } else { Bytes.new() }
+    Actors { models: models, available: available, forest: forest, stones: stones }
+}
+
+fn foot(x: f64, y: f64, z: f64, yaw: f64, scale: f64, dx: f64, dz: f64) -> f64 {
+    let fx = x+(dx*yaw.cos()+dz*yaw.sin())*scale
+    let fz = z+(dz*yaw.cos()-dx*yaw.sin())*scale
+    clampf((terrain_height(fx,fz)-y)/scale,-0.48,0.48)
+}
+
+fn animals(mut batch: Bytes, w: SimWorld, k: i64) {
+    for i in 0..w.beasts.len().to_i64() {
+        let b = w.beasts[i]
+        if b.kind+1 == k {
+            let y = terrain_height(b.x,b.z)-0.017
+            let r = if k == MODEL_MAMMOTH { 0.54 } else { 0.196 }
+            let fz = if k == MODEL_MAMMOTH { 0.87 } else { 0.495 }
+            let bz = if k == MODEL_MAMMOTH { -0.97 } else { -0.415 }
+            let stride = b.phase.sin()*(if k == MODEL_MAMMOTH { 0.24 } else { 0.17 })
+            instance(mut batch,b.x,y,b.z,b.scale,b.yaw,b.phase,i.to_f64()*0.31,
+                foot(b.x,y,b.z,b.yaw,b.scale,-r,fz+stride),
+                foot(b.x,y,b.z,b.yaw,b.scale, r,fz-stride),
+                foot(b.x,y,b.z,b.yaw,b.scale,-r,bz-stride),
+                foot(b.x,y,b.z,b.yaw,b.scale, r,bz+stride))
+        }
+    }
+}
+
+pub fn actors_prepare(lib: Actors, w: SimWorld) -> Vec<Bytes> {
+    let mut batches: Vec<Bytes> = Vec.new()
+    batches.push(Bytes.new())
+    for k in 1..9 {
+        if k == MODEL_SPRUCE || k == MODEL_BOULDER {
+            batches.push(if k == MODEL_SPRUCE { lib.forest } else { lib.stones })
+            continue
+        }
+        let mut batch = Bytes.with_capacity(1536)
+        if k == MODEL_STAG || k == MODEL_MAMMOTH {
+            animals(mut batch,w,k)
+        } else if k == MODEL_HUNTER {
+            for i in 0..w.villagers.len().to_i64() {
+                let v = w.villagers[i]
+                let h = terrain_height(v.x,v.z)
+                let size = 0.942+0.047*(i%4).to_f64()
+                instance(mut batch,v.x,h,v.z,size,v.yaw,v.phase,v.role.to_f64(),
+                    foot(v.x,h,v.z,v.yaw,size,-0.11,v.phase.sin()*0.254),
+                    foot(v.x,h,v.z,v.yaw,size,0.11,-v.phase.sin()*0.254),0.0,0.0)
+            }
+        } else {
+            let count = w.structures.len().to_i64()
+            for j in 0..(count+1) {
+                let st = if j < count { w.structures[j] } else { w.plan }
+                if structure_model(st.kind) == k {
+                    let preview = if j < count { 0.0 } else if w.plan_error.is_empty() { 1.0 } else { -1.0 }
+                    let base = terrain_height(st.x,st.z)-0.036
+                    instance(mut batch,st.x,base,st.z,st.scale,st.yaw,st.x*3.1,st.z,
+                             preview,0.0,0.0,0.0)
+                }
+            }
+        }
+        batches.push(batch)
+    }
+    batches
+}
+
+/// Construct the visible list independently for each pass. Objects outside
+/// the main camera can still cast a shadow or appear in a water reflection.
+pub fn actors_visible(lib: Actors, batches: Vec<Bytes>, vp: Bytes, local: bool) -> Vec<i64> {
+    let planes = clip_planes(vp)
+    let mut counts: Vec<i64> = Vec.new()
+    counts.push(0)
+    for k in 1..9 {
+        if !has_model(lib.available,k) || (local && (k == MODEL_SPRUCE || k == MODEL_BOULDER)) {
+            counts.push(0)
+            continue
+        }
+        let model = lib.models[k]
+        let data = visible_batch(planes,batches[k],model.centre,model.radius)
+        counts.push(data.len().to_i64()/48)
+        if data.len().to_i64() > 0 { gl_upload_vbo(model.instances,data,GL_STREAM_DRAW) }
+    }
+    counts
+}
+
+pub fn actors_draw(lib: Actors, counts: Vec<i64>, shader: i64, pass_id: i64) {
+    for k in 1..9 {
+        if !has_model(lib.available,k) || counts[k] == 0 { continue }
+        // The local shadow casters are the camp, stonework and moving actors.
+        // Forest canopy is outside the hearth radius and uses the sun map.
+        if k == MODEL_SPRUCE && pass_id != 1 { continue }
+        if k == MODEL_BOULDER && pass_id == 3 { continue }
+        uniform_i(shader,"u_kind",k)
+        gltf_draw(lib.models[k],counts[k],shader,pass_id == 1 || pass_id == 3)
+    }
+    glBindVertexArray(0)
+    uniform_i(shader,"u_kind",0)
+    uniform_f(shader,"u_cutoff",0.0)
+}
+
+pub fn actors_forest(lib: Actors, program: i64, pass_id: i64, visible: i64) {
+    if !has_model(lib.available,MODEL_SPRUCE) { return }
+    uniform_i(program,"u_kind",MODEL_SPRUCE)
+    uniform_i(program,"u_pass",pass_id)
+    uniform_i(program,"u_pigment",0)
+    uniform_i(program,"u_normal",1)
+    uniform_i(program,"u_orm",2)
+    gltf_draw(lib.models[MODEL_SPRUCE],visible,program,false)
+}
+
+pub fn actors_destroy(lib: Actors) {
+    for k in 1..9 { gltf_destroy(lib.models[k]) }
+}
