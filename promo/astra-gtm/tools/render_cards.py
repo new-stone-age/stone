@@ -455,7 +455,7 @@ def render_hero(backdrop: Path) -> None:
     # Cell 1: Zero Rust / Zero C
     p.dot(rx + 6, 429, 4.5, OK)
     p.text(rx + 22, 415, "0 .rs · 0 .c · 0 .h", "mono_bold", 22, OK)
-    p.text(rx + 22, 448, "100% Stone compiler + RT · 4.9 MB", "body", 18, SUB, limit=396)
+    p.text(rx + 22, 448, "100% Stone compiler + RT · 5.7 MB", "body", 18, SUB, limit=396)
 
     # Cell 2: Double 3-way LLVM 23 fixed point
     p.dot(col2 + 6, 429, 4.5, OK)
@@ -500,7 +500,7 @@ def render_hero(backdrop: Path) -> None:
     p.text(
         68,
         828,
-        "8/8 tests/stone/ (38/38)  ·  65/65 canon+pkg  ·  100/100 hillclimb  ·  Zero GC",
+        "9/9 tests/stone/ (47/47)  ·  65/65 canon+pkg  ·  100/100 hillclimb  ·  Zero GC",
         "body",
         18,
         SUB,
@@ -544,7 +544,7 @@ def render_og(backdrop: Path) -> None:
     p.dot(rx + w1 + 17, 382, 2.4, DIM)
     w2 = p.text(rx + w1 + 34, 372, "Double 3-way LLVM 23", "mono_bold", 21, MILK)
     p.dot(rx + w1 + 34 + w2 + 17, 382, 2.4, DIM)
-    p.text(rx + w1 + 34 + w2 + 34, 372, "4.9 MB", "mono_bold", 21, AMBER)
+    p.text(rx + w1 + 34 + w2 + 34, 372, "5.7 MB", "mono_bold", 21, AMBER)
 
     w3 = p.text(rx, 418, "1.01 s 1BRC #1", "mono_bold", 19, AMBER)
     p.dot(rx + w3 + 17, 427, 2.4, DIM)
@@ -608,7 +608,7 @@ def render_architecture() -> None:
         ("Effects", "0/1/multi-shot effect / perform / handle"),
         ("Ownership", "Linear types, zero lifetimes + extern \"C\""),
         ("Crypto/Zstd", "2,695 MiB/s AES-NI · PQ-TLS · 55/55 zstd"),
-        ("Test suites", "8/8 tests/stone/ (38/38 + 3/3 verify)"),
+        ("Test suites", "9/9 tests/stone/ (47/47 + 3/3 verify)"),
     ]
     ry = s1y + 150
     for idx, (k, v) in enumerate(s1_rows):
@@ -678,10 +678,10 @@ def render_architecture() -> None:
     p.text(b1x + b1w - 24, b1y + 19, "0 B DIFF", "mono_bold", 15, OK, right=True)
 
     b1_rows = [
-        ("Compiler seed", "20,175,714 B · 859 fns · SHA 2cf13bd2...", OK),
+        ("Compiler seed", "20,332,893 B · 861 fns · SHA cb40d7b4...", OK),
         ("Runtime seed", "4,255,298 B · 928 fns · SHA 3b5393ef...", OK),
         ("3-OS RT seeds", "Linux 603K · macOS 598/603K · Win 608K", SAND),
-        ("Stripped bin", "4.9 MB (9.2× smaller than blood 0.0.20)", AMBER),
+        ("Stripped bin", "5.7 MB (7.9× smaller than blood 0.0.20)", AMBER),
     ]
     ry = b1y + 58
     for label, val, col in b1_rows:
@@ -777,13 +777,13 @@ def render_announcement() -> None:
             "Double 3-Way LLVM 23 Fixed Point",
             "0 .rs · 0 .c · 0 .h",
             OK,
-            "4.9 MB",
+            "5.7 MB",
             AMBER,
             [
-                ("Compiler seed", "2.1 MB gz (20.18 MB raw, 859 fns) · 2cf13bd2..."),
+                ("Compiler seed", "2.1 MB gz (20.33 MB raw, 861 fns) · cb40d7b4..."),
                 ("Runtime seed", "603 KB gz (4.26 MB raw, 928 fns) · 3b5393ef..."),
                 ("3-OS RT seeds", "Linux 603K · macOS 598/603K · Win 608K · 0 B diff"),
-                ("Footprint & gates", "4.9 MB (9.2× < blood) · 8/8 suites · 65/65 pkg"),
+                ("Footprint & gates", "5.7 MB (7.9× < blood) · 9/9 suites · 65/65 pkg"),
             ],
         ),
         (
@@ -1202,7 +1202,7 @@ def render_ecosystem() -> None:
     p.text(
         64,
         848,
-        "Built with Stone 0.2.0 (0 .rs / 0 .c / 0 .h · double 3-way LLVM 23 · 4.9 MB stripped)",
+        "Built with Stone 0.2.0 (0 .rs / 0 .c / 0 .h · double 3-way LLVM 23 · 5.7 MB stripped)",
         "mono",
         14.5,
         SUB,

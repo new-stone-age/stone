@@ -63,7 +63,7 @@ Stone `0.2.0` is 100% self-hosted in Stone (`0` `.rs`, `0` `.c`, `0` `.h`, `0` `
 
 Stone bootstraps without Rust, Cargo, or C files from checked-in pure LLVM 23 IR seeds for **BOTH** the compiler and the pure-Stone runtime:
 
-1. **Compiler Seed (`bootstrap/stonec_seed.ll.gz`)**: `2.1 MB` gzipped (`20,175,714 B` raw, `859` functions), produced directly by `compiler-stone/main.stone`.
+1. **Compiler Seed (`bootstrap/stonec_seed.ll.gz`)**: `2.1 MB` gzipped (`20,332,893 B` raw, `861` functions), produced directly by `compiler-stone/main.stone`.
 2. **Linux Runtime Seed (`bootstrap/stone_rt_seed.ll.gz`)**: `603 KB` gzipped (`4,255,298 B` raw, `928` functions), produced directly from `runtime/rt.stone` (`--no-runtime`).
 3. **Cross-OS Runtime Seeds** (all cross-compiled & OS-import verified via `llvm-as`/`llvm-link`/`opt`/`llc` to native Mach-O / COFF `.obj`):
    - `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`598 KB` gz, `aarch64-apple-darwin`, `63` clean `libSystem` imports)
@@ -72,15 +72,15 @@ Stone bootstraps without Rust, Cargo, or C files from checked-in pure LLVM 23 IR
 4. **Stage 1 → Stage 2 → Stage 3 Identity Check**: `bootstrap/build-standalone.sh` (or `bootstrap\build-standalone.ps1` on Windows 11) links `seed.ll` + the OS runtime seed with `llvm-as` / `llvm-link` / `opt -O3` / `llc` into `stone-stage1`, then compiles both `compiler-stone/main.stone` and `runtime/rt.stone` (`--no-runtime`) through Stage 2 and Stage 3 and verifies `0 B` diff across all six IR artifacts:
 
 ```text
-2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  seed.ll      (20,175,714 B, 859 fns)
-2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage2.ll    (20,175,714 B, 859 fns)
-2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage3.ll    (20,175,714 B, 859 fns)
+cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1  seed.ll      (20,332,893 B, 861 fns)
+cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1  stage2.ll    (20,332,893 B, 861 fns)
+cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1  stage3.ll    (20,332,893 B, 861 fns)
 3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  rt_seed.ll   (4,255,298 B, 928 fns)
 3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage2_rt.ll (4,255,298 B, 928 fns)
 3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage3_rt.ll (4,255,298 B, 928 fns)
 ```
 
-The final stripped `bootstrap/bin/stone` binary is **`4.9 MB`** (`9.2×` smaller than `blood 0.0.20` at `45.0 MB`). Full zero-Rust, zero-C verification runs via `sh bootstrap/build-standalone.sh`, and `bash compiler-stone/bootstrap.sh` executes all `8/8` stages (DOUBLE fixed point, compiler + core tests, multi-file LLVM app, `201 B` `wasm32`, 5 zero-LLVM native targets, and `ports/stone-kicad/`).
+The final stripped `bootstrap/bin/stone` binary is **`5.7 MB`** (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`). Full zero-Rust, zero-C verification runs via `sh bootstrap/build-standalone.sh`, and `bash compiler-stone/bootstrap.sh` executes all `8/8` stages (DOUBLE fixed point, compiler + core tests, multi-file LLVM app, `201 B` `wasm32`, 5 zero-LLVM native targets, and `ports/stone-kicad/`).
 
 ---
 
@@ -116,7 +116,7 @@ Every release passes all zero-Rust, zero-C verification gates:
 - `sh bootstrap/build-standalone.sh` (DOUBLE 3-way LLVM 23 fixed point, `0 B` diff)
 - `bash compiler-stone/bootstrap.sh` (`8/8` stages)
 - `65/65` `canon/` (5) + `pkg/` (60) modules passing `stone test` (`0` failures)
-- `8/8` pure-Stone suites in `tests/stone/*.stone` (`38/38` tests + `3/3` BFS `verify` models: `core_language`, `algebraic_effects`, `crypto_tls_zstd`, `memory_and_perf`, `verify_models`, `extern_c_ffi`, `freestanding_ptr`, `simd_bitops_inline`)
+- `9/9` pure-Stone suites in `tests/stone/*.stone` (`47/47` tests + `3/3` BFS `verify` models: `core_language`, `algebraic_effects`, `crypto_tls_zstd`, `memory_and_perf`, `verify_models`, `extern_c_ffi`, `freestanding_ptr`, `simd_bitops_inline`, `audit_regressions`)
 - 14-module `ports/stone-kicad/` headless CLI/FFI benchmark and parity suite (`16/16` default + `12/12` `--all-rules` parity, ASan+LSan+UBSan clean; see `docs/KICAD_BENCHMARK_RESULTS.md`)
 - `python3 bench/hillclimb.py` (**`100.00 / 100.00`**, logged in `docs/HILL_CLIMB_LOG.md`):
   1. **Correctness & Front-End (20 pts)**: Lexer, parser, typeck, generics, closures, covenants, derives, imports.

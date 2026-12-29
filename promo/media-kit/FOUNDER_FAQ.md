@@ -17,7 +17,7 @@ Stone's sole compiler lives in `compiler-stone/` and is written 100% in Stone ac
 - `lint.stone` — static linter
 - `lsp.stone` — language server protocol implementation
 
-The stripped compiler binary is `4.9 MB` (`9.2×` smaller than `blood 0.0.20` at `45.0 MB`).
+The stripped compiler binary is `5.7 MB` (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`).
 
 ---
 
@@ -27,15 +27,15 @@ Stone 0.2.0 bootstraps from pure LLVM 23 IR seeds for **both** the compiler and 
 
 Running `sh bootstrap/build-standalone.sh` (zero Rust, zero C/H runtime source):
 
-1. Compiles the compiler seed `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,175,714 B` raw LLVM 23 IR, `859` functions) together with the Linux runtime seed `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw LLVM 23 IR, `928` functions) via Clang/LLVM 23 into Stage 1 (`bootstrap/bin/stone`).
+1. Compiles the compiler seed `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B` raw LLVM 23 IR, `861` functions) together with the Linux runtime seed `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw LLVM 23 IR, `928` functions) via Clang/LLVM 23 into Stage 1 (`bootstrap/bin/stone`).
 2. Uses Stage 1 to compile `compiler-stone/` to `stage2.ll` and `runtime/` to `stage2_rt.ll` (via `stone emit-llvm --no-runtime`), linking Stage 2.
 3. Uses Stage 2 to compile `compiler-stone/` to `stage3.ll` and `runtime/` to `stage3_rt.ll`.
 4. Verifies both 3-way bit-for-bit fixed points (`0 B` diff):
-   - **Compiler:** `seed.ll == stage2.ll == stage3.ll` — SHA-256 `2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9`
+   - **Compiler:** `seed.ll == stage2.ll == stage3.ll` — SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`
    - **Runtime (Linux):** `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` — SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`
 5. Ships three cross-OS runtime seeds — `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`598 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`603 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`608 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 
-After bootstrap, `8/8` `tests/stone/*.stone` suites (`38/38` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) + `pkg/` (60) modules (`0` failures), `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, and `8/8` stages of `bash compiler-stone/bootstrap.sh` all pass.
+After bootstrap, `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) + `pkg/` (60) modules (`0` failures), `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, and `8/8` stages of `bash compiler-stone/bootstrap.sh` all pass.
 
 ---
 
@@ -53,7 +53,7 @@ Each language makes distinct engineering tradeoffs. The table below compares con
 
 | Dimension | C / C++ | Rust | Blood (`0.0.20`) | Go / Zig | Stone `0.2.0` |
 |---|---|---|---|---|---|
-| Compiler & runtime implementation | Clang/LLVM or GCC (C++) | `rustc` (self-hosted Rust) | 100% Blood (`45.0 MB` stripped) | Go (self-hosted) / Zig (self-hosted + LLVM) | 100% Stone compiler (6 mods) + 100% Stone freestanding runtime (14 mods); `0` `.rs`, `0` `.c`, `0` `.h`; `4.9 MB` stripped (`9.2×` smaller than Blood) |
+| Compiler & runtime implementation | Clang/LLVM or GCC (C++) | `rustc` (self-hosted Rust) | 100% Blood (`45.0 MB` stripped) | Go (self-hosted) / Zig (self-hosted + LLVM) | 100% Stone compiler (6 mods) + 100% Stone freestanding runtime (14 mods); `0` `.rs`, `0` `.c`, `0` `.h`; `5.7 MB` stripped (`7.9×` smaller than Blood) |
 | Primary backend | Direct to LLVM/GCC IR | Rust -> LLVM IR | Blood -> LLVM IR | Go SSA / Zig -> LLVM + native | Direct Stone AST -> LLVM 23 IR (`0` C emitted) + `201 B` `wasm32` |
 | Zero-LLVM direct machine code | External toolchain | External linker/SDK | Native x64 & ARM64 dev backends | Go built-in linker / Zig self-hosted backends | 5 live-verified `env -i` targets: Linux x64 & ARM64 ELF64, Win11 PE32+, Intel & Apple Silicon `codesign`-valid Mach-O |
 | Memory & safety model | Manual / RAII | Borrow checker with lifetime annotations | Generational references | Go tracing GC / Zig manual allocators | Ownership & linear types without lifetime annotations + deterministic RC-1 scope drops (`2.42 MB` RSS, `0` GC sweeps) |

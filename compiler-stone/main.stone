@@ -2751,22 +2751,67 @@ pub fn parse_try_expr(mut p: Parser) -> i64 {
     let mut fallback_id: i64 = -1
     let mut catch_names: Vec<str> = Vec.new()
     let mut extra_fallbacks: Vec<i64> = Vec.new()
+    let mut arm_binds_all = ""
     let mut arm_idx = 0
     while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
         let start_pos = p.pos
         let pat = p_advance(mut p)
         let cur_name = pat.text.clone()
-        // Optional destructuring pattern like IoError { .. } or IoError(e)
+        let mut cur_binds = ""
+        // Optional destructuring pattern like IoError { message, .. }, Err { code: c }, or IoError(msg)
         if p_peek(p).kind == TK_LBRACE {
             p_advance(mut p)
             while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
-                p_advance(mut p)
+                let fpos = p.pos
+                if p_peek(p).kind == TK_DOTDOT {
+                    p_advance(mut p)
+                } else if p_peek(p).kind == TK_IDENT {
+                    let ftok = p_advance(mut p)
+                    let fname = ftok.text.clone()
+                    let mut bname = fname.clone()
+                    if p_peek(p).kind == TK_COLON {
+                        p_advance(mut p)
+                        if p_peek(p).kind == TK_IDENT || p_peek(p).text == "_" {
+                            let btok = p_advance(mut p)
+                            bname = btok.text.clone()
+                        }
+                    }
+                    if !bname.is_empty() && bname != "_" {
+                        if !cur_binds.is_empty() { cur_binds.push_str(",") }
+                        cur_binds.push_str(fname + ":" + bname)
+                    }
+                } else {
+                    p_advance(mut p)
+                }
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                }
+                if p.pos == fpos {
+                    p_advance(mut p)
+                }
             }
             let _ = p_expect(mut p, TK_RBRACE, "'}'")
         } else if p_peek(p).kind == TK_LPAREN {
             p_advance(mut p)
+            let mut pidx = 0
             while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
-                p_advance(mut p)
+                let fpos = p.pos
+                if p_peek(p).kind == TK_IDENT {
+                    let btok = p_advance(mut p)
+                    if btok.text != "_" {
+                        if !cur_binds.is_empty() { cur_binds.push_str(",") }
+                        cur_binds.push_str("@" + pidx.to_str() + ":" + btok.text)
+                    }
+                    pidx += 1
+                } else {
+                    p_advance(mut p)
+                }
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                }
+                if p.pos == fpos {
+                    p_advance(mut p)
+                }
             }
             let _ = p_expect(mut p, TK_RPAREN, "')'")
         }
@@ -2779,6 +2824,8 @@ pub fn parse_try_expr(mut p: Parser) -> i64 {
             p_advance(mut p)
         }
         catch_names.push(cur_name.clone())
+        if arm_idx > 0 { arm_binds_all.push_str(";") }
+        arm_binds_all.push_str(cur_binds)
         if arm_idx == 0 {
             err_name = cur_name
             fallback_id = fb
@@ -2794,6 +2841,7 @@ pub fn parse_try_expr(mut p: Parser) -> i64 {
 
     let mut e = make_expr(EK_TRY_CATCH, tok.line)
     e.sval = err_name
+    e.fval = arm_binds_all
     e.left = body_blk
     e.right = fallback_id
     e.names = catch_names
@@ -5952,6 +6000,58 @@ pub fn is_builtin_namespace(name: str) -> bool {
 }
 
 @sanctuary
+@sanctuary
+pub fn catch_arm_bind_spec(spec: str, arm_idx: i64) -> str {
+    if spec.is_empty() || arm_idx < 0 { return "" }
+    let parts = spec.split(";")
+    if arm_idx < parts.len().to_i64() { parts[arm_idx] } else { "" }
+}
+
+pub fn ck_bind_catch_fields(mut c: Checker, err_ty: str, bind_spec: str, line: i64, mut f: ProofFacts) {
+    if bind_spec.is_empty() { return }
+    let items = bind_spec.split(",")
+    let n = items.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let item = items[i]
+        if !item.is_empty() {
+            let kv = item.split(":")
+            if kv.len().to_i64() >= 2 {
+                let raw_fname = kv[0]
+                let bname = kv[1]
+                let mut real_fname = raw_fname.clone()
+                if raw_fname.starts_with("@") {
+                    let sidx = vec_index_of_str(c.struct_names, err_ty)
+                    let pidx = raw_fname.slice_bytes(1, raw_fname.len().to_i64()).parse_i64().unwrap_or(0)
+                    if sidx >= 0 && pidx >= 0 && pidx < c.struct_field_count[sidx] {
+                        real_fname = c.struct_field_names[c.struct_field_start[sidx] + pidx].clone()
+                    } else {
+                        real_fname = "message"
+                    }
+                }
+                let mut fty = ck_lookup_struct_field_ty(c, err_ty, real_fname)
+                if fty.is_empty() {
+                    if is_builtin_error_type(err_ty) && real_fname == "message" {
+                        fty = "str"
+                    } else if vec_contains_str(c.struct_names, err_ty) {
+                        ck_err(mut c, line, "unknown field '" + real_fname + "' on struct '" + err_ty + "' in catch pattern")
+                        fty = "unknown"
+                    } else if real_fname == "message" {
+                        fty = "str"
+                    } else {
+                        fty = "unknown"
+                    }
+                }
+                if !bname.is_empty() && bname != "_" {
+                    ck_bind_local(mut c, bname, fty, 0)
+                    invalidate_fact(mut f, bname)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
 pub fn is_builtin_error_type(name: str) -> bool {
     name == "IoError" || name == "NetError" || name == "CryptoError" || name == "TlsError" ||
     name == "CompressionError" || name == "ParseError" || name == "TimeError" || name == "TaskError" ||
@@ -9851,6 +9951,8 @@ pub fn ck_expr(mut c: Checker, expr_id: i64, mut facts: ProofFacts) -> str {
             if !e.sval.is_empty() && e.sval != "_" && !is_builtin_error_type(e.sval) && !vec_contains_str(c.struct_names, e.sval) && !vec_contains_str(c.enum_names, e.sval) {
                 ck_bind_local(mut c, e.sval, "str", 0)
                 invalidate_fact(mut catch_facts, e.sval)
+            } else {
+                ck_bind_catch_fields(mut c, e.sval, catch_arm_bind_spec(e.fval, 0), e.line, mut catch_facts)
             }
             let cty = norm_type(ck_expr(mut c, e.right, mut catch_facts))
             invalidate_written_in_expr(c.prog, e.right, mut facts)
@@ -9867,6 +9969,8 @@ pub fn ck_expr(mut c: Checker, expr_id: i64, mut facts: ProofFacts) -> str {
                 if !cn2.is_empty() && cn2 != "_" && !is_builtin_error_type(cn2) && !vec_contains_str(c.struct_names, cn2) && !vec_contains_str(c.enum_names, cn2) {
                     ck_bind_local(mut c, cn2, "str", 0)
                     invalidate_fact(mut cf2, cn2)
+                } else {
+                    ck_bind_catch_fields(mut c, cn2, catch_arm_bind_spec(e.fval, xi + 1), e.line, mut cf2)
                 }
             }
             let _ = ck_expr(mut c, e.args[xi], mut cf2)
@@ -12071,6 +12175,19 @@ pub fn own_check_expr(mut st: OwnState, expr_id: i64) {
             let cn = catch_names[ci]
             if !cn.is_empty() && cn != "_" && !is_builtin_error_type(cn) {
                 own_bind(mut st, cn, "str", 0, 1, 0, 1, 0, 0, "", e.line)
+            }
+            let bspec_o = catch_arm_bind_spec(e.fval, ci)
+            if !bspec_o.is_empty() {
+                let bitems = bspec_o.split(",")
+                let bnc = bitems.len().to_i64()
+                let mut bi_o = 0
+                while bi_o < bnc invariant { bi_o >= 0 && bi_o <= bnc } {
+                    let kv = bitems[bi_o].split(":")
+                    if kv.len().to_i64() >= 2 && !kv[1].is_empty() && kv[1] != "_" {
+                        own_bind(mut st, kv[1], "str", 0, 1, 0, 1, 0, 0, "", e.line)
+                    }
+                    bi_o += 1
+                }
             }
             own_check_expr(mut st, catch_exprs[ci])
             let cdiv = own_expr_diverges(st.prog, catch_exprs[ci])
@@ -19314,6 +19431,19 @@ pub fn lf_collect_free_vars_expr(
         if !e.sval.is_empty() && e.sval != "_" {
             bound.push(e.sval.clone())
         }
+        let bs0 = catch_arm_bind_spec(e.fval, 0)
+        if !bs0.is_empty() {
+            let b0 = bs0.split(",")
+            let nb0 = b0.len().to_i64()
+            let mut bi0 = 0
+            while bi0 < nb0 invariant { bi0 >= 0 && bi0 <= nb0 } {
+                let kv = b0[bi0].split(":")
+                if kv.len().to_i64() >= 2 && !kv[1].is_empty() && kv[1] != "_" {
+                    bound.push(kv[1])
+                }
+                bi0 += 1
+            }
+        }
         lf_collect_free_vars_expr(g, e.right, mut bound, mut out_names, mut out_lidxs)
         while bound.len().to_i64() > saved { bound.pop() }
         let ac = e.args.len().to_i64()
@@ -19325,6 +19455,19 @@ pub fn lf_collect_free_vars_expr(
                 let cn = e.names[i + 1]
                 if !cn.is_empty() && cn != "_" {
                     bound.push(cn)
+                }
+            }
+            let bsa = catch_arm_bind_spec(e.fval, i + 1)
+            if !bsa.is_empty() {
+                let ba = bsa.split(",")
+                let nba = ba.len().to_i64()
+                let mut bia = 0
+                while bia < nba invariant { bia >= 0 && bia <= nba } {
+                    let kv = ba[bia].split(":")
+                    if kv.len().to_i64() >= 2 && !kv[1].is_empty() && kv[1] != "_" {
+                        bound.push(kv[1])
+                    }
+                    bia += 1
                 }
             }
             lf_collect_free_vars_expr(g, e.args[i], mut bound, mut out_names, mut out_lidxs)
@@ -19783,6 +19926,15 @@ pub fn lf_infer_hint_scoped(g: LlvmFullGen, expr_id: i64, extra_names: Vec<str>,
             if vec_contains_str(g.enum_names, recv.sval) { return recv.sval.clone() }
             let assoc_idx = vec_index_of_str(g.fn_names, recv.sval + "::" + m)
             if assoc_idx >= 0 { return g.fn_ret_hints[assoc_idx] }
+            let nst_h = g.prog.stewards.len().to_i64()
+            let mut sih = 0
+            while sih < nst_h invariant { sih >= 0 && sih <= nst_h } {
+                if g.prog.stewards[sih].office_name == recv.sval {
+                    let sidx = vec_index_of_str(g.fn_names, "__steward_" + g.prog.stewards[sih].name + "::" + m)
+                    if sidx >= 0 { return g.fn_ret_hints[sidx] }
+                }
+                sih += 1
+            }
         }
         let rh = lf_infer_hint_scoped(g, e.left, extra_names, extra_hints)
         let rbase = str_base_type_name(norm_type(rh))
@@ -19980,7 +20132,15 @@ pub fn lf_infer_hint_scoped(g: LlvmFullGen, expr_id: i64, extra_names: Vec<str>,
         }
         return lf_infer_hint_scoped(g, e.left, names, hints)
     }
-    if e.kind == EK_ARRAY_LIT { return "Vec" }
+    if e.kind == EK_ARRAY_LIT {
+        if !e.args.is_empty() {
+            let eh = lf_infer_hint_scoped(g, e.args[0], extra_names, extra_hints)
+            if !eh.is_empty() && eh != "()" && eh != "unknown" {
+                return "Vec<" + eh + ">"
+            }
+        }
+        return "Vec"
+    }
     if e.kind == EK_TUPLE {
         let ec = e.args.len().to_i64()
         let mut out = "("
@@ -23077,6 +23237,53 @@ pub fn lf_emit_try_catch(mut g: LlvmFullGen, expr_id: i64, vec_hint: str) -> LfV
 
                 lf_emit_label(mut g, body_lbl)
                 lf_push_scope(mut g)
+                let bspec = catch_arm_bind_spec(e.fval, ai)
+                if !bspec.is_empty() {
+                    let bitems = bspec.split(",")
+                    let bnc = bitems.len().to_i64()
+                    let mut bi_e = 0
+                    while bi_e < bnc invariant { bi_e >= 0 && bi_e <= bnc } {
+                        let kv = bitems[bi_e].split(":")
+                        if kv.len().to_i64() >= 2 && !kv[1].is_empty() && kv[1] != "_" {
+                            let raw_fname = kv[0]
+                            let bname = kv[1]
+                            let mut real_fname = raw_fname.clone()
+                            if raw_fname.starts_with("@") {
+                                let sidx = vec_index_of_str(g.struct_names, cname)
+                                let pidx = raw_fname.slice_bytes(1, raw_fname.len().to_i64()).parse_i64().unwrap_or(0)
+                                if sidx >= 0 && pidx >= 0 && pidx < g.struct_field_count[sidx] {
+                                    real_fname = g.struct_field_names[g.struct_field_start[sidx] + pidx].clone()
+                                } else {
+                                    real_fname = "message"
+                                }
+                            }
+                            let mut fty = lf_struct_field_ty(g, cname, real_fname)
+                            if fty.is_empty() && (is_builtin_error_type(cname) || real_fname == "message") {
+                                fty = "str"
+                            }
+                            let fg = lf_intern_cstr(mut g, real_fname)
+                            let fslot = lf_alloc_val(mut g, "cf_" + lf_sanitize(real_fname))
+                            lf_line(mut g, "call void @stone_ll_struct_get(ptr " + fslot + ", ptr " + out_err + ", ptr " + fg + ")")
+                            g.fn_tmp_cnt += 1
+                            let fir = if !fty.is_empty() { lf_type_to_ir(fty) } else { LF_VAL }
+                            let fbits = if !fty.is_empty() { lf_type_bits(fty) } else { 64 }
+                            if lf_is_scalar(fir) {
+                                let sslot = lf_alloc_scalar(mut g, fir, lf_sanitize(bname))
+                                let unb = lf_coerce(mut g, lf_val(fslot, LF_VAL, 64, fty.clone()), fir)
+                                let m = lf_mask_int(mut g, unb, fir, fbits)
+                                lf_line(mut g, "store " + lf_ir_storage(fir) + " " + m + ", ptr " + sslot)
+                                lf_insert_local(mut g, bname.clone(), sslot, fir, fbits, fty)
+                                invalidate_fact(mut g.facts, bname)
+                            } else {
+                                let oslot = lf_alloc_val(mut g, lf_sanitize(bname))
+                                lf_bind_owned_val(mut g, oslot.clone(), fslot)
+                                lf_insert_local(mut g, bname.clone(), oslot, LF_VAL, 64, fty)
+                                invalidate_fact(mut g.facts, bname)
+                            }
+                        }
+                        bi_e += 1
+                    }
+                }
                 let cv = lf_emit_expr_hint(mut g, cexpr, res_hint.clone())
                 if !g.terminated {
                     if res_ty == LF_VAL {
@@ -25884,6 +26091,12 @@ pub fn lf_is_static_namespace(g: LlvmFullGen, head: str) -> bool {
     if vec_contains_str(g.mod_names, head) || vec_contains_str(g.enum_names, head) || vec_contains_str(g.struct_names, head) {
         return true
     }
+    let noff = g.prog.offices.len().to_i64()
+    let mut oi = 0
+    while oi < noff invariant { oi >= 0 && oi <= noff } {
+        if g.prog.offices[oi].name == head { return true }
+        oi += 1
+    }
     false
 }
 
@@ -27233,6 +27446,85 @@ pub fn lf_emit_static_call(mut g: LlvmFullGen, head: str, m: str, args: Vec<i64>
             let m1 = lf_emit_min_max(mut g, false, av, lov)
             return lf_emit_min_max(mut g, true, m1, hiv)
         }
+    }
+
+    // User-defined capability office dynamic steward dispatch
+    let mut off_st_ids: Vec<i64> = Vec.new()
+    let mut off_fidxs: Vec<i64> = Vec.new()
+    let nst_call = g.prog.stewards.len().to_i64()
+    let mut sic = 0
+    while sic < nst_call invariant { sic >= 0 && sic <= nst_call } {
+        if g.prog.stewards[sic].office_name == head {
+            let fidx_st = vec_index_of_str(g.fn_names, "__steward_" + g.prog.stewards[sic].name + "::" + m)
+            if fidx_st >= 0 {
+                off_st_ids.push(sic + 1)
+                off_fidxs.push(fidx_st)
+            }
+        }
+        sic += 1
+    }
+    let n_matched_st = off_fidxs.len().to_i64()
+    if n_matched_st == 1 {
+        return lf_emit_fn_call_by_idx(mut g, off_fidxs[0], args, -1, false)
+    }
+    if n_matched_st > 1 {
+        let r_ty = g.fn_ret_tys[off_fidxs[0]]
+        let r_bits = g.fn_ret_bits[off_fidxs[0]]
+        let r_hint = g.fn_ret_hints[off_fidxs[0]].clone()
+        let r_slot = if r_ty != LF_VOID { lf_alloc_scalar(mut g, r_ty, "off_res") } else { "" }
+        if r_ty == LF_VAL {
+            lf_line(mut g, "call void @stone_ll_scope_push(ptr " + r_slot + ")")
+            g.fn_scope_cnt += 1
+        }
+        let cur_st = lf_fresh_reg(mut g, "off.st")
+        lf_line(mut g, cur_st + " = load i64, ptr @stone_office_active_" + lf_sanitize(head) + ", align 8")
+        let mut c_lbls: Vec<str> = Vec.new()
+        let mut ki = 0
+        while ki < n_matched_st invariant { ki >= 0 && ki <= n_matched_st } {
+            c_lbls.push(lf_fresh_lbl(mut g, "off.c"))
+            ki += 1
+        }
+        let end_lbl = lf_fresh_lbl(mut g, "off.end")
+        let mut sw = "switch i64 " + cur_st + ", label %" + c_lbls[0] + " ["
+        let mut kj = 1
+        while kj < n_matched_st invariant { kj >= 1 && kj <= n_matched_st } {
+            sw.push_str(" i64 " + off_st_ids[kj].to_str() + ", label %" + c_lbls[kj])
+            kj += 1
+        }
+        sw.push_str(" ]")
+        lf_line(mut g, sw)
+        g.terminated = true
+        let mut any_reach = false
+        let mut kk = 0
+        while kk < n_matched_st invariant { kk >= 0 && kk <= n_matched_st } {
+            lf_emit_label(mut g, c_lbls[kk])
+            let cv = lf_emit_fn_call_by_idx(mut g, off_fidxs[kk], args, -1, false)
+            if !g.terminated {
+                if !r_slot.is_empty() {
+                    if r_ty == LF_VAL {
+                        let cp = lf_coerce(mut g, cv, LF_VAL)
+                        lf_line(mut g, "call void @stone_ll_assign(ptr " + r_slot + ", ptr " + cp + ")")
+                    } else {
+                        let cc = lf_coerce(mut g, cv, r_ty)
+                        let cm = lf_mask_int(mut g, cc, r_ty, r_bits)
+                        lf_line(mut g, "store " + lf_ir_storage(r_ty) + " " + cm + ", ptr " + r_slot)
+                    }
+                }
+                lf_emit_br(mut g, end_lbl.clone())
+                any_reach = true
+            }
+            kk += 1
+        }
+        if !any_reach {
+            g.terminated = true
+            return lf_void()
+        }
+        lf_emit_label(mut g, end_lbl)
+        if r_ty == LF_VOID { return lf_void() }
+        if r_ty == LF_VAL { return lf_val(r_slot, LF_VAL, 64, r_hint) }
+        let r = lf_fresh_reg(mut g, "off.val")
+        lf_line(mut g, r + " = load " + lf_ir_storage(r_ty) + ", ptr " + r_slot)
+        return lf_val(r, r_ty, r_bits, r_hint)
     }
 
     lf_fail(mut g, "unsupported static/office call '" + head + "." + m + "()' in stonec full LLVM IR backend")
@@ -28711,11 +29003,31 @@ pub fn lf_emit_expr_hint(mut g: LlvmFullGen, expr_id: i64, vec_hint: str) -> LfV
         let has_fc = vec_contains_str(e.names, "FixedClock")
         let has_lb = vec_contains_str(e.names, "LoopbackNet")
         let has_mfs = vec_contains_str(e.names, "MemFs")
-        if !has_fc && !has_lb && !has_mfs {
+        let mut ust_offs: Vec<str> = Vec.new()
+        let mut ust_ids: Vec<i64> = Vec.new()
+        let nst_e = g.prog.stewards.len().to_i64()
+        let nen_e = e.names.len().to_i64()
+        let mut eni = 0
+        while eni < nen_e invariant { eni >= 0 && eni <= nen_e } {
+            let sn = e.names[eni]
+            let mut si_e = 0
+            while si_e < nst_e invariant { si_e >= 0 && si_e <= nst_e } {
+                if g.prog.stewards[si_e].name == sn {
+                    ust_offs.push(g.prog.stewards[si_e].office_name.clone())
+                    ust_ids.push(si_e + 1)
+                    break
+                }
+                si_e += 1
+            }
+            eni += 1
+        }
+        let has_ust = !ust_offs.is_empty()
+        if !has_fc && !has_lb && !has_mfs && !has_ust {
             return lf_emit_expr_hint(mut g, e.left, vec_hint)
         }
         let mut old_lba = ""
         let mut sbox = ""
+        let mut old_ust_regs: Vec<str> = Vec.new()
         if has_fc {
             g.uses_fixed_clock = true
             let fc_ms = if e.right >= 0 {
@@ -28737,6 +29049,16 @@ pub fn lf_emit_expr_hint(mut g: LlvmFullGen, expr_id: i64, vec_hint: str) -> LfV
             g.uses_memfs = true
             sbox = lf_alloc_val(mut g, "msbx")
             lf_line(mut g, "call void @__stone_memfs_enter(ptr " + sbox + ")")
+        }
+        let n_ust = ust_offs.len().to_i64()
+        let mut u_i = 0
+        while u_i < n_ust invariant { u_i >= 0 && u_i <= n_ust } {
+            let gnm = "@stone_office_active_" + lf_sanitize(ust_offs[u_i])
+            let oreg = lf_fresh_reg(mut g, "oust")
+            lf_line(mut g, oreg + " = load i64, ptr " + gnm + ", align 8")
+            lf_line(mut g, "store i64 " + ust_ids[u_i].to_str() + ", ptr " + gnm + ", align 8")
+            old_ust_regs.push(oreg)
+            u_i += 1
         }
         if !g.no_runtime {
             let tid = g.next_try_id
@@ -28882,6 +29204,12 @@ pub fn lf_emit_expr_hint(mut g: LlvmFullGen, expr_id: i64, vec_hint: str) -> LfV
             g.fn_tmp_cnt += 1
 
             // Unconditional steward cleanup on normal exit, early return/break/continue, AND exception unwind!
+            let mut ur_i = n_ust - 1
+            while ur_i >= 0 invariant { ur_i >= -1 && ur_i <= n_ust } {
+                let gnm = "@stone_office_active_" + lf_sanitize(ust_offs[ur_i])
+                lf_line(mut g, "store i64 " + old_ust_regs[ur_i] + ", ptr " + gnm + ", align 8")
+                ur_i -= 1
+            }
             if has_mfs {
                 lf_line(mut g, "call void @__stone_memfs_exit(ptr " + sbox + ")")
             }
@@ -28912,6 +29240,12 @@ pub fn lf_emit_expr_hint(mut g: LlvmFullGen, expr_id: i64, vec_hint: str) -> LfV
         }
         let rv = lf_emit_expr_hint(mut g, e.left, vec_hint)
         if !g.terminated {
+            let mut ur_j = n_ust - 1
+            while ur_j >= 0 invariant { ur_j >= -1 && ur_j <= n_ust } {
+                let gnm = "@stone_office_active_" + lf_sanitize(ust_offs[ur_j])
+                lf_line(mut g, "store i64 " + old_ust_regs[ur_j] + ", ptr " + gnm + ", align 8")
+                ur_j -= 1
+            }
             if has_mfs {
                 lf_line(mut g, "call void @__stone_memfs_exit(ptr " + sbox + ")")
             }
@@ -29389,9 +29723,10 @@ pub fn lf_emit_expr_hint(mut g: LlvmFullGen, expr_id: i64, vec_hint: str) -> LfV
     }
     if e.kind == EK_ARRAY_LIT {
         let ac = e.args.len().to_i64()
-        let v = lf_emit_vec_ctor(mut g, vec_hint.clone(), ac.to_str())
+        let eff_vh = if !vec_hint.is_empty() { vec_hint.clone() } else { lf_infer_expr_hint(g, expr_id) }
+        let v = lf_emit_vec_ctor(mut g, eff_vh.clone(), ac.to_str())
         let v_mat = lf_materialize_val(mut g, v.reg)
-        let vk = lf_vec_elem_kind(g, vec_hint)
+        let vk = lf_vec_elem_kind(g, eff_vh)
         let pod_name = lf_pod_name_from_kind(vk)
         let mut i = 0
         while i < ac invariant { i >= 0 && i <= ac } {
@@ -32151,6 +32486,15 @@ pub fn lf_emit_module_full_san(prog: Program, target_triple: str, test_mode: boo
             opi += 1
         }
         eff_i += 1
+    }
+
+    // Emit thread-local active-steward slot for each user-defined capability office
+    let noff_g = g.prog.offices.len().to_i64()
+    let mut off_gi = 0
+    while off_gi < noff_g invariant { off_gi >= 0 && off_gi <= noff_g } {
+        let onm = g.prog.offices[off_gi].name
+        g.global_decls.push_str("@stone_office_active_" + lf_sanitize(onm) + " = internal thread_local global i64 0, align 8\n")
+        off_gi += 1
     }
 
     // Index structs & detect POD structs

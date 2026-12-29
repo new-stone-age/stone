@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-28  
 **Host:** AMD Ryzen 7 2700X (16 logical CPUs, 62 GiB RAM), Linux `x86_64`, `Homebrew clang/LLVM 23.1.8`  
-**Stone Compiler & Runtime:** **100% Pure Self-Hosted Stone `0.2.0`** ([compiler-stone/](file:///home/bazzite/.t3/projects/stone/compiler-stone/main.stone) 6 modules + [runtime/](file:///home/bazzite/.t3/projects/stone/runtime/rt.stone) 14 freestanding modules, **`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` Rust on disk or `PATH`**, `4.9 MB` stripped compiler binary, DOUBLE 3-way bit-for-bit LLVM 23 IR fixed point `seed.ll == stage2.ll == stage3.ll` at SHA-256 `2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9` AND `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` at SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`, plus verified macOS ARM64, macOS x86-64, and Windows 11 runtime seeds)  
+**Stone Compiler & Runtime:** **100% Pure Self-Hosted Stone `0.2.0`** ([compiler-stone/](file:///home/bazzite/.t3/projects/stone/compiler-stone/main.stone) 6 modules + [runtime/](file:///home/bazzite/.t3/projects/stone/runtime/rt.stone) 14 freestanding modules, **`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` Rust on disk or `PATH`**, `5.7 MB` stripped compiler binary, DOUBLE 3-way bit-for-bit LLVM 23 IR fixed point `seed.ll == stage2.ll == stage3.ll` at SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1` AND `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` at SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`, plus verified macOS ARM64, macOS x86-64, and Windows 11 runtime seeds)  
 **Corpus:** Deterministic KiCad 10 generator ([generate_corpus.py](file:///home/bazzite/.t3/projects/stone/ports/stone-kicad/bench/generate_corpus.py))  
 - **T1 (`t1_small.kicad_pcb`):** 83.6 KB, 500 tracks, 7 planted core DRC violations  
 - **T2 (`t2_medium.kicad_pcb`):** 2.08 MB, 15,000 tracks, 16 planted core DRC violations  
@@ -36,7 +36,7 @@
 | **T3 Warm Combined (Parse + 16T DRC)** | **62.99 ms** (`21.53 ms` DRC) | 131.85 ms | — | — |
 | **T3 Peak Memory RSS (16T)** | **46.68 MB** (`46.92 MB` `--all-rules`) | 141.99 MB (`3.04×`) | 286.26 MB (`6.13×`) | 784.64 MB (`16.8×`) |
 | **Stripped CLI / FFI `.so`** | **965.3 KB CLI / 378.3 KB `.so`** | 263.3 KB CLI (`5` `ldd` libs) | 30.05 MB CLI / 44.88 MB `.so` | Flatpak bundle |
-| **Stripped Compiler Binary** | **4.9 MB** (`0` `.rs`, `0` `.c`, `0` `.h` files) | Clang/LLVM | 45.0 MB (`9.2×` larger) | — |
+| **Stripped Compiler Binary** | **5.7 MB** (`0` `.rs`, `0` `.c`, `0` `.h` files) | Clang/LLVM | 45.0 MB (`7.9×` larger) | — |
 
 ---
 
@@ -51,7 +51,7 @@
 | **Static Proofs & Formal Model Checking** | **Built-in Demonstratio prover (div-by-zero rejection + LLVM/x64/ARM64 check elision) + built-in exhaustive BFS `verify` model checker (`4/4` `stone-kicad` models = 872 states)** | External tools only |
 | **Built-In Post-Quantum Crypto & Zstd** | **100% pure-Stone `runtime/crypto.stone` + `runtime/zstd.stone`: ML-KEM-768, WOTS+/XMSS, inline LLVM 23 x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ AES-256-GCM (`2,695.44 MiB/s` raw encrypt / `3,246.39 MiB/s` raw decrypt across 256 MiB; `307.58 MiB/s` hex API), live PQ-TLS 1.3 (`example.com` 200 / `cloudflare.com` 301), RFC 8878 Zstd (`55/55` bidirectional `zstd` CLI interop)** (`0` OpenSSL, `0` `libzstd`) | Stdlib / external bindings |
 | **Full Native Toolchain** | `build` (incl. `--no-cycle-gc` wired natively into `@main` via `stone_ll_set_no_cycle_gc(true)`), `run`, `test` (unit + `Tape` property tests), `check` (`1.9 ms` cache), `verify`, `fmt`, `lint`, `lsp` | `build`, `run`, `test`, `check`, `fmt`, `lint`, `lsp` |
-| **Oracle Parity & Scorecard** | **16/16 default Oracle Parity + 12/12 exact `--all-rules` parity (`451/451` T3 DRC, `595/595` T4 ERC) + `8/8` `tests/stone/*.stone` suites (`38/38` tests + `3/3` BFS `verify` models) + `65/65` `canon/`+`pkg/` + `100.00 / 100.00` hillclimb + ASan/LSan/UBSan clean** | Production compiler |
+| **Oracle Parity & Scorecard** | **16/16 default Oracle Parity + 12/12 exact `--all-rules` parity (`451/451` T3 DRC, `595/595` T4 ERC) + `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models) + `65/65` `canon/`+`pkg/` + `100.00 / 100.00` hillclimb + ASan/LSan/UBSan clean** | Production compiler |
 
 ---
 

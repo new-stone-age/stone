@@ -1,6 +1,6 @@
 # `compiler-stone` — 100% Pure Self-Hosted Stone Compiler (`stone` v0.2.0)
 
-Stone's **one and only compiler** (6 modules in `compiler-stone/`) paired with a **14-module freestanding runtime** (`runtime/`), written **100% in Stone** — **zero `.rs`, zero `.c`, zero `.h`, and zero Cargo files** in compiler, runtime, or bootstrap (`4.9 MB` stripped `bootstrap/bin/stone`, `9.2×` smaller than `blood 0.0.20` at `45.0 MB`).
+Stone's **one and only compiler** (6 modules in `compiler-stone/`) paired with a **14-module freestanding runtime** (`runtime/`), written **100% in Stone** — **zero `.rs`, zero `.c`, zero `.h`, and zero Cargo files** in compiler, runtime, or bootstrap (`5.7 MB` stripped `bootstrap/bin/stone`, `7.9×` smaller than `blood 0.0.20` at `45.0 MB`).
 
 `compiler-stone/` lowers Stone directly to **LLVM 23 IR** (native executables, shared `.so`/`.dylib`/`.dll`, static `.a` archives, and `201 B` WebAssembly `wasm32`) plus **5 zero-LLVM direct machine-code backends** (Linux x86-64/ARM64 ELF64, Windows 11 x86-64 PE32+, macOS x86-64/ARM64 Mach-O), with built-in **static ownership/linear/NLL checking**, **effect & steward verification**, **Demonstratio static proofs**, **bounded BFS `verify` model checking**, **compile-time `Ptr.target_os()` / `Ptr.target_arch()` branch pruning**, **inline LLVM 23 x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ intrinsics**, **auto C11/C++20 header generation**, **native `stone test` & `stone run`**, **incremental check caching (`1.9 ms`)**, **source formatter (`stone fmt`)**, **static linter (`stone lint`)**, and **JSON-RPC 2.0 LSP server (`stone lsp`)**.
 
@@ -45,9 +45,9 @@ PATH="/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin" bash compiler-stone/bootstra
 ### DOUBLE Pure LLVM 23 IR 3-Way Fixed-Point Proof (Compiler + Runtime)
 
 ```text
-2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  seed.ll      (20,175,714 B, 859 fns, 2.1 MB gz)
-2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage2.ll    (20,175,714 B, 859 fns)
-2cf13bd2ca88e6da9fe6b79f0eb20e02168c5ff2eaee878d91a03c1132e58cb9  stage3.ll    (20,175,714 B, 859 fns)
+cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1  seed.ll      (20,332,893 B, 861 fns, 2.1 MB gz)
+cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1  stage2.ll    (20,332,893 B, 861 fns)
+cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1  stage3.ll    (20,332,893 B, 861 fns)
 3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  rt_seed.ll   (4,255,298 B, 928 fns, 603 KB gz)
 3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage2_rt.ll (4,255,298 B, 928 fns)
 3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e  stage3_rt.ll (4,255,298 B, 928 fns)
