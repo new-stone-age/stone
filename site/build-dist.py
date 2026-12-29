@@ -33,6 +33,14 @@ def main() -> None:
             out / d,
             ignore=shutil.ignore_patterns("solstice3d", "stone-kicad*", "*.o", "*.bc", "*.ll", "*.tmp"),
         )
+    # Mirror self-contained site/ sub-bundles (solstice/, media/) at the publish root
+    # so `./solstice/...` and `./media/...` work identically from both `_pages/index.html`
+    # and `site/index.html`.
+    for sub in ["solstice", "media"]:
+        src_sub = ROOT / "site" / sub
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, out / sub)
+
     for f in ["SKILL.md", "AGENTS.md", "SECURITY.md", "README.md", "LICENSE"]:
         src = ROOT / f
         if src.is_file():

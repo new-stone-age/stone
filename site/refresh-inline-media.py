@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Embed real zero-import Stone WASM binaries + SOLSTICE 3D WebP renders into site/index.html
-and validate all site pages.
+"""Embed real zero-import Stone WASM binaries + SOLSTICE 3D WebP renders into site/index.html,
+sync self-contained site/solstice + site/media bundles, and validate all site pages & local links.
 
 Usage:
     python3 site/refresh-inline-media.py
@@ -13,6 +13,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 from PIL import Image
@@ -34,6 +35,7 @@ SOLSTICE_PNGS = {
     "camp":      ROOT / "assets/showcase/solstice3d_camp.png",
 }
 FILM_POSTER = ROOT / "promo/stone_commercial_poster.png"
+SOLSTICE_WEB_FILES = ["index.html", "hud.css", "game.js", "renderer.js", "kernel.js", "models.js"]
 
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 
@@ -44,6 +46,7 @@ class PageValidator(HTMLParser):
         self.stack: list[str] = []
         self.ids: set[str] = set()
         self.scripts: list[tuple[str, str]] = []
+        self.local_refs: list[str] = []
         self.tags = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -53,6 +56,10 @@ class PageValidator(HTMLParser):
             if props["id"] in self.ids:
                 raise ValueError(f"Duplicate id: {props['id']}")
             self.ids.add(props["id"])
+        for attr in ("href", "src"):
+            val = props.get(attr)
+            if val and not val.startswith(("#", "http://", "https://", "data:", "mailto:", "javascript:")):
+                self.local_refs.append(val)
         if tag not in VOID:
             self.stack.append(tag)
         if tag == "script":
@@ -81,7 +88,22 @@ def validate_html(path: Path) -> None:
             json.loads(src)
         else:
             subprocess.run(["node", "--check"], input=src, text=True, check=True)
-    print(f"OK {path.name}: {p.tags} tags balanced, {len(p.ids)} unique IDs, {len(p.scripts)} scripts valid")
+    # Enforce self-contained site/ relative paths (no broken `../` escapes when site/ is served as root)
+    checked = 0
+    for ref in p.local_refs:
+        clean = ref.split("#", 1)[0].split("?", 1)[0]
+        if not clean:
+            continue
+        if clean.startswith("../"):
+            raise ValueError(f"{path.name}: local reference escapes site/: {ref}")
+        target = (path.parent / clean).resolve()
+        if not target.exists():
+            raise ValueError(f"{path.name}: missing local target for {ref} -> {target}")
+        checked += 1
+    # Also catch dynamic JS iframe/media `../` assignments
+    for m in re.finditer(r"""(?:\.src|\.href)\s*=\s*["'](\.\./[^"']+)["']""", text):
+        raise ValueError(f"{path.name}: JS path escapes site/: {m.group(1)}")
+    print(f"OK {path.name}: {p.tags} tags balanced, {len(p.ids)} unique IDs, {len(p.scripts)} scripts valid, {checked} local refs verified")
 
 
 def encode_webp_uri(path: Path, max_w: int = 1280, quality: int = 84) -> str:
@@ -98,7 +120,26 @@ def encode_webp_uri(path: Path, max_w: int = 1280, quality: int = 84) -> str:
         return f"data:image/webp;base64,{b64}"
 
 
+def sync_self_contained_bundles() -> None:
+    sol_dst = SITE / "solstice"
+    sol_dst.mkdir(parents=True, exist_ok=True)
+    for fname in SOLSTICE_WEB_FILES:
+        src = ROOT / "opus/stone-age-3d/web" / fname
+        if src.is_file():
+            dst = sol_dst / fname
+            if not dst.is_file() or dst.read_bytes() != src.read_bytes():
+                shutil.copy2(src, dst)
+    media_dst = SITE / "media"
+    media_dst.mkdir(parents=True, exist_ok=True)
+    vtt_src = ROOT / "promo/astra-commercial/source/narration.en.vtt"
+    if vtt_src.is_file():
+        vtt_dst = media_dst / "narration.en.vtt"
+        if not vtt_dst.is_file() or vtt_dst.read_bytes() != vtt_src.read_bytes():
+            shutil.copy2(vtt_src, vtt_dst)
+
+
 def main() -> None:
+    sync_self_contained_bundles()
     index_path = SITE / "index.html"
     html = index_path.read_text(encoding="utf-8")
 
