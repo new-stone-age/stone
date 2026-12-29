@@ -1,0 +1,766 @@
+/// SOLSTICE: The New Stone Age — Native OpenGL 3.3 Core 3D Simulation Game (`main.stone`)
+///
+/// 100% pure Stone (`0` `.c`, `0` `.h`, `0` `.rs`). Calls `libglfw.so.3` and `libGL.so.1`
+/// directly via `extern "C"`. Features procedural Paleolithic valley terrain, animated
+/// glacial river, dynamic solstice sky dome + aurora borealis, 6 flickering 3D hearth
+/// point lights, autonomous tribe villagers, woolly mammoths, megalithic structures,
+/// interactive orbit & first-person walk camera, and 1-draw-call GPU HUD.
+///
+/// Build & run:
+///   stone build --release --link glfw --link GL opus/stone-age-3d/src/main.stone -o solstice3d
+///   ./solstice3d
+/// Headless screenshot capture:
+///   ./solstice3d --screenshot out.ppm --time 0.76 --yaw 0.65 --pitch 0.36 --dist 27
+
+use gl
+use world
+use mesh
+
+struct GameShaders {
+    sky_prog: i64,
+    u_sky_inv_rot: i64,
+    u_sky_sun: i64,
+    u_sky_day: i64,
+    u_sky_time: i64,
+    u_sky_aspect: i64,
+    u_sky_cam_fwd: i64,
+    u_sky_cam_right: i64,
+    u_sky_cam_up: i64,
+
+    world_prog: i64,
+    u_vp: i64,
+    u_buf: i64,
+    u_cam_pos: i64,
+    u_sun_dir: i64,
+    u_day: i64,
+    u_time: i64,
+    u_light_count: i64,
+    u_lights: Vec<i64>,
+}
+
+struct Camera {
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    yaw: f64,
+    pitch: f64,
+    dist: f64,
+    first_person: bool,
+    fp_x: f64,
+    fp_z: f64,
+    fp_yaw: f64,
+    fp_pitch: f64,
+}
+
+fn compile_game_shaders() -> GameShaders needs { Stdio } {
+    // 1. Procedural Solstice Sky Dome + Sunset Scattering + Starfield + Northern Aurora Shader
+    let mut sky_vs = "#version 330 core\n"
+    sky_vs.push_str("out vec2 v_uv;\n")
+    sky_vs.push_str("void main() {\n")
+    sky_vs.push_str("    vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n")
+    sky_vs.push_str("    gl_Position = vec4(pos[gl_VertexID], 0.9999, 1.0);\n")
+    sky_vs.push_str("    v_uv = pos[gl_VertexID];\n")
+    sky_vs.push_str("}\n")
+
+    let mut sky_fs = "#version 330 core\n"
+    sky_fs.push_str("in vec2 v_uv;\n")
+    sky_fs.push_str("out vec4 frag_color;\n")
+    sky_fs.push_str("uniform vec3 u_sun;\n")
+    sky_fs.push_str("uniform float u_day;\n")
+    sky_fs.push_str("uniform float u_time;\n")
+    sky_fs.push_str("uniform float u_aspect;\n")
+    sky_fs.push_str("uniform vec3 u_cam_fwd;\n")
+    sky_fs.push_str("uniform vec3 u_cam_right;\n")
+    sky_fs.push_str("uniform vec3 u_cam_up;\n")
+    sky_fs.push_str("float hash2(vec2 p) {\n")
+    sky_fs.push_str("    p = fract(p * vec2(123.34, 456.21));\n")
+    sky_fs.push_str("    p += dot(p, p + 45.32);\n")
+    sky_fs.push_str("    return fract(p.x * p.y);\n")
+    sky_fs.push_str("}\n")
+    sky_fs.push_str("void main() {\n")
+    sky_fs.push_str("    float tanHalfFov = 0.5095;\n")
+    sky_fs.push_str("    vec3 dir = normalize(u_cam_fwd + u_cam_right * (v_uv.x * u_aspect * tanHalfFov) + u_cam_up * (v_uv.y * tanHalfFov));\n")
+    sky_fs.push_str("    float h = clamp(dir.y, -0.15, 1.0);\n")
+    sky_fs.push_str("    float dusk = clamp(1.0 - abs(u_sun.y - 0.08) * 3.4, 0.0, 1.0);\n")
+    sky_fs.push_str("    float night = 1.0 - u_day;\n")
+    sky_fs.push_str("    vec3 zen_day   = vec3(0.14, 0.34, 0.62);\n")
+    sky_fs.push_str("    vec3 hor_day   = vec3(0.68, 0.78, 0.86);\n")
+    sky_fs.push_str("    vec3 zen_dusk  = vec3(0.09, 0.13, 0.28);\n")
+    sky_fs.push_str("    vec3 hor_dusk  = vec3(0.95, 0.48, 0.22);\n")
+    sky_fs.push_str("    vec3 zen_night = vec3(0.02, 0.03, 0.08);\n")
+    sky_fs.push_str("    vec3 hor_night = vec3(0.06, 0.09, 0.17);\n")
+    sky_fs.push_str("    vec3 zen = mix(mix(zen_night, zen_day, u_day), zen_dusk, dusk * 0.85);\n")
+    sky_fs.push_str("    vec3 hor = mix(mix(hor_night, hor_day, u_day), hor_dusk, dusk * 0.95);\n")
+    sky_fs.push_str("    vec3 col = mix(hor, zen, pow(clamp(h, 0.0, 1.0), 0.52));\n")
+    sky_fs.push_str("    // Warm solar glow & sun disk\n")
+    sky_fs.push_str("    float sdot = max(dot(dir, normalize(u_sun)), 0.0);\n")
+    sky_fs.push_str("    col += vec3(1.0, 0.58, 0.24) * pow(sdot, 9.0) * (0.45 + dusk * 0.65) * smoothstep(-0.12, 0.08, u_sun.y);\n")
+    sky_fs.push_str("    col += vec3(1.0, 0.94, 0.76) * smoothstep(0.9975, 0.9992, sdot) * 1.4 * smoothstep(-0.04, 0.05, u_sun.y);\n")
+    sky_fs.push_str("    // Crisp twinkling stars & northern solstice aurora at night/dusk\n")
+    sky_fs.push_str("    if (night > 0.05 && dir.y > 0.02) {\n")
+    sky_fs.push_str("        vec2 sc = floor(dir.xz / max(dir.y + 0.22, 0.1) * 130.0);\n")
+    sky_fs.push_str("        float st = hash2(sc);\n")
+    sky_fs.push_str("        if (st > 0.992) {\n")
+    sky_fs.push_str("            float tw = 0.55 + 0.45 * sin(u_time * 3.0 + st * 900.0);\n")
+    sky_fs.push_str("            col += vec3(0.95, 0.93, 0.86) * tw * night * smoothstep(0.03, 0.25, dir.y);\n")
+    sky_fs.push_str("        }\n")
+    sky_fs.push_str("        float wave = sin(dir.x * 4.6 + u_time * 0.35 + sin(dir.z * 2.8) * 1.3);\n")
+    sky_fs.push_str("        float band = exp(-pow((dir.y - (0.20 + wave * 0.06)) * 6.5, 2.0));\n")
+    sky_fs.push_str("        float band2 = exp(-pow((dir.y - (0.31 - wave * 0.05)) * 7.8, 2.0));\n")
+    sky_fs.push_str("        float curtain = 0.45 + 0.55 * sin(dir.x * 16.0 + dir.z * 8.0 - u_time * 0.8);\n")
+    sky_fs.push_str("        vec3 aur_col = mix(vec3(0.14, 0.94, 0.62), vec3(0.92, 0.72, 0.28), clamp(wave * 0.5 + 0.5, 0.0, 1.0));\n")
+    sky_fs.push_str("        col += aur_col * (band * 0.72 + band2 * 0.45) * curtain * night * 0.88;\n")
+    sky_fs.push_str("    }\n")
+    sky_fs.push_str("    frag_color = vec4(col, 1.0);\n")
+    sky_fs.push_str("}\n")
+
+    // 2. Main 3D Valley, River, Structure, Tribe & Wildlife PBR-Inspired Shader
+    let mut w_vs = "#version 330 core\n"
+    w_vs.push_str("uniform sampler2D u_buf;\n")
+    w_vs.push_str("uniform mat4 u_vp;\n")
+    w_vs.push_str("uniform float u_time;\n")
+    w_vs.push_str("out vec3 v_pos;\n")
+    w_vs.push_str("out vec3 v_norm;\n")
+    w_vs.push_str("out vec3 v_col;\n")
+    w_vs.push_str("out float v_ao;\n")
+    w_vs.push_str("out float v_emissive;\n")
+    w_vs.push_str("out float v_mat;\n")
+    w_vs.push_str("void main() {\n")
+    w_vs.push_str("    int base = gl_VertexID * 4;\n")
+    w_vs.push_str("    vec4 t0 = texelFetch(u_buf, ivec2(base & 2047, base >> 11), 0);\n")
+    w_vs.push_str("    vec4 t1 = texelFetch(u_buf, ivec2((base + 1) & 2047, (base + 1) >> 11), 0);\n")
+    w_vs.push_str("    vec4 t2 = texelFetch(u_buf, ivec2((base + 2) & 2047, (base + 2) >> 11), 0);\n")
+    w_vs.push_str("    vec3 pos = t0.xyz;\n")
+    w_vs.push_str("    float mat_id = t0.w;\n")
+    w_vs.push_str("    if (abs(mat_id - 1.0) < 0.2) {\n")
+    w_vs.push_str("        pos.y += sin(pos.x * 0.9 + u_time * 2.1) * 0.035 + cos(pos.z * 1.1 - u_time * 1.7) * 0.028;\n")
+    w_vs.push_str("    }\n")
+    w_vs.push_str("    v_pos = pos;\n")
+    w_vs.push_str("    v_norm = t1.xyz;\n")
+    w_vs.push_str("    v_ao = t1.w;\n")
+    w_vs.push_str("    v_col = t2.rgb;\n")
+    w_vs.push_str("    v_emissive = t2.a;\n")
+    w_vs.push_str("    v_mat = mat_id;\n")
+    w_vs.push_str("    gl_Position = u_vp * vec4(pos, 1.0);\n")
+    w_vs.push_str("}\n")
+
+    let mut w_fs = "#version 330 core\n"
+    w_fs.push_str("in vec3 v_pos;\n")
+    w_fs.push_str("in vec3 v_norm;\n")
+    w_fs.push_str("in vec3 v_col;\n")
+    w_fs.push_str("in float v_ao;\n")
+    w_fs.push_str("in float v_emissive;\n")
+    w_fs.push_str("in float v_mat;\n")
+    w_fs.push_str("out vec4 frag_color;\n")
+    w_fs.push_str("uniform vec3 u_cam_pos;\n")
+    w_fs.push_str("uniform vec3 u_sun_dir;\n")
+    w_fs.push_str("uniform float u_day;\n")
+    w_fs.push_str("uniform float u_time;\n")
+    w_fs.push_str("uniform int u_light_count;\n")
+    w_fs.push_str("uniform vec4 u_light0;\n")
+    w_fs.push_str("uniform vec4 u_light1;\n")
+    w_fs.push_str("uniform vec4 u_light2;\n")
+    w_fs.push_str("uniform vec4 u_light3;\n")
+    w_fs.push_str("uniform vec4 u_light4;\n")
+    w_fs.push_str("uniform vec4 u_light5;\n")
+    w_fs.push_str("vec3 add_hearth(vec4 lt, vec3 p, vec3 n, vec3 v, bool is_water) {\n")
+    w_fs.push_str("    if (lt.w <= 0.001) return vec3(0.0);\n")
+    w_fs.push_str("    vec3 d = lt.xyz - p;\n")
+    w_fs.push_str("    float dist = length(d);\n")
+    w_fs.push_str("    vec3 ldir = d / max(dist, 0.001);\n")
+    w_fs.push_str("    float atten = lt.w / (1.0 + 0.055 * dist + 0.016 * dist * dist);\n")
+    w_fs.push_str("    float ndl = max(dot(n, ldir), 0.0) * 0.85 + 0.15;\n")
+    w_fs.push_str("    vec3 h = normalize(ldir + v);\n")
+    w_fs.push_str("    float spec = pow(max(dot(n, h), 0.0), is_water ? 48.0 : 16.0) * (is_water ? 1.1 : 0.18);\n")
+    w_fs.push_str("    return vec3(1.0, 0.56, 0.18) * atten * (ndl + spec);\n")
+    w_fs.push_str("}\n")
+    w_fs.push_str("void main() {\n")
+    w_fs.push_str("    vec3 N = normalize(v_norm);\n")
+    w_fs.push_str("    vec3 V = normalize(u_cam_pos - v_pos);\n")
+    w_fs.push_str("    bool is_water = abs(v_mat - 1.0) < 0.2;\n")
+    w_fs.push_str("    if (is_water) {\n")
+    w_fs.push_str("        float wx = sin(v_pos.x * 2.2 + u_time * 2.4) * 0.07 + cos((v_pos.x + v_pos.z) * 1.4 - u_time * 1.8) * 0.05;\n")
+    w_fs.push_str("        float wz = cos(v_pos.z * 2.5 - u_time * 2.0) * 0.07;\n")
+    w_fs.push_str("        N = normalize(vec3(wx, 1.0, wz));\n")
+    w_fs.push_str("    }\n")
+    w_fs.push_str("    vec3 L = normalize(u_sun_dir);\n")
+    w_fs.push_str("    float dusk = clamp(1.0 - abs(L.y - 0.08) * 3.4, 0.0, 1.0);\n")
+    w_fs.push_str("    float night = 1.0 - u_day;\n")
+    w_fs.push_str("    vec3 sun_col = mix(vec3(1.0, 0.94, 0.82), vec3(1.0, 0.54, 0.24), dusk * 0.90);\n")
+    w_fs.push_str("    vec3 moon_dir = normalize(vec3(-L.x, max(-L.y, 0.35), -L.z));\n")
+    w_fs.push_str("    vec3 moon_col = vec3(0.30, 0.42, 0.66) * night * 0.65;\n")
+    w_fs.push_str("    float ndl = max(dot(N, L), 0.0);\n")
+    w_fs.push_str("    float mndl = max(dot(N, moon_dir), 0.0);\n")
+    w_fs.push_str("    vec3 sky_amb = mix(vec3(0.08, 0.13, 0.24), vec3(0.36, 0.44, 0.56), u_day);\n")
+    w_fs.push_str("    sky_amb = mix(sky_amb, vec3(0.45, 0.28, 0.22), dusk * 0.55);\n")
+    w_fs.push_str("    vec3 gnd_amb = mix(vec3(0.04, 0.04, 0.05), vec3(0.18, 0.15, 0.11), u_day);\n")
+    w_fs.push_str("    vec3 amb = mix(gnd_amb, sky_amb, N.y * 0.5 + 0.5) * v_ao;\n")
+    w_fs.push_str("    vec3 direct = sun_col * ndl * (0.20 + u_day * 1.15) + moon_col * mndl;\n")
+    w_fs.push_str("    vec3 H = normalize(L + V);\n")
+    w_fs.push_str("    float spec_pow = is_water ? 64.0 : (abs(v_mat - 2.0) < 0.2 ? 28.0 : 12.0);\n")
+    w_fs.push_str("    float spec_str = is_water ? 0.95 : (abs(v_mat - 2.0) < 0.2 ? 0.20 : 0.05);\n")
+    w_fs.push_str("    vec3 spec = sun_col * pow(max(dot(N, H), 0.0), spec_pow) * spec_str * (0.25 + u_day * 0.85);\n")
+    w_fs.push_str("    vec3 pt = vec3(0.0);\n")
+    w_fs.push_str("    if (u_light_count > 0) pt += add_hearth(u_light0, v_pos, N, V, is_water);\n")
+    w_fs.push_str("    if (u_light_count > 1) pt += add_hearth(u_light1, v_pos, N, V, is_water);\n")
+    w_fs.push_str("    if (u_light_count > 2) pt += add_hearth(u_light2, v_pos, N, V, is_water);\n")
+    w_fs.push_str("    if (u_light_count > 3) pt += add_hearth(u_light3, v_pos, N, V, is_water);\n")
+    w_fs.push_str("    if (u_light_count > 4) pt += add_hearth(u_light4, v_pos, N, V, is_water);\n")
+    w_fs.push_str("    if (u_light_count > 5) pt += add_hearth(u_light5, v_pos, N, V, is_water);\n")
+    w_fs.push_str("    vec3 albedo = v_col;\n")
+    w_fs.push_str("    if (is_water) {\n")
+    w_fs.push_str("        float fres = pow(1.0 - max(dot(N, V), 0.0), 3.6);\n")
+    w_fs.push_str("        vec3 refl = mix(vec3(0.06, 0.24, 0.28), mix(vec3(0.28, 0.56, 0.78), vec3(0.92, 0.48, 0.20), dusk), u_day + dusk * 0.55);\n")
+    w_fs.push_str("        albedo = mix(vec3(0.05, 0.18, 0.26), refl, clamp(fres * 0.65 + 0.12, 0.0, 0.82));\n")
+    w_fs.push_str("    }\n")
+    w_fs.push_str("    vec3 lit = albedo * (amb + direct + pt) + spec + v_col * v_emissive;\n")
+    w_fs.push_str("    // Subtle rim light on silhouetted monoliths & mammoths\n")
+    w_fs.push_str("    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.6) * 0.16;\n")
+    w_fs.push_str("    lit += mix(vec3(0.26, 0.58, 0.62), vec3(0.96, 0.60, 0.28), dusk) * rim;\n")
+    w_fs.push_str("    // Crisp atmospheric valley mist (preserves distant snow peaks & aurora skyline)\n")
+    w_fs.push_str("    float dist = length(u_cam_pos - v_pos);\n")
+    w_fs.push_str("    float fog_f = 1.0 - exp(-pow(dist * 0.0085, 1.85));\n")
+    w_fs.push_str("    vec3 fog_col = mix(mix(vec3(0.03, 0.06, 0.12), vec3(0.56, 0.68, 0.80), u_day), vec3(0.80, 0.42, 0.22), dusk * 0.85);\n")
+    w_fs.push_str("    lit = mix(lit, fog_col, clamp(fog_f, 0.0, 0.72));\n")
+    w_fs.push_str("    // Filmic ACES-like tone map + gamma\n")
+    w_fs.push_str("    lit = (lit * (2.51 * lit + 0.03)) / (lit * (2.43 * lit + 0.59) + 0.14);\n")
+    w_fs.push_str("    lit = pow(clamp(lit, 0.0, 1.0), vec3(0.92));\n")
+    w_fs.push_str("    frag_color = vec4(lit, 1.0);\n")
+    w_fs.push_str("}\n")
+
+    let sky_prog = gl_compile_program(sky_vs, sky_fs)
+    let world_prog = gl_compile_program(w_vs, w_fs)
+    let mut ul: Vec<i64> = Vec.new()
+    ul.push(glGetUniformLocation(world_prog, "u_light0"))
+    ul.push(glGetUniformLocation(world_prog, "u_light1"))
+    ul.push(glGetUniformLocation(world_prog, "u_light2"))
+    ul.push(glGetUniformLocation(world_prog, "u_light3"))
+    ul.push(glGetUniformLocation(world_prog, "u_light4"))
+    ul.push(glGetUniformLocation(world_prog, "u_light5"))
+
+    GameShaders {
+        sky_prog: sky_prog,
+        u_sky_inv_rot: -1,
+        u_sky_sun: glGetUniformLocation(sky_prog, "u_sun"),
+        u_sky_day: glGetUniformLocation(sky_prog, "u_day"),
+        u_sky_time: glGetUniformLocation(sky_prog, "u_time"),
+        u_sky_aspect: glGetUniformLocation(sky_prog, "u_aspect"),
+        u_sky_cam_fwd: glGetUniformLocation(sky_prog, "u_cam_fwd"),
+        u_sky_cam_right: glGetUniformLocation(sky_prog, "u_cam_right"),
+        u_sky_cam_up: glGetUniformLocation(sky_prog, "u_cam_up"),
+        world_prog: world_prog,
+        u_vp: glGetUniformLocation(world_prog, "u_vp"),
+        u_buf: glGetUniformLocation(world_prog, "u_buf"),
+        u_cam_pos: glGetUniformLocation(world_prog, "u_cam_pos"),
+        u_sun_dir: glGetUniformLocation(world_prog, "u_sun_dir"),
+        u_day: glGetUniformLocation(world_prog, "u_day"),
+        u_time: glGetUniformLocation(world_prog, "u_time"),
+        u_light_count: glGetUniformLocation(world_prog, "u_light_count"),
+        u_lights: ul,
+    }
+}
+
+fn camera_vectors(cam: Camera) -> (f64, f64, f64, f64, f64, f64) {
+    if cam.first_person {
+        let ex = cam.fp_x
+        let ez = cam.fp_z
+        let ey = terrain_height(ex, ez) + 2.15
+        let cp = cam.fp_pitch.cos()
+        let fx = cam.fp_yaw.sin() * cp
+        let fy = cam.fp_pitch.sin()
+        let fz = cam.fp_yaw.cos() * cp
+        (ex, ey, ez, ex + fx * 10.0, ey + fy * 10.0, ez + fz * 10.0)
+    } else {
+        let cp = cam.pitch.cos()
+        let ex = cam.cx + cam.yaw.sin() * cp * cam.dist
+        let ey = cam.cy + cam.pitch.sin() * cam.dist
+        let ez = cam.cz + cam.yaw.cos() * cp * cam.dist
+        (ex, ey, ez, cam.cx, cam.cy, cam.cz)
+    }
+}
+
+fn draw_hud(mut hud: HudRenderer, w: SimWorld, cam: Camera, vp_w: i64, vp_h: i64, fps: f64, show_hud: bool) -> () {
+    if !show_hud { return () }
+    hud_begin(mut hud)
+    let wf = vp_w.to_f64()
+    let hf = vp_h.to_f64()
+
+    // Top obsidian-slate bar with gold hairline border
+    hud_panel(mut hud, 14.0, 12.0, wf - 28.0, 42.0, 0.04, 0.04, 0.05, 0.84, 0.89, 0.71, 0.30, 0.65)
+    hud_text(mut hud, 28.0, 26.0, 2.0, "SOLSTICE 3D", 0.90, 0.72, 0.30, 1.0)
+    hud_text(mut hud, 178.0, 28.0, 1.6, era_name(w.era), 0.94, 0.92, 0.86, 0.95)
+
+    let day_str = "DAY " + w.day_count.to_str() + "  " + tod_label(w.time_of_day)
+    let day_w = hud_text_width(day_str, 1.6)
+    hud_text(mut hud, wf * 0.5 - day_w * 0.5, 28.0, 1.6, day_str, 0.96, 0.74, 0.38, 0.96)
+
+    let fps_str = "PURE STONE GL3.3  " + fps.round().to_i64().to_str() + " FPS"
+    let fps_w = hud_text_width(fps_str, 1.5)
+    hud_text(mut hud, wf - 28.0 - fps_w, 28.0, 1.5, fps_str, 0.37, 0.83, 0.58, 0.96)
+
+    // Left compact resource & warmth telemetry card
+    hud_panel(mut hud, 14.0, 64.0, 224.0, 148.0, 0.04, 0.04, 0.05, 0.80, 0.22, 0.22, 0.24, 0.90)
+    hud_text(mut hud, 26.0, 76.0, 1.5, "TRIBE   : " + w.villagers.len().to_i64().to_str(), 0.95, 0.93, 0.88, 0.95)
+    hud_text(mut hud, 26.0, 96.0, 1.5, "WOOD    : " + w.wood.to_str(), 0.85, 0.68, 0.44, 0.95)
+    hud_text(mut hud, 26.0, 116.0, 1.5, "FLINT   : " + w.flint.to_str(), 0.62, 0.78, 0.96, 0.95)
+    hud_text(mut hud, 26.0, 136.0, 1.5, "STONE   : " + w.stone.to_str(), 0.84, 0.82, 0.77, 0.95)
+    hud_text(mut hud, 26.0, 156.0, 1.5, "FOOD    : " + w.food.to_str(), 0.42, 0.84, 0.58, 0.95)
+
+    // Warmth / Hearth Fuel progress bar
+    let fuel_pct = proven_ratio_pct(w.hearth_fuel.round().to_i64(), 100)
+    hud_text(mut hud, 26.0, 178.0, 1.4, "HEARTH " + fuel_pct.to_str() + "%", 0.96, 0.58, 0.24, 0.95)
+    hud_rect(mut hud, 26.0, 194.0, 198.0, 8.0, 0.16, 0.15, 0.16, 0.95)
+    hud_rect(mut hud, 26.0, 194.0, 198.0 * clampf(w.hearth_fuel / 100.0, 0.0, 1.0), 8.0, 0.96, 0.54, 0.18, 0.98)
+
+    // Status banner (bottom-right above hotkey bar so it never occludes the megalithic skyline!)
+    if w.status_timer > 0.0 && !w.status_msg.is_empty() {
+        let sw = hud_text_width(w.status_msg, 1.4) + 24.0
+        hud_panel(mut hud, wf - 14.0 - sw, hf - 78.0, sw, 26.0, 0.05, 0.05, 0.05, 0.84, 0.89, 0.71, 0.30, 0.80)
+        hud_text(mut hud, wf - 14.0 - sw + 12.0, hf - 70.0, 1.4, w.status_msg, 0.96, 0.82, 0.44, 1.0)
+    }
+
+    // Bottom action hotkey bar
+    let mode_tag = if cam.first_person { "[F] FIRST-PERSON" } else { "[F] ORBIT VIEW" }
+    let bar_txt = "[1] HEARTH  [2] SHELTER  [3] MONOLITH  [4] ARCH  [5] STOKE  [6] MAMMOTH  [T] TIME  " + mode_tag + "  [SPACE] PAUSE"
+    hud_panel(mut hud, 14.0, hf - 42.0, wf - 28.0, 30.0, 0.04, 0.04, 0.05, 0.82, 0.22, 0.22, 0.24, 0.90)
+    hud_text(mut hud, 26.0, hf - 32.0, 1.35, bar_txt, 0.76, 0.73, 0.67, 0.95)
+
+    hud_flush(mut hud, vp_w, vp_h)
+}
+
+fn render_scene(
+    sh: GameShaders,
+    vao: i64,
+    static_tex: i64,
+    static_verts: i64,
+    dyn_tex: i64,
+    mut dyn_mesh: MeshBuf,
+    mut hud: HudRenderer,
+    w: SimWorld,
+    cam: Camera,
+    vp_w: i64,
+    vp_h: i64,
+    fps: f64,
+    show_hud: bool,
+) -> () {
+    glViewport(0, 0, vp_w, vp_h)
+    glClearColor(0.03, 0.04, 0.07, 1.0)
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+
+    let (ex, ey, ez, tx, ty, tz) = camera_vectors(cam)
+    let aspect = if vp_h > 0 { vp_w.to_f64() / vp_h.to_f64() } else { 1.777 }
+    let (sx, sy, sz, day_f) = sun_direction(w.time_of_day)
+
+    // Camera basis for procedural sky dome
+    let mut fx = tx - ex
+    let mut fy = ty - ey
+    let mut fz = tz - ez
+    let fl = (fx * fx + fy * fy + fz * fz).sqrt()
+    if fl > 1.0e-9 { fx = fx / fl; fy = fy / fl; fz = fz / fl }
+    let mut rx = -fz
+    let mut ry = 0.0
+    let mut rz = fx
+    let rl = (rx * rx + rz * rz).sqrt()
+    if rl > 1.0e-9 { rx = rx / rl; rz = rz / rl } else { rx = 1.0; rz = 0.0 }
+    let ux = ry * fz - rz * fy
+    let uy = rz * fx - rx * fz
+    let uz = rx * fy - ry * fx
+
+    // Pass 1: Procedural Sky Dome + Sun + Stars + Aurora
+    glDisable(GL_DEPTH_TEST)
+    glDisable(GL_CULL_FACE)
+    glUseProgram(sh.sky_prog)
+    glUniform3f(sh.u_sky_sun, sx, sy, sz)
+    glUniform1f(sh.u_sky_day, day_f)
+    glUniform1f(sh.u_sky_time, w.sim_time)
+    glUniform1f(sh.u_sky_aspect, aspect)
+    glUniform3f(sh.u_sky_cam_fwd, fx, fy, fz)
+    glUniform3f(sh.u_sky_cam_right, rx, ry, rz)
+    glUniform3f(sh.u_sky_cam_up, ux, uy, uz)
+    glBindVertexArray(vao)
+    glDrawArrays(GL_TRIANGLES, 0, 3)
+
+    // Pass 2: 3D Valley + River + Structures + Tribe + Mammoths
+    glEnable(GL_DEPTH_TEST)
+    glDepthFunc(GL_LESS)
+    glDisable(GL_BLEND)
+    glDisable(GL_CULL_FACE)
+
+    let proj = mat4_perspective(0.94, aspect, 0.35, 220.0)
+    let view_m = mat4_look_at(ex, ey, ez, tx, ty, tz, 0.0, 1.0, 0.0)
+    let vp = mat4_mul(proj, view_m)
+
+    glUseProgram(sh.world_prog)
+    glUniformMatrix4fv(sh.u_vp, 1, 0u8, vp.as_ptr())
+    glUniform1i(sh.u_buf, 0)
+    glUniform3f(sh.u_cam_pos, ex, ey, ez)
+    glUniform3f(sh.u_sun_dir, sx, sy, sz)
+    glUniform1f(sh.u_day, day_f)
+    glUniform1f(sh.u_time, w.sim_time)
+
+    // Upload up to 6 flickering hearth point lights
+    let mut lc: i64 = 0
+    let fuel_mul = clampf(w.hearth_fuel / 80.0, 0.35, 1.25)
+    let ns = w.structures.len().to_i64()
+    let mut si: i64 = 0
+    while si < ns && lc < MAX_HEARTH_LIGHTS {
+        let st = w.structures[si]
+        if st.kind == STRUCT_HEARTH {
+            let hy = terrain_height(st.x, st.z) + 1.15
+            let flick = 1.0 + 0.18 * (w.sim_time * 13.7 + st.x * 1.9).sin() + 0.10 * (w.sim_time * 23.1 + st.z).cos()
+            let intensity = (2.8 + (1.0 - day_f) * 2.2) * fuel_mul * flick
+            glUniform4f(sh.u_lights[lc], st.x, hy, st.z, intensity)
+            lc += 1
+        }
+        si += 1
+    }
+    glUniform1i(sh.u_light_count, lc)
+
+    // Draw Static World (Terrain + Glacial River + Forest + Flint Outcrops)
+    gl_bind_tex0(static_tex)
+    glBindVertexArray(vao)
+    glDrawArrays(GL_TRIANGLES, 0, static_verts)
+
+    // Rebuild & Draw Dynamic Entities (Structures + Villagers + Mammoths + Elk + Fire Embers)
+    build_dynamic_world_mesh(mut dyn_mesh, w)
+    if dyn_mesh.verts > 0 {
+        let _ = gl_upload_texbuf(dyn_tex, mut dyn_mesh.data)
+        gl_bind_tex0(dyn_tex)
+        glDrawArrays(GL_TRIANGLES, 0, dyn_mesh.verts)
+    }
+
+    glBindVertexArray(0)
+
+    // Pass 3: 1-Draw-Call Instanced OpenGL HUD
+    draw_hud(mut hud, w, cam, vp_w, vp_h, fps, show_hud)
+}
+
+fn parse_f64_arg(s: str, def_val: f64) -> f64 {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return def_val }
+    let neg = trimmed.starts_with("-")
+    let body = if neg { trimmed.slice_bytes(1, trimmed.len().to_i64()) } else { trimmed }
+    let n = body.len().to_i64()
+    let mut val = 0.0
+    let mut frac = 0.0
+    let mut div = 1.0
+    let mut in_frac = false
+    let mut i: i64 = 0
+    while i < n {
+        let b = body.byte(i).to_i64()
+        if b == 46 { in_frac = true }
+        else if b >= 48 && b <= 57 {
+            let d = (b - 48).to_f64()
+            if in_frac { div = div * 10.0; frac = frac + d / div }
+            else { val = val * 10.0 + d }
+        }
+        i += 1
+    }
+    let out = val + frac
+    if neg { 0.0 - out } else { out }
+}
+
+pub fn main() -> u8 {
+    entrust { Host } {
+        let args: Vec<str> = Env.args()
+        let argc = args.len().to_i64()
+        let mut screenshot_path = ""
+        let mut init_time = 0.745
+        let mut init_yaw = 0.56
+        let mut init_pitch = 0.19
+        let mut init_dist = 24.0
+        let mut show_hud = true
+
+        let mut ai: i64 = 1
+        while ai < argc {
+            let a = args[ai]
+            if a == "--screenshot" && ai + 1 < argc {
+                screenshot_path = args[ai + 1]
+                ai += 2
+            } else if a == "--time" && ai + 1 < argc {
+                init_time = clampf(parse_f64_arg(args[ai + 1], 0.73), 0.0, 0.999)
+                ai += 2
+            } else if a == "--yaw" && ai + 1 < argc {
+                init_yaw = parse_f64_arg(args[ai + 1], 0.58)
+                ai += 2
+            } else if a == "--pitch" && ai + 1 < argc {
+                init_pitch = clampf(parse_f64_arg(args[ai + 1], 0.36), 0.08, 1.35)
+                ai += 2
+            } else if a == "--dist" && ai + 1 < argc {
+                init_dist = clampf(parse_f64_arg(args[ai + 1], 26.5), 8.0, 62.0)
+                ai += 2
+            } else if a == "--no-hud" {
+                show_hud = false
+                ai += 1
+            } else {
+                ai += 1
+            }
+        }
+
+        let headless = !screenshot_path.is_empty()
+        if glfwInit() == 0 {
+            Stdio.eprintln("solstice3d: glfwInit() failed (is DISPLAY / WAYLAND_DISPLAY set?)")
+            return 1u8
+        }
+
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3)
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3)
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE)
+        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE)
+        glfwWindowHint(GLFW_SAMPLES, 4)
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE)
+        glfwWindowHint(GLFW_VISIBLE, if headless { GLFW_FALSE } else { GLFW_TRUE })
+
+        let mut vp_w: i64 = 1280
+        let mut vp_h: i64 = 720
+        let win = glfwCreateWindow(vp_w, vp_h, "SOLSTICE: The New Stone Age (100% Pure Stone OpenGL 3.3)", 0, 0)
+        if win == 0 {
+            Stdio.eprintln("solstice3d: glfwCreateWindow() failed")
+            glfwTerminate()
+            return 1u8
+        }
+        glfwMakeContextCurrent(win)
+        glfwSwapInterval(if headless { 0 } else { 1 })
+        glEnable(GL_MULTISAMPLE)
+
+        let shaders = compile_game_shaders()
+        if shaders.sky_prog == 0 || shaders.world_prog == 0 {
+            glfwDestroyWindow(win)
+            glfwTerminate()
+            return 1u8
+        }
+        let mut hud = hud_new()
+        let vao = gl_gen_vao()
+
+        // Initialize pure-Stone world & upload static terrain/river/forest mesh once
+        let mut w = sim_new()
+        w.time_of_day = init_time
+        let mut static_mesh = build_static_world_mesh(w)
+        let static_verts = static_mesh.verts
+        let static_tex = gl_gen_tex()
+        let _ = gl_upload_texbuf(static_tex, mut static_mesh.data)
+
+        let dyn_tex = gl_gen_tex()
+        let mut dyn_mesh = mesh_new(16000)
+
+        let mut cam = Camera {
+            cx: -3.2,
+            cy: terrain_height(-3.2, -3.0) + 3.2,
+            cz: -3.0,
+            yaw: init_yaw,
+            pitch: init_pitch,
+            dist: init_dist,
+            first_person: false,
+            fp_x: 2.5,
+            fp_z: 8.0,
+            fp_yaw: 3.14,
+            fp_pitch: 0.04,
+        }
+
+        // Headless 4x MSAA FBO Screenshot Mode
+        if headless {
+            let offscreen = gl_create_offscreen_fbo(vp_w, vp_h, 4)
+            if offscreen.active {
+                glBindFramebuffer(GL_FRAMEBUFFER, offscreen.msaa_fbo)
+            }
+            // Advance 20 subtle frames so flames, embers, and tribe poses settle naturally
+            let mut k: i64 = 0
+            while k < 20 {
+                sim_step(mut w, 0.04)
+                k += 1
+            }
+            w.time_of_day = init_time
+            render_scene(shaders, vao, static_tex, static_verts, dyn_tex, mut dyn_mesh, mut hud, w, cam, vp_w, vp_h, 60.0, show_hud)
+            glFinish()
+            let rgb = gl_read_pixels_rgb(offscreen, vp_w, vp_h)
+            let ok = Fs.write_ppm_flipped(screenshot_path.clone(), vp_w, vp_h, rgb)
+            if ok {
+                Stdio.println("SOLSTICE3D SCREENSHOT=" + screenshot_path + " (" + vp_w.to_str() + "x" + vp_h.to_str() + ", static_verts=" + static_verts.to_str() + ", dyn_verts=" + dyn_mesh.verts.to_str() + ", renderer=" + glGetString(GL_RENDERER) + ")")
+            }
+            glfwDestroyWindow(win)
+            glfwTerminate()
+            return 0u8
+        }
+
+        // Full Interactive 60 FPS Desktop Loop
+        let mut fb_w_buf = Bytes.zeros(4)
+        let mut fb_h_buf = Bytes.zeros(4)
+        let mut mx_buf = Bytes.zeros(8)
+        let mut my_buf = Bytes.zeros(8)
+        let mut dragging_l = false
+        let mut dragging_r = false
+        let mut prev_mx = 0.0
+        let mut prev_my = 0.0
+        let mut fps_est = 60.0
+        let mut last_t = glfwGetTime()
+        let mut shot_n: i64 = 0
+
+        let mut latch: Vec<i64> = Vec.new()
+        latch.resize(12, 0)
+
+        while glfwWindowShouldClose(win) == 0 {
+            glfwPollEvents()
+            let now_t = glfwGetTime()
+            let dt = clampf(now_t - last_t, 0.001, 0.08)
+            last_t = now_t
+            fps_est = fps_est * 0.90 + (1.0 / dt) * 0.10
+
+            if glfwGetKey(win, GLFW_KEY_ESCAPE) == GLFW_PRESS {
+                glfwSetWindowShouldClose(win, GLFW_TRUE)
+            }
+
+            glfwGetFramebufferSize(win, fb_w_buf.as_ptr(), fb_h_buf.as_ptr())
+            let fw = fb_w_buf.read_i32_le(0)
+            let fh = fb_h_buf.read_i32_le(0)
+            if fw > 64 && fh > 64 {
+                vp_w = fw
+                vp_h = fh
+            }
+
+            // Mouse orbit / pan
+            glfwGetCursorPos(win, mx_buf.as_ptr(), my_buf.as_ptr())
+            let mx = mx_buf.read_f64_le(0)
+            let my = my_buf.read_f64_le(0)
+            let l_down = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS
+            let r_down = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS
+
+            if l_down {
+                if dragging_l {
+                    let dx = mx - prev_mx
+                    let dy = my - prev_my
+                    if cam.first_person {
+                        cam.fp_yaw = cam.fp_yaw - dx * 0.0045
+                        cam.fp_pitch = clampf(cam.fp_pitch - dy * 0.0038, -0.85, 0.85)
+                    } else {
+                        cam.yaw = cam.yaw - dx * 0.0065
+                        cam.pitch = clampf(cam.pitch + dy * 0.0055, 0.10, 1.38)
+                    }
+                }
+                dragging_l = true
+            } else {
+                dragging_l = false
+            }
+
+            if r_down {
+                if dragging_r && !cam.first_person {
+                    let dx = mx - prev_mx
+                    let dy = my - prev_my
+                    let pan = cam.dist * 0.0018
+                    let sy = cam.yaw.sin()
+                    let cy = cam.yaw.cos()
+                    cam.cx = clampf(cam.cx - (cy * dx + sy * dy) * pan, -32.0, 32.0)
+                    cam.cz = clampf(cam.cz - (-sy * dx + cy * dy) * pan, -32.0, 32.0)
+                    cam.cy = terrain_height(cam.cx, cam.cz) + 1.2
+                }
+                dragging_r = true
+            } else {
+                dragging_r = false
+            }
+            prev_mx = mx
+            prev_my = my
+
+            // Smooth Keyboard Movement (WASD / Arrows / Q & E zoom)
+            let move_spd = if cam.first_person { 8.5 * dt } else { 15.0 * dt }
+            let fwd_k = (if glfwGetKey(win, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_UP) == GLFW_PRESS { 1.0 } else { 0.0 })
+                      - (if glfwGetKey(win, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_DOWN) == GLFW_PRESS { 1.0 } else { 0.0 })
+            let str_k = (if glfwGetKey(win, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_RIGHT) == GLFW_PRESS { 1.0 } else { 0.0 })
+                      - (if glfwGetKey(win, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_LEFT) == GLFW_PRESS { 1.0 } else { 0.0 })
+
+            if cam.first_person {
+                let sy = cam.fp_yaw.sin()
+                let cy = cam.fp_yaw.cos()
+                cam.fp_x = clampf(cam.fp_x + (sy * fwd_k - cy * str_k) * move_spd, -36.0, 36.0)
+                cam.fp_z = clampf(cam.fp_z + (cy * fwd_k + sy * str_k) * move_spd, -36.0, 36.0)
+            } else {
+                let sy = cam.yaw.sin()
+                let cy = cam.yaw.cos()
+                cam.cx = clampf(cam.cx + (-sy * fwd_k + cy * str_k) * move_spd, -34.0, 34.0)
+                cam.cz = clampf(cam.cz + (-cy * fwd_k - sy * str_k) * move_spd, -34.0, 34.0)
+                cam.cy = terrain_height(cam.cx, cam.cz) + 1.2
+                if glfwGetKey(win, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_MINUS) == GLFW_PRESS {
+                    cam.dist = clampf(cam.dist + 22.0 * dt, 8.0, 62.0)
+                }
+                if glfwGetKey(win, GLFW_KEY_E) == GLFW_PRESS || glfwGetKey(win, GLFW_KEY_EQUAL) == GLFW_PRESS {
+                    cam.dist = clampf(cam.dist - 22.0 * dt, 8.0, 62.0)
+                }
+            }
+
+            // Edge-triggered game action hotkeys
+            let k1 = glfwGetKey(win, GLFW_KEY_1) == GLFW_PRESS
+            if k1 && latch[0] == 0 { let _ = sim_build_hearth(mut w, cam.cx, cam.cz) }
+            latch[0] = if k1 { 1 } else { 0 }
+
+            let k2 = glfwGetKey(win, GLFW_KEY_2) == GLFW_PRESS
+            if k2 && latch[1] == 0 { let _ = sim_build_shelter(mut w, cam.cx, cam.cz) }
+            latch[1] = if k2 { 1 } else { 0 }
+
+            let k3 = glfwGetKey(win, GLFW_KEY_3) == GLFW_PRESS
+            if k3 && latch[2] == 0 { let _ = sim_build_monolith(mut w, cam.cx, cam.cz) }
+            latch[2] = if k3 { 1 } else { 0 }
+
+            let k4 = glfwGetKey(win, GLFW_KEY_4) == GLFW_PRESS
+            if k4 && latch[3] == 0 { let _ = sim_build_trilithon(mut w, cam.cx, cam.cz) }
+            latch[3] = if k4 { 1 } else { 0 }
+
+            let k5 = glfwGetKey(win, GLFW_KEY_5) == GLFW_PRESS
+            if k5 && latch[4] == 0 { let _ = sim_stoke_hearths(mut w) }
+            latch[4] = if k5 { 1 } else { 0 }
+
+            let k6 = glfwGetKey(win, GLFW_KEY_6) == GLFW_PRESS
+            if k6 && latch[5] == 0 { sim_summon_mammoth(mut w, cam.cx, cam.cz) }
+            latch[5] = if k6 { 1 } else { 0 }
+
+            let kt = glfwGetKey(win, GLFW_KEY_T) == GLFW_PRESS
+            if kt && latch[6] == 0 {
+                w.time_of_day = w.time_of_day + 0.22
+                if w.time_of_day >= 1.0 { w.time_of_day = w.time_of_day - 1.0 }
+                sim_set_status(mut w, "SOLSTICE SKY: " + tod_label(w.time_of_day))
+            }
+            latch[6] = if kt { 1 } else { 0 }
+
+            let kf = glfwGetKey(win, GLFW_KEY_F) == GLFW_PRESS
+            if kf && latch[7] == 0 {
+                cam.first_person = !cam.first_person
+                sim_set_status(mut w, if cam.first_person { "FIRST-PERSON VILLAGE WALK" } else { "VALLEY ORBIT CAMERA" })
+            }
+            latch[7] = if kf { 1 } else { 0 }
+
+            let ks = glfwGetKey(win, GLFW_KEY_SPACE) == GLFW_PRESS
+            if ks && latch[8] == 0 {
+                w.paused = !w.paused
+                sim_set_status(mut w, if w.paused { "SIMULATION PAUSED" } else { "SIMULATION RESUMED" })
+            }
+            latch[8] = if ks { 1 } else { 0 }
+
+            let kh = glfwGetKey(win, GLFW_KEY_H) == GLFW_PRESS
+            if kh && latch[9] == 0 { show_hud = !show_hud }
+            latch[9] = if kh { 1 } else { 0 }
+
+            let kr = glfwGetKey(win, GLFW_KEY_R) == GLFW_PRESS
+            if kr && latch[10] == 0 {
+                cam.cx = -2.0; cam.cz = -2.0; cam.cy = terrain_height(-2.0, -2.0) + 1.2
+                cam.yaw = 0.58; cam.pitch = 0.36; cam.dist = 26.5; cam.first_person = false
+                sim_set_status(mut w, "CAMERA RESET")
+            }
+            latch[10] = if kr { 1 } else { 0 }
+
+            let kp = glfwGetKey(win, GLFW_KEY_P) == GLFW_PRESS
+            if kp && latch[11] == 0 {
+                shot_n += 1
+                let out_p = "solstice3d_shot_" + shot_n.to_str() + ".ppm"
+                let rgb = gl_read_pixels_rgb(gl_empty_offscreen(), vp_w, vp_h)
+                let _ = Fs.write_ppm_flipped(out_p.clone(), vp_w, vp_h, rgb)
+                sim_set_status(mut w, "SAVED " + out_p)
+            }
+            latch[11] = if kp { 1 } else { 0 }
+
+            sim_step(mut w, dt)
+            render_scene(shaders, vao, static_tex, static_verts, dyn_tex, mut dyn_mesh, mut hud, w, cam, vp_w, vp_h, fps_est, show_hud)
+            glfwSwapBuffers(win)
+        }
+
+        glfwDestroyWindow(win)
+        glfwTerminate()
+        0u8
+    }
+}

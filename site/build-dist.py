@@ -28,7 +28,11 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
 
     for d in ["site", "assets", "promo", "docs", "opus"]:
-        shutil.copytree(ROOT / d, out / d)
+        shutil.copytree(
+            ROOT / d,
+            out / d,
+            ignore=shutil.ignore_patterns("solstice3d", "stone-kicad*", "*.o", "*.bc", "*.ll", "*.tmp"),
+        )
     for f in ["SKILL.md", "AGENTS.md", "SECURITY.md", "README.md", "LICENSE"]:
         src = ROOT / f
         if src.is_file():
