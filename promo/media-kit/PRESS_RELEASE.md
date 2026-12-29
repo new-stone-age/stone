@@ -16,7 +16,7 @@ Running `sh bootstrap/build-standalone.sh` with zero Rust and zero C/H runtime s
 - **Runtime 3-way fixed point (Linux):** `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw LLVM 23 IR, `928` functions) converges `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` (`0 B` diff, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`).
 - **Cross-OS runtime seeds:** `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`598 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`603 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`608 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 - **Compiler footprint:** `5.7 MB` stripped binary (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`).
-- **Verification gates:** `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) and `pkg/` (60) modules passing `stone test` with `0` failures, `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` native targets, and `8/8` stages in `bash compiler-stone/bootstrap.sh`.
+- **Verification gates:** `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `66/66` `canon/` (5) and `pkg/` (61) modules passing `stone test` with `0` failures, `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` native targets, and `8/8` stages in `bash compiler-stone/bootstrap.sh`.
 
 "Eliminating both the Rust bootstrap host and every line of C runtime code forced Stone to prove itself from lexer to AES-NI to OpenGL," said the ModularDevLabs team. "One pure-Stone binary now compiles both its own 18.4 MB compiler IR and 3.9 MB freestanding runtime IR to identical 3-way fixed points, leads the One Billion Row Challenge at 1.01 seconds, and drives a native OpenGL 3.3 KiCad desktop GUI 12.9× faster than `pcbnew`."
 
@@ -58,7 +58,7 @@ Without linking OpenSSL or `libzstd` — and with zero C files — Stone's pure-
 - **Raw AES-256-GCM Decrypt:** **`3,246.39 MiB/s`**.
 - **Post-Quantum & Transport Stack:** NIST FIPS 203 ML-KEM-768, WOTS+/XMSS, NIST FIPS 202 SHA3-256, live HTTPS hybrid Post-Quantum TLS 1.3 (`example.com` HTTP 200, `cloudflare.com` HTTP 301), and `55/55` bidirectional `zstd` CLI interoperability (`-1` through `-19`), passing ASan+LSan+UBSan cleanly.
 
-**Security disclosure:** Stone's cryptographic and TLS 1.3 implementations pass NIST FIPS 202/203 and SP 800-38D Known Answer Tests, live public internet interoperability checks, and ASan+LSan+UBSan suites. An independent third-party human cryptographic audit is pending (see `SECURITY.md`).
+**Security disclosure:** Stone's cryptographic and TLS 1.3 implementations pass NIST FIPS 202/203 and SP 800-38D Known Answer Tests, live public internet interoperability checks, and ASan+LSan+UBSan suites. No independent third-party human cryptographic audit has been performed (see `SECURITY.md`).
 
 ---
 
@@ -76,7 +76,7 @@ Without linking OpenSSL or `libzstd` — and with zero C files — Stone's pure-
 - **1BRC #1 Overall (`bench/1brc/stone_1brc.stone`):** `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` RSS, `361 KiB` stripped, 5/5 SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`)
 - **Hardware AES-NI & PQ Crypto (100% Pure Stone, zero OpenSSL/libzstd):** `2,695.44 MiB/s` AES-256-GCM encrypt / `3,246.39 MiB/s` decrypt, ML-KEM-768, WOTS+/XMSS, SHA3-256, live PQ-TLS 1.3 (`example.com` 200, `cloudflare.com` 301), `55/55` `zstd` CLI interop; independent third-party human crypto audit pending (`SECURITY.md`)
 - **Zero-LLVM Native Targets (`env -i`):** Linux `x86_64` ELF64 (`1,598 B` / `2,081 B`), Linux `ARM64` ELF64 (`2,920 B`), Windows 11 `x86_64` PE32+ (`2,560 B` / `3,072 B`), macOS `x86_64` Mach-O (`4,244 B`), Apple Silicon `ARM64` Mach-O (`16,628 B`)
-- **Verification Gates:** `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `65/65` `canon/`+`pkg/` modules, `100.00 / 100.00` `bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, `8/8` `compiler-stone/bootstrap.sh`
+- **Verification Gates:** `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `66/66` `canon/`+`pkg/` modules, `100.00 / 100.00` `bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, `8/8` `compiler-stone/bootstrap.sh`
 - **KiCad 10 CLI/FFI + Native OpenGL 3.3 GUI (`ports/stone-kicad/`):** Headless `81.97 ms` T3 DRC (`451/451`), `11.10 ms` T4 ERC (`595/595`), `46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`; Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets) `325.5 ms` T3 open+451 DRC+first 1280×720 frame (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster)
 - **Media Assets:** `site/index.html`, `promo/stone_commercial.mp4` (45s 1080p HD), `promo/media-kit/`, `promo/astra-gtm/index.html`
 

@@ -75,13 +75,13 @@ Palette follows [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md): Obsidian Slate (`#0B
   - Small print: `ASan+LSan+UBSan clean. Independent third-party human crypto audit pending (SECURITY.md).`
 - **Motion:** Benchmark bars extend smoothly over 1.2s; `451/451 exact` and `200 / 301` telemetry lock in Verified Emerald at `0:26.8`.
 
-### Scene 5 (`0:30.0–0:37.5`, 7.5s) — `65/65` Modules & Petra 2D/2.5D/3D Native Renders
+### Scene 5 (`0:30.0–0:37.5`, 7.5s) — `66/66` Modules & Petra 2D/2.5D/3D Native Renders
 - **Visual:** Clean three-column gallery displaying the three native Stone renders generated with zero external graphics or media libraries, framed in Masonry Slate borders:
   - Left frame: `assets/showcase/petra_terrain_3d.png` — `Petra 3D Phong Alpine Terrain`
   - Center frame: `assets/showcase/petra_raycast_25d.png` — `Petra 2.5D Sandstone Raycaster`
   - Right frame: `assets/showcase/petra_orbital_2d.png` — `Petra 2D Orbital Mechanics`
 - **On-Screen Text:**
-  - Headline: `65/65 modules passing. Zero GC sweeps.`
+  - Headline: `66/66 modules passing. Zero GC sweeps.`
   - Telemetry strip: `5 canon/ + 60 pkg/ · 100.00/100 hillclimb · 1.5 ms check cache · 201-282 B wasm32`
   - Memory badge: `Deterministic RC-1 + scope drops · 2.42 MB peak RSS · 0 GC sweeps (200k churn)`
 - **Motion:** Three panels glide into frame over 0.9s with subtle 3% crop drift inside each render, holding sharp for inspection.
@@ -106,7 +106,7 @@ Palette follows [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md): Obsidian Slate (`#0B
 | `0:07.5–0:14.5` | Prover Bed | Minimal plucked cello ostinato (92 BPM) under the `Demonstratio` code pane; damped mallet tap when `48 99 48 f7 f9` locks at `0:11.4` | `-20 LUFS` under VO, `-15 LUFS` music-only mix; carve `-4 dB` at `350 Hz–2.8 kHz` |
 | `0:14.5–0:22.5` | Target Ticks | Five pitched chisel clicks spaced 0.4s apart (`0:16.0`–`0:17.6`) as the five x86-64 and ARM64 target columns lock in | Dry percussive clicks (`-16 LUFS`) stepping cleanly up a pentatonic figure |
 | `0:22.5–0:30.0` | Benchmark Pulse | Low synth pulse doubles in subdivision under the KiCad 10 bars; clean harmonic ping when PQ-TLS 1.3 and `55/55` Zstd settle | Steady momentum at `-16 LUFS` (`-20 LUFS` under VO) |
-| `0:30.0–0:37.5` | Showcase Lift | Open-fifth cello and upper string pad bloom across the three Petra renders and `65/65` telemetry | Lift to `-13 LUFS` with clean headroom |
+| `0:30.0–0:37.5` | Showcase Lift | Open-fifth cello and upper string pad bloom across the three Petra renders and `66/66` telemetry | Lift to `-13 LUFS` with clean headroom |
 | `0:37.5–0:45.0` | End Resolve | Final chisel downbeat at `0:37.5` followed by a clear harmonic chime (D4 + A4 overtone) decaying naturally to silence by `0:44.8` | Acoustic decay to `-inf`, no hard gate cutoff |
 
 ---

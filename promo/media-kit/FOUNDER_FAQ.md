@@ -35,7 +35,7 @@ Running `sh bootstrap/build-standalone.sh` (zero Rust, zero C/H runtime source):
    - **Runtime (Linux):** `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` — SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`
 5. Ships three cross-OS runtime seeds — `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`598 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`603 KB`), and `bootstrap/stone_rt_seed_windows.ll.gz` (`608 KB`) — all cross-compiled and OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 
-After bootstrap, `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `65/65` `canon/` (5) + `pkg/` (60) modules (`0` failures), `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, and `8/8` stages of `bash compiler-stone/bootstrap.sh` all pass.
+After bootstrap, `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `66/66` `canon/` (5) + `pkg/` (61) modules (`0` failures), `100.00 / 100.00` on `python3 bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), 5 zero-LLVM `env -i` targets, and `8/8` stages of `bash compiler-stone/bootstrap.sh` all pass.
 
 ---
 
@@ -61,7 +61,7 @@ Each language makes distinct engineering tradeoffs. The table below compares con
 | Built-in proofs & model checking | External (CBMC, Frama-C) | External (Kani, Verus) | External tools | External tools | Built-in `Demonstratio` prover + built-in exhaustive BFS `verify` model checker |
 | 1BRC (`1B` rows, `13.80 GB`) | `1.787 s` orig / `1.166 s` strict parity (AVX2 C++20) | `1.799 s` orig / `1.526 s` strict parity (AVX2 Rust) | — | — | **`1.01 s` median (`1.00 s` min, `13.66 GB/s`, `361 KiB` stripped, #1 overall)** |
 | KiCad 10 T3 100k-seg DRC (`--all-rules`) & GUI | `160.59 ms` CLI (`141.99 MB` RSS, `-O3` C++20) | — | `503.63 ms` CLI (`286.26 MB` RSS, `30.05 MB` binary) | — | `81.97 ms` CLI (`46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`) + `325.5 ms` Native OpenGL 3.3 GUI (`973 KB` stripped vs `pcbnew` `4.20 s`, `12.9×` faster) |
-| Ecosystem maturity | Decades of libraries | Large mature crate ecosystem | Early self-hosted ecosystem | Mature (Go) / active pre-1.0 (Zig) | 0.2.0 release; `65/65` first-party `canon/`+`pkg/` modules, young external ecosystem |
+| Ecosystem maturity | Decades of libraries | Large mature crate ecosystem | Early self-hosted ecosystem | Mature (Go) / active pre-1.0 (Zig) | 0.2.0 release; `66/66` first-party `canon/`+`pkg/` modules, young external ecosystem |
 
 Pick Rust, C++, Go, or Zig when you need mature third-party package ecosystems or externally audited production cryptography today. Evaluate Stone 0.2.0 when you want a tiny 100% pure-Stone compiler and freestanding runtime, ownership without lifetime syntax, resumable multi-shot algebraic effects, built-in static proofs and BFS model checking, and direct 5-target native codegen in one MIT repository.
 
@@ -102,7 +102,7 @@ Everything in `bench/1brc/stone_1brc.stone` is written in pure Stone with zero e
 
 ### 7. Has Stone's Post-Quantum cryptography and TLS 1.3 stack had a third-party human audit?
 
-**No.** An independent third-party human cryptographic audit is pending (`SECURITY.md`).
+**No.** No independent third-party human cryptographic audit has been performed (`SECURITY.md`).
 
 Here is what is verified today (`100%` pure Stone, `0` OpenSSL, `0` `libzstd`, `0` `.c`/`.h` files):
 

@@ -2,7 +2,7 @@
 
 Launch index for **Stone 0.2.0** (*Welcome to the New Stone Age. Systems software built to last. Carved in Stone.*), published by ModularDevLabs under the MIT License at `https://github.com/ModularDevLabs/stone`.
 
-Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0` `.c`, `0` `.h` across compiler, runtime, and bootstrap) on Linux x86-64, Linux ARM64 (`qemu-aarch64-static`), Windows 11 Home (Build 26300), and macOS 26.7.4 (`25G429`): `sh bootstrap/build-standalone.sh` (double 3-way bit-for-bit LLVM 23 IR fixed point), `bash compiler-stone/bootstrap.sh` (`8/8` stages), `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `65/65` `canon/` + `pkg/` tests via `./bootstrap/bin/stone test`, `python3 bench/hillclimb.py` (`100.00 / 100.00`), `bench/1brc/stone_1brc.stone` (#1 overall), and `ports/stone-kicad/` (headless CLI/FFI + Native OpenGL 3.3 Desktop GUI).
+Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0` `.c`, `0` `.h` across compiler, runtime, and bootstrap) on Linux x86-64, Linux ARM64 (`qemu-aarch64-static`), Windows 11 Home (Build 26300), and macOS 26.7.4 (`25G429`): `sh bootstrap/build-standalone.sh` (double 3-way bit-for-bit LLVM 23 IR fixed point), `bash compiler-stone/bootstrap.sh` (`8/8` stages), `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `66/66` `canon/` + `pkg/` tests via `./bootstrap/bin/stone test`, `python3 bench/hillclimb.py` (`100.00 / 100.00`), `bench/1brc/stone_1brc.stone` (#1 overall), `opus/stone-age-3d/` (SOLSTICE 3D), and `ports/stone-kicad/` (headless CLI/FFI + Native OpenGL 3.3 Desktop GUI).
 
 ---
 
@@ -57,11 +57,11 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
     - Runtime Linux seed `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw, `928` fns): `rt_seed.ll == stage2_rt.ll == stage3_rt.ll`, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`
     - Cross-OS runtime seeds: `bootstrap/stone_rt_seed_macos_arm64.ll.gz` (`598 KB`), `bootstrap/stone_rt_seed_macos_x64.ll.gz` (`603 KB`), `bootstrap/stone_rt_seed_windows.ll.gz` (`608 KB`) — all cross-compiled & OS-import verified to native Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
   - Stripped compiler binary: **`5.7 MB`** (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`). `--no-cycle-gc` CLI flag wired natively into `@main`.
-- **Verification Gates (`0` Rust, `0` C):** `sh bootstrap/build-standalone.sh`, `bash compiler-stone/bootstrap.sh` (`8/8` stages), **`9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models)**, **`65/65` `canon/` (5) + `pkg/` (60) modules passing `stone test` (`0` failures)**, `python3 bench/hillclimb.py` (**`100.00 / 100.00`**), cached check **`1.9 ms`**, WebAssembly `wasm32` **`201 B`**, and 5 zero-LLVM `env -i` targets.
+- **Verification Gates (`0` Rust, `0` C):** `sh bootstrap/build-standalone.sh`, `bash compiler-stone/bootstrap.sh` (`8/8` stages), **`9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models)**, **`66/66` `canon/` (5) + `pkg/` (61, including `pkg/engine3d`) modules passing `stone test` (`0` failures)**, `python3 bench/hillclimb.py` (**`100.00 / 100.00`**), cached check **`1.9 ms`**, WebAssembly `wasm32` **`201 B`**, and 5 zero-LLVM `env -i` targets.
 - **Language Capabilities:** Compile-time ownership and linear types without lifetime annotations; resumable 0-shot, single-shot, and true multi-shot algebraic effect handlers (`effect`/`perform`/`handle ... with`); capability offices and stewards (`office`, `steward`, `entrust`, `@sanctuary`, virtual-root `MemFs`, nested `FixedClock`); first-class `extern "C" { fn ... }` FFI with `@sanctuary` purity; Demonstratio static contract prover + exhaustive BFS `verify` model checker; deterministic RC-1 + scope drops (`2.42 MB` peak RSS, `0` GC sweeps across 200k churn; `--no-cycle-gc` wired natively into `@main`).
 - **5 Live-Verified Zero-LLVM Direct Machine-Code Targets (`env -i`, zero `clang`/`gcc`/`ld`/`link.exe`/Xcode; `f64`, structs, dynamic `Vec<i64>`, OOB trap `EXIT=101`):**
   - **Linux `x86_64` ELF64:** `1,598 B` (`native_hello`) / `2,081 B` (full `f64`+struct+`Vec`), live `EXIT=0` / OOB `101`
-  - **Linux `ARM64` (`aarch64`) ELF64:** `2,920 B`, live via `qemu-aarch64-static`, `625` insns, `0` invalid opcodes
+  - **Linux `ARM64` (`aarch64`) ELF64:** `2,448 B` (`native_hello`) / `2,920 B` (full `f64`+struct+`Vec`), live via `qemu-aarch64-static`, `625` insns, `0` invalid opcodes
   - **Windows 11 `x86_64` PE32+ `.exe`:** `2,560 B` / `3,072 B` with `VirtualAlloc`, verified live on Windows 11 Home Build 26300
   - **macOS `x86_64` Mach-O:** `4,244 B`, verified live on macOS 26.7.4 (`25G429`) + Apple `codesign --verify --verbose=4` `valid on disk`
   - **Apple Silicon `ARM64` Mach-O:** `16,628 B`, Apple `codesign --verify --verbose=4` on macOS 26.7.4 `valid on disk`, `4/4` SHA-256 slots
@@ -77,7 +77,7 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
 - **Hardware AES-NI + PCLMULQDQ Post-Quantum Crypto, Live PQ-TLS 1.3 & Zstandard (100% Pure Stone, `0` OpenSSL, `0` `libzstd`, `0` C):**
   - Pure-Stone LLVM 23 inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ (`runtime/crypto.stone` + runtime `cpuid` dispatch & portable software fallback): Raw AES-256-GCM Encrypt **`2,695.44 MiB/s`** (`2.7×` faster than the retired C runtime), Decrypt **`3,246.39 MiB/s`**.
   - FIPS 203 ML-KEM-768, WOTS+/XMSS, FIPS 202 SHA3-256, live HTTPS PQ-TLS 1.3 (`example.com` HTTP 200, `cloudflare.com` HTTP 301), `55/55` bidirectional `zstd` CLI interop (`-1`..`-19`).
-  - *Audit disclosure:* Independent third-party human cryptographic audit is pending (`SECURITY.md`).
+  - *Audit disclosure:* Not independently audited (`SECURITY.md`).
 
 ---
 
@@ -86,8 +86,8 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
 - **Hero motto:** `Welcome to the New Stone Age.`
 - **Primary tagline:** `Stone — Systems software built to last.`
 - **Short mark:** `Carved in Stone.`
-- **GitHub description:** `100% pure self-hosted systems language & freestanding runtime (0 .rs, 0 .c, 0 .h; pure LLVM 23 IR). #1 1BRC (1.01 s), 5 zero-LLVM targets, KiCad 10 CLI/FFI + OpenGL 3.3 GUI (325.5 ms), 2,695 MiB/s pure-Stone AES-NI + PQ-TLS 1.3, algebraic effects, Demonstratio proofs, and 65/65 modules.`
-- **Technical summary:** `0 .rs / 0 .c / 0 .h, double 3-way LLVM 23 IR fixed point (5.7 MB compiler, 14-module pure-Stone runtime + 3-OS seeds), 1BRC #1 in 1.01 s (13.66 GB/s), 2,695.44 MiB/s enc / 3,246.39 MiB/s dec pure-Stone AES-NI + live PQ-TLS 1.3, KiCad 10 OpenGL 3.3 GUI in 325.5 ms (12.9x vs pcbnew) & T3 DRC in 81.97 ms, 5 env -i targets, 9/9 suites + 65/65 modules.`
+- **GitHub description:** `100% pure self-hosted systems language & freestanding runtime (0 .rs, 0 .c, 0 .h; pure LLVM 23 IR). #1 1BRC (1.01 s), 5 zero-LLVM targets, KiCad 10 CLI/FFI + OpenGL 3.3 GUI (325.5 ms), 2,695 MiB/s pure-Stone AES-NI + PQ-TLS 1.3, algebraic effects, Demonstratio proofs, and 66/66 modules.`
+- **Technical summary:** `0 .rs / 0 .c / 0 .h, double 3-way LLVM 23 IR fixed point (5.7 MB compiler, 14-module pure-Stone runtime + 3-OS seeds), 1BRC #1 in 1.01 s (13.66 GB/s), 2,695.44 MiB/s enc / 3,246.39 MiB/s dec pure-Stone AES-NI + live PQ-TLS 1.3, KiCad 10 OpenGL 3.3 GUI in 325.5 ms (12.9x vs pcbnew) & T3 DRC in 81.97 ms, 5 env -i targets, 9/9 suites + 66/66 modules.`
 
 ---
 

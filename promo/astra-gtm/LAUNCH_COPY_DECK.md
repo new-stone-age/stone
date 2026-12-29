@@ -34,7 +34,7 @@ You can also open `promo/astra-gtm/index.html` offline to toggle the three contr
 
 For compiler authors reading the disassembly: how do you prefer to handle `requires` checks on `pub fn` boundaries versus internal callers where the caller already proved the precondition?
 
-Security note for the 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`, `runtime/zstd.stone`, and `pkg/pqc/`, zero OpenSSL/libzstd): inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ runs at `2,695.44 MiB/s` raw AES-256-GCM encrypt (`2.7×` faster than the retired C runtime) and `3,246.39 MiB/s` decrypt; we report passing NIST FIPS 202/203 and SP 800-38D KATs, live PQ-TLS 1.3 interop with `example.com` (HTTP 200) and `cloudflare.com` (HTTP 301), 55/55 bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. An independent external third-party human cryptographic audit is pending (`SECURITY.md`).
+Security note for the 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`, `runtime/zstd.stone`, and `pkg/pqc/`, zero OpenSSL/libzstd): inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ runs at `2,695.44 MiB/s` raw AES-256-GCM encrypt (`2.7×` faster than the retired C runtime) and `3,246.39 MiB/s` decrypt; we report passing NIST FIPS 202/203 and SP 800-38D KATs, live PQ-TLS 1.3 interop with `example.com` (HTTP 200) and `cloudflare.com` (HTTP 301), 55/55 bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. No independent external third-party human cryptographic audit has been performed (`SECURITY.md`).
 
 ## Lobsters engineering note
 
@@ -70,7 +70,7 @@ Everything in this capture came from our 100% pure-Stone compiler and 14-module 
 
 For other compiler authors: when generating a `pub fn` with a `requires` clause, do you emit a single guarded entry point or split into checked external and unchecked internal entry symbols?
 
-*Security disclosure:* Stone's 100% pure-Stone crypto/TLS stack (`0` OpenSSL, `0` `libzstd`, `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec AES-NI) passes NIST FIPS 202/203 and SP 800-38D KATs, live `example.com` and `cloudflare.com` interop, and ASan+LSan+UBSan. An independent external third-party human cryptographic audit is pending ([SECURITY.md](../../SECURITY.md)).
+*Security disclosure:* Stone's 100% pure-Stone crypto/TLS stack (`0` OpenSSL, `0` `libzstd`, `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec AES-NI) passes NIST FIPS 202/203 and SP 800-38D KATs, live `example.com` and `cloudflare.com` interop, and ASan+LSan+UBSan. No independent external third-party human cryptographic audit has been performed ([SECURITY.md](../../SECURITY.md)).
 
 ## X / Twitter · eight posts
 
@@ -89,7 +89,7 @@ Attach the [launch hero](assets/astra_hero_1600x900.png) to post 1 and the [engi
 ```
 
 ```text
-4/8 Verification gates (0 Rust, 0 C/H): 9/9 tests/stone/*.stone suites (47/47 tests + 3/3 BFS verify), 65/65 canon/+pkg/ modules, 100.00/100 hillclimb scorecard, 1.9 ms cached check, 201 B wasm32, and 3-OS runtime seeds (Linux, macOS ARM64/x64, Win11).
+4/8 Verification gates (0 Rust, 0 C/H): 9/9 tests/stone/*.stone suites (47/47 tests + 3/3 BFS verify), 66/66 canon/+pkg/ modules, 100.00/100 hillclimb scorecard, 1.9 ms cached check, 201 B wasm32, and 3-OS runtime seeds (Linux, macOS ARM64/x64, Win11).
 ```
 
 ```text
@@ -139,7 +139,7 @@ Notice the `915 B` size for `d != 0`: because `quotient` is `pub fn`, pure-Stone
 
 Do you prefer `pub fn` entry checks to remain unconditionally at exported boundaries (for separate compilation / FFI callers), or elide them automatically when whole-program analysis sees every call site?
 
-*Release security note:* Stone's 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`, `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec AES-NI) passes NIST FIPS 202/203 and SP 800-38D KATs, live `example.com` and `cloudflare.com` interop, and ASan+LSan+UBSan. An independent external third-party human cryptographic audit is pending ([SECURITY.md](../../SECURITY.md)).
+*Release security note:* Stone's 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`, `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec AES-NI) passes NIST FIPS 202/203 and SP 800-38D KATs, live `example.com` and `cloudflare.com` interop, and ASan+LSan+UBSan. No independent external third-party human cryptographic audit has been performed ([SECURITY.md](../../SECURITY.md)).
 
 ## r/systems
 
@@ -179,7 +179,7 @@ env -i ./bootstrap/bin/stone emit-macho       "$src" hello_macos_x64
 env -i ./bootstrap/bin/stone emit-arm64-macho "$src" hello_macos_arm64
 ```
 
-*Security disclosure:* Stone's 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`: `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ, ML-KEM-768, WOTS+/XMSS, live PQ-TLS 1.3 against `example.com` and `cloudflare.com`, `55/55` bidirectional `zstd` interop) passes NIST FIPS 202/203 and SP 800-38D KATs and ASan+LSan+UBSan. An independent external third-party human cryptographic audit is pending ([SECURITY.md](../../SECURITY.md)).
+*Security disclosure:* Stone's 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`: `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ, ML-KEM-768, WOTS+/XMSS, live PQ-TLS 1.3 against `example.com` and `cloudflare.com`, `55/55` bidirectional `zstd` interop) passes NIST FIPS 202/203 and SP 800-38D KATs and ASan+LSan+UBSan. No independent external third-party human cryptographic audit has been performed ([SECURITY.md](../../SECURITY.md)).
 
 The offline hex inspector is in `promo/astra-gtm/index.html`. Which ELF/PE/Mach-O loader field would you check first when validating a self-written emitter?
 
@@ -220,9 +220,9 @@ On the One Billion Row Challenge (`bench/1brc/stone_1brc.stone`), pure-Stone pro
 
 On KiCad 10 (`ports/stone-kicad/`), Stone ships both a 14-module headless CLI/C-FFI engine (`16/16` default + `12/12` exact `--all-rules` parity: `451/451` T3 100k-seg DRC in `81.97 ms` vs C++20 `160.59 ms`, Blood `503.63 ms`, KiCad `6,194 ms`; `595/595` T4 ERC in `11.10 ms`; `46.68 MB` peak RSS; `965 KB` CLI / `378 KB` `.so`; STEP `17.84 ms`, VRML `17.89 ms`, Gerber `20.50 ms`, Drill `16.77 ms`, SVG `14.98 ms` / `17.33 ms`) and a **Native OpenGL 3.3 Desktop GUI** (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets) that opens the 100k-track T3 PCB + runs 451 DRC rules + renders the first 1280×720 frame in **`325.5 ms`** (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster).
 
-#### What remains pending
+#### Cryptographic disclosure
 
-Stone implements LLVM 23 inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ (`runtime/crypto.stone` + runtime `cpuid` dispatch & portable fallback) at `2,695.44 MiB/s` raw AES-256-GCM encrypt (`2.7×` faster than the retired C runtime) and `3,246.39 MiB/s` decrypt, plus FIPS 203 ML-KEM-768, WOTS+/XMSS, FIPS 202 SHA3-256, live HTTPS PQ-TLS 1.3 (`example.com` HTTP 200, `cloudflare.com` HTTP 301), and `55/55` bidirectional `zstd` CLI interop (`-1`..`-19`) in pure Stone (`runtime/zstd.stone` and `pkg/pqc/`) with zero OpenSSL and zero `libzstd`. We report passing NIST FIPS 202/203 and SP 800-38D known-answer tests, live public interop, and clean ASan+LSan+UBSan runs. **An independent external third-party human cryptographic audit is pending** ([SECURITY.md](../../SECURITY.md)). Treat the built-in cryptography as experimental until audited.
+Stone implements LLVM 23 inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ (`runtime/crypto.stone` + runtime `cpuid` dispatch & portable fallback) at `2,695.44 MiB/s` raw AES-256-GCM encrypt (`2.7×` faster than the retired C runtime) and `3,246.39 MiB/s` decrypt, plus FIPS 203 ML-KEM-768, WOTS+/XMSS, FIPS 202 SHA3-256, live HTTPS PQ-TLS 1.3 (`example.com` HTTP 200, `cloudflare.com` HTTP 301), and `55/55` bidirectional `zstd` CLI interop (`-1`..`-19`) in pure Stone (`runtime/zstd.stone` and `pkg/pqc/`) with zero OpenSSL and zero `libzstd`. We report passing NIST FIPS 202/203 and SP 800-38D known-answer tests, live public interop, and clean ASan+LSan+UBSan runs. **No independent external third-party human cryptographic audit has been performed** ([SECURITY.md](../../SECURITY.md)).
 
 ## Press brief
 
@@ -238,9 +238,9 @@ ModularDevLabs released Stone 0.2.0 under the MIT License. Written 100% in Stone
 | Zero-LLVM 5 targets (`env -i`) | Linux x64 ELF64 (`1,598 B` / `2,081 B`), Linux ARM64 ELF64 (`2,448 B` / `2,920 B`, `qemu-aarch64` live), Win11 PE32+ (`2,560 B` / `3,072 B`, Build 26300 live), macOS x64 (`4,244 B`) & Apple Silicon ARM64 (`16,628 B`, `codesign --verify --verbose=4` `valid on disk`). |
 | KiCad 10 CLI/FFI + OpenGL 3.3 GUI | `ports/stone-kicad/`: Headless `451/451` T3 DRC `81.97 ms`, `595/595` T4 ERC `11.10 ms`, `46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`; Native OpenGL 3.3 GUI (`src/{gl,gui}.stone`, `973 KB`, zero C wrappers, zero wxWidgets) `325.5 ms` T3 open+451 DRC+first 1280×720 frame (`256.9 MB` RSS) vs `pcbnew` `4.20 s` (`451.0 MB`, `12.9×` faster). |
 | Pure-Stone AES-NI & PQ crypto | `runtime/crypto.stone` (0 OpenSSL, 0 `libzstd`): `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec (`2.7×` faster than retired C runtime), ML-KEM-768, WOTS+/XMSS, SHA3-256, live PQ-TLS 1.3 (`example.com` 200, `cloudflare.com` 301), `55/55` `zstd` CLI interop. |
-| Verification gates & memory | `9/9` `tests/stone/*.stone` (`47/47` tests + `3/3` BFS `verify`), `65/65` `canon/`+`pkg/` modules, `100.00 / 100.00` `bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), RC-1 `2.42 MB` RSS / `0` GC sweeps (200k churn). |
+| Verification gates & memory | `9/9` `tests/stone/*.stone` (`47/47` tests + `3/3` BFS `verify`), `66/66` `canon/`+`pkg/` modules (including `pkg/engine3d`), `100.00 / 100.00` `bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), RC-1 `2.42 MB` RSS / `0` GC sweeps (200k churn). |
 
-**Security disclosure.** Stone reports passing NIST FIPS 202/203 and SP 800-38D known-answer tests, live `example.com` and `cloudflare.com` interoperability, `55/55` bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. An independent external third-party human cryptographic audit is pending. No FIPS certification is claimed.
+**Security disclosure.** Stone reports passing NIST FIPS 202/203 and SP 800-38D known-answer tests, live `example.com` and `cloudflare.com` interoperability, `55/55` bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. No independent external third-party human cryptographic audit has been performed. No FIPS certification is claimed.
 
 ## Founder FAQ
 
@@ -256,12 +256,12 @@ No. Stone has **zero `.c` and zero `.h` files** in its compiler, runtime, and bo
 
 It ships both a 14-module headless CLI and C-FFI engine (`81.97 ms` T3 DRC `451/451`, `11.10 ms` T4 ERC `595/595`, copper zones, `.kicad_dru` custom rules, `.kicad_sym`/`.kicad_mod` libraries, Gerbers, Drill, SVG, STEP AP214 / VRML 2.0, `46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`) and a pure-Stone Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets) that opens the 100k-track T3 PCB + runs 451 DRC rules + renders the first 1280×720 frame in `325.5 ms` (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster). It targets fast viewing, verification, and export rather than replacing KiCad's entire CAD authoring suite.
 
-### Is the bundled cryptography ready for production secrets?
+### Has the bundled cryptography been independently audited?
 
-Treat it as experimental. Stone's 100% pure-Stone crypto (`runtime/crypto.stone` at `2,695.44 MiB/s` encrypt / `3,246.39 MiB/s` decrypt AES-NI + 4-way Karatsuba PCLMULQDQ, plus `pkg/pqc/`) passes NIST FIPS 202/203 and SP 800-38D KATs, live HTTPS PQ-TLS 1.3 interop (`example.com` HTTP 200, `cloudflare.com` HTTP 301), `55/55` bidirectional `zstd` interop, and ASan+LSan+UBSan cleanly. **An independent external third-party human cryptographic audit is pending** ([SECURITY.md](../../SECURITY.md)).
+No. Stone's 100% pure-Stone crypto (`runtime/crypto.stone` at `2,695.44 MiB/s` encrypt / `3,246.39 MiB/s` decrypt AES-NI + 4-way Karatsuba PCLMULQDQ, plus `pkg/pqc/`) passes NIST FIPS 202/203 and SP 800-38D KATs, live HTTPS PQ-TLS 1.3 interop (`example.com` HTTP 200, `cloudflare.com` HTTP 301), `55/55` bidirectional `zstd` interop, and ASan+LSan+UBSan cleanly. **No independent external third-party human cryptographic audit has been performed** ([SECURITY.md](../../SECURITY.md)).
 
 ## Image descriptions
 
 - **[Launch hero](assets/astra_hero_1600x900.png)** — Exploded limestone, gold, and slate architectural keystone mark paired with Petra native renders.
 - **[Social preview](assets/astra_og_1200x630.png)** — Faceted keystone rendered by Lithophone inside a gold frame for 1200x630 Open Graph previews.
-- **[Engineering sheet](assets/astra_architecture_card_1600x900.png)** — Five Lithophone renders paired with Stone compiler, verification, and security disclosure notes. Keep the pending external audit disclosure alongside any cryptography citation.
+- **[Engineering sheet](assets/astra_architecture_card_1600x900.png)** — Five Lithophone renders paired with Stone compiler, verification, and security disclosure notes. Keep the cryptographic disclosure alongside any cryptography citation.
