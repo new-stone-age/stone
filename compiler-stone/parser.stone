@@ -1,0 +1,4700 @@
+/// Stone Compiler Parser & Module Loader (`compiler-stone/parser.stone`)
+///
+/// Section 5: Flat-arena recursive-descent + precedence-climbing AST parser,
+/// `use` module loader with sandboxed canonical path verification, and private
+/// symbol isolation (`isolate_imported_module`).
+
+use ast
+use lexer
+
+extern "C" {
+    fn stone_ll_fs_canonical_cstr(path: ptr, buf: ptr, cap: i64) -> i64
+}
+
+// ============================================================================
+// Section 5: Flat-Arena Recursive-Descent & Precedence Parser
+// ============================================================================
+
+@sanctuary
+pub fn make_empty_program() -> Program {
+    Program {
+        exprs: Vec.new(),
+        stmts: Vec.new(),
+        match_arms: Vec.new(),
+        handle_arms: Vec.new(),
+        closure_params: Vec.new(),
+        uses: Vec.new(),
+        fns: Vec.new(),
+        structs: Vec.new(),
+        enums: Vec.new(),
+        consts: Vec.new(),
+        tests: Vec.new(),
+        verifies: Vec.new(),
+        offices: Vec.new(),
+        stewards: Vec.new(),
+        bundles: Vec.new(),
+        effects: Vec.new(),
+        module_names: Vec.new(),
+        use_mod_ids: Vec.new(),
+        embed_paths: Vec.new(),
+        embed_llvm: Vec.new(),
+        embed_lens: Vec.new(),
+        errors: Vec.new(),
+    }
+}
+
+@sanctuary
+pub fn make_match_arm(pat_kind: i64, line: i64) -> MatchArm {
+    MatchArm {
+        pat_kind: pat_kind,
+        enum_name: "",
+        variant_name: "",
+        ival: 0,
+        bindings: Vec.new(),
+        field_names: Vec.new(),
+        sub_pats: Vec.new(),
+        guard: -1,
+        body: -1,
+        line: line,
+    }
+}
+
+@sanctuary
+pub fn make_expr(kind: i64, line: i64) -> Expr {
+    Expr {
+        kind: kind,
+        sval: "",
+        ival: 0,
+        fval: "",
+        left: -1,
+        right: -1,
+        extra: -1,
+        args: Vec.new(),
+        names: Vec.new(),
+        flags: Vec.new(),
+        line: line,
+    }
+}
+
+@sanctuary
+pub fn make_stmt(kind: i64, line: i64) -> Stmt {
+    Stmt {
+        kind: kind,
+        name: "",
+        ty_name: "",
+        is_mut: false,
+        expr: -1,
+        target: -1,
+        body: Vec.new(),
+        else_body: Vec.new(),
+        extra_flag: false,
+        line: line,
+    }
+}
+
+@sanctuary
+pub fn p_peek(p: Parser) -> Token {
+    if p.pos < p.len {
+        p.tokens[p.pos]
+    } else {
+        make_tok(TK_EOF, "", 0, 0, 0)
+    }
+}
+
+@sanctuary
+pub fn p_peek_at(p: Parser, offset: i64) -> Token {
+    let idx = p.pos + offset
+    if idx >= 0 && idx < p.len {
+        p.tokens[idx]
+    } else {
+        make_tok(TK_EOF, "", 0, 0, 0)
+    }
+}
+
+pub fn p_advance(mut p: Parser) -> Token {
+    let tok = p_peek(p)
+    if p.pos < p.len {
+        p.pos += 1
+    }
+    tok
+}
+
+pub fn p_error(mut p: Parser, msg: str, line: i64) {
+    p.prog.errors.push("parse error (line " + line.to_str() + "): " + msg)
+}
+
+pub fn p_expect(mut p: Parser, kind: i64, what: str) -> Token {
+    let tok = p_peek(p)
+    if tok.kind == kind {
+        p_advance(mut p)
+    } else {
+        p_error(mut p, "expected " + what + ", found '" + tok.text + "'", tok.line)
+        tok
+    }
+}
+
+pub fn p_add_expr(mut p: Parser, move e: Expr) -> i64
+    ensures { r => r >= 0 }
+{
+    let id = p.prog.exprs.len().to_i64()
+    p.prog.exprs.push(e)
+    id
+}
+
+pub fn p_add_stmt(mut p: Parser, move s: Stmt) -> i64
+    ensures { r => r >= 0 }
+{
+    let id = p.prog.stmts.len().to_i64()
+    p.prog.stmts.push(s)
+    id
+}
+
+pub fn p_add_match_arm(mut p: Parser, move arm: MatchArm) -> i64
+    ensures { r => r >= 0 }
+{
+    let id = p.prog.match_arms.len().to_i64()
+    p.prog.match_arms.push(arm)
+    id
+}
+
+pub fn p_add_handle_arm(mut p: Parser, move arm: HandleArm) -> i64
+    ensures { r => r >= 0 }
+{
+    let id = p.prog.handle_arms.len().to_i64()
+    p.prog.handle_arms.push(arm)
+    id
+}
+
+pub fn p_add_closure_param(mut p: Parser, move pd: ParamDecl) -> i64
+    ensures { r => r >= 0 }
+{
+    let id = p.prog.closure_params.len().to_i64()
+    p.prog.closure_params.push(pd)
+    id
+}
+
+pub fn p_parse_generic_params(mut p: Parser) -> Vec<str> {
+    let mut tparams: Vec<str> = Vec.new()
+    if p_peek(p).kind != TK_LT {
+        return tparams
+    }
+    let _ = p_advance(mut p)
+    let mut depth = 1
+    let mut expect_name = true
+    while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+        let t = p_peek(p)
+        if t.kind == TK_LT {
+            let _ = p_advance(mut p)
+            depth += 1
+        } else if t.kind == TK_GT {
+            let _ = p_advance(mut p)
+            depth -= 1
+        } else if t.kind == TK_SHR {
+            if depth >= 2 {
+                let _ = p_advance(mut p)
+                depth -= 2
+            } else {
+                p.tokens[p.pos] = make_tok(TK_GT, ">", 0, t.line, t.col + 1)
+                depth -= 1
+            }
+        } else if depth == 1 && t.kind == TK_COMMA {
+            let _ = p_advance(mut p)
+            expect_name = true
+        } else if depth == 1 && expect_name && t.kind == TK_IDENT {
+            let _ = p_advance(mut p)
+            tparams.push(t.text)
+            expect_name = false
+        } else {
+            let _ = p_advance(mut p)
+        }
+    }
+    tparams
+}
+
+pub fn p_expect_gt(mut p: Parser) {
+    let tok = p_peek(p)
+    if tok.kind == TK_GT {
+        let _ = p_advance(mut p)
+    } else if tok.kind == TK_SHR {
+        p.tokens[p.pos] = make_tok(TK_GT, ">", 0, tok.line, tok.col + 1)
+    } else {
+        p_error(mut p, "expected '>', found '" + tok.text + "'", tok.line)
+    }
+}
+
+pub fn p_skip_generic_params(mut p: Parser) {
+    if p_peek(p).kind != TK_LT {
+        return
+    }
+    let _ = p_advance(mut p)
+    let mut depth = 1
+    while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+        let t = p_peek(p)
+        if t.kind == TK_LT {
+            let _ = p_advance(mut p)
+            depth += 1
+        } else if t.kind == TK_GT {
+            let _ = p_advance(mut p)
+            depth -= 1
+        } else if t.kind == TK_SHR {
+            if depth >= 2 {
+                let _ = p_advance(mut p)
+                depth -= 2
+            } else {
+                p.tokens[p.pos] = make_tok(TK_GT, ">", 0, t.line, t.col + 1)
+                depth -= 1
+            }
+        } else {
+            let _ = p_advance(mut p)
+        }
+    }
+}
+
+pub fn parse_type(mut p: Parser) -> str {
+    let tok = p_peek(p)
+    if tok.kind == TK_BANG {
+        p_advance(mut p)
+        return "!"
+    }
+    if tok.kind == TK_FN {
+        p_advance(mut p)
+        let mut fty = "fn("
+        p_expect(mut p, TK_LPAREN, "'('")
+        let mut first = true
+        while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+            let start_pos = p.pos
+            if !first {
+                fty.push_str(", ")
+            }
+            first = false
+            if p_peek(p).kind == TK_MUT || p_peek(p).kind == TK_MOVE {
+                p_advance(mut p)
+            }
+            if p_peek(p).kind == TK_IDENT && p_peek_at(p, 1).kind == TK_COLON {
+                p_advance(mut p)
+                p_advance(mut p)
+            }
+            fty.push_str(parse_type(mut p))
+            if p_peek(p).kind == TK_COMMA {
+                p_advance(mut p)
+            } else {
+                break
+            }
+            if p.pos == start_pos {
+                p_advance(mut p)
+            }
+        }
+        p_expect(mut p, TK_RPAREN, "')'")
+        fty.push_str(")")
+        if p_peek(p).kind == TK_ARROW {
+            p_advance(mut p)
+            fty.push_str(" -> ")
+            fty.push_str(parse_type(mut p))
+        }
+        while p_peek(p).kind == TK_NEEDS || p_peek(p).kind == TK_FAILS {
+            p_advance(mut p)
+            let _ = parse_ident_brace_list(mut p)
+        }
+        return fty
+    }
+    if tok.kind == TK_LPAREN {
+        p_advance(mut p)
+        if p_peek(p).kind == TK_RPAREN {
+            p_advance(mut p)
+            return "()"
+        }
+        let mut inner = "("
+        inner.push_str(parse_type(mut p))
+        while p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+            if p_peek(p).kind == TK_RPAREN {
+                break
+            }
+            inner.push_str(", ")
+            inner.push_str(parse_type(mut p))
+        }
+        p_expect(mut p, TK_RPAREN, "')'")
+        inner.push_str(")")
+        return inner
+    }
+    if tok.kind == TK_VIEW {
+        p_advance(mut p)
+        return "view " + parse_type(mut p)
+    }
+    if tok.kind == TK_MUT || tok.kind == TK_MOVE {
+        p_advance(mut p)
+        return parse_type(mut p)
+    }
+    if tok.kind == TK_LBRACKET {
+        p_advance(mut p)
+        let elem = parse_type(mut p)
+        let mut out = "[" + elem
+        if p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+            let sz = p_advance(mut p)
+            if sz.kind == TK_ERROR {
+                p_error(mut p, sz.text, sz.line)
+            }
+            out.push_str("; ")
+            out.push_str(sz.text)
+        }
+        p_expect(mut p, TK_RBRACKET, "']'")
+        out.push_str("]")
+        return out
+    }
+    if tok.kind == TK_IDENT {
+        p_advance(mut p)
+        let mut ty = tok.text.clone()
+        while p_peek(p).kind == TK_DOT && p_peek_at(p, 1).kind == TK_IDENT {
+            p_advance(mut p)
+            let seg = p_advance(mut p)
+            ty.push_str(".")
+            ty.push_str(seg.text)
+        }
+        if p_peek(p).kind == TK_LT {
+            p_advance(mut p)
+            ty.push_str("<")
+            if p_peek(p).kind != TK_GT && p_peek(p).kind != TK_SHR && p_peek(p).kind != TK_EOF {
+                ty.push_str(parse_type(mut p))
+                while p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                    if p_peek(p).kind == TK_GT || p_peek(p).kind == TK_SHR {
+                        break
+                    }
+                    ty.push_str(", ")
+                    ty.push_str(parse_type(mut p))
+                }
+            }
+            p_expect_gt(mut p)
+            ty.push_str(">")
+        }
+        return ty
+    }
+    p_error(mut p, "expected type name, found '" + tok.text + "'", tok.line)
+    "unknown"
+}
+
+pub fn parse_interp_str(mut p: Parser, raw: str, line: i64) -> i64 {
+    let chars = raw.chars()
+    let n = chars.len().to_i64()
+    let mut parts: Vec<i64> = Vec.new()
+    let mut lit = ""
+    let mut i = 0
+
+    while i < n invariant { i >= 0 && i <= n } {
+        let ch = chars[i]
+        if ch == '\\' && i + 1 < n {
+            let nx = chars[i + 1]
+            if nx == 'x' && i + 3 < n && is_hex_digit(chars[i + 2]) && is_hex_digit(chars[i + 3]) {
+                let code = hex_val(chars[i + 2]) * 16 + hex_val(chars[i + 3])
+                lit.push_str(code.to_char().to_str())
+                i += 4
+            } else if nx == 'u' && i + 2 < n && chars[i + 2] == '{' {
+                let mut j = i + 3
+                let mut cp: i64 = 0
+                let mut digits: i64 = 0
+                while j < n && chars[j] != '}' && is_hex_digit(chars[j]) && digits < 6 invariant { j >= 0 && j <= n && digits >= 0 } {
+                    cp = cp * 16 + hex_val(chars[j])
+                    digits += 1
+                    j += 1
+                }
+                if j < n && chars[j] == '}' && digits > 0 {
+                    lit.push_str(cp.to_char().to_str())
+                    i = j + 1
+                } else {
+                    i += 1
+                    lit.push_str(decode_escape_char(chars[i]).to_str())
+                    i += 1
+                }
+            } else {
+                i += 1
+                lit.push_str(decode_escape_char(chars[i]).to_str())
+                i += 1
+            }
+        } else if ch == '$' && i + 1 < n && chars[i + 1] == '{' {
+            if !lit.is_empty() {
+                let mut le = make_expr(EK_STR, line)
+                le.sval = lit.clone()
+                parts.push(p_add_expr(mut p, move le))
+                lit = ""
+            }
+            i += 2
+            let mut inner = ""
+            let mut bdepth = 1
+            while i < n && bdepth > 0 invariant { i >= 0 && i <= n && bdepth >= 0 } {
+                let ic = chars[i]
+                if ic == '"' {
+                    inner.push_str("\"")
+                    i += 1
+                    while i < n invariant { i >= 0 && i <= n } {
+                        let sc = chars[i]
+                        inner.push_str(sc.to_str())
+                        i += 1
+                        if sc == '\\' && i < n {
+                            inner.push_str(chars[i].to_str())
+                            i += 1
+                        } else if sc == '"' {
+                            break
+                        }
+                    }
+                } else if ic == '\'' {
+                    inner.push_str("'")
+                    i += 1
+                    if i < n {
+                        let cc = chars[i]
+                        inner.push_str(cc.to_str())
+                        i += 1
+                        if cc == '\\' && i < n {
+                            inner.push_str(chars[i].to_str())
+                            i += 1
+                        }
+                    }
+                    if i < n && chars[i] == '\'' {
+                        inner.push_str("'")
+                        i += 1
+                    }
+                } else {
+                    if ic == '{' {
+                        bdepth += 1
+                        inner.push_str("{")
+                    } else if ic == '}' {
+                        bdepth -= 1
+                        if bdepth > 0 {
+                            inner.push_str("}")
+                        }
+                    } else {
+                        inner.push_str(ic.to_str())
+                    }
+                    i += 1
+                }
+            }
+
+            // Parse inner expression into the same AST arena
+            let sub_toks = lex(inner)
+            let saved_toks = p.tokens.clone()
+            let saved_pos = p.pos
+            let saved_len = p.len
+            let saved_nsl = p.no_struct_lit
+
+            p.tokens = sub_toks
+            p.pos = 0
+            p.len = p.tokens.len().to_i64()
+            p.no_struct_lit = false
+            let sub_id = parse_expr(mut p)
+
+            p.tokens = saved_toks
+            p.pos = saved_pos
+            p.len = saved_len
+            p.no_struct_lit = saved_nsl
+
+            let mut to_s = make_expr(EK_METHOD, line)
+            to_s.left = sub_id
+            to_s.sval = "to_str"
+            parts.push(p_add_expr(mut p, move to_s))
+        } else {
+            lit.push_str(ch.to_str())
+            i += 1
+        }
+    }
+
+    if !lit.is_empty() || parts.is_empty() {
+        let mut le = make_expr(EK_STR, line)
+        le.sval = lit
+        parts.push(p_add_expr(mut p, move le))
+    }
+
+    let mut acc = parts[0]
+    let pcount = parts.len().to_i64()
+    let mut k = 1
+    while k < pcount invariant { k >= 1 && k <= pcount } {
+        let mut bin = make_expr(EK_BINARY, line)
+        bin.sval = "+"
+        bin.left = acc
+        bin.right = parts[k]
+        acc = p_add_expr(mut p, move bin)
+        k += 1
+    }
+    acc
+}
+
+pub fn parse_call_args(mut p: Parser, mut out_args: Vec<i64>, mut out_flags: Vec<i64>) {
+    let saved_nsl = p.no_struct_lit
+    p.no_struct_lit = false
+    p_expect(mut p, TK_LPAREN, "'('")
+    while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        let mut is_mut_flag: i64 = 0
+        if p_peek(p).kind == TK_MUT {
+            p_advance(mut p)
+            is_mut_flag = 1
+        }
+        let arg_id = parse_expr(mut p)
+        out_args.push(arg_id)
+        out_flags.push(is_mut_flag)
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        } else {
+            break
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RPAREN, "')'")
+    p.no_struct_lit = saved_nsl
+}
+
+pub fn parse_if_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_IF, "'if'")
+    let saved_nsl = p.no_struct_lit
+    p.no_struct_lit = true
+    let cond = parse_expr(mut p)
+    p.no_struct_lit = saved_nsl
+
+    let then_blk = parse_block_expr(mut p)
+    let mut else_id: i64 = -1
+    if p_peek(p).kind == TK_ELSE {
+        p_advance(mut p)
+        if p_peek(p).kind == TK_IF {
+            else_id = parse_if_expr(mut p)
+        } else {
+            else_id = parse_block_expr(mut p)
+        }
+    }
+    let mut e = make_expr(EK_IF, tok.line)
+    e.left = cond
+    e.right = then_blk
+    e.extra = else_id
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_match_pat_args(mut p: Parser, mut out_binds: Vec<str>, mut out_sub_pats: Vec<i64>) {
+    p_expect(mut p, TK_LPAREN, "'('")
+    while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_MUT {
+            p_advance(mut p)
+            let bt = p_expect(mut p, TK_IDENT, "pattern binding identifier")
+            out_binds.push(bt.text)
+            out_sub_pats.push(-1)
+        } else {
+            let sub = parse_single_match_pat(mut p)
+            if sub.pat_kind == PK_BIND {
+                if sub.variant_name == "None" {
+                    let mut narm = make_match_arm(PK_VARIANT, sub.line)
+                    narm.enum_name = "Option"
+                    narm.variant_name = "None"
+                    let sid = p_add_match_arm(mut p, move narm)
+                    out_binds.push("_")
+                    out_sub_pats.push(sid)
+                } else {
+                    out_binds.push(sub.variant_name)
+                    out_sub_pats.push(-1)
+                }
+            } else if sub.pat_kind == PK_WILDCARD {
+                out_binds.push("_")
+                out_sub_pats.push(-1)
+            } else {
+                let sid = p_add_match_arm(mut p, move sub)
+                out_binds.push("_")
+                out_sub_pats.push(sid)
+            }
+        }
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        } else {
+            break
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RPAREN, "')'")
+}
+
+pub fn parse_single_match_pat(mut p: Parser) -> MatchArm {
+    let tok = p_peek(p)
+    if tok.kind == TK_INT {
+        p_advance(mut p)
+        let mut arm = make_match_arm(PK_INT, tok.line)
+        arm.ival = tok.ival
+        return arm
+    }
+    if tok.kind == TK_MINUS {
+        p_advance(mut p)
+        let nt = p_expect(mut p, TK_INT, "integer literal")
+        let mut arm = make_match_arm(PK_INT, tok.line)
+        arm.ival = -nt.ival
+        return arm
+    }
+    if tok.kind == TK_TRUE {
+        p_advance(mut p)
+        let mut arm = make_match_arm(PK_BOOL, tok.line)
+        arm.ival = 1
+        return arm
+    }
+    if tok.kind == TK_FALSE {
+        p_advance(mut p)
+        let mut arm = make_match_arm(PK_BOOL, tok.line)
+        arm.ival = 0
+        return arm
+    }
+    if tok.kind == TK_CHAR {
+        p_advance(mut p)
+        let mut arm = make_match_arm(PK_CHAR, tok.line)
+        arm.ival = tok.ival
+        return arm
+    }
+    if tok.kind == TK_STR {
+        p_advance(mut p)
+        let mut arm = make_match_arm(PK_STR, tok.line)
+        arm.variant_name = tok.text
+        return arm
+    }
+    if tok.kind == TK_DOT {
+        p_advance(mut p)
+        let vt = p_expect(mut p, TK_IDENT, "variant name")
+        let mut arm = make_match_arm(PK_VARIANT, tok.line)
+        if vt.text == "Ok" || vt.text == "Err" {
+            arm.enum_name = "Result"
+        } else if vt.text == "Some" || vt.text == "None" {
+            arm.enum_name = "Option"
+        } else {
+            arm.enum_name = ""
+        }
+        arm.variant_name = vt.text
+        if p_peek(p).kind == TK_LPAREN {
+            let mut bnds: Vec<str> = Vec.new()
+            let mut spats: Vec<i64> = Vec.new()
+            parse_match_pat_args(mut p, mut bnds, mut spats)
+            arm.bindings = bnds
+            arm.sub_pats = spats
+        }
+        return arm
+    }
+    if tok.kind == TK_LPAREN {
+        let mut arm = make_match_arm(PK_TUPLE, tok.line)
+        let mut bnds: Vec<str> = Vec.new()
+        let mut spats: Vec<i64> = Vec.new()
+        parse_match_pat_args(mut p, mut bnds, mut spats)
+        arm.bindings = bnds
+        arm.sub_pats = spats
+        return arm
+    }
+    if tok.kind == TK_IDENT {
+        p_advance(mut p)
+        if tok.text == "_" {
+            return make_match_arm(PK_WILDCARD, tok.line)
+        }
+        if p_peek(p).kind == TK_LBRACE {
+            p_advance(mut p)
+            let mut arm = make_match_arm(PK_STRUCT, tok.line)
+            arm.enum_name = tok.text
+            let mut fnames: Vec<str> = Vec.new()
+            let mut bnds: Vec<str> = Vec.new()
+            let mut spats: Vec<i64> = Vec.new()
+            while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                let start_pos = p.pos
+                if p_peek(p).kind == TK_DOTDOT {
+                    p_advance(mut p)
+                    if p_peek(p).kind == TK_COMMA {
+                        p_advance(mut p)
+                    }
+                    break
+                }
+                if p_peek(p).kind == TK_MUT {
+                    p_advance(mut p)
+                }
+                let ftok = p_expect(mut p, TK_IDENT, "struct pattern field name")
+                if p_peek(p).kind == TK_COLON {
+                    p_advance(mut p)
+                    let sub = parse_single_match_pat(mut p)
+                    if sub.pat_kind == PK_BIND {
+                        fnames.push(ftok.text)
+                        bnds.push(sub.variant_name)
+                        spats.push(-1)
+                    } else if sub.pat_kind == PK_WILDCARD {
+                        fnames.push(ftok.text)
+                        bnds.push("_")
+                        spats.push(-1)
+                    } else {
+                        let sid = p_add_match_arm(mut p, move sub)
+                        fnames.push(ftok.text)
+                        bnds.push("_")
+                        spats.push(sid)
+                    }
+                } else {
+                    fnames.push(ftok.text.clone())
+                    bnds.push(ftok.text)
+                    spats.push(-1)
+                }
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == start_pos {
+                    p_advance(mut p)
+                }
+            }
+            p_expect(mut p, TK_RBRACE, "'}'")
+            arm.field_names = fnames
+            arm.bindings = bnds
+            arm.sub_pats = spats
+            return arm
+        }
+        if p_peek(p).kind == TK_DOT || p_peek(p).kind == TK_COLONCOLON {
+            p_advance(mut p)
+            let vt = p_expect(mut p, TK_IDENT, "variant name")
+            let mut arm = make_match_arm(PK_VARIANT, tok.line)
+            arm.enum_name = tok.text
+            arm.variant_name = vt.text
+            if p_peek(p).kind == TK_LPAREN {
+                let mut bnds: Vec<str> = Vec.new()
+                let mut spats: Vec<i64> = Vec.new()
+                parse_match_pat_args(mut p, mut bnds, mut spats)
+                arm.bindings = bnds
+                arm.sub_pats = spats
+            }
+            return arm
+        }
+        if p_peek(p).kind == TK_LPAREN {
+            let mut arm = make_match_arm(PK_VARIANT, tok.line)
+            arm.enum_name = ""
+            arm.variant_name = tok.text
+            let mut bnds: Vec<str> = Vec.new()
+            let mut spats: Vec<i64> = Vec.new()
+            parse_match_pat_args(mut p, mut bnds, mut spats)
+            arm.bindings = bnds
+            arm.sub_pats = spats
+            return arm
+        }
+        let mut arm = make_match_arm(PK_BIND, tok.line)
+        arm.variant_name = tok.text
+        return arm
+    }
+    p_error(mut p, "unexpected token '" + tok.text + "' in match pattern", tok.line)
+    p_advance(mut p)
+    make_match_arm(PK_WILDCARD, tok.line)
+}
+
+pub fn parse_match_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_MATCH, "'match'")
+    let saved_nsl = p.no_struct_lit
+    p.no_struct_lit = true
+    let scrut = parse_expr(mut p)
+    p.no_struct_lit = saved_nsl
+
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut arm_ids: Vec<i64> = Vec.new()
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        let mut pats: Vec<MatchArm> = Vec.new()
+        pats.push(parse_single_match_pat(mut p))
+        while p_peek(p).kind == TK_PIPE {
+            p_advance(mut p)
+            pats.push(parse_single_match_pat(mut p))
+        }
+
+        let mut guard_id: i64 = -1
+        if p_peek(p).kind == TK_IF {
+            p_advance(mut p)
+            let g_nsl = p.no_struct_lit
+            p.no_struct_lit = false
+            guard_id = parse_expr(mut p)
+            p.no_struct_lit = g_nsl
+        }
+
+        p_expect(mut p, TK_FATARROW, "'=>'")
+        let b_nsl = p.no_struct_lit
+        p.no_struct_lit = false
+        let body_id = parse_expr(mut p)
+        p.no_struct_lit = b_nsl
+
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        }
+
+        let pc = pats.len().to_i64()
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            let mut arm = pats[pi]
+            arm.guard = guard_id
+            arm.body = body_id
+            arm_ids.push(p_add_match_arm(mut p, move arm))
+            pi += 1
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+
+    let mut e = make_expr(EK_MATCH, tok.line)
+    e.left = scrut
+    e.args = arm_ids
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_try_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_TRY, "'try'")
+    let body_blk = parse_block_expr(mut p)
+    p_expect(mut p, TK_CATCH, "'catch'")
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut err_name = "_"
+    let mut fallback_id: i64 = -1
+    let mut catch_names: Vec<str> = Vec.new()
+    let mut extra_fallbacks: Vec<i64> = Vec.new()
+    let mut arm_binds_all = ""
+    let mut arm_idx = 0
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        let pat = p_advance(mut p)
+        let mut cur_name = pat.text.clone()
+        if p_peek(p).kind == TK_DOT {
+            p_advance(mut p)
+            let vtok = p_expect(mut p, TK_IDENT, "variant name")
+            cur_name = cur_name + "." + vtok.text
+        }
+        let mut cur_binds = ""
+        // Optional destructuring pattern like IoError { message, .. }, Err { code: c }, or IoError(msg)
+        if p_peek(p).kind == TK_LBRACE {
+            p_advance(mut p)
+            while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                let fpos = p.pos
+                if p_peek(p).kind == TK_DOTDOT {
+                    p_advance(mut p)
+                } else if p_peek(p).kind == TK_IDENT {
+                    let ftok = p_advance(mut p)
+                    let fname = ftok.text.clone()
+                    let mut bname = fname.clone()
+                    if p_peek(p).kind == TK_COLON {
+                        p_advance(mut p)
+                        if p_peek(p).kind == TK_IDENT || p_peek(p).text == "_" {
+                            let btok = p_advance(mut p)
+                            bname = btok.text.clone()
+                        }
+                    }
+                    if !bname.is_empty() && bname != "_" {
+                        if !cur_binds.is_empty() { cur_binds.push_str(",") }
+                        cur_binds.push_str(fname + ":" + bname)
+                    }
+                } else {
+                    p_advance(mut p)
+                }
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                }
+                if p.pos == fpos {
+                    p_advance(mut p)
+                }
+            }
+            let _ = p_expect(mut p, TK_RBRACE, "'}'")
+        } else if p_peek(p).kind == TK_LPAREN {
+            p_advance(mut p)
+            let mut pidx = 0
+            while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                let fpos = p.pos
+                if p_peek(p).kind == TK_IDENT {
+                    let btok = p_advance(mut p)
+                    if btok.text != "_" {
+                        if !cur_binds.is_empty() { cur_binds.push_str(",") }
+                        cur_binds.push_str("@" + pidx.to_str() + ":" + btok.text)
+                    }
+                    pidx += 1
+                } else {
+                    p_advance(mut p)
+                }
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                }
+                if p.pos == fpos {
+                    p_advance(mut p)
+                }
+            }
+            let _ = p_expect(mut p, TK_RPAREN, "')'")
+        }
+        p_expect(mut p, TK_FATARROW, "'=>'")
+        let saved_nsl = p.no_struct_lit
+        p.no_struct_lit = false
+        let fb = parse_expr(mut p)
+        p.no_struct_lit = saved_nsl
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        }
+        catch_names.push(cur_name.clone())
+        if arm_idx > 0 { arm_binds_all.push_str(";") }
+        arm_binds_all.push_str(cur_binds)
+        if arm_idx == 0 {
+            err_name = cur_name
+            fallback_id = fb
+        } else {
+            extra_fallbacks.push(fb)
+        }
+        arm_idx += 1
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+
+    let mut e = make_expr(EK_TRY_CATCH, tok.line)
+    e.sval = err_name
+    e.fval = arm_binds_all
+    e.left = body_blk
+    e.right = fallback_id
+    e.names = catch_names
+    e.args = extra_fallbacks
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_closure_expr(mut p: Parser) -> i64 {
+    let tok = p_peek(p)
+    let pstart = p.prog.closure_params.len().to_i64()
+    let mut pnames: Vec<str> = Vec.new()
+    let mut pcnt: i64 = 0
+
+    if tok.kind == TK_OROR {
+        p_advance(mut p)
+    } else {
+        p_expect(mut p, TK_PIPE, "'|'")
+        while p_peek(p).kind != TK_PIPE && p_peek(p).kind != TK_EOF {
+            let start_pos = p.pos
+            let mut is_mut = false
+            let mut is_move = false
+            if p_peek(p).kind == TK_MUT {
+                p_advance(mut p)
+                is_mut = true
+            } else if p_peek(p).kind == TK_MOVE {
+                p_advance(mut p)
+                is_move = true
+            } else if p_peek(p).kind == TK_VIEW {
+                p_advance(mut p)
+            }
+            let ptok = p_expect(mut p, TK_IDENT, "closure parameter name")
+            let mut pty = ""
+            if p_peek(p).kind == TK_COLON {
+                p_advance(mut p)
+                pty = parse_type(mut p)
+            }
+            pnames.push(ptok.text.clone())
+            let _ = p_add_closure_param(mut p, ParamDecl {
+                name: ptok.text,
+                ty_name: pty,
+                is_mut: is_mut,
+                is_move: is_move,
+            })
+            pcnt += 1
+            if p_peek(p).kind == TK_COMMA {
+                p_advance(mut p)
+            } else {
+                break
+            }
+            if p.pos == start_pos {
+                p_advance(mut p)
+            }
+        }
+        p_expect(mut p, TK_PIPE, "'|'")
+    }
+
+    let mut ret_ty = ""
+    if p_peek(p).kind == TK_ARROW {
+        p_advance(mut p)
+        ret_ty = parse_type(mut p)
+    }
+
+    let saved_nsl = p.no_struct_lit
+    p.no_struct_lit = false
+    let body_id = parse_expr(mut p)
+    p.no_struct_lit = saved_nsl
+
+    let mut e = make_expr(EK_CLOSURE, tok.line)
+    e.sval = ret_ty
+    e.left = pstart
+    e.extra = pcnt
+    e.right = body_id
+    e.names = pnames
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_entrust_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_ENTRUST, "'entrust'")
+    let mut stewards: Vec<str> = Vec.new()
+    let mut sargs: Vec<i64> = Vec.new()
+    let mut fc_arg: i64 = -1
+    let mut mc_arg: i64 = -1
+    p_expect(mut p, TK_LBRACE, "'{'")
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_COMMA || p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+            continue
+        }
+        let t = p_advance(mut p)
+        if t.kind == TK_IDENT {
+            let sname = t.text.clone()
+            stewards.push(sname.clone())
+            if p_peek(p).kind == TK_LPAREN {
+                p_advance(mut p)
+                let saved_nsl = p.no_struct_lit
+                p.no_struct_lit = false
+                let mut arg_idx: i64 = 0
+                while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                    let ap0 = p.pos
+                    let a_id = parse_expr(mut p)
+                    sargs.push(a_id)
+                    if sname == "FixedClock" && arg_idx == 0 {
+                        fc_arg = a_id
+                    } else if sname == "MockCrypto" && arg_idx == 0 {
+                        mc_arg = a_id
+                    }
+                    arg_idx += 1
+                    if p_peek(p).kind == TK_COMMA {
+                        p_advance(mut p)
+                    } else {
+                        break
+                    }
+                    if p.pos == ap0 {
+                        p_advance(mut p)
+                    }
+                }
+                p.no_struct_lit = saved_nsl
+                p_expect(mut p, TK_RPAREN, "')'")
+            }
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    let body_blk = parse_block_expr(mut p)
+    let mut e = make_expr(EK_ENTRUST, tok.line)
+    e.left = body_blk
+    e.right = fc_arg
+    e.extra = mc_arg
+    e.names = stewards
+    e.args = sargs
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_sanctuary_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_SANCTUARY, "'sanctuary'")
+    let body_blk = parse_block_expr(mut p)
+    let mut e = make_expr(EK_SANCTUARY, tok.line)
+    e.left = body_blk
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_perform_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_PERFORM, "'perform'")
+    let eff_tok = p_expect(mut p, TK_IDENT, "effect name")
+    p_expect(mut p, TK_DOT, "'.'")
+    let op_tok = p_expect(mut p, TK_IDENT, "effect operation name")
+    let mut args: Vec<i64> = Vec.new()
+    let mut flags: Vec<i64> = Vec.new()
+    parse_call_args(mut p, mut args, mut flags)
+    let mut e = make_expr(EK_PERFORM, tok.line)
+    e.sval = eff_tok.text
+    e.fval = op_tok.text
+    e.args = args
+    e.flags = flags
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_handle_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_HANDLE, "'handle'")
+    let body_blk = parse_block_expr(mut p)
+    p_expect(mut p, TK_WITH, "'with'")
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut arm_ids: Vec<i64> = Vec.new()
+    let mut ret_binder = ""
+    let mut ret_body: i64 = -1
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_COMMA || p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+            continue
+        }
+        if p_peek(p).kind == TK_RETURN {
+            p_advance(mut p)
+            p_expect(mut p, TK_LPAREN, "'('")
+            let rtok = p_expect(mut p, TK_IDENT, "return value binder name")
+            p_expect(mut p, TK_RPAREN, "')'")
+            p_expect(mut p, TK_FATARROW, "'=>'")
+            let b_nsl = p.no_struct_lit
+            p.no_struct_lit = false
+            ret_body = parse_expr(mut p)
+            p.no_struct_lit = b_nsl
+            ret_binder = rtok.text
+        } else {
+            let etok = p_expect(mut p, TK_IDENT, "effect name or 'return'")
+            p_expect(mut p, TK_DOT, "'.'")
+            let otok = p_expect(mut p, TK_IDENT, "effect operation name")
+            p_expect(mut p, TK_LPAREN, "'('")
+            let mut all_p: Vec<str> = Vec.new()
+            while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                let ps = p.pos
+                let ptok = p_expect(mut p, TK_IDENT, "handler arm parameter name")
+                all_p.push(ptok.text)
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == ps {
+                    p_advance(mut p)
+                }
+            }
+            p_expect(mut p, TK_RPAREN, "')'")
+            p_expect(mut p, TK_FATARROW, "'=>'")
+            let b_nsl = p.no_struct_lit
+            p.no_struct_lit = false
+            let abody = parse_expr(mut p)
+            p.no_struct_lit = b_nsl
+
+            let apc = all_p.len().to_i64()
+            let mut pnames: Vec<str> = Vec.new()
+            let mut rname = "_"
+            if apc == 0 {
+                p_error(mut p, "effect handler arm '" + etok.text + "." + otok.text + "' requires a resume parameter", etok.line)
+            } else {
+                let mut pi = 0
+                while pi < apc - 1 invariant { pi >= 0 && pi <= apc } {
+                    pnames.push(all_p[pi])
+                    pi += 1
+                }
+                rname = all_p[apc - 1]
+            }
+            let arm = HandleArm {
+                effect_name: etok.text,
+                op_name: otok.text,
+                param_names: pnames,
+                resume_name: rname,
+                body: abody,
+                line: etok.line,
+            }
+            arm_ids.push(p_add_handle_arm(mut p, move arm))
+        }
+        if p_peek(p).kind == TK_COMMA || p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    let mut e = make_expr(EK_HANDLE, tok.line)
+    e.left = body_blk
+    e.right = ret_body
+    e.sval = ret_binder
+    e.args = arm_ids
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_loop_expr(mut p: Parser) -> i64 {
+    let tok = p_expect(mut p, TK_LOOP, "'loop'")
+    let pstart = p.prog.closure_params.len().to_i64()
+    let mut pcnt: i64 = 0
+    let mut inames: Vec<str> = Vec.new()
+    let mut iexprs: Vec<i64> = Vec.new()
+    if p_peek(p).kind == TK_LPAREN {
+        p_advance(mut p)
+        let saved_nsl = p.no_struct_lit
+        p.no_struct_lit = false
+        while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+            let start_pos = p.pos
+            let ntok = p_expect(mut p, TK_IDENT, "loop binding name")
+            let mut ty_name = ""
+            if p_peek(p).kind == TK_COLON {
+                p_advance(mut p)
+                ty_name = parse_type(mut p)
+            }
+            p_expect(mut p, TK_EQ, "'='")
+            let init_e = parse_expr(mut p)
+            inames.push(ntok.text.clone())
+            iexprs.push(init_e)
+            let _ = p_add_closure_param(mut p, ParamDecl {
+                name: ntok.text,
+                ty_name: ty_name,
+                is_mut: true,
+                is_move: false,
+            })
+            pcnt += 1
+            if p_peek(p).kind == TK_COMMA {
+                p_advance(mut p)
+            } else {
+                break
+            }
+            if p.pos == start_pos {
+                p_advance(mut p)
+            }
+        }
+        p.no_struct_lit = saved_nsl
+        p_expect(mut p, TK_RPAREN, "')'")
+    }
+    let body_blk = parse_block_expr(mut p)
+    let mut e = make_expr(EK_LOOP, tok.line)
+    e.left = body_blk
+    e.right = pstart
+    e.extra = pcnt
+    e.names = inames
+    e.args = iexprs
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_primary(mut p: Parser) -> i64 {
+    let tok = p_peek(p)
+
+    if tok.kind == TK_INT {
+        p_advance(mut p)
+        let mut e = make_expr(EK_INT, tok.line)
+        e.ival = tok.ival
+        e.sval = tok.text
+        e.fval = tok.suffix
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_FLOAT {
+        p_advance(mut p)
+        let mut e = make_expr(EK_FLOAT, tok.line)
+        e.fval = tok.text
+        e.sval = tok.suffix
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_TRUE {
+        p_advance(mut p)
+        let mut e = make_expr(EK_BOOL, tok.line)
+        e.ival = 1
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_FALSE {
+        p_advance(mut p)
+        let mut e = make_expr(EK_BOOL, tok.line)
+        e.ival = 0
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_CHAR {
+        p_advance(mut p)
+        let mut e = make_expr(EK_CHAR, tok.line)
+        e.ival = tok.ival
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_STR {
+        p_advance(mut p)
+        let mut e = make_expr(EK_STR, tok.line)
+        e.sval = tok.text
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_STR_INTERP {
+        p_advance(mut p)
+        return parse_interp_str(mut p, tok.text, tok.line)
+    }
+    if tok.kind == TK_PIPE || tok.kind == TK_OROR {
+        return parse_closure_expr(mut p)
+    }
+    if tok.kind == TK_IF {
+        return parse_if_expr(mut p)
+    }
+    if tok.kind == TK_MATCH {
+        return parse_match_expr(mut p)
+    }
+    if tok.kind == TK_TRY {
+        return parse_try_expr(mut p)
+    }
+    if tok.kind == TK_ENTRUST {
+        return parse_entrust_expr(mut p)
+    }
+    if tok.kind == TK_SANCTUARY {
+        return parse_sanctuary_expr(mut p)
+    }
+    if tok.kind == TK_LOOP {
+        return parse_loop_expr(mut p)
+    }
+    if tok.kind == TK_FAIL {
+        p_advance(mut p)
+        let inner = parse_expr(mut p)
+        let mut e = make_expr(EK_FAIL, tok.line)
+        e.left = inner
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_PERFORM {
+        return parse_perform_expr(mut p)
+    }
+    if tok.kind == TK_HANDLE {
+        return parse_handle_expr(mut p)
+    }
+    if tok.kind == TK_DOT {
+        p_advance(mut p)
+        let vt = p_expect(mut p, TK_IDENT, "enum variant name after '.'")
+        if vt.text == "Ok" || vt.text == "Err" || vt.text == "Some" || vt.text == "None" {
+            let enum_nm = if vt.text == "Ok" || vt.text == "Err" { "Result" } else { "Option" }
+            let mut r = make_expr(EK_IDENT, tok.line)
+            r.sval = enum_nm
+            let rid = p_add_expr(mut p, move r)
+            if p_peek(p).kind == TK_LPAREN && p_peek(p).line == vt.line {
+                let mut args: Vec<i64> = Vec.new()
+                let mut flags: Vec<i64> = Vec.new()
+                parse_call_args(mut p, mut args, mut flags)
+                let mut me = make_expr(EK_METHOD, tok.line)
+                me.left = rid
+                me.sval = vt.text
+                me.args = args
+                me.flags = flags
+                return p_add_expr(mut p, move me)
+            }
+            let mut fe = make_expr(EK_FIELD, tok.line)
+            fe.left = rid
+            fe.sval = vt.text
+            return p_add_expr(mut p, move fe)
+        }
+        let mut ve = make_expr(EK_IDENT, tok.line)
+        ve.sval = vt.text
+        return p_add_expr(mut p, move ve)
+    }
+    if tok.kind == TK_LBRACE {
+        return parse_block_expr(mut p)
+    }
+    if tok.kind == TK_LPAREN {
+        p_advance(mut p)
+        if p_peek(p).kind == TK_RPAREN {
+            p_advance(mut p)
+            let e = make_expr(EK_UNIT, tok.line)
+            return p_add_expr(mut p, move e)
+        }
+        let saved_nsl = p.no_struct_lit
+        p.no_struct_lit = false
+        let inner = parse_expr(mut p)
+        if p_peek(p).kind == TK_COMMA {
+            let mut elems: Vec<i64> = Vec.new()
+            elems.push(inner)
+            while p_peek(p).kind == TK_COMMA {
+                p_advance(mut p)
+                if p_peek(p).kind == TK_RPAREN || p_peek(p).kind == TK_EOF {
+                    break
+                }
+                elems.push(parse_expr(mut p))
+            }
+            p.no_struct_lit = saved_nsl
+            p_expect(mut p, TK_RPAREN, "')'")
+            let mut te = make_expr(EK_TUPLE, tok.line)
+            te.args = elems
+            return p_add_expr(mut p, move te)
+        }
+        p.no_struct_lit = saved_nsl
+        p_expect(mut p, TK_RPAREN, "')'")
+        return inner
+    }
+    if tok.kind == TK_LBRACKET {
+        p_advance(mut p)
+        let saved_nsl = p.no_struct_lit
+        p.no_struct_lit = false
+        let mut elems: Vec<i64> = Vec.new()
+        while p_peek(p).kind != TK_RBRACKET && p_peek(p).kind != TK_EOF {
+            elems.push(parse_expr(mut p))
+            if p_peek(p).kind == TK_COMMA {
+                p_advance(mut p)
+            } else {
+                break
+            }
+        }
+        p.no_struct_lit = saved_nsl
+        p_expect(mut p, TK_RBRACKET, "']'")
+        let mut e = make_expr(EK_ARRAY_LIT, tok.line)
+        e.args = elems
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_IDENT {
+        p_advance(mut p)
+        // Check for struct literal: Name { field: expr, ... } or Name {}
+        if !p.no_struct_lit && p_peek(p).kind == TK_LBRACE {
+            let t1 = p_peek_at(p, 1)
+            let t2 = p_peek_at(p, 2)
+            let is_slit = t1.kind == TK_RBRACE || (t1.kind == TK_IDENT && t2.kind == TK_COLON)
+            if is_slit {
+                p_advance(mut p)
+                let saved_nsl = p.no_struct_lit
+                p.no_struct_lit = false
+                let mut fnames: Vec<str> = Vec.new()
+                let mut fvals: Vec<i64> = Vec.new()
+                while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                    let start_pos = p.pos
+                    let fname = p_expect(mut p, TK_IDENT, "field name")
+                    p_expect(mut p, TK_COLON, "':'")
+                    let fval = parse_expr(mut p)
+                    fnames.push(fname.text)
+                    fvals.push(fval)
+                    if p_peek(p).kind == TK_COMMA {
+                        p_advance(mut p)
+                    } else {
+                        break
+                    }
+                    if p.pos == start_pos {
+                        p_advance(mut p)
+                    }
+                }
+                p.no_struct_lit = saved_nsl
+                p_expect(mut p, TK_RBRACE, "'}'")
+                let mut e = make_expr(EK_STRUCT_LIT, tok.line)
+                e.sval = tok.text
+                e.names = fnames
+                e.args = fvals
+                return p_add_expr(mut p, move e)
+            }
+        }
+        let mut e = make_expr(EK_IDENT, tok.line)
+        e.sval = tok.text
+        return p_add_expr(mut p, move e)
+    }
+
+    if tok.kind == TK_AT {
+        p_advance(mut p)
+        let atok = p_expect(mut p, TK_IDENT, "compile-time intrinsic name after '@'")
+        if atok.text == "embed_bytes" || atok.text == "embed_bytes_len" {
+            let mut args: Vec<i64> = Vec.new()
+            let mut flags: Vec<i64> = Vec.new()
+            parse_call_args(mut p, mut args, mut flags)
+            let mut recv = make_expr(EK_IDENT, tok.line)
+            recv.sval = "Ptr"
+            let rid = p_add_expr(mut p, move recv)
+            let mut me = make_expr(EK_METHOD, tok.line)
+            me.left = rid
+            me.sval = atok.text
+            me.args = args
+            me.flags = flags
+            return p_add_expr(mut p, move me)
+        }
+        p_error(mut p, "unknown expression attribute '@" + atok.text + "'", tok.line)
+        let e = make_expr(EK_UNIT, tok.line)
+        return p_add_expr(mut p, move e)
+    }
+
+    p_error(mut p, "unexpected token '" + tok.text + "' in expression", tok.line)
+    p_advance(mut p)
+    let e = make_expr(EK_UNIT, tok.line)
+    p_add_expr(mut p, move e)
+}
+
+pub fn parse_postfix(mut p: Parser) -> i64 {
+    let mut expr = parse_primary(mut p)
+    while true {
+        let tok = p_peek(p)
+        let prev_line = if p.pos > 0 { p_peek_at(p, -1).line } else { tok.line }
+        if tok.kind == TK_LPAREN && tok.line == prev_line {
+            let mut args: Vec<i64> = Vec.new()
+            let mut flags: Vec<i64> = Vec.new()
+            parse_call_args(mut p, mut args, mut flags)
+            let mut e = make_expr(EK_CALL, tok.line)
+            e.left = expr
+            e.args = args
+            e.flags = flags
+            expr = p_add_expr(mut p, move e)
+        } else if tok.kind == TK_DOT {
+            let prev_kind = p.prog.exprs[expr].kind
+            let is_block_ended = prev_kind == EK_BLOCK || prev_kind == EK_IF || prev_kind == EK_MATCH ||
+                                 prev_kind == EK_TRY_CATCH || prev_kind == EK_ENTRUST ||
+                                 prev_kind == EK_SANCTUARY || prev_kind == EK_LOOP ||
+                                 prev_kind == EK_HANDLE
+            let nxt_tok = p_peek_at(p, 1)
+            if tok.line != prev_line && (is_block_ended || (nxt_tok.kind == TK_IDENT && str_starts_with_upper(nxt_tok.text))) {
+                break
+            }
+            p_advance(mut p)
+            let mtok = p_expect(mut p, TK_IDENT, "field or method name")
+            let mut type_arg_names: Vec<str> = Vec.new()
+            if p_peek(p).kind == TK_LT && p_peek(p).line == mtok.line &&
+                (mtok.text == "size_of" || mtok.text == "align_of" || mtok.text == "offset_of" || mtok.text == "field_ptr") {
+                p_advance(mut p)
+                let targ = parse_type(mut p)
+                type_arg_names.push(targ)
+                let _ = p_expect(mut p, TK_GT, "'>'")
+            }
+            if p_peek(p).kind == TK_LPAREN && p_peek(p).line == mtok.line {
+                let mut args: Vec<i64> = Vec.new()
+                let mut flags: Vec<i64> = Vec.new()
+                parse_call_args(mut p, mut args, mut flags)
+                let mut e = make_expr(EK_METHOD, mtok.line)
+                e.left = expr
+                e.sval = mtok.text
+                e.args = args
+                e.flags = flags
+                e.names = type_arg_names
+                expr = p_add_expr(mut p, move e)
+            } else {
+                let mut e = make_expr(EK_FIELD, mtok.line)
+                e.left = expr
+                e.sval = mtok.text
+                expr = p_add_expr(mut p, move e)
+            }
+        } else if tok.kind == TK_QUESTION && tok.line == prev_line {
+            p_advance(mut p)
+            let mut e = make_expr(EK_TRY_PROP, tok.line)
+            e.left = expr
+            expr = p_add_expr(mut p, move e)
+        } else if tok.kind == TK_LBRACKET && tok.line == prev_line {
+            p_advance(mut p)
+            let saved_nsl = p.no_struct_lit
+            p.no_struct_lit = false
+            let idx = parse_expr(mut p)
+            p.no_struct_lit = saved_nsl
+            p_expect(mut p, TK_RBRACKET, "']'")
+            let mut e = make_expr(EK_INDEX, tok.line)
+            e.left = expr
+            e.right = idx
+            expr = p_add_expr(mut p, move e)
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+pub fn parse_unary(mut p: Parser) -> i64 {
+    let tok = p_peek(p)
+    if tok.kind == TK_MINUS || tok.kind == TK_BANG || tok.kind == TK_TILDE {
+        p_advance(mut p)
+        let inner = parse_unary(mut p)
+        let mut e = make_expr(EK_UNARY, tok.line)
+        e.sval = tok.text
+        e.left = inner
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_MOVE {
+        p_advance(mut p)
+        let inner = parse_unary(mut p)
+        let mut e = make_expr(EK_MOVE, tok.line)
+        e.left = inner
+        return p_add_expr(mut p, move e)
+    }
+    if tok.kind == TK_VIEW {
+        p_advance(mut p)
+        let inner = parse_unary(mut p)
+        let mut e = make_expr(EK_VIEW, tok.line)
+        e.left = inner
+        return p_add_expr(mut p, move e)
+    }
+    parse_postfix(mut p)
+}
+
+pub fn parse_cast(mut p: Parser) -> i64 {
+    let mut left = parse_unary(mut p)
+    while p_peek(p).kind == TK_AS {
+        let tok = p_advance(mut p)
+        let ty = parse_type(mut p)
+        let mut e = make_expr(EK_CAST, tok.line)
+        e.left = left
+        e.sval = ty
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_mul(mut p: Parser) -> i64 {
+    let mut left = parse_cast(mut p)
+    while p_peek(p).kind == TK_STAR || p_peek(p).kind == TK_SLASH || p_peek(p).kind == TK_PERCENT {
+        let tok = p_advance(mut p)
+        let right = parse_cast(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+@sanctuary
+pub fn expr_is_block_ended(kind: i64) -> bool {
+    kind == EK_BLOCK || kind == EK_IF || kind == EK_MATCH ||
+    kind == EK_TRY_CATCH || kind == EK_ENTRUST ||
+    kind == EK_SANCTUARY || kind == EK_LOOP ||
+    kind == EK_HANDLE
+}
+
+pub fn parse_add(mut p: Parser) -> i64 {
+    let mut left = parse_mul(mut p)
+    while p_peek(p).kind == TK_PLUS || p_peek(p).kind == TK_MINUS {
+        if p_peek(p).kind == TK_MINUS && p.pos > 0 && p_peek(p).line != p_peek_at(p, -1).line && expr_is_block_ended(p.prog.exprs[left].kind) {
+            break
+        }
+        let tok = p_advance(mut p)
+        let right = parse_mul(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_shift(mut p: Parser) -> i64 {
+    let mut left = parse_add(mut p)
+    while p_peek(p).kind == TK_SHL || p_peek(p).kind == TK_SHR {
+        let tok = p_advance(mut p)
+        let right = parse_add(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_bitand(mut p: Parser) -> i64 {
+    let mut left = parse_shift(mut p)
+    while p_peek(p).kind == TK_AMP {
+        let tok = p_advance(mut p)
+        let right = parse_shift(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_bitxor(mut p: Parser) -> i64 {
+    let mut left = parse_bitand(mut p)
+    while p_peek(p).kind == TK_CARET {
+        let tok = p_advance(mut p)
+        let right = parse_bitand(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_bitor(mut p: Parser) -> i64 {
+    let mut left = parse_bitxor(mut p)
+    while p_peek(p).kind == TK_PIPE {
+        if p.pos > 0 && p_peek(p).line != p_peek_at(p, -1).line && expr_is_block_ended(p.prog.exprs[left].kind) {
+            break
+        }
+        let tok = p_advance(mut p)
+        let right = parse_bitxor(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_cmp(mut p: Parser) -> i64 {
+    let mut left = parse_bitor(mut p)
+    while p_peek(p).kind == TK_LT || p_peek(p).kind == TK_LE || p_peek(p).kind == TK_GT || p_peek(p).kind == TK_GE || p_peek(p).kind == TK_IS {
+        if p_peek(p).kind == TK_IS {
+            let tok = p_advance(mut p)
+            let arm = parse_single_match_pat(mut p)
+            let arm_id = p_add_match_arm(mut p, move arm)
+            let mut e = make_expr(EK_IS, tok.line)
+            e.left = left
+            e.right = arm_id
+            left = p_add_expr(mut p, move e)
+        } else {
+            let tok = p_advance(mut p)
+            let right = parse_bitor(mut p)
+            let mut e = make_expr(EK_BINARY, tok.line)
+            e.sval = tok.text
+            e.left = left
+            e.right = right
+            left = p_add_expr(mut p, move e)
+        }
+    }
+    left
+}
+
+pub fn parse_eq(mut p: Parser) -> i64 {
+    let mut left = parse_cmp(mut p)
+    while p_peek(p).kind == TK_EQEQ || p_peek(p).kind == TK_NEQ {
+        let tok = p_advance(mut p)
+        let right = parse_cmp(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_and(mut p: Parser) -> i64 {
+    let mut left = parse_eq(mut p)
+    while p_peek(p).kind == TK_ANDAND {
+        let tok = p_advance(mut p)
+        let right = parse_eq(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_or(mut p: Parser) -> i64 {
+    let mut left = parse_and(mut p)
+    while p_peek(p).kind == TK_OROR {
+        let tok = p_advance(mut p)
+        let right = parse_and(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = tok.text
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_coalesce(mut p: Parser) -> i64 {
+    let mut left = parse_or(mut p)
+    while p_peek(p).kind == TK_COALESCE {
+        let tok = p_advance(mut p)
+        let right = parse_or(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = "??"
+        e.left = left
+        e.right = right
+        left = p_add_expr(mut p, move e)
+    }
+    left
+}
+
+pub fn parse_expr(mut p: Parser) -> i64 {
+    let left = parse_coalesce(mut p)
+    if p.allow_implies && p_peek(p).kind == TK_FATARROW {
+        let tok = p_advance(mut p)
+        let right = parse_expr(mut p)
+        let mut e = make_expr(EK_BINARY, tok.line)
+        e.sval = "=>"
+        e.left = left
+        e.right = right
+        return p_add_expr(mut p, move e)
+    }
+    left
+}
+
+@sanctuary
+pub fn is_assign_op(kind: i64) -> bool {
+    kind == TK_EQ || kind == TK_PLUSEQ || kind == TK_MINUSEQ || kind == TK_STAREQ || kind == TK_SLASHEQ ||
+    kind == TK_PERCENTEQ || kind == TK_AMPEQ || kind == TK_PIPEEQ || kind == TK_CARETEQ ||
+    kind == TK_SHLEQ || kind == TK_SHREQ
+}
+
+pub fn parse_block_expr(mut p: Parser) -> i64 {
+    let open = p_expect(mut p, TK_LBRACE, "'{'")
+    let saved_nsl = p.no_struct_lit
+    p.no_struct_lit = false
+    let mut stmts: Vec<i64> = Vec.new()
+    let mut tail: i64 = -1
+
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let tok = p_peek(p)
+
+        if tok.kind == TK_SEMI {
+            p_advance(mut p)
+            continue
+        }
+
+        // let [mut] (name | pattern) [: Type] = expr [else { ... }]
+        if tok.kind == TK_LET {
+            p_advance(mut p)
+            let mut is_mut = false
+            if p_peek(p).kind == TK_MUT {
+                p_advance(mut p)
+                is_mut = true
+            }
+            let p0 = p_peek(p)
+            let p1 = p_peek_at(p, 1)
+            let is_simple_ident = p0.kind == TK_IDENT && (p1.kind == TK_COLON || p1.kind == TK_EQ)
+            if is_simple_ident {
+                let ntok = p_advance(mut p)
+                let mut ty_name = ""
+                if p_peek(p).kind == TK_COLON {
+                    p_advance(mut p)
+                    ty_name = parse_type(mut p)
+                }
+                p_expect(mut p, TK_EQ, "'='")
+                let init = parse_expr(mut p)
+                let mut else_blk: i64 = -1
+                if p_peek(p).kind == TK_ELSE {
+                    p_advance(mut p)
+                    else_blk = parse_block_expr(mut p)
+                }
+                if p_peek(p).kind == TK_SEMI {
+                    p_advance(mut p)
+                }
+                let mut st = make_stmt(SK_LET, tok.line)
+                st.name = ntok.text
+                st.ty_name = ty_name
+                st.is_mut = is_mut
+                st.expr = init
+                st.target = else_blk
+                stmts.push(p_add_stmt(mut p, move st))
+            } else {
+                let pat = parse_single_match_pat(mut p)
+                let pat_id = p_add_match_arm(mut p, move pat)
+                let mut ty_name = ""
+                if p_peek(p).kind == TK_COLON {
+                    p_advance(mut p)
+                    ty_name = parse_type(mut p)
+                }
+                p_expect(mut p, TK_EQ, "'='")
+                let init = parse_expr(mut p)
+                let mut else_blk: i64 = -1
+                if p_peek(p).kind == TK_ELSE {
+                    p_advance(mut p)
+                    else_blk = parse_block_expr(mut p)
+                }
+                if p_peek(p).kind == TK_SEMI {
+                    p_advance(mut p)
+                }
+                let mut st = make_stmt(SK_LET, tok.line)
+                st.name = "_"
+                st.ty_name = ty_name
+                st.is_mut = is_mut
+                st.expr = init
+                st.target = else_blk
+                st.extra_flag = true
+                let mut pvec: Vec<i64> = Vec.new()
+                pvec.push(pat_id)
+                st.body = pvec
+                stmts.push(p_add_stmt(mut p, move st))
+            }
+            continue
+        }
+
+        // defer / errdefer expr_or_block (also supports assignment statement)
+        if tok.kind == TK_DEFER || tok.kind == TK_ERRDEFER {
+            p_advance(mut p)
+            let mut body_e = parse_expr(mut p)
+            if is_assign_op(p_peek(p).kind) {
+                let aop = p_advance(mut p)
+                let arhs = parse_expr(mut p)
+                let mut ast = make_stmt(SK_ASSIGN, aop.line)
+                ast.name = aop.text
+                ast.target = body_e
+                ast.expr = arhs
+                let ast_id = p_add_stmt(mut p, move ast)
+                let mut blk = make_expr(EK_BLOCK, tok.line)
+                let mut bstmts: Vec<i64> = Vec.new()
+                bstmts.push(ast_id)
+                blk.args = bstmts
+                body_e = p_add_expr(mut p, move blk)
+            }
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            let mut st = make_stmt(SK_DEFER, tok.line)
+            st.expr = body_e
+            st.extra_flag = tok.kind == TK_ERRDEFER
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // return [expr]
+        if tok.kind == TK_RETURN {
+            p_advance(mut p)
+            let mut ret_expr: i64 = -1
+            let nxt = p_peek(p)
+            if nxt.kind != TK_RBRACE && nxt.kind != TK_SEMI && nxt.kind != TK_EOF && nxt.line == tok.line {
+                ret_expr = parse_expr(mut p)
+            }
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            let mut st = make_stmt(SK_RETURN, tok.line)
+            st.expr = ret_expr
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // break [expr]
+        if tok.kind == TK_BREAK {
+            p_advance(mut p)
+            let mut brk_expr: i64 = -1
+            let nxt = p_peek(p)
+            if nxt.kind != TK_RBRACE && nxt.kind != TK_SEMI && nxt.kind != TK_EOF && nxt.line == tok.line {
+                brk_expr = parse_expr(mut p)
+            }
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            let mut st = make_stmt(SK_BREAK, tok.line)
+            st.expr = brk_expr
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // continue [(a, b, ...)]
+        if tok.kind == TK_CONTINUE {
+            p_advance(mut p)
+            let mut cargs: Vec<i64> = Vec.new()
+            let nxt = p_peek(p)
+            if nxt.kind == TK_LPAREN && nxt.line == tok.line {
+                p_advance(mut p)
+                let c_nsl = p.no_struct_lit
+                p.no_struct_lit = false
+                while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                    let c_start = p.pos
+                    cargs.push(parse_expr(mut p))
+                    if p_peek(p).kind == TK_COMMA {
+                        p_advance(mut p)
+                    } else {
+                        break
+                    }
+                    if p.pos == c_start {
+                        p_advance(mut p)
+                    }
+                }
+                p.no_struct_lit = c_nsl
+                p_expect(mut p, TK_RPAREN, "')'")
+            }
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            let mut st = make_stmt(SK_CONTINUE, tok.line)
+            st.body = cargs
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // assert expr
+        if tok.kind == TK_ASSERT {
+            p_advance(mut p)
+            let cond = parse_expr(mut p)
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            let mut st = make_stmt(SK_ASSERT, tok.line)
+            st.expr = cond
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // while cond [invariant { ... }] { ... }
+        if tok.kind == TK_WHILE {
+            p_advance(mut p)
+            p.no_struct_lit = true
+            let cond = parse_expr(mut p)
+            let mut inv_exprs: Vec<i64> = Vec.new()
+            while p_peek(p).kind == TK_INVARIANT {
+                p_advance(mut p)
+                p_expect(mut p, TK_LBRACE, "'{'")
+                while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                    let inv_start = p.pos
+                    inv_exprs.push(parse_expr(mut p))
+                    if p_peek(p).kind == TK_COMMA {
+                        p_advance(mut p)
+                    } else {
+                        break
+                    }
+                    if p.pos == inv_start {
+                        p_advance(mut p)
+                    }
+                }
+                p_expect(mut p, TK_RBRACE, "'}'")
+            }
+            p.no_struct_lit = false
+            let body_blk = parse_block_expr(mut p)
+            let mut st = make_stmt(SK_WHILE, tok.line)
+            st.expr = cond
+            st.target = body_blk
+            st.body = inv_exprs
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // loop [(a = 0, b = 1)] { ... }
+        if tok.kind == TK_LOOP {
+            if p_peek_at(p, 1).kind == TK_LPAREN {
+                let le = parse_loop_expr(mut p)
+                if p_peek(p).kind == TK_SEMI {
+                    p_advance(mut p)
+                    let mut st = make_stmt(SK_EXPR, tok.line)
+                    st.expr = le
+                    stmts.push(p_add_stmt(mut p, move st))
+                } else if p_peek(p).kind == TK_RBRACE {
+                    tail = le
+                    break
+                } else {
+                    let mut st = make_stmt(SK_EXPR, tok.line)
+                    st.expr = le
+                    stmts.push(p_add_stmt(mut p, move st))
+                }
+                continue
+            }
+            p_advance(mut p)
+            let body_blk = parse_block_expr(mut p)
+            let mut st = make_stmt(SK_LOOP, tok.line)
+            st.target = body_blk
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // for v in a..b { ... } or for v in a..=b { ... }
+        if tok.kind == TK_FOR {
+            p_advance(mut p)
+            let vtok = p_expect(mut p, TK_IDENT, "loop variable")
+            p_expect(mut p, TK_IN, "'in'")
+            p.no_struct_lit = true
+            let start_e = parse_expr(mut p)
+            let mut inclusive = false
+            if p_peek(p).kind == TK_DOTDOTEQ {
+                p_advance(mut p)
+                inclusive = true
+            } else {
+                let _ = p_expect(mut p, TK_DOTDOT, "'..'")
+            }
+            let end_e = parse_expr(mut p)
+            p.no_struct_lit = false
+            let body_blk = parse_block_expr(mut p)
+            let mut st = make_stmt(SK_FOR, tok.line)
+            st.name = vtok.text
+            st.expr = start_e
+            st.target = end_e
+            st.extra_flag = inclusive
+            let mut bvec: Vec<i64> = Vec.new()
+            bvec.push(body_blk)
+            st.body = bvec
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // entrust { Steward1, ... } { body }
+        if tok.kind == TK_ENTRUST {
+            let ee = parse_entrust_expr(mut p)
+            if p_peek(p).kind == TK_RBRACE {
+                tail = ee
+                break
+            }
+            let body_blk = p.prog.exprs[ee].left
+            let mut st = make_stmt(SK_ENTRUST, tok.line)
+            st.expr = ee
+            st.target = body_blk
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // sanctuary { body }
+        if tok.kind == TK_SANCTUARY {
+            let se = parse_sanctuary_expr(mut p)
+            if p_peek(p).kind == TK_RBRACE {
+                tail = se
+                break
+            }
+            let body_blk = p.prog.exprs[se].left
+            let mut st = make_stmt(SK_SANCTUARY, tok.line)
+            st.target = body_blk
+            stmts.push(p_add_stmt(mut p, move st))
+            continue
+        }
+
+        // Expression, Assignment, or Tail Expression
+        let lhs = parse_expr(mut p)
+        if is_assign_op(p_peek(p).kind) {
+            let op = p_advance(mut p)
+            let rhs = parse_expr(mut p)
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            let mut st = make_stmt(SK_ASSIGN, op.line)
+            st.name = op.text
+            st.target = lhs
+            st.expr = rhs
+            stmts.push(p_add_stmt(mut p, move st))
+        } else if p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+            let mut st = make_stmt(SK_EXPR, tok.line)
+            st.expr = lhs
+            stmts.push(p_add_stmt(mut p, move st))
+        } else if p_peek(p).kind == TK_RBRACE {
+            tail = lhs
+            break
+        } else {
+            let mut st = make_stmt(SK_EXPR, tok.line)
+            st.expr = lhs
+            stmts.push(p_add_stmt(mut p, move st))
+        }
+    }
+
+    p.no_struct_lit = saved_nsl
+    p_expect(mut p, TK_RBRACE, "'}'")
+    let mut blk = make_expr(EK_BLOCK, open.line)
+    blk.args = stmts
+    blk.left = tail
+    p_add_expr(mut p, move blk)
+}
+
+pub fn parse_ident_brace_list(mut p: Parser) -> Vec<str> {
+    let mut items: Vec<str> = Vec.new()
+    p_expect(mut p, TK_LBRACE, "'{'")
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let tok = p_advance(mut p)
+        if tok.kind == TK_IDENT {
+            items.push(tok.text)
+        }
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    items
+}
+
+pub fn parse_top_const_full(mut p: Parser, is_pub: bool, embed_path: str, mod_id: i64) {
+    let tok = p_expect(mut p, TK_CONST, "'const'")
+    let ntok = p_expect(mut p, TK_IDENT, "const name")
+    let mut ty_name = ""
+    if p_peek(p).kind == TK_COLON {
+        p_advance(mut p)
+        ty_name = parse_type(mut p)
+    }
+    let mut val: i64 = -1
+    if !embed_path.is_empty() && p_peek(p).kind != TK_EQ {
+        if ty_name.is_empty() {
+            ty_name = "ptr"
+        }
+        let mut recv = make_expr(EK_IDENT, tok.line)
+        recv.sval = "Ptr"
+        let rid = p_add_expr(mut p, move recv)
+        let mut path_e = make_expr(EK_STR, tok.line)
+        path_e.sval = embed_path.clone()
+        let pid = p_add_expr(mut p, move path_e)
+        let mut me = make_expr(EK_METHOD, tok.line)
+        me.left = rid
+        me.sval = "embed_bytes"
+        me.args.push(pid)
+        me.flags.push(0)
+        val = p_add_expr(mut p, move me)
+    } else {
+        p_expect(mut p, TK_EQ, "'='")
+        val = parse_expr(mut p)
+    }
+    if p_peek(p).kind == TK_SEMI {
+        p_advance(mut p)
+    }
+    p.prog.consts.push(ConstDecl {
+        name: ntok.text,
+        ty_name: ty_name,
+        expr: val,
+        is_pub: is_pub,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_const(mut p: Parser) {
+    parse_top_const_full(mut p, true, "", 0)
+}
+
+pub fn parse_top_struct_full(mut p: Parser, is_pub: bool, is_copy: bool, is_linear: bool, is_repr_c: bool, is_packed: bool, align_override: i64, mod_id: i64) {
+    let tok = p_expect(mut p, TK_STRUCT, "'struct'")
+    let ntok = p_expect(mut p, TK_IDENT, "struct name")
+    let tparams = p_parse_generic_params(mut p)
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut fields: Vec<str> = Vec.new()
+    let mut ftypes: Vec<str> = Vec.new()
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_PUB || p_peek(p).kind == TK_PRIV {
+            p_advance(mut p)
+        }
+        let ftok = p_expect(mut p, TK_IDENT, "field name")
+        p_expect(mut p, TK_COLON, "':'")
+        let fty = parse_type(mut p)
+        if p_peek(p).kind == TK_EQ {
+            p_advance(mut p)
+            let _ = parse_expr(mut p)
+        }
+        fields.push(ftok.text)
+        ftypes.push(fty)
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    p.prog.structs.push(StructDecl {
+        name: ntok.text,
+        fields: fields,
+        field_types: ftypes,
+        is_pub: is_pub,
+        is_copy: is_copy,
+        is_linear: is_linear,
+        is_repr_c: is_repr_c,
+        is_packed: is_packed,
+        align_override: align_override,
+        type_params: tparams,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_struct(mut p: Parser) {
+    parse_top_struct_full(mut p, true, false, false, false, false, 0, 0)
+}
+
+pub fn parse_top_enum_full(mut p: Parser, is_pub: bool, is_copy: bool, mod_id: i64) {
+    let tok = p_expect(mut p, TK_ENUM, "'enum'")
+    let ntok = p_expect(mut p, TK_IDENT, "enum name")
+    let tparams = p_parse_generic_params(mut p)
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut variants: Vec<str> = Vec.new()
+    let mut variant_arities: Vec<i64> = Vec.new()
+    let mut variant_types: Vec<str> = Vec.new()
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        let vtok = p_expect(mut p, TK_IDENT, "variant name")
+        variants.push(vtok.text)
+        let mut arity: i64 = 0
+        if p_peek(p).kind == TK_LPAREN {
+            p_advance(mut p)
+            while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                let inner_start = p.pos
+                let fty = parse_type(mut p)
+                variant_types.push(fty)
+                arity += 1
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == inner_start {
+                    let _ = p_advance(mut p)
+                }
+            }
+            let _ = p_expect(mut p, TK_RPAREN, "')'")
+        } else if p_peek(p).kind == TK_LBRACE {
+            p_advance(mut p)
+            let mut bdepth = 1
+            while p_peek(p).kind != TK_EOF && bdepth > 0 invariant { bdepth >= 0 } {
+                let t = p_advance(mut p)
+                if t.kind == TK_LBRACE { bdepth += 1 }
+                else if t.kind == TK_RBRACE { bdepth -= 1 }
+            }
+        }
+        variant_arities.push(arity)
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    p.prog.enums.push(EnumDecl {
+        name: ntok.text,
+        variants: variants,
+        variant_arities: variant_arities,
+        variant_types: variant_types,
+        is_pub: is_pub,
+        is_copy: is_copy,
+        type_params: tparams,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_enum(mut p: Parser) {
+    parse_top_enum_full(mut p, true, false, 0)
+}
+
+pub fn parse_top_use(mut p: Parser) {
+    let tok = p_expect(mut p, TK_USE, "'use'")
+    let mut segments: Vec<str> = Vec.new()
+    let mut items: Vec<str> = Vec.new()
+    let mut alias = ""
+
+    let first = p_expect(mut p, TK_IDENT, "module path segment")
+    segments.push(first.text)
+
+    while p_peek(p).kind == TK_DOT || p_peek(p).kind == TK_COLONCOLON {
+        p_advance(mut p)
+        if p_peek(p).kind == TK_STAR {
+            p_advance(mut p)
+            items.push("*")
+            break
+        } else if p_peek(p).kind == TK_LBRACE {
+            p_advance(mut p)
+            while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                let it = p_expect(mut p, TK_IDENT, "imported item name")
+                items.push(it.text)
+                if p_peek(p).kind == TK_AS {
+                    p_advance(mut p)
+                    let _ = p_expect(mut p, TK_IDENT, "import alias")
+                }
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+            }
+            p_expect(mut p, TK_RBRACE, "'}'")
+            break
+        } else {
+            let seg = p_expect(mut p, TK_IDENT, "module path segment")
+            segments.push(seg.text)
+        }
+    }
+
+    if p_peek(p).kind == TK_AS {
+        p_advance(mut p)
+        let al = p_expect(mut p, TK_IDENT, "module alias")
+        alias = al.text
+    }
+
+    if p_peek(p).kind == TK_SEMI {
+        p_advance(mut p)
+    }
+
+    p.prog.uses.push(UseDecl {
+        segments: segments,
+        items: items,
+        alias: alias,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_fn_full(
+    mut p: Parser,
+    is_sanctuary: bool,
+    is_pub: bool,
+    is_export: bool,
+    is_inline: bool,
+    is_cold: bool,
+    section_name: str,
+    is_naked: bool,
+    fn_align: i64,
+    impl_target: str,
+    impl_covenant: str,
+    impl_tparams: Vec<str>,
+    mod_id: i64,
+) {
+    let tok = p_expect(mut p, TK_FN, "'fn'")
+    let ntok = p_expect(mut p, TK_IDENT, "function name")
+    let mut tparams = impl_tparams.clone()
+    let fn_tparams = p_parse_generic_params(mut p)
+    let ftc = fn_tparams.len().to_i64()
+    let mut fti = 0
+    while fti < ftc invariant { fti >= 0 && fti <= ftc } {
+        if !vec_contains_str(tparams, fn_tparams[fti]) {
+            tparams.push(fn_tparams[fti])
+        }
+        fti += 1
+    }
+    p_expect(mut p, TK_LPAREN, "'('")
+    let mut params: Vec<ParamDecl> = Vec.new()
+    while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        let mut is_mut = false
+        let mut is_move = false
+        if p_peek(p).kind == TK_MUT {
+            p_advance(mut p)
+            is_mut = true
+        } else if p_peek(p).kind == TK_MOVE {
+            p_advance(mut p)
+            is_move = true
+        } else if p_peek(p).kind == TK_VIEW {
+            p_advance(mut p)
+        }
+        let ptok = p_expect(mut p, TK_IDENT, "parameter name")
+        let mut pty = ""
+        if ptok.text == "self" && !impl_target.is_empty() && p_peek(p).kind != TK_COLON {
+            pty = impl_target.clone()
+        } else {
+            p_expect(mut p, TK_COLON, "':'")
+            pty = parse_type(mut p)
+            if pty == "Self" && !impl_target.is_empty() {
+                pty = impl_target.clone()
+            }
+        }
+        params.push(ParamDecl {
+            name: ptok.text,
+            ty_name: pty,
+            is_mut: is_mut,
+            is_move: is_move,
+        })
+        if p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+        } else {
+            break
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RPAREN, "')'")
+
+    let mut ret_ty = "()"
+    if p_peek(p).kind == TK_ARROW {
+        p_advance(mut p)
+        ret_ty = parse_type(mut p)
+        if ret_ty == "Self" && !impl_target.is_empty() {
+            ret_ty = impl_target.clone()
+        }
+    }
+
+    let mut needs_list: Vec<str> = Vec.new()
+    let mut fails_list: Vec<str> = Vec.new()
+    let mut req_exprs: Vec<i64> = Vec.new()
+    let mut ens_exprs: Vec<i64> = Vec.new()
+    let mut ens_binders: Vec<str> = Vec.new()
+
+    while true {
+        let k = p_peek(p).kind
+        if k == TK_NEEDS {
+            p_advance(mut p)
+            let items = parse_ident_brace_list(mut p)
+            let in_len = items.len().to_i64()
+            let mut j = 0
+            while j < in_len invariant { j >= 0 && j <= in_len } {
+                needs_list.push(items[j])
+                j += 1
+            }
+        } else if k == TK_FAILS {
+            p_advance(mut p)
+            let items = parse_ident_brace_list(mut p)
+            let in_len = items.len().to_i64()
+            let mut j = 0
+            while j < in_len invariant { j >= 0 && j <= in_len } {
+                fails_list.push(items[j])
+                j += 1
+            }
+        } else if k == TK_REQUIRES {
+            p_advance(mut p)
+            p_expect(mut p, TK_LBRACE, "'{'")
+            let saved_nsl = p.no_struct_lit
+            let saved_imp = p.allow_implies
+            p.no_struct_lit = true
+            p.allow_implies = true
+            while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                let start_pos = p.pos
+                let pred = parse_expr(mut p)
+                req_exprs.push(pred)
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == start_pos {
+                    let _ = p_advance(mut p)
+                }
+            }
+            p.no_struct_lit = saved_nsl
+            p.allow_implies = saved_imp
+            let _ = p_expect(mut p, TK_RBRACE, "'}'")
+        } else if k == TK_ENSURES {
+            p_advance(mut p)
+            p_expect(mut p, TK_LBRACE, "'{'")
+            let mut cur_binder = ""
+            let saved_nsl = p.no_struct_lit
+            let saved_imp = p.allow_implies
+            p.no_struct_lit = true
+            p.allow_implies = true
+            while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                let start_pos = p.pos
+                if p_peek(p).kind == TK_IDENT && p_peek_at(p, 1).kind == TK_FATARROW {
+                    cur_binder = p_advance(mut p).text
+                    let _ = p_advance(mut p)
+                }
+                let pred = parse_expr(mut p)
+                ens_exprs.push(pred)
+                ens_binders.push(cur_binder.clone())
+                if p_peek(p).kind == TK_COMMA {
+                    let _ = p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == start_pos {
+                    let _ = p_advance(mut p)
+                }
+            }
+            p.no_struct_lit = saved_nsl
+            p.allow_implies = saved_imp
+            let _ = p_expect(mut p, TK_RBRACE, "'}'")
+        } else {
+            break
+        }
+    }
+
+    let mut body_stmts: Vec<i64> = Vec.new()
+    let mut tail_expr: i64 = -1
+    if p_peek(p).kind == TK_LBRACE {
+        let blk_id = parse_block_expr(mut p)
+        let blk = p.prog.exprs[blk_id]
+        body_stmts = blk.args
+        tail_expr = blk.left
+    } else if p_peek(p).kind == TK_SEMI {
+        p_advance(mut p)
+    }
+
+    let full_name = if impl_target.is_empty() { ntok.text } else { impl_target + "::" + ntok.text }
+    p.prog.fns.push(FnDecl {
+        name: full_name,
+        params: params,
+        ret_ty: ret_ty,
+        is_sanctuary: is_sanctuary,
+        is_pub: is_pub,
+        is_export: is_export,
+        is_extern: false,
+        is_inline: is_inline,
+        is_cold: is_cold,
+        section_name: section_name.clone(),
+        is_naked: is_naked,
+        fn_align: fn_align,
+        type_params: tparams,
+        impl_target: impl_target.clone(),
+        impl_covenant: impl_covenant.clone(),
+        module_id: mod_id,
+        needs_list: needs_list,
+        fails_list: fails_list,
+        requires_exprs: req_exprs,
+        ensures_exprs: ens_exprs,
+        ensures_binders: ens_binders,
+        body: body_stmts,
+        tail_expr: tail_expr,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_fn(mut p: Parser, is_sanctuary: bool, is_pub: bool) {
+    let empty_tp: Vec<str> = Vec.new()
+    parse_top_fn_full(mut p, is_sanctuary, is_pub, false, false, false, "", false, 0, "", "", empty_tp, 0)
+}
+
+pub fn parse_top_impl(mut p: Parser, mod_id: i64) {
+    let _ = p_expect(mut p, TK_IMPL, "'impl'")
+    let impl_tparams = p_parse_generic_params(mut p)
+    let first_ty = parse_type(mut p)
+    let mut target_ty = first_ty.clone()
+    let mut impl_covenant = ""
+    if p_peek(p).kind == TK_FOR {
+        p_advance(mut p)
+        impl_covenant = str_base_type_name(first_ty)
+        target_ty = parse_type(mut p)
+    }
+    let target_base = str_base_type_name(target_ty)
+    p_expect(mut p, TK_LBRACE, "'{'")
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+            continue
+        }
+        let mut is_sanctuary = false
+        let mut is_export = false
+        let mut is_inline = false
+        let mut is_cold = false
+        let mut section_name = ""
+        let mut is_naked = false
+        let mut fn_align: i64 = 0
+        while p_peek(p).kind == TK_AT {
+            p_advance(mut p)
+            let attr = p_advance(mut p)
+            if attr.text == "sanctuary" { is_sanctuary = true }
+            else if attr.text == "export" { is_export = true }
+            else if attr.text == "inline" { is_inline = true }
+            else if attr.text == "cold" { is_cold = true }
+            else if attr.text == "naked" { is_naked = true }
+            if p_peek(p).kind == TK_LPAREN {
+                p_advance(mut p)
+                let mut depth = 1
+                let mut align_neg = false
+                let mut align_got = false
+                let mut align_bad = false
+                let mut align_val: i64 = 0
+                let mut sec_cnt: i64 = 0
+                let mut sec_bad = false
+                while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+                    let t = p_advance(mut p)
+                    if attr.text == "section" {
+                        if t.kind == TK_STR && depth == 1 && sec_cnt == 0 {
+                            section_name = t.text
+                            sec_cnt = 1
+                        } else if !(t.kind == TK_RPAREN && depth == 1) {
+                            sec_bad = true
+                        }
+                    } else if attr.text == "align" || attr.text == "align_fn" {
+                        if t.kind == TK_MINUS {
+                            align_neg = true
+                        } else if t.kind == TK_INT {
+                            align_val = if align_neg { -t.ival } else { t.ival }
+                            align_got = true
+                            align_neg = false
+                        } else if t.kind != TK_RPAREN && t.kind != TK_LPAREN {
+                            align_bad = true
+                        }
+                    }
+                    if t.kind == TK_LPAREN { depth += 1 }
+                    else if t.kind == TK_RPAREN { depth -= 1 }
+                }
+                if attr.text == "section" {
+                    if sec_bad || sec_cnt != 1 || section_name.is_empty() || !is_valid_section_name(section_name) {
+                        p_error(mut p, "@section requires a single non-empty printable section name string without control characters", attr.line)
+                        section_name = ""
+                    }
+                }
+                if attr.text == "align" || attr.text == "align_fn" {
+                    if !align_got || align_bad || align_val <= 0 || align_val > 536870912 || (align_val & (align_val - 1)) != 0 {
+                        p_error(mut p, "@" + attr.text + " requires a positive power-of-two integer alignment", attr.line)
+                    } else {
+                        fn_align = align_val
+                    }
+                }
+            } else if attr.text == "align" || attr.text == "align_fn" {
+                p_error(mut p, "@" + attr.text + " requires a positive power-of-two integer alignment argument", attr.line)
+            }
+        }
+        if p_peek(p).kind == TK_RBRACE || p_peek(p).kind == TK_EOF {
+            break
+        }
+        let mut is_pub = false
+        if p_peek(p).kind == TK_PUB {
+            p_advance(mut p)
+            is_pub = true
+        } else if p_peek(p).kind == TK_PRIV {
+            p_advance(mut p)
+        }
+        if p_peek(p).kind == TK_TYPE {
+            p_advance(mut p)
+            let _ = p_expect(mut p, TK_IDENT, "associated type name")
+            p_expect(mut p, TK_EQ, "'='")
+            let _ = parse_type(mut p)
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+        } else if p_peek(p).kind == TK_FN {
+            parse_top_fn_full(mut p, is_sanctuary, is_pub, is_export, is_inline, is_cold, section_name, is_naked, fn_align, target_base.clone(), impl_covenant.clone(), impl_tparams.clone(), mod_id)
+        } else {
+            let bad = p_advance(mut p)
+            p_error(mut p, "expected 'fn' or 'type' in impl block, found '" + bad.text + "'", bad.line)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+}
+
+pub fn parse_top_office(mut p: Parser, is_pub: bool, mod_id: i64) {
+    let tok = p_expect(mut p, TK_OFFICE, "'office'")
+    let ntok = p_expect(mut p, TK_IDENT, "office name")
+    p_skip_generic_params(mut p)
+    if p_peek(p).kind == TK_IDENT && p_peek(p).text == "default" {
+        p_advance(mut p)
+        let _ = p_expect(mut p, TK_IDENT, "default steward name")
+    }
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut m_names: Vec<str> = Vec.new()
+    let mut m_rets: Vec<str> = Vec.new()
+    let mut m_pcnts: Vec<i64> = Vec.new()
+    let mut m_fstart: Vec<i64> = Vec.new()
+    let mut m_fcnt: Vec<i64> = Vec.new()
+    let mut m_fflat: Vec<str> = Vec.new()
+
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_SEMI || p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+            continue
+        }
+        while p_peek(p).kind == TK_AT {
+            p_advance(mut p)
+            let _ = p_advance(mut p)
+            if p_peek(p).kind == TK_LPAREN {
+                p_advance(mut p)
+                let mut depth = 1
+                while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+                    let t = p_advance(mut p)
+                    if t.kind == TK_LPAREN { depth += 1 }
+                    else if t.kind == TK_RPAREN { depth -= 1 }
+                }
+            }
+        }
+        if p_peek(p).kind == TK_PUB || p_peek(p).kind == TK_PRIV {
+            p_advance(mut p)
+        }
+        if p_peek(p).kind == TK_FN {
+            p_advance(mut p)
+            let mtok = p_expect(mut p, TK_IDENT, "office method name")
+            p_skip_generic_params(mut p)
+            p_expect(mut p, TK_LPAREN, "'('")
+            let mut pcnt: i64 = 0
+            while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                let ps = p.pos
+                if p_peek(p).kind == TK_MUT || p_peek(p).kind == TK_MOVE || p_peek(p).kind == TK_VIEW {
+                    p_advance(mut p)
+                }
+                let pt = p_expect(mut p, TK_IDENT, "parameter name")
+                if pt.text != "self" || p_peek(p).kind == TK_COLON {
+                    p_expect(mut p, TK_COLON, "':'")
+                    let _ = parse_type(mut p)
+                }
+                pcnt += 1
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == ps { p_advance(mut p) }
+            }
+            p_expect(mut p, TK_RPAREN, "')'")
+            let mut rty = "()"
+            if p_peek(p).kind == TK_ARROW {
+                p_advance(mut p)
+                rty = parse_type(mut p)
+            }
+            let fstart = m_fflat.len().to_i64()
+            let mut fcnt: i64 = 0
+            while p_peek(p).kind == TK_NEEDS || p_peek(p).kind == TK_FAILS {
+                let ek = p_advance(mut p).kind
+                let items = parse_ident_brace_list(mut p)
+                if ek == TK_FAILS {
+                    let il = items.len().to_i64()
+                    let mut ii = 0
+                    while ii < il invariant { ii >= 0 && ii <= il } {
+                        m_fflat.push(items[ii])
+                        fcnt += 1
+                        ii += 1
+                    }
+                }
+            }
+            if p_peek(p).kind == TK_LBRACE {
+                let _ = parse_block_expr(mut p)
+            } else if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            m_names.push(mtok.text)
+            m_rets.push(rty)
+            m_pcnts.push(pcnt)
+            m_fstart.push(fstart)
+            m_fcnt.push(fcnt)
+        } else {
+            let bad = p_advance(mut p)
+            p_error(mut p, "expected 'fn' in office block, found '" + bad.text + "'", bad.line)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    p.prog.offices.push(OfficeDecl {
+        name: ntok.text,
+        method_names: m_names,
+        method_ret_tys: m_rets,
+        method_param_counts: m_pcnts,
+        method_fail_start: m_fstart,
+        method_fail_count: m_fcnt,
+        method_fails_flat: m_fflat,
+        is_pub: is_pub,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_effect(mut p: Parser, is_pub: bool, mod_id: i64) {
+    let tok = p_expect(mut p, TK_EFFECT, "'effect'")
+    let ntok = p_expect(mut p, TK_IDENT, "effect name")
+    p_skip_generic_params(mut p)
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut op_names: Vec<str> = Vec.new()
+    let mut op_rets: Vec<str> = Vec.new()
+    let mut op_pstart: Vec<i64> = Vec.new()
+    let mut op_pcount: Vec<i64> = Vec.new()
+    let mut op_ptys: Vec<str> = Vec.new()
+
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_SEMI || p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+            continue
+        }
+        if p_peek(p).kind == TK_PUB || p_peek(p).kind == TK_PRIV {
+            p_advance(mut p)
+        }
+        if p_peek(p).kind == TK_FN {
+            p_advance(mut p)
+            let mtok = p_expect(mut p, TK_IDENT, "effect operation name")
+            p_skip_generic_params(mut p)
+            p_expect(mut p, TK_LPAREN, "'('")
+            let pstart = op_ptys.len().to_i64()
+            let mut pcnt: i64 = 0
+            while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+                let ps = p.pos
+                if p_peek(p).kind == TK_MUT || p_peek(p).kind == TK_MOVE || p_peek(p).kind == TK_VIEW {
+                    p_advance(mut p)
+                }
+                let _pt = p_expect(mut p, TK_IDENT, "parameter name")
+                p_expect(mut p, TK_COLON, "':'")
+                let pty = parse_type(mut p)
+                op_ptys.push(pty)
+                pcnt += 1
+                if p_peek(p).kind == TK_COMMA {
+                    p_advance(mut p)
+                } else {
+                    break
+                }
+                if p.pos == ps { p_advance(mut p) }
+            }
+            p_expect(mut p, TK_RPAREN, "')'")
+            let mut rty = "()"
+            if p_peek(p).kind == TK_ARROW {
+                p_advance(mut p)
+                rty = parse_type(mut p)
+            }
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            op_names.push(mtok.text)
+            op_rets.push(rty)
+            op_pstart.push(pstart)
+            op_pcount.push(pcnt)
+        } else {
+            let bad = p_advance(mut p)
+            p_error(mut p, "expected 'fn' in effect block, found '" + bad.text + "'", bad.line)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+    p.prog.effects.push(EffectDecl {
+        name: ntok.text,
+        op_names: op_names,
+        op_ret_tys: op_rets,
+        op_param_start: op_pstart,
+        op_param_count: op_pcount,
+        op_param_tys: op_ptys,
+        is_pub: is_pub,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_steward(mut p: Parser, is_pub: bool, mod_id: i64) {
+    let tok = p_expect(mut p, TK_STEWARD, "'steward'")
+    let ntok = p_expect(mut p, TK_IDENT, "steward name")
+    p_skip_generic_params(mut p)
+    // Optional steward constructor params
+    if p_peek(p).kind == TK_LPAREN {
+        p_advance(mut p)
+        let mut depth = 1
+        while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+            let t = p_advance(mut p)
+            if t.kind == TK_LPAREN { depth += 1 }
+            else if t.kind == TK_RPAREN { depth -= 1 }
+        }
+    }
+    let mut office_name = ""
+    if p_peek(p).kind == TK_FOR {
+        p_advance(mut p)
+        office_name = str_base_type_name(parse_type(mut p))
+    }
+    let mut needs_list: Vec<str> = Vec.new()
+    let mut fails_list: Vec<str> = Vec.new()
+    while p_peek(p).kind == TK_NEEDS || p_peek(p).kind == TK_FAILS {
+        let ek = p_advance(mut p).kind
+        let items = parse_ident_brace_list(mut p)
+        let il = items.len().to_i64()
+        let mut ii = 0
+        while ii < il invariant { ii >= 0 && ii <= il } {
+            if ek == TK_NEEDS { needs_list.push(items[ii]) }
+            else { fails_list.push(items[ii]) }
+            ii += 1
+        }
+    }
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let st_target = "__steward_" + ntok.text
+    let empty_tp: Vec<str> = Vec.new()
+    let before_fns = p.prog.fns.len().to_i64()
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_SEMI {
+            p_advance(mut p)
+            continue
+        }
+        let mut is_sanc = false
+        while p_peek(p).kind == TK_AT {
+            p_advance(mut p)
+            let attr = p_advance(mut p)
+            if attr.text == "sanctuary" { is_sanc = true }
+            if p_peek(p).kind == TK_LPAREN {
+                p_advance(mut p)
+                let mut depth = 1
+                while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+                    let t = p_advance(mut p)
+                    if t.kind == TK_LPAREN { depth += 1 }
+                    else if t.kind == TK_RPAREN { depth -= 1 }
+                }
+            }
+        }
+        let mut m_pub = false
+        if p_peek(p).kind == TK_PUB {
+            p_advance(mut p)
+            m_pub = true
+        } else if p_peek(p).kind == TK_PRIV {
+            p_advance(mut p)
+        }
+        if p_peek(p).kind == TK_FN {
+            parse_top_fn_full(mut p, is_sanc, m_pub, false, false, false, "", false, 0, st_target.clone(), "", empty_tp.clone(), mod_id)
+        } else if p_peek(p).kind == TK_RBRACE {
+            break
+        } else {
+            let bad = p_advance(mut p)
+            p_error(mut p, "expected 'fn' in steward block, found '" + bad.text + "'", bad.line)
+        }
+        if p.pos == start_pos {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+
+    // Propagate steward-level `needs` and `fails` into steward methods
+    let after_fns = p.prog.fns.len().to_i64()
+    let mut fi = before_fns
+    while fi < after_fns invariant { fi >= before_fns && fi <= after_fns } {
+        let nl = needs_list.len().to_i64()
+        let mut ni = 0
+        while ni < nl invariant { ni >= 0 && ni <= nl } {
+            if !vec_contains_str(p.prog.fns[fi].needs_list, needs_list[ni]) {
+                p.prog.fns[fi].needs_list.push(needs_list[ni])
+            }
+            ni += 1
+        }
+        let fl = fails_list.len().to_i64()
+        let mut f_i = 0
+        while f_i < fl invariant { f_i >= 0 && f_i <= fl } {
+            if !vec_contains_str(p.prog.fns[fi].fails_list, fails_list[f_i]) {
+                p.prog.fns[fi].fails_list.push(fails_list[f_i])
+            }
+            f_i += 1
+        }
+        fi += 1
+    }
+
+    p.prog.stewards.push(StewardDecl {
+        name: ntok.text,
+        office_name: office_name,
+        needs_list: needs_list,
+        fails_list: fails_list,
+        is_pub: is_pub,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_covenant(mut p: Parser) {
+    let _ = p_expect(mut p, TK_COVENANT, "'covenant'")
+    let _ = p_expect(mut p, TK_IDENT, "covenant name")
+    p_skip_generic_params(mut p)
+    // Optional `: Super1 + Super2`
+    if p_peek(p).kind == TK_COLON {
+        p_advance(mut p)
+        while p_peek(p).kind != TK_LBRACE && p_peek(p).kind != TK_EOF {
+            p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_LBRACE, "'{'")
+    let mut depth = 1
+    while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+        let t = p_advance(mut p)
+        if t.kind == TK_LBRACE { depth += 1 }
+        else if t.kind == TK_RBRACE { depth -= 1 }
+    }
+}
+
+pub fn parse_top_bundle(mut p: Parser, is_pub: bool, mod_id: i64) {
+    let tok = p_expect(mut p, TK_BUNDLE, "'bundle'")
+    let ntok = p_expect(mut p, TK_IDENT, "bundle name")
+    p_expect(mut p, TK_EQ, "'='")
+    let members = parse_ident_brace_list(mut p)
+    if p_peek(p).kind == TK_SEMI {
+        p_advance(mut p)
+    }
+    p.prog.bundles.push(BundleDecl {
+        name: ntok.text,
+        members: members,
+        is_pub: is_pub,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_verify(mut p: Parser, mod_name: str) {
+    let tok = p_expect(mut p, TK_VERIFY, "'verify'")
+    let name_tok = p_expect(mut p, TK_STR, "verify model name string")
+    p_expect(mut p, TK_LBRACE, "'{'")
+
+    let mut states: Vec<VerifyStateDecl> = Vec.new()
+    let mut actions: Vec<VerifyActionDecl> = Vec.new()
+    let mut invariants: Vec<i64> = Vec.new()
+    let mut max_states: i64 = 10000
+
+    while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+        let start_pos = p.pos
+        if p_peek(p).kind == TK_SEMI || p_peek(p).kind == TK_COMMA {
+            p_advance(mut p)
+            continue
+        }
+        let cur = p_peek(p)
+        if cur.kind == TK_IDENT && cur.text == "state" {
+            p_advance(mut p)
+            let sname = p_expect(mut p, TK_IDENT, "state variable name")
+            p_expect(mut p, TK_COLON, "':'")
+            let sty = parse_type(mut p)
+            p_expect(mut p, TK_EQ, "'='")
+            let init_e = parse_expr(mut p)
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+            states.push(VerifyStateDecl {
+                name: sname.text,
+                ty_name: sty,
+                init_expr: init_e,
+                line: cur.line,
+            })
+        } else if cur.kind == TK_IDENT && cur.text == "action" {
+            p_advance(mut p)
+            let aname = p_expect(mut p, TK_IDENT, "action name")
+            let mut guard_e: i64 = -1
+            if p_peek(p).kind == TK_IDENT && p_peek(p).text == "when" {
+                p_advance(mut p)
+                let saved_nsl = p.no_struct_lit
+                let saved_imp = p.allow_implies
+                p.no_struct_lit = true
+                p.allow_implies = true
+                guard_e = parse_expr(mut p)
+                p.no_struct_lit = saved_nsl
+                p.allow_implies = saved_imp
+            }
+            let body_e = parse_block_expr(mut p)
+            actions.push(VerifyActionDecl {
+                name: aname.text,
+                guard_expr: guard_e,
+                body_expr: body_e,
+                line: cur.line,
+            })
+        } else if cur.kind == TK_INVARIANT {
+            p_advance(mut p)
+            let saved_imp = p.allow_implies
+            p.allow_implies = true
+            if p_peek(p).kind == TK_LBRACE {
+                let _ = p_advance(mut p)
+                while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                    let inv_start = p.pos
+                    invariants.push(parse_expr(mut p))
+                    if p_peek(p).kind == TK_COMMA || p_peek(p).kind == TK_SEMI {
+                        let _ = p_advance(mut p)
+                    } else if p_peek(p).kind != TK_RBRACE {
+                        let prev_ln = p_peek_at(p, -1).line
+                        if p_peek(p).line == prev_ln {
+                            break
+                        }
+                    }
+                    if p.pos == inv_start {
+                        let _ = p_advance(mut p)
+                    }
+                }
+                let _ = p_expect(mut p, TK_RBRACE, "'}'")
+            } else {
+                invariants.push(parse_expr(mut p))
+                if p_peek(p).kind == TK_SEMI {
+                    let _ = p_advance(mut p)
+                }
+            }
+            p.allow_implies = saved_imp
+        } else if cur.kind == TK_IDENT && cur.text == "max_states" {
+            let _ = p_advance(mut p)
+            if p_peek(p).kind == TK_COLON || p_peek(p).kind == TK_EQ {
+                let _ = p_advance(mut p)
+            } else {
+                p_error(mut p, "expected '=' or ':' after max_states", cur.line)
+            }
+            let ntok = p_expect(mut p, TK_INT, "integer literal for max_states")
+            if ntok.ival > 0 {
+                max_states = ntok.ival
+            }
+            if p_peek(p).kind == TK_SEMI {
+                let _ = p_advance(mut p)
+            }
+        } else {
+            let bad = p_advance(mut p)
+            p_error(mut p, "unexpected token '" + bad.text + "' in verify block", bad.line)
+        }
+        if p.pos == start_pos {
+            let _ = p_advance(mut p)
+        }
+    }
+    p_expect(mut p, TK_RBRACE, "'}'")
+
+    p.prog.verifies.push(VerifyDecl {
+        name: name_tok.text,
+        module_name: mod_name.clone(),
+        states: states,
+        actions: actions,
+        invariants: invariants,
+        max_states: max_states,
+        line: tok.line,
+    })
+}
+
+pub fn parse_top_test(mut p: Parser, mod_id: i64) {
+    let tok = p_expect(mut p, TK_TEST, "'test'")
+    let name_tok = p_expect(mut p, TK_STR, "test name string")
+    // Optional property test parameters: (seed: u64, mut rng: Tape)
+    let mut params: Vec<ParamDecl> = Vec.new()
+    if p_peek(p).kind == TK_LPAREN {
+        p_advance(mut p)
+        while p_peek(p).kind != TK_RPAREN && p_peek(p).kind != TK_EOF {
+            let start_pos = p.pos
+            let mut is_mut = false
+            let mut is_move = false
+            if p_peek(p).kind == TK_MUT {
+                p_advance(mut p)
+                is_mut = true
+            } else if p_peek(p).kind == TK_MOVE {
+                p_advance(mut p)
+                is_move = true
+            } else if p_peek(p).kind == TK_VIEW {
+                p_advance(mut p)
+            }
+            let ptok = p_expect(mut p, TK_IDENT, "test parameter name")
+            p_expect(mut p, TK_COLON, "':'")
+            let pty = parse_type(mut p)
+            params.push(ParamDecl {
+                name: ptok.text,
+                ty_name: pty,
+                is_mut: is_mut,
+                is_move: is_move,
+            })
+            if p_peek(p).kind == TK_COMMA {
+                p_advance(mut p)
+            } else {
+                break
+            }
+            if p.pos == start_pos {
+                p_advance(mut p)
+            }
+        }
+        p_expect(mut p, TK_RPAREN, "')'")
+    }
+    let blk_id = parse_block_expr(mut p)
+    let blk = p.prog.exprs[blk_id]
+    let mut tbody = blk.args.clone()
+    if blk.left >= 0 {
+        let mut tst = make_stmt(SK_EXPR, tok.line)
+        tst.expr = blk.left
+        tbody.push(p_add_stmt(mut p, move tst))
+    }
+    p.prog.tests.push(TestDecl {
+        name: name_tok.text,
+        params: params,
+        body: tbody,
+        module_id: mod_id,
+        line: tok.line,
+    })
+}
+
+@sanctuary
+pub fn parse_source_into_mod(src: str, base: Program, mod_id: i64, mod_name: str) -> Program {
+    let toks = lex(src)
+    let mut p = Parser {
+        tokens: toks,
+        pos: 0,
+        len: 0,
+        no_struct_lit: false,
+        allow_implies: false,
+        prog: base.clone(),
+    }
+    p.len = p.tokens.len().to_i64()
+
+    // Surface any lexer errors first
+    let mut li = 0
+    while li < p.len invariant { li >= 0 && li <= p.len } {
+        let lt = p.tokens[li]
+        if lt.kind == TK_ERROR {
+            p.prog.errors.push("lex error (line " + lt.line.to_str() + "): " + lt.text)
+        }
+        li += 1
+    }
+
+    while p_peek(p).kind != TK_EOF {
+        let mut is_sanctuary = false
+        let mut is_export = false
+        let mut is_inline = false
+        let mut is_cold = false
+        let mut is_copy = false
+        let mut is_repr_c = false
+        let mut is_packed = false
+        let mut is_naked = false
+        let mut attr_align: i64 = 0
+        let mut section_name = ""
+        let mut embed_bytes_path = ""
+        while p_peek(p).kind == TK_AT {
+            p_advance(mut p)
+            let attr = p_advance(mut p)
+            if attr.text == "sanctuary" {
+                is_sanctuary = true
+            } else if attr.text == "export" {
+                is_export = true
+            } else if attr.text == "inline" {
+                is_inline = true
+            } else if attr.text == "cold" {
+                is_cold = true
+            } else if attr.text == "packed" {
+                is_packed = true
+            } else if attr.text == "naked" {
+                is_naked = true
+            }
+            if p_peek(p).kind == TK_LPAREN {
+                p_advance(mut p)
+                let mut depth = 1
+                let mut in_repr_align = false
+                let mut align_neg = false
+                let mut align_got = false
+                let mut align_bad = false
+                let mut align_val: i64 = 0
+                let mut saw_repr_align = false
+                let mut sec_cnt: i64 = 0
+                let mut sec_bad = false
+                let mut emb_cnt: i64 = 0
+                let mut emb_bad = false
+                while p_peek(p).kind != TK_EOF && depth > 0 invariant { depth >= 0 } {
+                    let t = p_advance(mut p)
+                    if attr.text == "derive" && t.kind == TK_IDENT && t.text == "Copy" {
+                        is_copy = true
+                    } else if attr.text == "section" {
+                        if t.kind == TK_STR && depth == 1 && sec_cnt == 0 {
+                            section_name = t.text
+                            sec_cnt = 1
+                        } else if !(t.kind == TK_RPAREN && depth == 1) {
+                            sec_bad = true
+                        }
+                    } else if attr.text == "embed_bytes" {
+                        if t.kind == TK_STR && depth == 1 && emb_cnt == 0 {
+                            embed_bytes_path = t.text
+                            emb_cnt = 1
+                        } else if !(t.kind == TK_RPAREN && depth == 1) {
+                            emb_bad = true
+                        }
+                    } else if attr.text == "align" || attr.text == "align_fn" {
+                        if t.kind == TK_MINUS {
+                            align_neg = true
+                        } else if t.kind == TK_INT {
+                            align_val = if align_neg { -t.ival } else { t.ival }
+                            align_got = true
+                            align_neg = false
+                        } else if t.kind != TK_RPAREN && t.kind != TK_LPAREN {
+                            align_bad = true
+                        }
+                    } else if attr.text == "repr" {
+                        if t.kind == TK_IDENT && t.text == "C" {
+                            is_repr_c = true
+                        } else if t.kind == TK_IDENT && t.text == "packed" {
+                            is_packed = true
+                        } else if t.kind == TK_IDENT && t.text == "align" {
+                            in_repr_align = true
+                            saw_repr_align = true
+                        } else if in_repr_align {
+                            if t.kind == TK_MINUS {
+                                align_neg = true
+                            } else if t.kind == TK_INT {
+                                align_val = if align_neg { -t.ival } else { t.ival }
+                                align_got = true
+                                align_neg = false
+                                in_repr_align = false
+                            } else if t.kind == TK_RPAREN {
+                                in_repr_align = false
+                            } else if t.kind != TK_LPAREN {
+                                align_bad = true
+                            }
+                        }
+                    }
+                    if t.kind == TK_LPAREN { depth += 1 }
+                    else if t.kind == TK_RPAREN { depth -= 1 }
+                }
+                if attr.text == "section" {
+                    if sec_bad || sec_cnt != 1 || section_name.is_empty() || !is_valid_section_name(section_name) {
+                        p_error(mut p, "@section requires a single non-empty printable section name string without control characters", attr.line)
+                        section_name = ""
+                    }
+                }
+                if attr.text == "embed_bytes" {
+                    if emb_bad || emb_cnt != 1 || embed_bytes_path.is_empty() {
+                        p_error(mut p, "@embed_bytes requires a single non-empty string literal path argument", attr.line)
+                        embed_bytes_path = ""
+                    }
+                }
+                if attr.text == "align" || attr.text == "align_fn" || saw_repr_align {
+                    if !align_got || align_bad || align_val <= 0 || align_val > 536870912 || (align_val & (align_val - 1)) != 0 {
+                        p_error(mut p, "@" + attr.text + " requires a positive power-of-two integer alignment", attr.line)
+                    } else {
+                        attr_align = align_val
+                    }
+                }
+            } else if attr.text == "align" || attr.text == "align_fn" {
+                p_error(mut p, "@" + attr.text + " requires a positive power-of-two integer alignment argument", attr.line)
+            } else if attr.text == "section" || attr.text == "embed_bytes" {
+                p_error(mut p, "@" + attr.text + " requires a single string literal argument", attr.line)
+            }
+        }
+
+        let mut is_pub = false
+        if p_peek(p).kind == TK_PUB {
+            p_advance(mut p)
+            is_pub = true
+        } else if p_peek(p).kind == TK_PRIV {
+            p_advance(mut p)
+        }
+
+        let mut is_extern_decl = false
+        if p_peek(p).kind == TK_EXTERN {
+            p_advance(mut p)
+            is_extern_decl = true
+            if p_peek(p).kind == TK_STR {
+                p_advance(mut p)
+            }
+            if p_peek(p).kind == TK_LBRACE {
+                p_advance(mut p)
+                while p_peek(p).kind != TK_RBRACE && p_peek(p).kind != TK_EOF {
+                    let e_start = p.pos
+                    let mut e_sanc = is_sanctuary
+                    let mut e_pub = is_pub
+                    while p_peek(p).kind == TK_AT {
+                        p_advance(mut p)
+                        let at = p_expect(mut p, TK_IDENT, "attribute name")
+                        if at.text == "sanctuary" { e_sanc = true }
+                        if p_peek(p).kind == TK_LPAREN {
+                            p_advance(mut p)
+                            let mut d = 1
+                            while d > 0 && p_peek(p).kind != TK_EOF {
+                                let tt = p_advance(mut p)
+                                if tt.kind == TK_LPAREN { d += 1 }
+                                else if tt.kind == TK_RPAREN { d -= 1 }
+                            }
+                        }
+                    }
+                    if p_peek(p).kind == TK_PUB {
+                        p_advance(mut p)
+                        e_pub = true
+                    }
+                    if p_peek(p).kind == TK_FN {
+                        let empty_tp: Vec<str> = Vec.new()
+                        let before_n = p.prog.fns.len().to_i64()
+                        parse_top_fn_full(mut p, e_sanc, e_pub, false, false, false, "", false, 0, "", "", empty_tp, mod_id)
+                        if p.prog.fns.len().to_i64() > before_n {
+                            p.prog.fns[before_n].is_extern = true
+                        }
+                    } else if p_peek(p).kind == TK_SEMI {
+                        p_advance(mut p)
+                    } else if p.pos == e_start {
+                        p_advance(mut p)
+                    }
+                }
+                p_expect(mut p, TK_RBRACE, "'}'")
+                continue
+            }
+        }
+
+        let mut is_linear = false
+        if p_peek(p).kind == TK_LINEAR {
+            p_advance(mut p)
+            is_linear = true
+        }
+
+        let k = p_peek(p).kind
+        if k == TK_USE {
+            parse_top_use(mut p)
+        } else if k == TK_CONST {
+            parse_top_const_full(mut p, is_pub, embed_bytes_path, mod_id)
+        } else if k == TK_STRUCT {
+            parse_top_struct_full(mut p, is_pub, is_copy, is_linear, is_repr_c, is_packed, attr_align, mod_id)
+        } else if k == TK_ENUM {
+            parse_top_enum_full(mut p, is_pub, is_copy, mod_id)
+        } else if k == TK_FN {
+            let empty_tp: Vec<str> = Vec.new()
+            let before_n = p.prog.fns.len().to_i64()
+            parse_top_fn_full(mut p, is_sanctuary, is_pub, is_export, is_inline, is_cold, section_name, is_naked, attr_align, "", "", empty_tp, mod_id)
+            if is_extern_decl && p.prog.fns.len().to_i64() > before_n {
+                p.prog.fns[before_n].is_extern = true
+            }
+        } else if k == TK_IMPL {
+            parse_top_impl(mut p, mod_id)
+        } else if k == TK_OFFICE {
+            parse_top_office(mut p, is_pub, mod_id)
+        } else if k == TK_EFFECT {
+            parse_top_effect(mut p, is_pub, mod_id)
+        } else if k == TK_STEWARD {
+            parse_top_steward(mut p, is_pub, mod_id)
+        } else if k == TK_COVENANT {
+            parse_top_covenant(mut p)
+        } else if k == TK_BUNDLE {
+            parse_top_bundle(mut p, is_pub, mod_id)
+        } else if k == TK_VERIFY {
+            parse_top_verify(mut p, mod_name.clone())
+        } else if k == TK_TEST {
+            parse_top_test(mut p, mod_id)
+        } else if k == TK_TYPE {
+            p_advance(mut p)
+            let _ = p_expect(mut p, TK_IDENT, "type alias name")
+            p_skip_generic_params(mut p)
+            p_expect(mut p, TK_EQ, "'='")
+            let _ = parse_type(mut p)
+            if p_peek(p).kind == TK_SEMI {
+                p_advance(mut p)
+            }
+        } else if k == TK_EOF {
+            break
+        } else {
+            let bad = p_advance(mut p)
+            p_error(mut p, "unexpected top-level token '" + bad.text + "'", bad.line)
+        }
+    }
+
+    p.prog
+}
+
+@sanctuary
+pub fn parse_source_into(src: str, base: Program) -> Program {
+    parse_source_into_mod(src, base, 0, "")
+}
+
+@sanctuary
+pub fn parse_source(src: str) -> Program {
+    parse_source_into_mod(src, make_empty_program(), 0, "")
+}
+
+// ----------------------------------------------------------------------------
+// Multi-Module Private-Symbol Isolation (Deterministic AST Mangling)
+// ----------------------------------------------------------------------------
+
+@sanctuary
+pub fn rewrite_type_str_isolated(ty: str, old_tys: Vec<str>, new_tys: Vec<str>) -> str {
+    if old_tys.is_empty() || ty.is_empty() {
+        return ty.clone()
+    }
+    let chars = ty.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if is_alpha(chars[i]) {
+            let mut word = ""
+            while i < n && is_alnum(chars[i]) invariant { i >= 0 && i <= n } {
+                word.push_str(chars[i].to_str())
+                i += 1
+            }
+            let idx = vec_index_of_str(old_tys, word)
+            if idx >= 0 {
+                out.push_str(new_tys[idx])
+            } else {
+                out.push_str(word)
+            }
+        } else {
+            out.push_str(chars[i].to_str())
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn rewrite_isolated_expr(
+    mut prog: Program,
+    expr_id: i64,
+    old_vals: Vec<str>,
+    new_vals: Vec<str>,
+    old_tys: Vec<str>,
+    new_tys: Vec<str>,
+    mut shadows: Vec<str>,
+) {
+    if expr_id < 0 || expr_id >= prog.exprs.len().to_i64() {
+        return
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_IDENT {
+        if !vec_contains_str(shadows, e.sval) {
+            let vidx = vec_index_of_str(old_vals, e.sval)
+            if vidx >= 0 {
+                prog.exprs[expr_id].sval = new_vals[vidx]
+            } else {
+                let tidx = vec_index_of_str(old_tys, e.sval)
+                if tidx >= 0 {
+                    prog.exprs[expr_id].sval = new_tys[tidx]
+                }
+            }
+        }
+        return
+    }
+    if e.kind == EK_UNARY || e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_SANCTUARY || e.kind == EK_TRY_PROP || e.kind == EK_FAIL {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if e.kind == EK_ENTRUST {
+        if e.right >= 0 {
+            rewrite_isolated_expr(mut prog, e.right, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            rewrite_isolated_expr(mut prog, e.args[i], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            i += 1
+        }
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if e.kind == EK_CAST {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        prog.exprs[expr_id].sval = rewrite_type_str_isolated(e.sval, old_tys, new_tys)
+        return
+    }
+    if e.kind == EK_FIELD {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if e.kind == EK_BINARY || e.kind == EK_INDEX {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        rewrite_isolated_expr(mut prog, e.right, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if e.kind == EK_TRY_CATCH {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        let saved = shadows.len().to_i64()
+        if !e.sval.is_empty() && e.sval != "_" && e.sval != "IoError" {
+            shadows.push(e.sval.clone())
+        }
+        rewrite_isolated_expr(mut prog, e.right, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        while shadows.len().to_i64() > saved { let _ = shadows.pop() }
+        return
+    }
+    if e.kind == EK_PERFORM {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            rewrite_isolated_expr(mut prog, e.args[i], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_HANDLE {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        if e.right >= 0 {
+            let saved_r = shadows.len().to_i64()
+            if !e.sval.is_empty() && e.sval != "_" {
+                shadows.push(e.sval.clone())
+            }
+            rewrite_isolated_expr(mut prog, e.right, old_vals, new_vals, old_tys, new_tys, mut shadows)
+            while shadows.len().to_i64() > saved_r { let _ = shadows.pop() }
+        }
+        let ac = e.args.len().to_i64()
+        let mut ai = 0
+        while ai < ac invariant { ai >= 0 && ai <= ac } {
+            let arm = prog.handle_arms[e.args[ai]]
+            let saved_a = shadows.len().to_i64()
+            let pc = arm.param_names.len().to_i64()
+            let mut pi = 0
+            while pi < pc invariant { pi >= 0 && pi <= pc } {
+                if arm.param_names[pi] != "_" {
+                    shadows.push(arm.param_names[pi].clone())
+                }
+                pi += 1
+            }
+            if !arm.resume_name.is_empty() && arm.resume_name != "_" {
+                shadows.push(arm.resume_name.clone())
+            }
+            rewrite_isolated_expr(mut prog, arm.body, old_vals, new_vals, old_tys, new_tys, mut shadows)
+            while shadows.len().to_i64() > saved_a { let _ = shadows.pop() }
+            ai += 1
+        }
+        return
+    }
+    if e.kind == EK_IF {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        rewrite_isolated_expr(mut prog, e.right, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        if e.extra >= 0 {
+            rewrite_isolated_expr(mut prog, e.extra, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        return
+    }
+    if e.kind == EK_CALL || e.kind == EK_METHOD {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        if e.kind == EK_METHOD && !e.names.is_empty() {
+            let ncn = e.names.len().to_i64()
+            let mut ni = 0
+            while ni < ncn invariant { ni >= 0 && ni <= ncn } {
+                let rw = rewrite_type_str_isolated(e.names[ni], old_tys, new_tys)
+                prog.exprs[expr_id].names[ni] = rw
+                ni += 1
+            }
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            rewrite_isolated_expr(mut prog, e.args[i], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_STRUCT_LIT {
+        let tidx = vec_index_of_str(old_tys, e.sval)
+        if tidx >= 0 {
+            prog.exprs[expr_id].sval = new_tys[tidx]
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            rewrite_isolated_expr(mut prog, e.args[i], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_ARRAY_LIT || e.kind == EK_TUPLE {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            rewrite_isolated_expr(mut prog, e.args[i], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_IS {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        if e.right >= 0 && e.right < prog.match_arms.len().to_i64() {
+            let mut dummy_sh: Vec<str> = Vec.new()
+            rewrite_isolated_arm_pat(mut prog, e.right, old_tys, new_tys, mut dummy_sh)
+        }
+        return
+    }
+    if e.kind == EK_CLOSURE {
+        prog.exprs[expr_id].sval = rewrite_type_str_isolated(e.sval, old_tys, new_tys)
+        let saved = shadows.len().to_i64()
+        let pstart = e.left
+        let pcnt = e.extra
+        let mut pi = 0
+        while pi < pcnt invariant { pi >= 0 && pi <= pcnt } {
+            let pidx = pstart + pi
+            if pidx >= 0 && pidx < prog.closure_params.len().to_i64() {
+                let pt = prog.closure_params[pidx].ty_name.clone()
+                prog.closure_params[pidx].ty_name = rewrite_type_str_isolated(pt, old_tys, new_tys)
+                shadows.push(prog.closure_params[pidx].name.clone())
+            }
+            pi += 1
+        }
+        rewrite_isolated_expr(mut prog, e.right, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        while shadows.len().to_i64() > saved { let _ = shadows.pop() }
+        return
+    }
+    if e.kind == EK_LOOP {
+        let ic = e.args.len().to_i64()
+        let mut ii = 0
+        while ii < ic invariant { ii >= 0 && ii <= ic } {
+            rewrite_isolated_expr(mut prog, e.args[ii], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            ii += 1
+        }
+        let saved = shadows.len().to_i64()
+        let nc = e.names.len().to_i64()
+        let mut ni = 0
+        while ni < nc invariant { ni >= 0 && ni <= nc } {
+            shadows.push(e.names[ni].clone())
+            ni += 1
+        }
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        while shadows.len().to_i64() > saved { let _ = shadows.pop() }
+        return
+    }
+    if e.kind == EK_MATCH {
+        rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let aid = e.args[i]
+            let saved = shadows.len().to_i64()
+            rewrite_isolated_arm_pat(mut prog, aid, old_tys, new_tys, mut shadows)
+            let arm = prog.match_arms[aid]
+            if arm.guard >= 0 {
+                rewrite_isolated_expr(mut prog, arm.guard, old_vals, new_vals, old_tys, new_tys, mut shadows)
+            }
+            rewrite_isolated_expr(mut prog, arm.body, old_vals, new_vals, old_tys, new_tys, mut shadows)
+            while shadows.len().to_i64() > saved { let _ = shadows.pop() }
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_BLOCK {
+        let saved = shadows.len().to_i64()
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            rewrite_isolated_stmt(mut prog, e.args[i], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            i += 1
+        }
+        if e.left >= 0 {
+            rewrite_isolated_expr(mut prog, e.left, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        while shadows.len().to_i64() > saved { let _ = shadows.pop() }
+        return
+    }
+}
+
+pub fn rewrite_isolated_arm_pat(
+    mut prog: Program,
+    aid: i64,
+    old_tys: Vec<str>,
+    new_tys: Vec<str>,
+    mut shadows: Vec<str>,
+) {
+    if aid < 0 || aid >= prog.match_arms.len().to_i64() {
+        return
+    }
+    let arm = prog.match_arms[aid]
+    if (arm.pat_kind == PK_VARIANT || arm.pat_kind == PK_STRUCT) && !arm.enum_name.is_empty() {
+        let tidx = vec_index_of_str(old_tys, arm.enum_name)
+        if tidx >= 0 {
+            prog.match_arms[aid].enum_name = new_tys[tidx]
+        }
+    }
+    if arm.pat_kind == PK_BIND && arm.variant_name != "_" {
+        shadows.push(arm.variant_name.clone())
+    } else if arm.pat_kind == PK_VARIANT || arm.pat_kind == PK_STRUCT || arm.pat_kind == PK_TUPLE {
+        let bc = arm.bindings.len().to_i64()
+        let sc = arm.sub_pats.len().to_i64()
+        let mut bi = 0
+        while bi < bc invariant { bi >= 0 && bi <= bc } {
+            if bi < sc && arm.sub_pats[bi] >= 0 {
+                rewrite_isolated_arm_pat(mut prog, arm.sub_pats[bi], old_tys, new_tys, mut shadows)
+            } else if arm.bindings[bi] != "_" {
+                shadows.push(arm.bindings[bi].clone())
+            }
+            bi += 1
+        }
+    }
+}
+
+pub fn rewrite_isolated_stmt(
+    mut prog: Program,
+    stmt_id: i64,
+    old_vals: Vec<str>,
+    new_vals: Vec<str>,
+    old_tys: Vec<str>,
+    new_tys: Vec<str>,
+    mut shadows: Vec<str>,
+) {
+    if stmt_id < 0 || stmt_id >= prog.stmts.len().to_i64() {
+        return
+    }
+    let st = prog.stmts[stmt_id]
+    if st.kind == SK_LET {
+        if !st.ty_name.is_empty() {
+            prog.stmts[stmt_id].ty_name = rewrite_type_str_isolated(st.ty_name, old_tys, new_tys)
+        }
+        rewrite_isolated_expr(mut prog, st.expr, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        if st.target >= 0 {
+            rewrite_isolated_expr(mut prog, st.target, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        if st.extra_flag && !st.body.is_empty() {
+            rewrite_isolated_arm_pat(mut prog, st.body[0], old_tys, new_tys, mut shadows)
+        } else if st.name != "_" {
+            shadows.push(st.name.clone())
+        }
+        return
+    }
+    if st.kind == SK_ASSIGN {
+        rewrite_isolated_expr(mut prog, st.target, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        rewrite_isolated_expr(mut prog, st.expr, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if st.kind == SK_EXPR || st.kind == SK_ASSERT || st.kind == SK_RETURN || st.kind == SK_BREAK || st.kind == SK_DEFER {
+        if st.expr >= 0 {
+            rewrite_isolated_expr(mut prog, st.expr, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        return
+    }
+    if st.kind == SK_CONTINUE {
+        let cc = st.body.len().to_i64()
+        let mut ci = 0
+        while ci < cc invariant { ci >= 0 && ci <= cc } {
+            rewrite_isolated_expr(mut prog, st.body[ci], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            ci += 1
+        }
+        return
+    }
+    if st.kind == SK_WHILE {
+        rewrite_isolated_expr(mut prog, st.expr, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        let ic = st.body.len().to_i64()
+        let mut ii = 0
+        while ii < ic invariant { ii >= 0 && ii <= ic } {
+            rewrite_isolated_expr(mut prog, st.body[ii], old_vals, new_vals, old_tys, new_tys, mut shadows)
+            ii += 1
+        }
+        rewrite_isolated_expr(mut prog, st.target, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if st.kind == SK_ENTRUST {
+        if st.expr >= 0 {
+            rewrite_isolated_expr(mut prog, st.expr, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        } else {
+            rewrite_isolated_expr(mut prog, st.target, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        return
+    }
+    if st.kind == SK_LOOP || st.kind == SK_SANCTUARY {
+        rewrite_isolated_expr(mut prog, st.target, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        return
+    }
+    if st.kind == SK_FOR {
+        rewrite_isolated_expr(mut prog, st.expr, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        rewrite_isolated_expr(mut prog, st.target, old_vals, new_vals, old_tys, new_tys, mut shadows)
+        let saved = shadows.len().to_i64()
+        shadows.push(st.name.clone())
+        if !st.body.is_empty() {
+            rewrite_isolated_expr(mut prog, st.body[0], old_vals, new_vals, old_tys, new_tys, mut shadows)
+        }
+        while shadows.len().to_i64() > saved { let _ = shadows.pop() }
+        return
+    }
+}
+
+pub fn isolate_imported_module(
+    mut prog: Program,
+    mod_id: i64,
+    mod_name: str,
+    before_fns: i64,
+    before_structs: i64,
+    before_enums: i64,
+    before_consts: i64,
+    before_tests: i64,
+    before_verifies: i64,
+) {
+    let mut old_vals: Vec<str> = Vec.new()
+    let mut new_vals: Vec<str> = Vec.new()
+    let mut old_tys: Vec<str> = Vec.new()
+    let mut new_tys: Vec<str> = Vec.new()
+
+    let nf = prog.fns.len().to_i64()
+    let mut fi = before_fns
+    while fi < nf invariant { fi >= before_fns && fi <= nf } {
+        let fd = prog.fns[fi]
+        if fd.impl_target.is_empty() && !fd.is_extern && ((!fd.is_pub && !fd.is_export) || fd.name == "main") {
+            let mangled = "__m" + mod_id.to_str() + "_" + mod_name + "__" + fd.name
+            old_vals.push(fd.name.clone())
+            new_vals.push(mangled.clone())
+            prog.fns[fi].name = mangled
+        }
+        fi += 1
+    }
+
+    let nc = prog.consts.len().to_i64()
+    let mut ci = before_consts
+    while ci < nc invariant { ci >= before_consts && ci <= nc } {
+        let cd = prog.consts[ci]
+        if !cd.is_pub {
+            let mangled = "M" + mod_id.to_str() + "_" + mod_name + "__" + cd.name
+            old_vals.push(cd.name.clone())
+            new_vals.push(mangled.clone())
+            prog.consts[ci].name = mangled
+        }
+        ci += 1
+    }
+
+    let ns = prog.structs.len().to_i64()
+    let mut si = before_structs
+    while si < ns invariant { si >= before_structs && si <= ns } {
+        let sd = prog.structs[si]
+        if !sd.is_pub {
+            let mangled = "M" + mod_id.to_str() + "_" + mod_name + "__" + sd.name
+            old_tys.push(sd.name.clone())
+            new_tys.push(mangled.clone())
+            prog.structs[si].name = mangled
+        }
+        si += 1
+    }
+
+    let ne = prog.enums.len().to_i64()
+    let mut ei = before_enums
+    while ei < ne invariant { ei >= before_enums && ei <= ne } {
+        let ed = prog.enums[ei]
+        if !ed.is_pub {
+            let mangled = "M" + mod_id.to_str() + "_" + mod_name + "__" + ed.name
+            old_tys.push(ed.name.clone())
+            new_tys.push(mangled.clone())
+            prog.enums[ei].name = mangled
+        }
+        ei += 1
+    }
+
+    if old_vals.is_empty() && old_tys.is_empty() {
+        return
+    }
+
+    // Rewrite struct field types
+    let mut si2 = before_structs
+    while si2 < ns invariant { si2 >= before_structs && si2 <= ns } {
+        let fc = prog.structs[si2].field_types.len().to_i64()
+        let mut k = 0
+        while k < fc invariant { k >= 0 && k <= fc } {
+            let ft = prog.structs[si2].field_types[k]
+            prog.structs[si2].field_types[k] = rewrite_type_str_isolated(ft, old_tys, new_tys)
+            k += 1
+        }
+        si2 += 1
+    }
+
+    // Rewrite enum variant payload types
+    let mut ei2 = before_enums
+    while ei2 < ne invariant { ei2 >= before_enums && ei2 <= ne } {
+        let vc = prog.enums[ei2].variant_types.len().to_i64()
+        let mut k = 0
+        while k < vc invariant { k >= 0 && k <= vc } {
+            let vt = prog.enums[ei2].variant_types[k]
+            prog.enums[ei2].variant_types[k] = rewrite_type_str_isolated(vt, old_tys, new_tys)
+            k += 1
+        }
+        ei2 += 1
+    }
+
+    // Rewrite const types & expressions
+    let mut ci2 = before_consts
+    while ci2 < nc invariant { ci2 >= before_consts && ci2 <= nc } {
+        let ct = prog.consts[ci2].ty_name.clone()
+        prog.consts[ci2].ty_name = rewrite_type_str_isolated(ct, old_tys, new_tys)
+        let mut sh: Vec<str> = Vec.new()
+        let c_expr = prog.consts[ci2].expr
+        rewrite_isolated_expr(mut prog, c_expr, old_vals, new_vals, old_tys, new_tys, mut sh)
+        ci2 += 1
+    }
+
+    // Rewrite functions (signatures, impl_target, contracts, bodies)
+    let mut fi2 = before_fns
+    while fi2 < nf invariant { fi2 >= before_fns && fi2 <= nf } {
+        let fd = prog.fns[fi2]
+        if !fd.impl_target.is_empty() {
+            let tidx = vec_index_of_str(old_tys, fd.impl_target)
+            if tidx >= 0 {
+                let old_prefix = fd.impl_target + "::"
+                let new_t = new_tys[tidx]
+                prog.fns[fi2].impl_target = new_t.clone()
+                if fd.name.starts_with(old_prefix) {
+                    let tail_m = str_sub_chars(fd.name, old_prefix.chars().len().to_i64(), fd.name.chars().len().to_i64())
+                    prog.fns[fi2].name = new_t + "::" + tail_m
+                }
+            }
+        }
+        prog.fns[fi2].ret_ty = rewrite_type_str_isolated(fd.ret_ty, old_tys, new_tys)
+        let mut sh: Vec<str> = Vec.new()
+        let pc = fd.params.len().to_i64()
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            let pt = prog.fns[fi2].params[pi].ty_name.clone()
+            prog.fns[fi2].params[pi].ty_name = rewrite_type_str_isolated(pt, old_tys, new_tys)
+            sh.push(prog.fns[fi2].params[pi].name.clone())
+            pi += 1
+        }
+        let rc = fd.requires_exprs.len().to_i64()
+        let mut ri = 0
+        while ri < rc invariant { ri >= 0 && ri <= rc } {
+            rewrite_isolated_expr(mut prog, fd.requires_exprs[ri], old_vals, new_vals, old_tys, new_tys, mut sh)
+            ri += 1
+        }
+        let sc = fd.body.len().to_i64()
+        let mut bi = 0
+        while bi < sc invariant { bi >= 0 && bi <= sc } {
+            rewrite_isolated_stmt(mut prog, fd.body[bi], old_vals, new_vals, old_tys, new_tys, mut sh)
+            bi += 1
+        }
+        if fd.tail_expr >= 0 {
+            rewrite_isolated_expr(mut prog, fd.tail_expr, old_vals, new_vals, old_tys, new_tys, mut sh)
+        }
+        let ec = fd.ensures_exprs.len().to_i64()
+        let mut e_i = 0
+        while e_i < ec invariant { e_i >= 0 && e_i <= ec } {
+            let saved_e = sh.len().to_i64()
+            if e_i < fd.ensures_binders.len().to_i64() && !fd.ensures_binders[e_i].is_empty() {
+                sh.push(fd.ensures_binders[e_i].clone())
+            }
+            rewrite_isolated_expr(mut prog, fd.ensures_exprs[e_i], old_vals, new_vals, old_tys, new_tys, mut sh)
+            while sh.len().to_i64() > saved_e { let _ = sh.pop() }
+            e_i += 1
+        }
+        fi2 += 1
+    }
+
+    // Rewrite tests in imported module
+    let nt = prog.tests.len().to_i64()
+    let mut ti = before_tests
+    while ti < nt invariant { ti >= before_tests && ti <= nt } {
+        let td = prog.tests[ti]
+        let mut sh: Vec<str> = Vec.new()
+        let tpc = td.params.len().to_i64()
+        let mut tpi = 0
+        while tpi < tpc invariant { tpi >= 0 && tpi <= tpc } {
+            let pt = prog.tests[ti].params[tpi].ty_name.clone()
+            prog.tests[ti].params[tpi].ty_name = rewrite_type_str_isolated(pt, old_tys, new_tys)
+            sh.push(prog.tests[ti].params[tpi].name.clone())
+            tpi += 1
+        }
+        let tsc = td.body.len().to_i64()
+        let mut tbi = 0
+        while tbi < tsc invariant { tbi >= 0 && tbi <= tsc } {
+            rewrite_isolated_stmt(mut prog, td.body[tbi], old_vals, new_vals, old_tys, new_tys, mut sh)
+            tbi += 1
+        }
+        ti += 1
+    }
+
+    // Rewrite verifies in imported module
+    let nv = prog.verifies.len().to_i64()
+    let mut vi = before_verifies
+    while vi < nv invariant { vi >= before_verifies && vi <= nv } {
+        let vd = prog.verifies[vi]
+        let mut sh: Vec<str> = Vec.new()
+        let vsc = vd.states.len().to_i64()
+        let mut vsi = 0
+        while vsi < vsc invariant { vsi >= 0 && vsi <= vsc } {
+            rewrite_isolated_expr(mut prog, vd.states[vsi].init_expr, old_vals, new_vals, old_tys, new_tys, mut sh)
+            sh.push(vd.states[vsi].name.clone())
+            vsi += 1
+        }
+        let vac = vd.actions.len().to_i64()
+        let mut vai = 0
+        while vai < vac invariant { vai >= 0 && vai <= vac } {
+            if vd.actions[vai].guard_expr >= 0 {
+                rewrite_isolated_expr(mut prog, vd.actions[vai].guard_expr, old_vals, new_vals, old_tys, new_tys, mut sh)
+            }
+            rewrite_isolated_expr(mut prog, vd.actions[vai].body_expr, old_vals, new_vals, old_tys, new_tys, mut sh)
+            vai += 1
+        }
+        let vic = vd.invariants.len().to_i64()
+        let mut vii = 0
+        while vii < vic invariant { vii >= 0 && vii <= vic } {
+            rewrite_isolated_expr(mut prog, vd.invariants[vii], old_vals, new_vals, old_tys, new_tys, mut sh)
+            vii += 1
+        }
+        vi += 1
+    }
+}
+
+@sanctuary
+pub fn merge_imported_module(base: Program, mod_src: str, mod_id: i64, mod_name: str) -> Program {
+    let before_fns: i64 = base.fns.len().to_i64()
+    let before_structs: i64 = base.structs.len().to_i64()
+    let before_enums: i64 = base.enums.len().to_i64()
+    let before_consts: i64 = base.consts.len().to_i64()
+    let before_tests: i64 = base.tests.len().to_i64()
+    let before_verifies: i64 = base.verifies.len().to_i64()
+
+    let mut prog = parse_source_into_mod(mod_src, base, mod_id, mod_name.clone())
+    isolate_imported_module(
+        mut prog,
+        mod_id,
+        mod_name,
+        before_fns,
+        before_structs,
+        before_enums,
+        before_consts,
+        before_tests,
+        before_verifies,
+    )
+    prog
+}
+
+@sanctuary
+pub fn path_contains_dotdot(p: str) -> bool {
+    let norm = p.replace("\\", "/")
+    let parts = norm.split("/")
+    let n = parts.len().to_i64()
+    let mut i: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if parts[i] == ".." {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn path_is_win_drive_abs(p: str) -> bool {
+    let n = p.len().to_i64()
+    if n < 2 { return false }
+    let b0 = p.byte(0).to_i64() & 255
+    let b1 = p.byte(1).to_i64() & 255
+    let is_alpha = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)
+    if !is_alpha || b1 != 58 { return false }
+    if n == 2 { return true }
+    let b2 = p.byte(2).to_i64() & 255
+    b2 == 47 || b2 == 92
+}
+
+@sanctuary
+pub fn path_is_abs_str(p: str) -> bool {
+    let clean = p.replace("\\", "/")
+    clean.starts_with("/") || path_is_win_drive_abs(clean)
+}
+
+@sanctuary
+pub fn path_normalize_abs(p: str, cwd: str) -> str {
+    let clean_p = p.replace("\\", "/")
+    let clean_cwd = cwd.replace("\\", "/")
+    let mut full = if path_is_abs_str(clean_p) {
+        clean_p
+    } else if clean_cwd.is_empty() {
+        "/" + clean_p
+    } else {
+        clean_cwd + "/" + clean_p
+    }
+    let mut root_prefix = "/"
+    let mut is_win_root = false
+    if full.starts_with("//") {
+        root_prefix = "//"
+        is_win_root = true
+        full = full.slice_bytes(2, full.len().to_i64())
+    } else if path_is_win_drive_abs(full) {
+        let mut d0 = full.byte(0).to_i64() & 255
+        if d0 >= 65 && d0 <= 90 { d0 += 32 }
+        root_prefix = d0.to_char().to_str() + ":/"
+        is_win_root = true
+        let fl = full.len().to_i64()
+        full = if fl > 2 { full.slice_bytes(2, fl) } else { "" }
+    }
+    let parts = full.split("/")
+    let n = parts.len().to_i64()
+    let mut stack: Vec<str> = Vec.new()
+    let mut i: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if !stack.is_empty() {
+                let _ = stack.pop()
+            }
+        } else {
+            if seg.contains(":") {
+                return ""
+            }
+            stack.push(if is_win_root { seg.to_lower() } else { seg.clone() })
+        }
+        i += 1
+    }
+    let m = stack.len().to_i64()
+    if m == 0 {
+        return root_prefix
+    }
+    let mut out = root_prefix
+    let mut j: i64 = 0
+    while j < m invariant { j >= 0 && j <= m } {
+        if j > 0 { out.push_str("/") }
+        out.push_str(stack[j])
+        j += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn path_is_within_root(norm_path: str, norm_root: str) -> bool {
+    if norm_root.is_empty() {
+        return false
+    }
+    if norm_path.is_empty() {
+        return false
+    }
+    if norm_root == "/" {
+        return norm_path.starts_with("/")
+    }
+    if norm_root.ends_with("/") {
+        return norm_path == norm_root || norm_path.starts_with(norm_root)
+    }
+    norm_path == norm_root || norm_path.starts_with(norm_root + "/")
+}
+
+pub fn canonicalize_path_os(p: str) -> str {
+    let n = p.len().to_i64()
+    if n <= 0 || n >= 4095 {
+        return ""
+    }
+    entrust { Unsafe } {
+        let pbuf = Ptr.stack_buf(4096)
+        let mut i: i64 = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            Ptr.write_u8(pbuf, i, p.byte(i).to_i64() & 255)
+            i += 1
+        }
+        Ptr.write_u8(pbuf, n, 0)
+        let obuf = Ptr.stack_buf(4096)
+        let rlen = stone_ll_fs_canonical_cstr(pbuf, obuf, 4096)
+        if rlen <= 0 || rlen >= 4096 {
+            return ""
+        }
+        let mut bs = Bytes.new()
+        let mut j: i64 = 0
+        while j < rlen invariant { j >= 0 && j <= rlen } {
+            bs.push(Ptr.read_u8(obuf, j).to_u8())
+            j += 1
+        }
+        match str.from_utf8(bs) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
+    }
+}
+
+pub fn sandbox_canonical_norm(p: str, cwd: str) -> str {
+    let c = canonicalize_path_os(p)
+    if c.is_empty() {
+        return ""
+    }
+    path_normalize_abs(c, cwd)
+}
+
+pub fn sandbox_check_existing_within(cand: str, norm_root: str, cwd: str) -> bool {
+    let lex = path_normalize_abs(cand, cwd)
+    if lex.is_empty() || !path_is_within_root(lex, norm_root) {
+        return false
+    }
+    let canon = sandbox_canonical_norm(cand, cwd)
+    if canon.is_empty() {
+        return false
+    }
+    path_is_within_root(canon, norm_root)
+}
+
+pub fn resolve_use_module_path_sandbox(base_dir: str, segs: Vec<str>, sandbox_root: str, cwd: str) -> str
+    needs { Fs }
+{
+    let nseg = segs.len().to_i64()
+    if nseg == 0 {
+        return ""
+    }
+    let has_sb = !sandbox_root.is_empty()
+    let norm_root = if has_sb { sandbox_canonical_norm(sandbox_root, cwd) } else { "" }
+    if has_sb && norm_root.is_empty() {
+        return "__SANDBOX_VIOLATION__"
+    }
+    if has_sb {
+        let mut si: i64 = 0
+        while si < nseg invariant { si >= 0 && si <= nseg } {
+            if segs[si] == ".." || segs[si].starts_with("/") || segs[si].contains("..") || segs[si].contains(":") || segs[si].contains("\\") {
+                return "__SANDBOX_VIOLATION__"
+            }
+            si += 1
+        }
+    }
+    let rel1 = join_segments_slash(segs, nseg) + ".stone"
+    let rel2 = if nseg >= 2 { join_segments_slash(segs, nseg - 1) + ".stone" } else { "" }
+    let rel3 = join_segments_slash(segs, nseg) + "/mod.stone"
+    let rel4 = "pkg/" + segs[0] + "/" + segs[0] + ".stone"
+    let rel5 = "pkg/" + join_segments_slash(segs, nseg) + ".stone"
+
+    let mut cur_dir = base_dir.clone()
+    let mut step = 0
+    while step < 7 && !cur_dir.is_empty() invariant { step >= 0 && step <= 7 } {
+        if has_sb {
+            let norm_dir = sandbox_canonical_norm(cur_dir, cwd)
+            if norm_dir.is_empty() || !path_is_within_root(norm_dir, norm_root) {
+                break
+            }
+        }
+        let c1 = join_dir_rel(cur_dir, rel1)
+        if Fs.exists(c1) {
+            if has_sb && !sandbox_check_existing_within(c1, norm_root, cwd) {
+                return "__SANDBOX_VIOLATION__"
+            }
+            return c1
+        }
+        if !rel2.is_empty() {
+            let c2 = join_dir_rel(cur_dir, rel2)
+            if Fs.exists(c2) {
+                if has_sb && !sandbox_check_existing_within(c2, norm_root, cwd) {
+                    return "__SANDBOX_VIOLATION__"
+                }
+                return c2
+            }
+        }
+        let c3 = join_dir_rel(cur_dir, rel3)
+        if Fs.exists(c3) {
+            if has_sb && !sandbox_check_existing_within(c3, norm_root, cwd) {
+                return "__SANDBOX_VIOLATION__"
+            }
+            return c3
+        }
+        let c5 = join_dir_rel(cur_dir, rel5)
+        if Fs.exists(c5) {
+            if has_sb && !sandbox_check_existing_within(c5, norm_root, cwd) {
+                return "__SANDBOX_VIOLATION__"
+            }
+            return c5
+        }
+        if nseg == 1 || nseg == 2 {
+            let c4 = join_dir_rel(cur_dir, rel4)
+            if Fs.exists(c4) {
+                if has_sb && !sandbox_check_existing_within(c4, norm_root, cwd) {
+                    return "__SANDBOX_VIOLATION__"
+                }
+                return c4
+            }
+        }
+        cur_dir = parent_dir_step(cur_dir)
+        step += 1
+    }
+    if !has_sb {
+        if Fs.exists(rel5) {
+            return rel5
+        }
+        if (nseg == 1 || nseg == 2) && Fs.exists(rel4) {
+            return rel4
+        }
+    }
+    ""
+}
+
+pub fn resolve_use_module_path(base_dir: str, segs: Vec<str>) -> str
+    needs { Fs }
+{
+    resolve_use_module_path_sandbox(base_dir, segs, "", "")
+}
+
+@sanctuary
+pub fn encode_llvm_bytes_literal(bs: Bytes) -> str {
+    let n = bs.len().to_i64()
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let bi = bs[i].to_i64() & 255
+        if bi >= 32 && bi <= 126 && bi != 34 && bi != 92 {
+            out.push_str(bi.to_char().to_str())
+        } else {
+            out.push_str("\\")
+            out.push_str(lf_hex_digit((bi >> 4) & 15))
+            out.push_str(lf_hex_digit(bi & 15))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn load_embed_blobs_in_range_sandbox(mut prog: Program, start_expr: i64, base_dir: str, sandbox_root: str, cwd: str)
+    needs { Fs }
+{
+    let has_sb = !sandbox_root.is_empty()
+    let norm_root = if has_sb { sandbox_canonical_norm(sandbox_root, cwd) } else { "" }
+    let ne = prog.exprs.len().to_i64()
+    let mut ei = start_expr
+    while ei < ne invariant { ei >= start_expr && ei <= ne } {
+        let e = prog.exprs[ei]
+        if e.kind == EK_METHOD && (e.sval == "embed_bytes" || e.sval == "embed_bytes_len") &&
+            e.left >= 0 && e.left < ne && e.args.len().to_i64() >= 1 {
+            let recv = prog.exprs[e.left]
+            let a0_id = e.args[0]
+            if recv.kind == EK_IDENT && recv.sval == "Ptr" && a0_id >= 0 && a0_id < ne {
+                let a0 = prog.exprs[a0_id]
+                if a0.kind == EK_STR {
+                    let raw_path = a0.sval.clone()
+                    if has_sb {
+                        if norm_root.is_empty() || path_contains_dotdot(raw_path) {
+                            prog.errors.push("sandbox error (line " + e.line.to_str() + "): embedded file path '" + raw_path + "' escapes --sandbox-root '" + sandbox_root + "'")
+                            ei += 1
+                            continue
+                        }
+                        let cand_sb = if path_is_abs_str(raw_path) {
+                            raw_path.clone()
+                        } else if !base_dir.is_empty() {
+                            join_dir_rel(base_dir, raw_path)
+                        } else {
+                            raw_path.clone()
+                        }
+                        let norm_cand = path_normalize_abs(cand_sb, cwd)
+                        if norm_cand.is_empty() || !path_is_within_root(norm_cand, norm_root) {
+                            prog.errors.push("sandbox error (line " + e.line.to_str() + "): embedded file path '" + raw_path + "' escapes --sandbox-root '" + sandbox_root + "'")
+                            ei += 1
+                            continue
+                        }
+                    }
+                    let mut resolved = raw_path.clone()
+                    if !base_dir.is_empty() && !path_is_abs_str(raw_path) {
+                        let cand = join_dir_rel(base_dir, raw_path)
+                        if Fs.is_file(cand) {
+                            resolved = cand
+                        }
+                    }
+                    if has_sb {
+                        if Fs.exists(resolved) {
+                            if !sandbox_check_existing_within(resolved, norm_root, cwd) {
+                                prog.errors.push("sandbox error (line " + e.line.to_str() + "): embedded file path '" + raw_path + "' escapes --sandbox-root '" + sandbox_root + "'")
+                                ei += 1
+                                continue
+                            }
+                        } else {
+                            let norm_res = path_normalize_abs(resolved, cwd)
+                            if norm_res.is_empty() || !path_is_within_root(norm_res, norm_root) {
+                                prog.errors.push("sandbox error (line " + e.line.to_str() + "): embedded file path '" + raw_path + "' escapes --sandbox-root '" + sandbox_root + "'")
+                                ei += 1
+                                continue
+                            }
+                        }
+                    }
+                    prog.exprs[a0_id].sval = resolved.clone()
+                    if !vec_contains_str(prog.embed_paths, resolved) {
+                        if !Fs.is_file(resolved) {
+                            prog.errors.push("embed error (line " + e.line.to_str() + "): cannot read embedded file '" + raw_path + "'")
+                        } else {
+                            let mut read_ok = true
+                            let raw_bs = try {
+                                Fs.read_bytes(resolved)
+                            } catch {
+                                IoError => {
+                                    read_ok = false
+                                    Bytes.new()
+                                }
+                            }
+                            if !read_ok {
+                                prog.errors.push("embed error (line " + e.line.to_str() + "): failed to read embedded file '" + raw_path + "'")
+                            } else {
+                                let blen = raw_bs.len().to_i64()
+                                let enc = encode_llvm_bytes_literal(raw_bs)
+                                prog.embed_paths.push(resolved)
+                                prog.embed_llvm.push(enc)
+                                prog.embed_lens.push(blen)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ei += 1
+    }
+}
+
+pub fn load_embed_blobs_in_range(mut prog: Program, start_expr: i64, base_dir: str)
+    needs { Fs }
+{
+    load_embed_blobs_in_range_sandbox(mut prog, start_expr, base_dir, "", "")
+}
+
+pub fn load_program_with_imports_sandbox(entry_path: str, sandbox_root: str, cwd: str) -> Program
+    needs { Fs }
+{
+    let has_sb = !sandbox_root.is_empty()
+    let norm_root = if has_sb { sandbox_canonical_norm(sandbox_root, cwd) } else { "" }
+    if has_sb {
+        if norm_root.is_empty() || !sandbox_check_existing_within(entry_path, norm_root, cwd) {
+            let mut ep = parse_source("")
+            ep.errors.push("sandbox error: entry file '" + entry_path + "' escapes --sandbox-root '" + sandbox_root + "'")
+            return ep
+        }
+    }
+    let entry_src = try {
+        Fs.read_text(entry_path)
+    } catch {
+        IoError => ""
+    }
+    let mut prog = parse_source(entry_src)
+    let mut visited: Vec<str> = Vec.new()
+    visited.push(entry_path.clone())
+    prog.module_names.push("")
+    let mut next_mod_id: i64 = 1
+
+    let mut use_dirs: Vec<str> = Vec.new()
+    let entry_dir = path_dirname(entry_path)
+    load_embed_blobs_in_range_sandbox(mut prog, 0, entry_dir, sandbox_root, cwd)
+    let init_uses = prog.uses.len().to_i64()
+    let mut k = 0
+    while k < init_uses invariant { k >= 0 && k <= init_uses } {
+        use_dirs.push(entry_dir.clone())
+        k += 1
+    }
+
+    let mut ui = 0
+    while ui < prog.uses.len().to_i64() {
+        let u = prog.uses[ui]
+        let base_dir = use_dirs[ui]
+        let nseg = u.segments.len().to_i64()
+        let rel1 = join_segments_slash(u.segments, nseg) + ".stone"
+        let cand1 = join_dir_rel(base_dir, rel1)
+        let mod_path = resolve_use_module_path_sandbox(base_dir, u.segments, sandbox_root, cwd)
+
+        if mod_path == "__SANDBOX_VIOLATION__" {
+            prog.use_mod_ids.push(-1)
+            prog.errors.push("sandbox error (line " + u.line.to_str() + "): import '" + join_segments_slash(u.segments, nseg) + "' escapes --sandbox-root '" + sandbox_root + "'")
+        } else if mod_path.is_empty() {
+            prog.use_mod_ids.push(-1)
+            let first_seg = if nseg > 0 { u.segments[0] } else { "" }
+            if first_seg != "std" && first_seg != "canon" && first_seg != "core" {
+                prog.errors.push("import error (line " + u.line.to_str() + "): cannot resolve module '" + join_segments_slash(u.segments, nseg) + "' (tried '" + cand1 + "')")
+            }
+        } else if has_sb && !sandbox_check_existing_within(mod_path, norm_root, cwd) {
+            prog.use_mod_ids.push(-1)
+            prog.errors.push("sandbox error (line " + u.line.to_str() + "): import '" + join_segments_slash(u.segments, nseg) + "' resolved to '" + mod_path + "' outside --sandbox-root '" + sandbox_root + "'")
+        } else if !vec_contains_str(visited, mod_path) {
+            visited.push(mod_path.clone())
+            let mod_src = try {
+                Fs.read_text(mod_path)
+            } catch {
+                IoError => ""
+            }
+            let mod_name = if nseg > 0 { u.segments[nseg - 1] } else { "mod" }
+            let cur_mod_id = next_mod_id
+            next_mod_id += 1
+            prog.module_names.push(mod_name.clone())
+            prog.use_mod_ids.push(cur_mod_id)
+
+            let before_exprs: i64 = prog.exprs.len().to_i64()
+            let before_uses: i64 = prog.uses.len().to_i64()
+            let before_fns: i64 = prog.fns.len().to_i64()
+            let before_structs: i64 = prog.structs.len().to_i64()
+            let before_enums: i64 = prog.enums.len().to_i64()
+            let before_consts: i64 = prog.consts.len().to_i64()
+            let before_offices: i64 = prog.offices.len().to_i64()
+            let before_stewards: i64 = prog.stewards.len().to_i64()
+            let before_tests: i64 = prog.tests.len().to_i64()
+            let before_verifies: i64 = prog.verifies.len().to_i64()
+
+            prog = parse_source_into_mod(mod_src, prog, cur_mod_id, mod_name.clone())
+            let mod_dir = path_dirname(mod_path)
+            load_embed_blobs_in_range_sandbox(mut prog, before_exprs, mod_dir, sandbox_root, cwd)
+            isolate_imported_module(
+                mut prog,
+                cur_mod_id,
+                mod_name,
+                before_fns,
+                before_structs,
+                before_enums,
+                before_consts,
+                before_tests,
+                before_verifies,
+            )
+
+            let after_uses: i64 = prog.uses.len().to_i64()
+            let mut nu: i64 = before_uses
+            while nu < after_uses invariant { nu >= before_uses && nu <= after_uses } {
+                use_dirs.push(mod_dir.clone())
+                nu += 1
+            }
+
+            let ic: i64 = u.items.len().to_i64()
+            let mut ii: i64 = 0
+            while ii < ic invariant { ii >= 0 && ii <= ic } {
+                let req = u.items[ii]
+                if req != "*" {
+                    let mut found = false
+                    let mut fi: i64 = before_fns
+                    while fi < prog.fns.len().to_i64() {
+                        if prog.fns[fi].is_pub && prog.fns[fi].name == req { found = true }
+                        fi += 1
+                    }
+                    let mut si: i64 = before_structs
+                    while si < prog.structs.len().to_i64() {
+                        if prog.structs[si].is_pub && prog.structs[si].name == req { found = true }
+                        si += 1
+                    }
+                    let mut ei: i64 = before_enums
+                    while ei < prog.enums.len().to_i64() {
+                        if prog.enums[ei].is_pub && prog.enums[ei].name == req { found = true }
+                        ei += 1
+                    }
+                    let mut ci: i64 = before_consts
+                    while ci < prog.consts.len().to_i64() {
+                        if prog.consts[ci].is_pub && prog.consts[ci].name == req { found = true }
+                        ci += 1
+                    }
+                    let mut oi: i64 = before_offices
+                    while oi < prog.offices.len().to_i64() {
+                        if prog.offices[oi].is_pub && prog.offices[oi].name == req { found = true }
+                        oi += 1
+                    }
+                    let mut sti: i64 = before_stewards
+                    while sti < prog.stewards.len().to_i64() {
+                        if prog.stewards[sti].is_pub && prog.stewards[sti].name == req { found = true }
+                        sti += 1
+                    }
+                    if !found {
+                        prog.errors.push("import error (line " + u.line.to_str() + "): item '" + req + "' not found or private in '" + mod_path + "'")
+                    }
+                }
+                ii += 1
+            }
+        } else {
+            let existing_mid = vec_index_of_str(visited, mod_path)
+            prog.use_mod_ids.push(existing_mid)
+            let ic2: i64 = u.items.len().to_i64()
+            let mut ii2: i64 = 0
+            while ii2 < ic2 invariant { ii2 >= 0 && ii2 <= ic2 } {
+                let req = u.items[ii2]
+                if req != "*" {
+                    let mut found = false
+                    let mut fi: i64 = 0
+                    while fi < prog.fns.len().to_i64() {
+                        if prog.fns[fi].module_id == existing_mid && prog.fns[fi].is_pub && prog.fns[fi].name == req { found = true }
+                        fi += 1
+                    }
+                    let mut si: i64 = 0
+                    while si < prog.structs.len().to_i64() {
+                        if prog.structs[si].module_id == existing_mid && prog.structs[si].is_pub && prog.structs[si].name == req { found = true }
+                        si += 1
+                    }
+                    let mut ei: i64 = 0
+                    while ei < prog.enums.len().to_i64() {
+                        if prog.enums[ei].module_id == existing_mid && prog.enums[ei].is_pub && prog.enums[ei].name == req { found = true }
+                        ei += 1
+                    }
+                    let mut ci: i64 = 0
+                    while ci < prog.consts.len().to_i64() {
+                        if prog.consts[ci].module_id == existing_mid && prog.consts[ci].is_pub && prog.consts[ci].name == req { found = true }
+                        ci += 1
+                    }
+                    let mut oi: i64 = 0
+                    while oi < prog.offices.len().to_i64() {
+                        if prog.offices[oi].module_id == existing_mid && prog.offices[oi].is_pub && prog.offices[oi].name == req { found = true }
+                        oi += 1
+                    }
+                    let mut sti: i64 = 0
+                    while sti < prog.stewards.len().to_i64() {
+                        if prog.stewards[sti].module_id == existing_mid && prog.stewards[sti].is_pub && prog.stewards[sti].name == req { found = true }
+                        sti += 1
+                    }
+                    if !found {
+                        prog.errors.push("import error (line " + u.line.to_str() + "): item '" + req + "' not found or private in '" + mod_path + "'")
+                    }
+                }
+                ii2 += 1
+            }
+        }
+        ui += 1
+    }
+    prog
+}
+
+pub fn load_program_with_imports(entry_path: str) -> Program
+    needs { Fs }
+{
+    load_program_with_imports_sandbox(entry_path, "", "")
+}
+
+// ============================================================================
+// Parser Unit Tests
+// ============================================================================
+
+test "parser builds flat-arena AST for structs, enums, fns, and uses" {
+    let src = "use foo::bar\npub const K: i64 = 7\npub struct Pair { pub a: i64, pub b: i64 }\npub enum Tag { A, B(i64) }\npub fn id(x: i64) -> i64 { x }\n"
+    let prog = parse_source(src)
+    assert prog.errors.is_empty()
+    assert prog.uses.len().to_i64() == 1
+    assert prog.consts.len().to_i64() == 1
+    assert prog.structs.len().to_i64() == 1
+    assert prog.enums.len().to_i64() == 1
+    assert prog.fns.len().to_i64() == 1
+}
+
+test "parser sandbox path normalization blocks dotdot escapes" {
+    assert path_contains_dotdot("../secret.stone")
+    assert !path_contains_dotdot("a/b/c.stone")
+    assert path_normalize_abs("/tmp/root/sub/../file.stone", "/tmp") == "/tmp/root/file.stone"
+    assert path_is_within_root("/tmp/root/file.stone", "/tmp/root")
+    assert !path_is_within_root("/tmp/other/file.stone", "/tmp/root")
+}

@@ -9,12 +9,32 @@
 /// - **Command Builders**: `cmd_ping`, `cmd_get`, `cmd_set`, `cmd_del`,
 ///   `cmd_incr`, `cmd_hset`, `cmd_hget`, `cmd_lpush`, `cmd_lrange`, and
 ///   pipeline batching (`encode_pipeline`, `decode_resp_stream`)
+/// - **Swappable TLS RESP Client (`office Tls`)**: `redis_connect_tls`,
+///   `redis_exec_tls`, `redis_close_tls` routing over `Tls.{connect, send, recv, close}`
 /// - Verified with Demonstratio contracts, roundtrip & property tests, and
 ///   `LoopbackNet` mock Redis wire server tests.
 
 // ============================================================================
 // RESP2 / RESP3 Arena Value Model
 // ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct RedisError {
+    pub message: str,
+}
+
+@derive(Clone, Eq, Show)
+pub enum RespValue {
+    Simple(str),
+    Error(str),
+    Int(i64),
+    Bulk(str),
+    Null,
+    Bool(bool),
+    Double(str),
+    Array(RespDecoded),
+    Map(RespDecoded),
+}
 
 @derive(Clone, Eq, Show)
 pub enum RespKind {
@@ -254,6 +274,21 @@ fn push_bytes_all(mut out: Bytes, src: Bytes) {
 }
 
 @sanctuary
+fn has_resp_crlf(s: str) -> bool {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64() & 0xFF
+        if b == 13 || b == 10 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
 fn parse_signed_i64(s: str) -> Result<i64, str> {
     let chars = s.chars()
     let n = chars.len().to_i64()
@@ -273,15 +308,34 @@ fn parse_signed_i64(s: str) -> Result<i64, str> {
     }
     let mut acc: i64 = 0
     let mut i = start
+    if neg {
+        while i < n invariant { i >= start && i <= n } {
+            let code = chars[i].to_i64()
+            if code < 48 || code > 57 {
+                return .Err("resp: invalid integer digit")
+            }
+            let d = code - 48
+            if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
+                return .Err("resp: integer overflow")
+            }
+            acc = acc * 10 - d
+            i += 1
+        }
+        return .Ok(acc)
+    }
     while i < n invariant { i >= start && i <= n } {
         let code = chars[i].to_i64()
         if code < 48 || code > 57 {
             return .Err("resp: invalid integer digit")
         }
-        acc = acc * 10 + (code - 48)
+        let d = code - 48
+        if acc > (9223372036854775807 - d) / 10 {
+            return .Err("resp: integer overflow")
+        }
+        acc = acc * 10 + d
         i += 1
     }
-    if neg { .Ok(-acc) } else { .Ok(acc) }
+    .Ok(acc)
 }
 
 @sanctuary
@@ -295,26 +349,50 @@ fn decode_utf8_range(data: Bytes, start: i64, end: i64) -> Result<str, str>
     let mut out = ""
     let mut i = start
     while i < end invariant { i >= start && i <= end } {
-        let b0 = data[i].to_i64()
+        let b0 = data[i].to_i64() & 0xFF
         if b0 < 128 {
             out.push_str(b0.to_char().to_str())
             i += 1
-        } else if b0 >= 194 && b0 <= 223 && i + 1 < end {
-            let b1 = data[i + 1].to_i64()
-            let cp = (b0 - 192) * 64 + (b1 - 128)
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end {
+                return .Err("resp: truncated 2-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            if (b1 & 192) != 128 {
+                return .Err("resp: invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 31) << 6) | (b1 & 63)
             out.push_str(cp.to_char().to_str())
             i += 2
-        } else if b0 >= 224 && b0 <= 239 && i + 2 < end {
-            let b1 = data[i + 1].to_i64()
-            let b2 = data[i + 2].to_i64()
-            let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end {
+                return .Err("resp: truncated 3-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 {
+                return .Err("resp: invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return .Err("resp: overlong or surrogate UTF-8 sequence")
+            }
             out.push_str(cp.to_char().to_str())
             i += 3
-        } else if b0 >= 240 && b0 <= 244 && i + 3 < end {
-            let b1 = data[i + 1].to_i64()
-            let b2 = data[i + 2].to_i64()
-            let b3 = data[i + 3].to_i64()
-            let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end {
+                return .Err("resp: truncated 4-byte UTF-8 sequence")
+            }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let b3 = data[i + 3].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+                return .Err("resp: invalid UTF-8 continuation byte")
+            }
+            let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp < 65536 || cp > 1114111 {
+                return .Err("resp: overlong or out-of-range UTF-8 sequence")
+            }
             out.push_str(cp.to_char().to_str())
             i += 4
         } else {
@@ -347,22 +425,31 @@ fn read_crlf_line(data: Bytes, pos: i64) -> Result<LineStep, str>
 // RESP2 / RESP3 Wire Encoder
 // ============================================================================
 
-fn encode_node_into(doc: RespDoc, node_id: i64, mut out: Bytes)
+fn encode_node_into(doc: RespDoc, node_id: i64, mut out: Bytes, depth: i64) -> Result<(), str>
     requires { node_id >= 0 }
 {
+    if depth > 64 {
+        return .Err("resp: maximum encode nesting depth (64) exceeded")
+    }
     if node_id >= doc.nodes.len().to_i64() {
         push_str_bytes(mut out, "$-1")
         push_crlf(mut out)
-        return
+        return .Ok(())
     }
     let node = doc.nodes[node_id]
     match node.kind {
         RespKind.SimpleString => {
+            if has_resp_crlf(node.str_val) {
+                return .Err("resp: CR/LF forbidden in SimpleString")
+            }
             push_str_bytes(mut out, "+")
             push_str_bytes(mut out, node.str_val)
             push_crlf(mut out)
         }
         RespKind.Error => {
+            if has_resp_crlf(node.str_val) {
+                return .Err("resp: CR/LF forbidden in Error")
+            }
             push_str_bytes(mut out, "-")
             push_str_bytes(mut out, node.str_val)
             push_crlf(mut out)
@@ -393,6 +480,9 @@ fn encode_node_into(doc: RespDoc, node_id: i64, mut out: Bytes)
             push_crlf(mut out)
         }
         RespKind.Double => {
+            if has_resp_crlf(node.double_str) {
+                return .Err("resp: CR/LF forbidden in Double")
+            }
             push_str_bytes(mut out, ",")
             push_str_bytes(mut out, node.double_str)
             push_crlf(mut out)
@@ -406,7 +496,10 @@ fn encode_node_into(doc: RespDoc, node_id: i64, mut out: Bytes)
             while i < alen invariant { i >= 0 && i <= alen } {
                 let cid = node.arr_items[i]
                 if cid >= 0 {
-                    encode_node_into(doc, cid, mut out)
+                    match encode_node_into(doc, cid, mut out, depth + 1) {
+                        .Ok(_) => {}
+                        .Err(e) => { return .Err(e) }
+                    }
                 }
                 i += 1
             }
@@ -421,31 +514,57 @@ fn encode_node_into(doc: RespDoc, node_id: i64, mut out: Bytes)
                 let kid = node.map_keys[i]
                 let vid = node.map_vals[i]
                 if kid >= 0 && vid >= 0 {
-                    encode_node_into(doc, kid, mut out)
-                    encode_node_into(doc, vid, mut out)
+                    match encode_node_into(doc, kid, mut out, depth + 1) {
+                        .Ok(_) => {}
+                        .Err(e) => { return .Err(e) }
+                    }
+                    match encode_node_into(doc, vid, mut out, depth + 1) {
+                        .Ok(_) => {}
+                        .Err(e) => { return .Err(e) }
+                    }
                 }
                 i += 1
             }
         }
     }
+    .Ok(())
 }
 
-/// Encodes `root` in `doc` into RESP2/RESP3 binary wire `Bytes`.
-pub fn encode_resp(doc: RespDoc, root: i64) -> Bytes
+/// Validated encoding of `root` in `doc` into RESP2/RESP3 binary wire `Bytes`.
+/// Rejects CR/LF injection in SimpleString, Error, and Double values.
+pub fn try_encode_resp(doc: RespDoc, root: i64) -> Result<Bytes, str>
     requires { root >= 0 }
 {
     let mut out = Bytes.new()
-    encode_node_into(doc, root, mut out)
-    out
+    match encode_node_into(doc, root, mut out, 0) {
+        .Ok(_) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Encodes `root` in `doc` into RESP2/RESP3 binary wire `Bytes` (returns empty `Bytes` on CR/LF injection).
+pub fn encode_resp(doc: RespDoc, root: i64) -> Bytes
+    requires { root >= 0 }
+{
+    match try_encode_resp(doc, root) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
 }
 
 // ============================================================================
 // RESP2 / RESP3 Wire Decoder
 // ============================================================================
 
-fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, str>
+fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64, depth: i64) -> Result<ParseStep, str>
     requires { pos >= 0 }
 {
+    if depth > 64 {
+        return .Err("resp: maximum nesting depth (64) exceeded")
+    }
+    if doc.nodes.len().to_i64() >= 65536 {
+        return .Err("resp: maximum node count (65536) exceeded")
+    }
     let total = data.len().to_i64()
     if pos >= total {
         return .Err("resp: unexpected end of stream")
@@ -488,8 +607,11 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
         if blen < 0 {
             return .Err("resp: negative bulk string length")
         }
+        if blen > 16777216 {
+            return .Err("resp: bulk string length exceeds 16 MiB limit")
+        }
         let start = line_step.next_pos + 0
-        if start < 0 || start + blen + 2 > total {
+        if start < 0 || start > total || total - start < 2 || blen > total - start - 2 {
             return .Err("resp: truncated bulk string")
         }
         if data[start + blen].to_i64() != 13 || data[start + blen + 1].to_i64() != 10 {
@@ -540,6 +662,9 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
         if count < 0 {
             return .Err("resp: invalid negative array length")
         }
+        if count > 65536 {
+            return .Err("resp: array length exceeds maximum node count (65536)")
+        }
         let mut cur = line_step.next_pos + 0
         let mut items: Vec<i64> = Vec.new()
         let mut i = 0
@@ -547,13 +672,19 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
             if cur < 0 {
                 return .Err("resp: invalid array cursor")
             }
-            let step = match decode_node_at(mut doc, data, cur) {
+            if doc.nodes.len().to_i64() >= 65536 {
+                return .Err("resp: maximum node count (65536) exceeded")
+            }
+            let step = match decode_node_at(mut doc, data, cur, depth + 1) {
                 .Ok(s) => s,
                 .Err(e) => { return .Err(e) }
             }
             items.push(step.node_id)
             cur = step.next_pos
             i += 1
+        }
+        if doc.nodes.len().to_i64() >= 65536 {
+            return .Err("resp: maximum node count (65536) exceeded")
         }
         let id = doc.add_array(items)
         return .Ok(ParseStep { node_id: id, next_pos: cur })
@@ -567,6 +698,9 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
         if pairs < 0 {
             return .Err("resp: invalid negative map length")
         }
+        if pairs > 32768 {
+            return .Err("resp: map length exceeds maximum node count")
+        }
         let mut cur = line_step.next_pos + 0
         let mut keys: Vec<i64> = Vec.new()
         let mut vals: Vec<i64> = Vec.new()
@@ -575,7 +709,10 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
             if cur < 0 {
                 return .Err("resp: invalid map cursor")
             }
-            let kstep = match decode_node_at(mut doc, data, cur) {
+            if doc.nodes.len().to_i64() >= 65536 {
+                return .Err("resp: maximum node count (65536) exceeded")
+            }
+            let kstep = match decode_node_at(mut doc, data, cur, depth + 1) {
                 .Ok(s) => s,
                 .Err(e) => { return .Err(e) }
             }
@@ -583,7 +720,10 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
             if cur < 0 {
                 return .Err("resp: invalid map value cursor")
             }
-            let vstep = match decode_node_at(mut doc, data, cur) {
+            if doc.nodes.len().to_i64() >= 65536 {
+                return .Err("resp: maximum node count (65536) exceeded")
+            }
+            let vstep = match decode_node_at(mut doc, data, cur, depth + 1) {
                 .Ok(s) => s,
                 .Err(e) => { return .Err(e) }
             }
@@ -591,6 +731,9 @@ fn decode_node_at(mut doc: RespDoc, data: Bytes, pos: i64) -> Result<ParseStep, 
             vals.push(vstep.node_id)
             cur = vstep.next_pos
             i += 1
+        }
+        if doc.nodes.len().to_i64() >= 65536 {
+            return .Err("resp: maximum node count (65536) exceeded")
         }
         let id = doc.add_map(keys, vals)
         return .Ok(ParseStep { node_id: id, next_pos: cur })
@@ -603,7 +746,7 @@ pub fn decode_resp_at(data: Bytes, pos: i64) -> Result<RespDecoded, str>
     requires { pos >= 0 }
 {
     let mut doc = RespDoc.new()
-    let step = match decode_node_at(mut doc, data, pos) {
+    let step = match decode_node_at(mut doc, data, pos, 0) {
         .Ok(s) => s,
         .Err(e) => { return .Err(e) }
     }
@@ -999,6 +1142,101 @@ pub fn redis_loopback_pipeline(
 }
 
 // ============================================================================
+// Streaming TLS RESP Client over Swappable `Tls` Office
+// ============================================================================
+
+/// Converts a decoded arena `RespDecoded` root node into a high-level `RespValue`.
+@sanctuary
+pub fn resp_decoded_to_value(dec: RespDecoded) -> RespValue {
+    let n = dec.doc.nodes.len().to_i64()
+    if dec.root < 0 || dec.root >= n {
+        return RespValue.Null
+    }
+    let node = dec.doc.nodes[dec.root]
+    match node.kind {
+        RespKind.SimpleString => RespValue.Simple(node.str_val),
+        RespKind.Error => RespValue.Error(node.str_val),
+        RespKind.Integer => RespValue.Int(node.int_val),
+        RespKind.BulkString => RespValue.Bulk(node.str_val),
+        RespKind.NullBulk => RespValue.Null,
+        RespKind.Bool => RespValue.Bool(node.bool_val),
+        RespKind.Double => RespValue.Double(node.double_str),
+        RespKind.Array => RespValue.Array(dec),
+        RespKind.Map => RespValue.Map(dec),
+    }
+}
+
+/// Opens a TLS connection to a Redis server over Stone's swappable `Tls` office.
+pub fn redis_connect_tls(host: str, port: i64) -> i64 fails { TlsError } needs { Tls } {
+    Tls.connect(host, port)
+}
+
+@sanctuary
+fn is_resp_incomplete_err(e: str) -> bool {
+    e == "resp: unexpected end of stream"
+        || e == "resp: missing CRLF terminator"
+        || e == "resp: truncated bulk string"
+}
+
+/// Encodes `args` as a RESP array command, sends over `hdl` via `Tls.send`,
+/// streams response bytes via `Tls.recv` until a complete RESP frame parses,
+/// and returns the decoded `RespValue`.
+pub fn redis_exec_tls(hdl: i64, args: Vec<str>) -> RespValue fails { RedisError, TlsError } needs { Tls } {
+    if hdl <= 0 {
+        fail RedisError { message: "redis_exec_tls: invalid TLS handle" }
+    }
+    if args.is_empty() {
+        fail RedisError { message: "redis_exec_tls: command args must be non-empty" }
+    }
+    let wire = encode_command(args)
+    let wlen = wire.len().to_i64()
+    let sent = Tls.send(hdl, wire)
+    if sent != wlen {
+        fail RedisError { message: "redis_exec_tls: short TLS write" }
+    }
+
+    let mut buf = Bytes.new()
+    let mut last_err = "redis_exec_tls: empty RESP response"
+    while true {
+        let chunk = Tls.recv(hdl, 65536)
+        let clen = chunk.len().to_i64()
+        if clen == 0 {
+            if buf.len().to_i64() > 0 {
+                match decode_resp(buf) {
+                    .Ok(dec) => { return resp_decoded_to_value(dec) }
+                    .Err(e) => { fail RedisError { message: e } }
+                }
+            }
+            fail RedisError { message: last_err }
+        }
+        if buf.len().to_i64() + clen > 16777216 {
+            fail RedisError { message: "redis_exec_tls: RESP reply exceeded 16 MiB limit" }
+        }
+        buf.extend(chunk)
+        match decode_resp_at(buf, 0) {
+            .Ok(dec) => {
+                if dec.next_pos != buf.len().to_i64() {
+                    fail RedisError { message: "redis_exec_tls: unexpected trailing bytes after RESP reply" }
+                }
+                return resp_decoded_to_value(dec)
+            }
+            .Err(e) => {
+                if !is_resp_incomplete_err(e) {
+                    fail RedisError { message: e }
+                }
+                last_err = e
+            }
+        }
+    }
+    RespValue.Null
+}
+
+/// Closes a Redis TLS handle via `Tls.close`.
+pub fn redis_close_tls(hdl: i64) needs { Tls } {
+    Tls.close(hdl)
+}
+
+// ============================================================================
 // Unit, LoopbackNet & Property Tests
 // ============================================================================
 
@@ -1134,4 +1372,188 @@ test "prop: RESP2/RESP3 mixed arrays roundtrip losslessly" (seed: u64, mut rng: 
     let dec = decode_resp(wire).unwrap()
     assert resp_equal(doc, root, dec.doc, dec.root)
     assert encode_resp(dec.doc, dec.root) == wire
+}
+
+steward MockRedisTls for Tls {
+    fn connect(host: str, port: i64) -> i64 fails { TlsError } {
+        if host == "fail.redis.local" {
+            fail TlsError { message: "MockRedisTls: simulated TLS failure" }
+        }
+        entrust { Unsafe } {
+            Ptr.atomic_store_i64(Ptr.global_slot("mock_redis_cmd", 8), 0)
+            Ptr.atomic_store_i64(Ptr.global_slot("mock_redis_part", 8), 0)
+        }
+        9
+    }
+
+    fn send(hdl: i64, data: Bytes) -> i64 fails { TlsError } {
+        let dec = match decode_resp(data.clone()) {
+            .Ok(d) => d,
+            .Err(e) => { fail TlsError { message: "MockRedisTls: bad RESP command: " + e } }
+        }
+        let root_node = dec.doc.nodes[dec.root]
+        let op = if root_node.kind == RespKind.Array && !root_node.arr_items.is_empty() {
+            dec.doc.nodes[root_node.arr_items[0]].str_val.to_upper()
+        } else {
+            ""
+        }
+        let cid = if op == "PING" { 1 } else if op == "GET" { 2 } else if op == "INCR" { 3 } else { 4 }
+        entrust { Unsafe } {
+            Ptr.atomic_store_i64(Ptr.global_slot("mock_redis_cmd", 8), cid)
+            Ptr.atomic_store_i64(Ptr.global_slot("mock_redis_part", 8), 0)
+        }
+        data.len().to_i64()
+    }
+
+    fn recv(hdl: i64, max_bytes: i64) -> Bytes fails { TlsError } {
+        let cid = entrust { Unsafe } { Ptr.atomic_load_i64(Ptr.global_slot("mock_redis_cmd", 8)) }
+        let part = entrust { Unsafe } { Ptr.atomic_add_i64(Ptr.global_slot("mock_redis_part", 8), 1) }
+        if cid == 1 {
+            return Bytes.from_str("+PONG\r\n")
+        }
+        if cid == 2 {
+            // Test fragmented multi-chunk RESP bulk reply
+            if part == 0 { return Bytes.from_str("$11\r\nhello ") }
+            return Bytes.from_str("redis\r\n")
+        }
+        if cid == 3 {
+            return Bytes.from_str(":42\r\n")
+        }
+        Bytes.from_str("-ERR unknown\r\n")
+    }
+
+    fn close(hdl: i64) {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("mock_redis_closes", 8), 1)
+        }
+    }
+}
+
+test "redis_connect_tls, redis_exec_tls, and redis_close_tls over swappable Tls office" {
+    let closes = entrust { Unsafe } {
+        let s = Ptr.global_slot("mock_redis_closes", 8)
+        Ptr.atomic_store_i64(s, 0)
+        s
+    }
+
+    entrust { MockRedisTls, Unsafe } {
+        let h = redis_connect_tls("cache.redis.local", 6379)
+        assert h == 9
+
+        let mut a1: Vec<str> = Vec.new()
+        a1.push("PING")
+        assert redis_exec_tls(h, a1) == RespValue.Simple("PONG")
+
+        // Multi-chunk fragmented Bulk String reply
+        let mut a2: Vec<str> = Vec.new()
+        a2.push("GET")
+        a2.push("greeting")
+        assert redis_exec_tls(h, a2) == RespValue.Bulk("hello redis")
+
+        let mut a3: Vec<str> = Vec.new()
+        a3.push("INCR")
+        a3.push("hits")
+        assert redis_exec_tls(h, a3) == RespValue.Int(42)
+
+        let mut a4: Vec<str> = Vec.new()
+        a4.push("NOPE")
+        assert redis_exec_tls(h, a4) == RespValue.Error("ERR unknown")
+
+        // Empty args rejected with RedisError
+        let empty_rejected = try {
+            let empty: Vec<str> = Vec.new()
+            let _ = redis_exec_tls(h, empty)
+            false
+        } catch {
+            RedisError { .. } => true,
+            TlsError { .. } => false,
+        }
+        assert empty_rejected
+
+        redis_close_tls(h)
+        assert Ptr.atomic_load_i64(closes) == 1
+
+        // TLS handshake error propagates as TlsError
+        let tls_fail = try {
+            let _ = redis_connect_tls("fail.redis.local", 6379)
+            false
+        } catch {
+            TlsError { message } => message.contains("MockRedisTls"),
+        }
+        assert tls_fail
+    }
+}
+
+steward MockRedisTrailingTls for Tls {
+    fn connect(host: str, port: i64) -> i64 fails { TlsError } { 11 }
+    fn send(hdl: i64, data: Bytes) -> i64 fails { TlsError } { data.len().to_i64() }
+    fn recv(hdl: i64, max_bytes: i64) -> Bytes fails { TlsError } {
+        Bytes.from_str("+PONG\r\n+SMUGGLED\r\n")
+    }
+    fn close(hdl: i64) {}
+}
+
+test "RESP hardening: i64 overflow, bulk bounds, depth/node caps, CRLF injection, strict UTF-8, trailing TLS bytes" {
+    // 1. i64 boundaries & overflow rejection
+    assert parse_signed_i64("9223372036854775807") == .Ok(9223372036854775807)
+    assert parse_signed_i64("-9223372036854775808") == .Ok(-9223372036854775807 - 1)
+    assert parse_signed_i64("9223372036854775808").is_err()
+    assert parse_signed_i64("-9223372036854775809").is_err()
+    assert decode_resp(Bytes.from_str(":99999999999999999999999\r\n")).is_err()
+
+    // 2. Bulk string > 16 MiB & overflow-safe length check
+    assert decode_resp(Bytes.from_str("$9223372036854775807\r\nhi\r\n")).is_err()
+    assert decode_resp(Bytes.from_str("$16777217\r\nhi\r\n")).is_err()
+
+    // 3. Deep recursion (*1\r\n x 200) cleanly rejected (no SIGSEGV!)
+    let mut deep = Bytes.new()
+    let mut di = 0
+    while di < 200 invariant { di >= 0 && di <= 200 } {
+        push_str_bytes(mut deep, "*1\r\n")
+        di += 1
+    }
+    push_str_bytes(mut deep, "+ok\r\n")
+    assert decode_resp(deep).is_err()
+
+    // 4. CRLF injection rejected in SimpleString, Error, and Double
+    let mut d_bad = RespDoc.new()
+    let rs = d_bad.add_simple("OK\r\n+INJECTED")
+    let re = d_bad.add_error("ERR bad\nline")
+    let rd = d_bad.add_double("1.5\r\n+X")
+    assert try_encode_resp(d_bad.clone(), rs).is_err()
+    assert try_encode_resp(d_bad.clone(), re).is_err()
+    assert try_encode_resp(d_bad.clone(), rd).is_err()
+    assert encode_resp(d_bad.clone(), rs).len().to_i64() == 0
+
+    // 5. Strict RFC 3629 UTF-8 validation (overlong, surrogate, bad continuation)
+    let mut overlong = Bytes.from_str("$3\r\n")
+    overlong.push(0xE0u8); overlong.push(0x80u8); overlong.push(0xAFu8)
+    overlong.push(13u8); overlong.push(10u8)
+    assert decode_resp(overlong).is_err()
+
+    let mut surrogate = Bytes.from_str("$3\r\n")
+    surrogate.push(0xEDu8); surrogate.push(0xA0u8); surrogate.push(0x80u8)
+    surrogate.push(13u8); surrogate.push(10u8)
+    assert decode_resp(surrogate).is_err()
+
+    let mut bad_cont = Bytes.from_str("$2\r\n")
+    bad_cont.push(0xC2u8); bad_cont.push(0x20u8)
+    bad_cont.push(13u8); bad_cont.push(10u8)
+    assert decode_resp(bad_cont).is_err()
+
+    // 6. redis_exec_tls rejects unexpected trailing bytes past first frame
+    entrust { MockRedisTrailingTls } {
+        let h = redis_connect_tls("trail.redis.local", 6379)
+        let trailing_rejected = try {
+            let mut a: Vec<str> = Vec.new()
+            a.push("PING")
+            let _ = redis_exec_tls(h, a)
+            false
+        } catch {
+            RedisError { message } => message.contains("trailing"),
+            TlsError { .. } => false,
+        }
+        assert trailing_rejected
+        redis_close_tls(h)
+    }
 }

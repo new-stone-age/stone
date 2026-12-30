@@ -1,0 +1,4301 @@
+/// Stone Compiler Direct Zero-LLVM x86-64 & AArch64 Native Backends (`compiler-stone/codegen_x64.stone`)
+///
+/// Sections 8B–8E: Direct zero-LLVM static x86-64 ELF64 (Linux), PE32+ (Windows 11),
+/// Mach-O 64-bit (macOS) machine-code backends, pure-Stone SHA-256 ad-hoc signing,
+/// and the AArch64 (ARM64) bridge (`emit-arm64-elf`, `emit-arm64-macho`).
+
+use ast
+use parser
+use typeck
+use arm64
+
+// ============================================================================
+// Section 8B: Direct Static x86-64 Linux ELF64 Machine-Code Backend
+//             (ZERO clang, ZERO gcc, ZERO ld, ZERO libc)
+// ============================================================================
+
+@sanctuary
+pub fn x64_pos(g: X64Gen) -> i64 {
+    g.bytes.len().to_i64()
+}
+
+pub fn x64_u8(mut g: X64Gen, b: i64) {
+    g.bytes.push(b & 255)
+}
+
+pub fn x64_u16(mut g: X64Gen, v: i64) {
+    let u = if v < 0 { v + 65536 } else { v }
+    g.bytes.push(u & 255)
+    g.bytes.push((u >> 8) & 255)
+}
+
+pub fn x64_u32(mut g: X64Gen, v: i64) {
+    let u = if v < 0 { v + 4294967296 } else { v }
+    g.bytes.push(u & 255)
+    g.bytes.push((u >> 8) & 255)
+    g.bytes.push((u >> 16) & 255)
+    g.bytes.push((u >> 24) & 255)
+}
+
+pub fn x64_u64(mut g: X64Gen, v: i64) {
+    if v >= 0 {
+        let mut k = 0
+        while k < 8 invariant { k >= 0 && k <= 8 } {
+            g.bytes.push((v >> (k * 8)) & 255)
+            k += 1
+        }
+    } else {
+        let pos = -(v + 1)
+        let mut k = 0
+        while k < 8 invariant { k >= 0 && k <= 8 } {
+            g.bytes.push(255 - ((pos >> (k * 8)) & 255))
+            k += 1
+        }
+    }
+}
+
+pub fn x64_patch_u32(mut g: X64Gen, off: i64, v: i64) {
+    let n = g.bytes.len().to_i64()
+    if off >= 0 && off + 4 <= n {
+        let u = if v < 0 { v + 4294967296 } else { v }
+        g.bytes[off] = u & 255
+        g.bytes[off + 1] = (u >> 8) & 255
+        g.bytes[off + 2] = (u >> 16) & 255
+        g.bytes[off + 3] = (u >> 24) & 255
+    }
+}
+
+pub fn x64_patch_u64(mut g: X64Gen, off: i64, v: i64) {
+    let n = g.bytes.len().to_i64()
+    if off >= 0 && off + 8 <= n {
+        if v >= 0 {
+            let mut k = 0
+            while k < 8 invariant { k >= 0 && k <= 8 } {
+                g.bytes[off + k] = (v >> (k * 8)) & 255
+                k += 1
+            }
+        } else {
+            let pos = -(v + 1)
+            let mut k = 0
+            while k < 8 invariant { k >= 0 && k <= 8 } {
+                g.bytes[off + k] = 255 - ((pos >> (k * 8)) & 255)
+                k += 1
+            }
+        }
+    }
+}
+
+pub fn x64_u32_be(mut g: X64Gen, v: i64) {
+    let u = if v < 0 { v + 4294967296 } else { v }
+    g.bytes.push((u >> 24) & 255)
+    g.bytes.push((u >> 16) & 255)
+    g.bytes.push((u >> 8) & 255)
+    g.bytes.push(u & 255)
+}
+
+pub fn x64_u64_be(mut g: X64Gen, v: i64) {
+    let mut k = 7
+    while k >= 0 invariant { k >= -1 && k <= 7 } {
+        g.bytes.push((v >> (k * 8)) & 255)
+        k -= 1
+    }
+}
+
+pub fn x64_pad_zeros(mut g: X64Gen, count: i64) {
+    let mut i = 0
+    while i < count invariant { i >= 0 } {
+        g.bytes.push(0)
+        i += 1
+    }
+}
+
+pub fn x64_pad_to(mut g: X64Gen, align: i64) {
+    if align <= 1 { return }
+    let rem = x64_pos(g) % align
+    if rem != 0 {
+        x64_pad_zeros(mut g, align - rem)
+    }
+}
+
+@sanctuary
+pub fn x64_align_up(n: i64, align: i64) -> i64 {
+    if align <= 1 { return n }
+    let rem = n % align
+    if rem == 0 {
+        if n == 0 { align } else { n }
+    } else {
+        n + (align - rem)
+    }
+}
+
+pub fn x64_emit_cstr_padded(mut g: X64Gen, s: str, total_len: i64) {
+    let start = x64_pos(g)
+    x64_emit_utf8(mut g, s)
+    let written = x64_pos(g) - start
+    if written < total_len {
+        x64_pad_zeros(mut g, total_len - written)
+    }
+}
+
+@sanctuary
+pub fn sha256_rotr32(x: i64, n: i64) -> i64 {
+    let u = x & 4294967295
+    ((u >> n) | ((u << (32 - n)) & 4294967295)) & 4294967295
+}
+
+@sanctuary
+pub fn sha256_k_table() -> Vec<i64> {
+    let mut k: Vec<i64> = Vec.new()
+    k.push(1116352408); k.push(1899447441); k.push(3049323471); k.push(3921009573)
+    k.push(961987163);  k.push(1508970993); k.push(2453635748); k.push(2870763221)
+    k.push(3624381080); k.push(310598401);  k.push(607225278);  k.push(1426881987)
+    k.push(1925078388); k.push(2162078206); k.push(2614888103); k.push(3248222580)
+    k.push(3835390401); k.push(4022224774); k.push(264347078);  k.push(604807628)
+    k.push(770255983);  k.push(1249150122); k.push(1555081692); k.push(1996064986)
+    k.push(2554220882); k.push(2821834349); k.push(2952996808); k.push(3210313671)
+    k.push(3336571891); k.push(3584528711); k.push(113926993);  k.push(338241895)
+    k.push(666307205);  k.push(773529912);  k.push(1294757372); k.push(1396182291)
+    k.push(1695183700); k.push(1986661051); k.push(2177026350); k.push(2456956037)
+    k.push(2730485921); k.push(2820302411); k.push(3259730800); k.push(3345764771)
+    k.push(3516065817); k.push(3600352804); k.push(4094571909); k.push(275423344)
+    k.push(430227734);  k.push(506948616);  k.push(659060556);  k.push(883997877)
+    k.push(958139571);  k.push(1322822218); k.push(1537002063); k.push(1747873779)
+    k.push(1955562222); k.push(2024104815); k.push(2227730452); k.push(2361852424)
+    k.push(2428436474); k.push(2756734187); k.push(3204031479); k.push(3329325298)
+    k
+}
+
+@sanctuary
+pub fn sha256_range(data: Vec<i64>, start: i64, len: i64) -> Vec<i64> {
+    let k = sha256_k_table()
+    let mut msg: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < len invariant { i >= 0 && i <= len } {
+        msg.push(data[start + i] & 255)
+        i += 1
+    }
+    msg.push(128)
+    while (msg.len().to_i64() % 64) != 56 {
+        msg.push(0)
+    }
+    let bit_len = len * 8
+    let mut bk = 7
+    while bk >= 0 invariant { bk >= -1 && bk <= 7 } {
+        msg.push((bit_len >> (bk * 8)) & 255)
+        bk -= 1
+    }
+
+    let mut h0 = 1779033703
+    let mut h1 = 3144134277
+    let mut h2 = 1013904242
+    let mut h3 = 2773480762
+    let mut h4 = 1359893119
+    let mut h5 = 2600822924
+    let mut h6 = 528734635
+    let mut h7 = 1541459225
+
+    let mut w: Vec<i64> = Vec.new()
+    let mut wi0 = 0
+    while wi0 < 64 invariant { wi0 >= 0 && wi0 <= 64 } {
+        w.push(0)
+        wi0 += 1
+    }
+
+    let total_bytes = msg.len().to_i64()
+    let mut off = 0
+    while off < total_bytes invariant { off >= 0 && off <= total_bytes } {
+        let mut wi = 0
+        while wi < 16 invariant { wi >= 0 && wi <= 16 } {
+            let p = off + wi * 4
+            w[wi] = ((msg[p] << 24) | (msg[p + 1] << 16) | (msg[p + 2] << 8) | msg[p + 3]) & 4294967295
+            wi += 1
+        }
+        while wi < 64 invariant { wi >= 16 && wi <= 64 } {
+            let w15 = w[wi - 15] & 4294967295
+            let s0 = sha256_rotr32(w15, 7) ^ sha256_rotr32(w15, 18) ^ (w15 >> 3)
+            let w2 = w[wi - 2] & 4294967295
+            let s1 = sha256_rotr32(w2, 17) ^ sha256_rotr32(w2, 19) ^ (w2 >> 10)
+            w[wi] = (w[wi - 16] + s0 + w[wi - 7] + s1) & 4294967295
+            wi += 1
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut gg = h6
+        let mut h = h7
+
+        let mut ri = 0
+        while ri < 64 invariant { ri >= 0 && ri <= 64 } {
+            let s1 = sha256_rotr32(e, 6) ^ sha256_rotr32(e, 11) ^ sha256_rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 4294967295) & gg)
+            let t1 = (h + s1 + ch + k[ri] + w[ri]) & 4294967295
+            let s0 = sha256_rotr32(a, 2) ^ sha256_rotr32(a, 13) ^ sha256_rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = (s0 + maj) & 4294967295
+            h = gg
+            gg = f
+            f = e
+            e = (d + t1) & 4294967295
+            d = c
+            c = b
+            b = a
+            a = (t1 + t2) & 4294967295
+            ri += 1
+        }
+
+        h0 = (h0 + a) & 4294967295
+        h1 = (h1 + b) & 4294967295
+        h2 = (h2 + c) & 4294967295
+        h3 = (h3 + d) & 4294967295
+        h4 = (h4 + e) & 4294967295
+        h5 = (h5 + f) & 4294967295
+        h6 = (h6 + gg) & 4294967295
+        h7 = (h7 + h) & 4294967295
+        off += 64
+    }
+
+    let mut digest: Vec<i64> = Vec.new()
+    let mut hs: Vec<i64> = Vec.new()
+    hs.push(h0); hs.push(h1); hs.push(h2); hs.push(h3)
+    hs.push(h4); hs.push(h5); hs.push(h6); hs.push(h7)
+    let mut hi = 0
+    while hi < 8 invariant { hi >= 0 && hi <= 8 } {
+        let word = hs[hi]
+        digest.push((word >> 24) & 255)
+        digest.push((word >> 16) & 255)
+        digest.push((word >> 8) & 255)
+        digest.push(word & 255)
+        hi += 1
+    }
+    digest
+}
+
+pub fn x64_patch_rel32(mut g: X64Gen, patch_off: i64, target_off: i64) {
+    x64_patch_u32(mut g, patch_off, target_off - (patch_off + 4))
+}
+
+pub fn x64_emit_utf8(mut g: X64Gen, s: str) {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let cp = chars[i].to_i64()
+        if cp < 128 {
+            x64_u8(mut g, cp)
+        } else if cp < 2048 {
+            x64_u8(mut g, 192 | ((cp >> 6) & 31))
+            x64_u8(mut g, 128 | (cp & 63))
+        } else if cp < 65536 {
+            x64_u8(mut g, 224 | ((cp >> 12) & 15))
+            x64_u8(mut g, 128 | ((cp >> 6) & 63))
+            x64_u8(mut g, 128 | (cp & 63))
+        } else {
+            x64_u8(mut g, 240 | ((cp >> 18) & 7))
+            x64_u8(mut g, 128 | ((cp >> 12) & 63))
+            x64_u8(mut g, 128 | ((cp >> 6) & 63))
+            x64_u8(mut g, 128 | (cp & 63))
+        }
+        i += 1
+    }
+}
+
+pub fn x64_emit_call_off(mut g: X64Gen, target_off: i64) {
+    x64_u8(mut g, 232)
+    let p = x64_pos(g)
+    x64_u32(mut g, target_off - (p + 4))
+}
+
+pub fn x64_emit_call_sym(mut g: X64Gen, fname: str) {
+    x64_u8(mut g, 232)
+    let p = x64_pos(g)
+    x64_u32(mut g, 0)
+    g.call_patch_offs.push(p)
+    g.call_patch_names.push(fname)
+}
+
+pub fn x64_emit_jmp_placeholder(mut g: X64Gen) -> i64 {
+    x64_u8(mut g, 233)
+    let p = x64_pos(g)
+    x64_u32(mut g, 0)
+    p
+}
+
+pub fn x64_emit_jmp_to(mut g: X64Gen, target_off: i64) {
+    x64_u8(mut g, 233)
+    let p = x64_pos(g)
+    x64_u32(mut g, target_off - (p + 4))
+}
+
+pub fn x64_emit_jcc_placeholder(mut g: X64Gen, cc2: i64) -> i64 {
+    x64_u8(mut g, 15)
+    x64_u8(mut g, cc2)
+    let p = x64_pos(g)
+    x64_u32(mut g, 0)
+    p
+}
+
+pub fn x64_emit_jcc_to(mut g: X64Gen, cc2: i64, target_off: i64) {
+    x64_u8(mut g, 15)
+    x64_u8(mut g, cc2)
+    let p = x64_pos(g)
+    x64_u32(mut g, target_off - (p + 4))
+}
+
+pub fn x64_emit_epilogue(mut g: X64Gen) {
+    // mov rsp, rbp ; pop rbp ; ret
+    x64_u8(mut g, 72)
+    x64_u8(mut g, 137)
+    x64_u8(mut g, 236)
+    x64_u8(mut g, 93)
+    x64_u8(mut g, 195)
+}
+
+pub fn x64_emit_mov_rax_imm(mut g: X64Gen, val: i64) {
+    if val == 0 {
+        // xor eax, eax
+        x64_u8(mut g, 49)
+        x64_u8(mut g, 192)
+    } else if val > 0 && val <= 2147483647 {
+        // mov eax, imm32 (zero-extends to rax)
+        x64_u8(mut g, 184)
+        x64_u32(mut g, val)
+    } else if val >= -2147483648 && val < 0 {
+        // mov rax, signext(imm32)
+        x64_u8(mut g, 72)
+        x64_u8(mut g, 199)
+        x64_u8(mut g, 192)
+        x64_u32(mut g, val)
+    } else {
+        // movabs rax, imm64
+        x64_u8(mut g, 72)
+        x64_u8(mut g, 184)
+        x64_u64(mut g, val)
+    }
+}
+
+pub fn x64_emit_load_rax_rbp(mut g: X64Gen, slot_off: i64) {
+    // mov rax, [rbp - slot_off]
+    x64_u8(mut g, 72)
+    x64_u8(mut g, 139)
+    x64_u8(mut g, 133)
+    x64_u32(mut g, -slot_off)
+}
+
+pub fn x64_emit_load_rcx_rbp(mut g: X64Gen, slot_off: i64) {
+    // mov rcx, [rbp - slot_off]
+    x64_u8(mut g, 72)
+    x64_u8(mut g, 139)
+    x64_u8(mut g, 141)
+    x64_u32(mut g, -slot_off)
+}
+
+pub fn x64_emit_store_rax_rbp(mut g: X64Gen, slot_off: i64) {
+    // mov [rbp - slot_off], rax
+    x64_u8(mut g, 72)
+    x64_u8(mut g, 137)
+    x64_u8(mut g, 133)
+    x64_u32(mut g, -slot_off)
+}
+
+pub fn x64_emit_lea_rax_rbp(mut g: X64Gen, slot_off: i64) {
+    // lea rax, [rbp - slot_off]  (48 8D 85 disp32)
+    x64_u8(mut g, 72)
+    x64_u8(mut g, 141)
+    x64_u8(mut g, 133)
+    x64_u32(mut g, -slot_off)
+}
+
+pub fn x64_emit_store_arg_reg(mut g: X64Gen, arg_idx: i64, slot_off: i64) {
+    if arg_idx == 0 {
+        // mov [rbp - off], rdi  (48 89 BD disp32)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 189); x64_u32(mut g, -slot_off)
+    } else if arg_idx == 1 {
+        // mov [rbp - off], rsi  (48 89 B5 disp32)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 181); x64_u32(mut g, -slot_off)
+    } else if arg_idx == 2 {
+        // mov [rbp - off], rdx  (48 89 95 disp32)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 149); x64_u32(mut g, -slot_off)
+    } else if arg_idx == 3 {
+        // mov [rbp - off], rcx  (48 89 8D disp32)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 141); x64_u32(mut g, -slot_off)
+    } else if arg_idx == 4 {
+        // mov [rbp - off], r8   (4C 89 85 disp32)
+        x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 133); x64_u32(mut g, -slot_off)
+    } else if arg_idx == 5 {
+        // mov [rbp - off], r9   (4C 89 8D disp32)
+        x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 141); x64_u32(mut g, -slot_off)
+    }
+}
+
+pub fn x64_emit_pop_arg_reg(mut g: X64Gen, arg_idx: i64) {
+    if arg_idx == 0 { x64_u8(mut g, 95) }                       // pop rdi (5F)
+    else if arg_idx == 1 { x64_u8(mut g, 94) }                  // pop rsi (5E)
+    else if arg_idx == 2 { x64_u8(mut g, 90) }                  // pop rdx (5A)
+    else if arg_idx == 3 { x64_u8(mut g, 89) }                  // pop rcx (59)
+    else if arg_idx == 4 { x64_u8(mut g, 65); x64_u8(mut g, 88) } // pop r8  (41 58)
+    else if arg_idx == 5 { x64_u8(mut g, 65); x64_u8(mut g, 89) } // pop r9  (41 59)
+}
+
+pub fn x64_push_scope(mut g: X64Gen) {
+    g.scope_marks.push(g.local_names.len().to_i64())
+}
+
+pub fn x64_pop_scope(mut g: X64Gen) {
+    let sn = g.scope_marks.len().to_i64()
+    if sn == 0 { return }
+    let mark = g.scope_marks[sn - 1]
+    let _ = g.scope_marks.pop()
+    while g.local_names.len().to_i64() > mark {
+        let _ = g.local_names.pop()
+        let _ = g.local_offs.pop()
+        let _ = g.local_is_ptr.pop()
+        let _ = g.local_tys.pop()
+    }
+}
+
+pub fn x64_alloc_slot(mut g: X64Gen) -> i64 {
+    g.next_slot_off += 8
+    if g.next_slot_off > g.max_slot_off {
+        g.max_slot_off = g.next_slot_off
+    }
+    g.next_slot_off
+}
+
+pub fn x64_alloc_local_ty(mut g: X64Gen, name: str, ty_name: str) -> i64 {
+    let slot = x64_alloc_slot(mut g)
+    g.local_names.push(name)
+    g.local_offs.push(slot)
+    g.local_is_ptr.push(0)
+    g.local_tys.push(norm_type(ty_name))
+    slot
+}
+
+pub fn x64_alloc_local(mut g: X64Gen, name: str) -> i64 {
+    x64_alloc_local_ty(mut g, name, "i64")
+}
+
+pub fn x64_alloc_ptr_local_ty(mut g: X64Gen, name: str, ty_name: str) -> i64 {
+    let slot = x64_alloc_slot(mut g)
+    g.local_names.push(name)
+    g.local_offs.push(slot)
+    g.local_is_ptr.push(1)
+    g.local_tys.push(norm_type(ty_name))
+    slot
+}
+
+pub fn x64_alloc_ptr_local(mut g: X64Gen, name: str) -> i64 {
+    x64_alloc_ptr_local_ty(mut g, name, "i64")
+}
+
+// Pure-Stone IEEE-754 binary64 bit encoder (bit-exact via power-of-2 scaling)
+@sanctuary
+pub fn x64_f64_to_bits(x: f64) -> i64 {
+    if x == 0.0 {
+        return 0
+    }
+    let sign: i64 = if x < 0.0 { 1 } else { 0 }
+    let mut v: f64 = if x < 0.0 { -x } else { x }
+    let mut exp: i64 = 1023
+    while v >= 4294967296.0 && exp < 2046 {
+        v = v / 4294967296.0
+        exp += 32
+    }
+    while v >= 2.0 && exp < 2046 {
+        v = v * 0.5
+        exp += 1
+    }
+    while v < 1.0 && exp > 0 {
+        v = v * 2.0
+        exp -= 1
+    }
+    let mant: i64 = if exp == 0 {
+        (v * 2251799813685248.0).round().to_i64()
+    } else {
+        ((v - 1.0) * 4503599627370496.0).to_i64()
+    }
+    let bits: i64 = (exp << 52) | (mant & 4503599627370495)
+    if sign == 1 {
+        bits | (1 << 63)
+    } else {
+        bits
+    }
+}
+
+@sanctuary
+pub fn x64_parse_f64_bits(s: str) -> i64 {
+    match s.parse_f64() {
+        .Ok(v) => {
+            if v == 0.0 && s.starts_with("-") {
+                1 << 63
+            } else {
+                x64_f64_to_bits(v)
+            }
+        }
+        .Err(_) => 0,
+    }
+}
+
+// SSE2 Scalar Double-Precision Instruction Encoders
+pub fn x64_emit_movq_xmm0_rax(mut g: X64Gen) {
+    // movq xmm0, rax  (66 48 0F 6E C0)
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 110); x64_u8(mut g, 192)
+}
+
+pub fn x64_emit_movq_xmm1_rcx(mut g: X64Gen) {
+    // movq xmm1, rcx  (66 48 0F 6E C9)
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 110); x64_u8(mut g, 201)
+}
+
+pub fn x64_emit_movq_rax_xmm0(mut g: X64Gen) {
+    // movq rax, xmm0  (66 48 0F 7E C0)
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 126); x64_u8(mut g, 192)
+}
+
+pub fn x64_emit_mask_narrow(mut g: X64Gen, ty: str) {
+    let t = norm_type(ty)
+    if t == "u8" {
+        // movzx eax, al  (0F B6 C0)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    } else if t == "u16" {
+        // movzx eax, ax  (0F B7 C0)
+        x64_u8(mut g, 15); x64_u8(mut g, 183); x64_u8(mut g, 192)
+    } else if t == "u32" {
+        // mov eax, eax   (89 C0)
+        x64_u8(mut g, 137); x64_u8(mut g, 192)
+    } else if t == "i8" {
+        // movsx rax, al  (48 0F BE C0)
+        x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 190); x64_u8(mut g, 192)
+    } else if t == "i16" {
+        // movsx rax, ax  (48 0F BF C0)
+        x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 191); x64_u8(mut g, 192)
+    } else if t == "i32" {
+        // movsxd rax, eax (48 63 C0)
+        x64_u8(mut g, 72); x64_u8(mut g, 99); x64_u8(mut g, 192)
+    }
+}
+
+pub fn x64_emit_u64_to_f64(mut g: X64Gen) {
+    // Convert unsigned 64-bit integer in rax to IEEE-754 double bits in rax (exact for >= 2^63)
+    // test rax, rax ; js .big
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+    let js_big = x64_emit_jcc_placeholder(mut g, 136)
+    // cvtsi2sd xmm0, rax
+    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 42); x64_u8(mut g, 192)
+    let jmp_done = x64_emit_jmp_placeholder(mut g)
+    // .big: mov rdx, rax ; shr rax, 1 ; and edx, 1 ; or rax, rdx ; cvtsi2sd xmm0, rax ; addsd xmm0, xmm0
+    x64_patch_rel32(mut g, js_big, x64_pos(g))
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 194)
+    x64_u8(mut g, 72); x64_u8(mut g, 209); x64_u8(mut g, 232)
+    x64_u8(mut g, 131); x64_u8(mut g, 226); x64_u8(mut g, 1)
+    x64_u8(mut g, 72); x64_u8(mut g, 9); x64_u8(mut g, 208)
+    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 42); x64_u8(mut g, 192)
+    x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 88); x64_u8(mut g, 192)
+    // .done: movq rax, xmm0
+    x64_patch_rel32(mut g, jmp_done, x64_pos(g))
+    x64_emit_movq_rax_xmm0(mut g)
+}
+
+pub fn x64_emit_f64_to_u64(mut g: X64Gen) {
+    // Convert IEEE-754 double bits in rax to unsigned 64-bit integer in rax (exact for >= 2^63)
+    x64_emit_movq_xmm0_rax(mut g)
+    // movabs rcx, 0x43E0000000000000 (2^63 = 9223372036854775808.0)
+    x64_u8(mut g, 72); x64_u8(mut g, 185)
+    x64_u64(mut g, 1086 << 52)
+    x64_emit_movq_xmm1_rcx(mut g)
+    // ucomisd xmm0, xmm1 ; jae .big
+    x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 193)
+    let jae_big = x64_emit_jcc_placeholder(mut g, 131)
+    // cvttsd2si rax, xmm0
+    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 44); x64_u8(mut g, 192)
+    let jmp_done = x64_emit_jmp_placeholder(mut g)
+    // .big: subsd xmm0, xmm1 ; cvttsd2si rax, xmm0 ; movabs rcx, 1<<63 ; xor rax, rcx
+    x64_patch_rel32(mut g, jae_big, x64_pos(g))
+    x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 92); x64_u8(mut g, 193)
+    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 44); x64_u8(mut g, 192)
+    x64_u8(mut g, 72); x64_u8(mut g, 185)
+    x64_u64(mut g, 1 << 63)
+    x64_u8(mut g, 72); x64_u8(mut g, 49); x64_u8(mut g, 200)
+    // .done:
+    x64_patch_rel32(mut g, jmp_done, x64_pos(g))
+}
+
+pub fn x64_emit_sse2_binop(mut g: X64Gen, op: str) {
+    // Inputs: lhs f64 bits in rax, rhs f64 bits in rcx. Output in rax (f64 bits or 0/1 bool).
+    x64_emit_movq_xmm0_rax(mut g)
+    x64_emit_movq_xmm1_rcx(mut g)
+    if op == "+" {
+        // addsd xmm0, xmm1  (F2 0F 58 C1)
+        x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 88); x64_u8(mut g, 193)
+        x64_emit_movq_rax_xmm0(mut g)
+    } else if op == "-" {
+        // subsd xmm0, xmm1  (F2 0F 5C C1)
+        x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 92); x64_u8(mut g, 193)
+        x64_emit_movq_rax_xmm0(mut g)
+    } else if op == "*" {
+        // mulsd xmm0, xmm1  (F2 0F 59 C1)
+        x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 89); x64_u8(mut g, 193)
+        x64_emit_movq_rax_xmm0(mut g)
+    } else if op == "/" {
+        // divsd xmm0, xmm1  (F2 0F 5E C1)
+        x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 94); x64_u8(mut g, 193)
+        x64_emit_movq_rax_xmm0(mut g)
+    } else if op == "%" {
+        // Exact IEEE-754 fmod via x87 fprem loop (handles |x/y| >= 2^63, Inf, NaN, signed zero)
+        // push rcx (rhs) ; push rax (lhs)
+        x64_u8(mut g, 81)
+        x64_u8(mut g, 80)
+        // fld qword [rsp+8] ; fld qword [rsp]
+        x64_u8(mut g, 221); x64_u8(mut g, 68); x64_u8(mut g, 36); x64_u8(mut g, 8)
+        x64_u8(mut g, 221); x64_u8(mut g, 4); x64_u8(mut g, 36)
+        // .fprem_loop: fprem ; fnstsw ax ; test ah, 4 ; jnz .fprem_loop (-9)
+        x64_u8(mut g, 217); x64_u8(mut g, 248)
+        x64_u8(mut g, 223); x64_u8(mut g, 224)
+        x64_u8(mut g, 246); x64_u8(mut g, 196); x64_u8(mut g, 4)
+        x64_u8(mut g, 117); x64_u8(mut g, 247)
+        // fstp qword [rsp] ; fstp st(0) ; pop rax ; add rsp, 8
+        x64_u8(mut g, 221); x64_u8(mut g, 28); x64_u8(mut g, 36)
+        x64_u8(mut g, 221); x64_u8(mut g, 216)
+        x64_u8(mut g, 88)
+        x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 196); x64_u8(mut g, 8)
+    } else if op == "==" {
+        // ucomisd xmm0, xmm1 ; sete al ; setnp cl ; and al, cl ; movzx eax, al
+        x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 193)
+        x64_u8(mut g, 15); x64_u8(mut g, 148); x64_u8(mut g, 192)
+        x64_u8(mut g, 15); x64_u8(mut g, 155); x64_u8(mut g, 193)
+        x64_u8(mut g, 32); x64_u8(mut g, 200)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    } else if op == "!=" {
+        // ucomisd xmm0, xmm1 ; setne al ; setp cl ; or al, cl ; movzx eax, al
+        x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 193)
+        x64_u8(mut g, 15); x64_u8(mut g, 149); x64_u8(mut g, 192)
+        x64_u8(mut g, 15); x64_u8(mut g, 154); x64_u8(mut g, 193)
+        x64_u8(mut g, 8); x64_u8(mut g, 200)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    } else if op == ">" {
+        // ucomisd xmm0, xmm1 ; seta al ; movzx eax, al
+        x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 193)
+        x64_u8(mut g, 15); x64_u8(mut g, 151); x64_u8(mut g, 192)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    } else if op == ">=" {
+        // ucomisd xmm0, xmm1 ; setae al ; movzx eax, al
+        x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 193)
+        x64_u8(mut g, 15); x64_u8(mut g, 147); x64_u8(mut g, 192)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    } else if op == "<" {
+        // ucomisd xmm1, xmm0 ; seta al ; movzx eax, al
+        x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 200)
+        x64_u8(mut g, 15); x64_u8(mut g, 151); x64_u8(mut g, 192)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    } else if op == "<=" {
+        // ucomisd xmm1, xmm0 ; setae al ; movzx eax, al
+        x64_u8(mut g, 102); x64_u8(mut g, 15); x64_u8(mut g, 46); x64_u8(mut g, 200)
+        x64_u8(mut g, 15); x64_u8(mut g, 147); x64_u8(mut g, 192)
+        x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+    }
+}
+
+pub fn x64_emit_fmt_f64_stubs(mut g: X64Gen) {
+    // __stone_print_f64(rdi=f64_bits): xor esi, esi ; jmp __stone_fmt_f64
+    g.print_f64_off = x64_pos(g)
+    x64_u8(mut g, 49); x64_u8(mut g, 246) // xor esi, esi
+    let jmp_fmt = x64_emit_jmp_placeholder(mut g)
+
+    // __stone_println_f64(rdi=f64_bits): mov esi, 1 ; falls through to __stone_fmt_f64
+    g.println_f64_off = x64_pos(g)
+    x64_u8(mut g, 190); x64_u32(mut g, 1) // mov esi, 1
+
+    // __stone_fmt_f64(rdi=f64_bits, rsi=want_nl):
+    let fmt_off = x64_pos(g)
+    x64_patch_rel32(mut g, jmp_fmt, fmt_off)
+    // push rbp ; mov rbp, rsp ; push rbx ; push r12 ; push r13 ; sub rsp, 56
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 83)
+    x64_u8(mut g, 65); x64_u8(mut g, 84)
+    x64_u8(mut g, 65); x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 56)
+    // mov rbx, rdi ; mov r12, rsi
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 251)
+    x64_u8(mut g, 73); x64_u8(mut g, 137); x64_u8(mut g, 244)
+    // Check NaN / Inf / out-of-range before scaling: rcx = rbx & 0x7FFFFFFFFFFFFFFF
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 217) // mov rcx, rbx
+    x64_emit_mov_rax_imm(mut g, 9223372036854775807)
+    x64_u8(mut g, 72); x64_u8(mut g, 33); x64_u8(mut g, 193)  // and rcx, rax
+    // cmp rcx, 0x7FF0000000000000 (Inf/NaN)
+    x64_emit_mov_rax_imm(mut g, 9218868437227405312)
+    x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 193)  // cmp rcx, rax
+    let jb_finite = x64_emit_jcc_placeholder(mut g, 130)      // jb .f64_finite
+    let ja_nan = x64_emit_jcc_placeholder(mut g, 135)         // ja .f64_nan
+    // Inf / -Inf
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 219) // test rbx, rbx
+    let jns_pinf = x64_emit_jcc_placeholder(mut g, 137)       // jns .f64_pinf
+    // "-Inf\n"
+    x64_u8(mut g, 199); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u32(mut g, 1718503725)
+    x64_u8(mut g, 198); x64_u8(mut g, 68); x64_u8(mut g, 36); x64_u8(mut g, 4); x64_u8(mut g, 10)
+    x64_u8(mut g, 190); x64_u32(mut g, 4)                     // mov esi, 4
+    x64_u8(mut g, 76); x64_u8(mut g, 1); x64_u8(mut g, 230)   // add rsi, r12
+    let jmp_wr_ninf = x64_emit_jmp_placeholder(mut g)
+    // .f64_pinf: "Inf\n"
+    x64_patch_rel32(mut g, jns_pinf, x64_pos(g))
+    x64_u8(mut g, 199); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u32(mut g, 174485065)
+    x64_u8(mut g, 190); x64_u32(mut g, 3)                     // mov esi, 3
+    x64_u8(mut g, 76); x64_u8(mut g, 1); x64_u8(mut g, 230)   // add rsi, r12
+    let jmp_wr_pinf = x64_emit_jmp_placeholder(mut g)
+    // .f64_nan: "NaN\n"
+    x64_patch_rel32(mut g, ja_nan, x64_pos(g))
+    x64_u8(mut g, 199); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u32(mut g, 172908878)
+    x64_u8(mut g, 190); x64_u32(mut g, 3)                     // mov esi, 3
+    x64_u8(mut g, 76); x64_u8(mut g, 1); x64_u8(mut g, 230)   // add rsi, r12
+    let jmp_wr_nan = x64_emit_jmp_placeholder(mut g)
+    // .f64_finite:
+    x64_patch_rel32(mut g, jb_finite, x64_pos(g))
+    // Check |x| >= 2^43 (0x42A0000000000000) where x*1e6+0.5 could overflow i64
+    x64_emit_mov_rax_imm(mut g, 4800838477474693120)
+    x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 193)  // cmp rcx, rax
+    let jb_small = x64_emit_jcc_placeholder(mut g, 130)       // jb .f64_small
+    // Large finite value: emit sign if negative
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 219) // test rbx, rbx
+    let jns_lgpos = x64_emit_jcc_placeholder(mut g, 137)
+    x64_u8(mut g, 198); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u8(mut g, 45)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 231)
+    x64_u8(mut g, 190); x64_u32(mut g, 1)
+    let ws_lg1 = g.write_str_off
+    x64_emit_call_off(mut g, ws_lg1)
+    x64_patch_rel32(mut g, jns_lgpos, x64_pos(g))
+    // Recompute abs_bits in rbx
+    x64_emit_mov_rax_imm(mut g, 9223372036854775807)
+    x64_u8(mut g, 72); x64_u8(mut g, 33); x64_u8(mut g, 195)  // and rbx, rax
+    // If abs_bits >= 2^63 (0x43E0000000000000), print "ovf\n"
+    x64_emit_mov_rax_imm(mut g, 4890909195324358656)
+    x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 195)  // cmp rbx, rax
+    let jb_lgint = x64_emit_jcc_placeholder(mut g, 130)
+    // "ovf\n" ('o'=111, 'v'=118, 'f'=102, '\n'=10 -> 174487151)
+    x64_u8(mut g, 199); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u32(mut g, 174487151)
+    x64_u8(mut g, 190); x64_u32(mut g, 3)
+    x64_u8(mut g, 76); x64_u8(mut g, 1); x64_u8(mut g, 230)
+    let jmp_wr_ovf = x64_emit_jmp_placeholder(mut g)
+    // .f64_lgint: exact integer part in [2^43, 2^63) + ".000000"
+    x64_patch_rel32(mut g, jb_lgint, x64_pos(g))
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 110); x64_u8(mut g, 195) // movq xmm0, rbx
+    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 44); x64_u8(mut g, 248)  // cvttsd2si rdi, xmm0
+    let pi_lg = g.print_i64_off
+    x64_emit_call_off(mut g, pi_lg)
+    // Write ".000000\n"
+    x64_u8(mut g, 199); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u32(mut g, 808464430) // ".000"
+    x64_u8(mut g, 199); x64_u8(mut g, 68); x64_u8(mut g, 36); x64_u8(mut g, 4); x64_u32(mut g, 170930224) // "000\n"
+    x64_u8(mut g, 190); x64_u32(mut g, 7)
+    x64_u8(mut g, 76); x64_u8(mut g, 1); x64_u8(mut g, 230)
+    let jmp_wr_lg = x64_emit_jmp_placeholder(mut g)
+    // .f64_small:
+    x64_patch_rel32(mut g, jb_small, x64_pos(g))
+    // test rbx, rbx ; jns .f64_pos
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 219)
+    let jns_pos = x64_emit_jcc_placeholder(mut g, 137)
+    // movabs rcx, 0x7FFFFFFFFFFFFFFF ; and rbx, rcx
+    x64_u8(mut g, 72); x64_u8(mut g, 185)
+    x64_u64(mut g, 9223372036854775807)
+    x64_u8(mut g, 72); x64_u8(mut g, 33); x64_u8(mut g, 203)
+    // mov byte [rsp], 45 ('-') ; mov rdi, rsp ; mov esi, 1 ; call __stone_write_str
+    x64_u8(mut g, 198); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u8(mut g, 45)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 231)
+    x64_u8(mut g, 190); x64_u32(mut g, 1)
+    let ws1 = g.write_str_off
+    x64_emit_call_off(mut g, ws1)
+    // .f64_pos:
+    x64_patch_rel32(mut g, jns_pos, x64_pos(g))
+    // movq xmm0, rbx  (66 48 0F 6E C3)
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 110); x64_u8(mut g, 195)
+    // movabs rax, bits(1000000.0) ; movq xmm1, rax ; mulsd xmm0, xmm1
+    x64_emit_mov_rax_imm(mut g, x64_f64_to_bits(1000000.0))
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 110); x64_u8(mut g, 200)
+    x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 89); x64_u8(mut g, 193)
+    // movabs rax, bits(0.5) ; movq xmm1, rax ; addsd xmm0, xmm1 ; cvttsd2si rax, xmm0
+    x64_emit_mov_rax_imm(mut g, x64_f64_to_bits(0.5))
+    x64_u8(mut g, 102); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 110); x64_u8(mut g, 200)
+    x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 88); x64_u8(mut g, 193)
+    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 44); x64_u8(mut g, 192)
+    // xor edx, edx ; mov ecx, 1000000 ; div rcx ; mov r13, rdx
+    x64_u8(mut g, 49); x64_u8(mut g, 210)
+    x64_u8(mut g, 185); x64_u32(mut g, 1000000)
+    x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 241)
+    x64_u8(mut g, 73); x64_u8(mut g, 137); x64_u8(mut g, 213)
+    // mov rdi, rax ; call __stone_print_i64
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199)
+    let pi_off = g.print_i64_off
+    x64_emit_call_off(mut g, pi_off)
+    // mov byte [rsp], 46 ('.') ; mov rax, r13 ; mov ecx, 6 ; mov r8d, 10
+    x64_u8(mut g, 198); x64_u8(mut g, 4); x64_u8(mut g, 36); x64_u8(mut g, 46)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 232)
+    x64_u8(mut g, 185); x64_u32(mut g, 6)
+    x64_u8(mut g, 65); x64_u8(mut g, 184); x64_u32(mut g, 10)
+    // .frac_loop: xor edx, edx ; div r8 ; add dl, 48 ; mov [rsp + rcx], dl ; dec rcx ; jnz .frac_loop
+    let frac_loop = x64_pos(g)
+    x64_u8(mut g, 49); x64_u8(mut g, 210)
+    x64_u8(mut g, 73); x64_u8(mut g, 247); x64_u8(mut g, 240)
+    x64_u8(mut g, 128); x64_u8(mut g, 194); x64_u8(mut g, 48)
+    x64_u8(mut g, 136); x64_u8(mut g, 20); x64_u8(mut g, 12)
+    x64_u8(mut g, 72); x64_u8(mut g, 255); x64_u8(mut g, 201)
+    x64_emit_jcc_to(mut g, 133, frac_loop)
+    // mov esi, 7 ; test r12, r12 ; jz .f64_write
+    x64_u8(mut g, 190); x64_u32(mut g, 7)
+    x64_u8(mut g, 77); x64_u8(mut g, 133); x64_u8(mut g, 228)
+    let jz_wr = x64_emit_jcc_placeholder(mut g, 132)
+    // mov byte [rsp + 7], 10 ; mov esi, 8
+    x64_u8(mut g, 198); x64_u8(mut g, 68); x64_u8(mut g, 36); x64_u8(mut g, 7); x64_u8(mut g, 10)
+    x64_u8(mut g, 190); x64_u32(mut g, 8)
+    // .f64_write: mov rdi, rsp ; call __stone_write_str
+    let wr_off = x64_pos(g)
+    x64_patch_rel32(mut g, jz_wr, wr_off)
+    x64_patch_rel32(mut g, jmp_wr_ninf, wr_off)
+    x64_patch_rel32(mut g, jmp_wr_pinf, wr_off)
+    x64_patch_rel32(mut g, jmp_wr_nan, wr_off)
+    x64_patch_rel32(mut g, jmp_wr_ovf, wr_off)
+    x64_patch_rel32(mut g, jmp_wr_lg, wr_off)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 231)
+    let ws2 = g.write_str_off
+    x64_emit_call_off(mut g, ws2)
+    // add rsp, 56 ; pop r13 ; pop r12 ; pop rbx ; pop rbp ; ret
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 196); x64_u8(mut g, 56)
+    x64_u8(mut g, 65); x64_u8(mut g, 93)
+    x64_u8(mut g, 65); x64_u8(mut g, 92)
+    x64_u8(mut g, 91)
+    x64_u8(mut g, 93)
+    x64_u8(mut g, 195)
+}
+
+pub fn x64_emit_vec_stubs(mut g: X64Gen) {
+    // 1. __stone_vec_new() -> rax = 24-byte zeroed header [data_ptr, len, cap]
+    g.vec_new_off = x64_pos(g)
+    x64_u8(mut g, 191); x64_u32(mut g, 24) // mov edi, 24
+    let al_off0 = g.alloc_off
+    x64_emit_jmp_to(mut g, al_off0)
+
+    // 2. __stone_vec_push(rdi=hdr, rsi=val)
+    g.vec_push_off = x64_pos(g)
+    // mov r8, [rdi + 8] ; mov r9, [rdi + 16] ; cmp r8, r9 ; jb .has_cap
+    x64_u8(mut g, 76); x64_u8(mut g, 139); x64_u8(mut g, 71); x64_u8(mut g, 8)
+    x64_u8(mut g, 76); x64_u8(mut g, 139); x64_u8(mut g, 79); x64_u8(mut g, 16)
+    x64_u8(mut g, 77); x64_u8(mut g, 57); x64_u8(mut g, 200)
+    let jb_cap = x64_emit_jcc_placeholder(mut g, 130)
+    // Grow: push rbp ; mov rbp, rsp ; push rbx ; push r12 ; push r13 ; push r14
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 83)
+    x64_u8(mut g, 65); x64_u8(mut g, 84)
+    x64_u8(mut g, 65); x64_u8(mut g, 85)
+    x64_u8(mut g, 65); x64_u8(mut g, 86)
+    // mov rbx, rdi ; mov r12, rsi ; mov r13, r8 ; mov r14, r9 ; shl r14, 1 ; test r14, r14 ; jnz .cap_ok ; mov r14d, 8
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 251)
+    x64_u8(mut g, 73); x64_u8(mut g, 137); x64_u8(mut g, 244)
+    x64_u8(mut g, 77); x64_u8(mut g, 137); x64_u8(mut g, 197)
+    x64_u8(mut g, 77); x64_u8(mut g, 137); x64_u8(mut g, 206)
+    x64_u8(mut g, 73); x64_u8(mut g, 209); x64_u8(mut g, 230)
+    x64_u8(mut g, 77); x64_u8(mut g, 133); x64_u8(mut g, 246)
+    let jnz_capok = x64_emit_jcc_placeholder(mut g, 133)
+    x64_u8(mut g, 65); x64_u8(mut g, 190); x64_u32(mut g, 8)
+    x64_patch_rel32(mut g, jnz_capok, x64_pos(g))
+    // mov rdi, r14 ; shl rdi, 3 ; call __stone_alloc
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 247)
+    x64_u8(mut g, 72); x64_u8(mut g, 193); x64_u8(mut g, 231); x64_u8(mut g, 3)
+    let al_off1 = g.alloc_off
+    x64_emit_call_off(mut g, al_off1)
+    // Copy r13 qwords from [rbx] to rax: mov rcx, [rbx] ; xor edx, edx
+    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 11)
+    x64_u8(mut g, 49); x64_u8(mut g, 210)
+    let cp_loop = x64_pos(g)
+    // cmp rdx, r13 ; jae .cp_done ; mov r10, [rcx + rdx*8] ; mov [rax + rdx*8], r10 ; inc rdx ; jmp .cp_loop
+    x64_u8(mut g, 76); x64_u8(mut g, 57); x64_u8(mut g, 234)
+    let jae_done = x64_emit_jcc_placeholder(mut g, 131)
+    x64_u8(mut g, 76); x64_u8(mut g, 139); x64_u8(mut g, 20); x64_u8(mut g, 209)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 20); x64_u8(mut g, 208)
+    x64_u8(mut g, 72); x64_u8(mut g, 255); x64_u8(mut g, 194)
+    x64_emit_jmp_to(mut g, cp_loop)
+    x64_patch_rel32(mut g, jae_done, x64_pos(g))
+    // mov [rbx], rax ; mov [rbx + 16], r14
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 3)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 115); x64_u8(mut g, 16)
+    // mov rdi, rbx ; mov rsi, r12 ; mov r8, r13 ; pop r14 ; pop r13 ; pop r12 ; pop rbx ; pop rbp
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 223)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 230)
+    x64_u8(mut g, 77); x64_u8(mut g, 137); x64_u8(mut g, 232)
+    x64_u8(mut g, 65); x64_u8(mut g, 94)
+    x64_u8(mut g, 65); x64_u8(mut g, 93)
+    x64_u8(mut g, 65); x64_u8(mut g, 92)
+    x64_u8(mut g, 91)
+    x64_u8(mut g, 93)
+    // .has_cap: mov rcx, [rdi] ; mov [rcx + r8*8], rsi ; inc r8 ; mov [rdi + 8], r8 ; ret
+    x64_patch_rel32(mut g, jb_cap, x64_pos(g))
+    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 15)
+    x64_u8(mut g, 74); x64_u8(mut g, 137); x64_u8(mut g, 52); x64_u8(mut g, 193)
+    x64_u8(mut g, 73); x64_u8(mut g, 255); x64_u8(mut g, 192)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 71); x64_u8(mut g, 8)
+    x64_u8(mut g, 195)
+
+    // 3. __stone_vec_get(rdi=hdr, rsi=idx) -> rax
+    g.vec_get_off = x64_pos(g)
+    // cmp rsi, [rdi + 8] ; jb +5 ; call __stone_trap
+    x64_u8(mut g, 72); x64_u8(mut g, 59); x64_u8(mut g, 119); x64_u8(mut g, 8)
+    x64_u8(mut g, 114); x64_u8(mut g, 5)
+    let toff1 = g.trap_off
+    x64_emit_call_off(mut g, toff1)
+    // mov rcx, [rdi] ; mov rax, [rcx + rsi*8] ; ret
+    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 15)
+    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 4); x64_u8(mut g, 241)
+    x64_u8(mut g, 195)
+
+    // 4. __stone_vec_set(rdi=hdr, rsi=idx, rdx=val)
+    g.vec_set_off = x64_pos(g)
+    // cmp rsi, [rdi + 8] ; jb +5 ; call __stone_trap
+    x64_u8(mut g, 72); x64_u8(mut g, 59); x64_u8(mut g, 119); x64_u8(mut g, 8)
+    x64_u8(mut g, 114); x64_u8(mut g, 5)
+    let toff2 = g.trap_off
+    x64_emit_call_off(mut g, toff2)
+    // mov rcx, [rdi] ; mov [rcx + rsi*8], rdx ; ret
+    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 15)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 20); x64_u8(mut g, 241)
+    x64_u8(mut g, 195)
+
+    // 5. __stone_vec_clone(rdi=src_hdr) -> rax=new_hdr (deep copy of elements)
+    g.vec_clone_off = x64_pos(g)
+    // push rbp ; mov rbp, rsp ; push rbx ; push r12 ; push r13 ; sub rsp, 8
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 83)
+    x64_u8(mut g, 65); x64_u8(mut g, 84)
+    x64_u8(mut g, 65); x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 8)
+    // mov rbx, rdi ; mov r12, [rbx + 8]
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 251)
+    x64_u8(mut g, 76); x64_u8(mut g, 139); x64_u8(mut g, 99); x64_u8(mut g, 8)
+    // mov edi, 24 ; call __stone_alloc ; mov r13, rax
+    x64_u8(mut g, 191); x64_u32(mut g, 24)
+    let al_vc0 = g.alloc_off
+    x64_emit_call_off(mut g, al_vc0)
+    x64_u8(mut g, 73); x64_u8(mut g, 137); x64_u8(mut g, 197)
+    // test r12, r12 ; jz .vc_done
+    x64_u8(mut g, 77); x64_u8(mut g, 133); x64_u8(mut g, 228)
+    let jz_vcdone = x64_emit_jcc_placeholder(mut g, 132)
+    // mov rdi, r12 ; shl rdi, 3 ; call __stone_alloc
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 231)
+    x64_u8(mut g, 72); x64_u8(mut g, 193); x64_u8(mut g, 231); x64_u8(mut g, 3)
+    let al_vc1 = g.alloc_off
+    x64_emit_call_off(mut g, al_vc1)
+    // mov [r13 + 0], rax ; mov [r13 + 8], r12 ; mov [r13 + 16], r12
+    x64_u8(mut g, 73); x64_u8(mut g, 137); x64_u8(mut g, 69); x64_u8(mut g, 0)
+    x64_u8(mut g, 77); x64_u8(mut g, 137); x64_u8(mut g, 101); x64_u8(mut g, 8)
+    x64_u8(mut g, 77); x64_u8(mut g, 137); x64_u8(mut g, 101); x64_u8(mut g, 16)
+    // mov rcx, [rbx] ; xor edx, edx
+    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 11)
+    x64_u8(mut g, 49); x64_u8(mut g, 210)
+    let vc_loop = x64_pos(g)
+    // cmp rdx, r12 ; jae .vc_done ; mov r10, [rcx + rdx*8] ; mov [rax + rdx*8], r10 ; inc rdx ; jmp .vc_loop
+    x64_u8(mut g, 76); x64_u8(mut g, 57); x64_u8(mut g, 226)
+    let jae_vcdone = x64_emit_jcc_placeholder(mut g, 131)
+    x64_u8(mut g, 76); x64_u8(mut g, 139); x64_u8(mut g, 20); x64_u8(mut g, 209)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 20); x64_u8(mut g, 208)
+    x64_u8(mut g, 72); x64_u8(mut g, 255); x64_u8(mut g, 194)
+    x64_emit_jmp_to(mut g, vc_loop)
+    // .vc_done: mov rax, r13 ; add rsp, 8 ; pop r13 ; pop r12 ; pop rbx ; pop rbp ; ret
+    let vc_done_off = x64_pos(g)
+    x64_patch_rel32(mut g, jz_vcdone, vc_done_off)
+    x64_patch_rel32(mut g, jae_vcdone, vc_done_off)
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 232)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 196); x64_u8(mut g, 8)
+    x64_u8(mut g, 65); x64_u8(mut g, 93)
+    x64_u8(mut g, 65); x64_u8(mut g, 92)
+    x64_u8(mut g, 91)
+    x64_u8(mut g, 93)
+    x64_u8(mut g, 195)
+}
+
+@sanctuary
+pub fn x64_lookup_local_idx(g: X64Gen, name: str) -> i64 {
+    let mut i = g.local_names.len().to_i64() - 1
+    while i >= 0 invariant { i >= -1 } {
+        if g.local_names[i] == name {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn x64_lookup_local_off(g: X64Gen, name: str) -> i64 {
+    let idx = x64_lookup_local_idx(g, name)
+    if idx >= 0 { g.local_offs[idx] } else { -1 }
+}
+
+pub fn x64_intern_str(mut g: X64Gen, s: str) -> i64 {
+    let idx = vec_index_of_str(g.str_pool, s)
+    if idx >= 0 {
+        return idx
+    }
+    let ni = g.str_pool.len().to_i64()
+    g.str_pool.push(s)
+    ni
+}
+
+pub fn x64_emit_write_str_lit(mut g: X64Gen, s: str) {
+    let blen = x64_utf8_len(s)
+    if blen == 0 {
+        return
+    }
+    let sidx = x64_intern_str(mut g, s)
+    // lea rdi, [rip + rel32]  (48 8D 3D rel32)
+    x64_u8(mut g, 72)
+    x64_u8(mut g, 141)
+    x64_u8(mut g, 61)
+    let patch_off = x64_pos(g)
+    x64_u32(mut g, 0)
+    g.str_patch_offs.push(patch_off)
+    g.str_patch_idxs.push(sidx)
+    // mov esi, blen  (BE imm32)
+    x64_u8(mut g, 190)
+    x64_u32(mut g, blen)
+    // call __stone_write_str
+    let ws_off = g.write_str_off
+    x64_emit_call_off(mut g, ws_off)
+}
+
+pub fn x64_emit_elf_headers(mut g: X64Gen) {
+    // Elf64_Ehdr (64 bytes, offset 0..64)
+    x64_u8(mut g, 127) // 0x7F
+    x64_u8(mut g, 69)  // 'E'
+    x64_u8(mut g, 76)  // 'L'
+    x64_u8(mut g, 70)  // 'F'
+    x64_u8(mut g, 2)   // ELFCLASS64
+    x64_u8(mut g, 1)   // ELFDATA2LSB
+    x64_u8(mut g, 1)   // EV_CURRENT
+    x64_u8(mut g, 0)   // ELFOSABI_NONE
+    let mut pad = 0
+    while pad < 8 invariant { pad >= 0 && pad <= 8 } {
+        x64_u8(mut g, 0)
+        pad += 1
+    }
+    x64_u16(mut g, 2)             // e_type = ET_EXEC
+    x64_u16(mut g, 62)            // e_machine = EM_X86_64
+    x64_u32(mut g, 1)             // e_version = 1
+    x64_u64(mut g, 4194304 + 120) // e_entry = 0x400000 + 0x78
+    x64_u64(mut g, 64)            // e_phoff = 64
+    x64_u64(mut g, 0)             // e_shoff = 0
+    x64_u32(mut g, 0)             // e_flags = 0
+    x64_u16(mut g, 64)            // e_ehsize = 64
+    x64_u16(mut g, 56)            // e_phentsize = 56
+    x64_u16(mut g, 1)             // e_phnum = 1
+    x64_u16(mut g, 0)             // e_shentsize = 0
+    x64_u16(mut g, 0)             // e_shnum = 0
+    x64_u16(mut g, 0)             // e_shstrndx = 0
+
+    // Elf64_Phdr (56 bytes, offset 64..120)
+    x64_u32(mut g, 1)       // p_type = PT_LOAD
+    x64_u32(mut g, 5)       // p_flags = PF_R | PF_X
+    x64_u64(mut g, 0)       // p_offset = 0
+    x64_u64(mut g, 4194304) // p_vaddr = 0x400000
+    x64_u64(mut g, 4194304) // p_paddr = 0x400000
+    x64_u64(mut g, 0)       // p_filesz (offset 96, patched at end)
+    x64_u64(mut g, 0)       // p_memsz  (offset 104, patched at end)
+    x64_u64(mut g, 4096)    // p_align = 0x1000
+}
+
+pub fn x64_emit_fmt_i64_stubs(mut g: X64Gen) {
+    // 4. __stone_print_i64(rdi=val): xor esi, esi ; jmp __stone_fmt_i64
+    g.print_i64_off = x64_pos(g)
+    x64_u8(mut g, 49); x64_u8(mut g, 246) // xor esi, esi
+    let jmp_fmt = x64_emit_jmp_placeholder(mut g)
+
+    // 5. __stone_println_i64(rdi=val): mov esi, 1 ; (falls through into __stone_fmt_i64)
+    g.println_i64_off = x64_pos(g)
+    x64_u8(mut g, 190); x64_u32(mut g, 1) // mov esi, 1
+
+    // 6. __stone_fmt_i64(rdi=val, rsi=want_nl):
+    let fmt_off = x64_pos(g)
+    x64_patch_rel32(mut g, jmp_fmt, fmt_off)
+    // sub rsp, 32
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 32)
+    // lea r8, [rsp + 32]
+    x64_u8(mut g, 76); x64_u8(mut g, 141); x64_u8(mut g, 68); x64_u8(mut g, 36); x64_u8(mut g, 32)
+    // mov r9, r8
+    x64_u8(mut g, 77); x64_u8(mut g, 137); x64_u8(mut g, 193)
+    // test esi, esi ; jz .no_nl
+    x64_u8(mut g, 133); x64_u8(mut g, 246)
+    let jz_no_nl = x64_emit_jcc_placeholder(mut g, 132)
+    // dec r9 ; mov byte [r9], 10
+    x64_u8(mut g, 73); x64_u8(mut g, 255); x64_u8(mut g, 201)
+    x64_u8(mut g, 65); x64_u8(mut g, 198); x64_u8(mut g, 1); x64_u8(mut g, 10)
+    // .no_nl:
+    x64_patch_rel32(mut g, jz_no_nl, x64_pos(g))
+    // xor r10d, r10d ; mov rax, rdi ; test rax, rax ; jns .nonneg
+    x64_u8(mut g, 69); x64_u8(mut g, 49); x64_u8(mut g, 210)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 248)
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+    let jns_nonneg = x64_emit_jcc_placeholder(mut g, 137)
+    // mov r10d, 1 ; neg rax
+    x64_u8(mut g, 65); x64_u8(mut g, 186); x64_u32(mut g, 1)
+    x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 216)
+    // .nonneg: mov ecx, 10
+    x64_patch_rel32(mut g, jns_nonneg, x64_pos(g))
+    x64_u8(mut g, 185); x64_u32(mut g, 10)
+    // .digit_loop:
+    let digit_loop_off = x64_pos(g)
+    // xor edx, edx ; div rcx ; add dl, 48 ; dec r9 ; mov byte [r9], dl ; test rax, rax ; jnz .digit_loop
+    x64_u8(mut g, 49); x64_u8(mut g, 210)
+    x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 241)
+    x64_u8(mut g, 128); x64_u8(mut g, 194); x64_u8(mut g, 48)
+    x64_u8(mut g, 73); x64_u8(mut g, 255); x64_u8(mut g, 201)
+    x64_u8(mut g, 65); x64_u8(mut g, 136); x64_u8(mut g, 17)
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+    x64_emit_jcc_to(mut g, 133, digit_loop_off)
+    // test r10d, r10d ; jz .do_write
+    x64_u8(mut g, 69); x64_u8(mut g, 133); x64_u8(mut g, 210)
+    let jz_write = x64_emit_jcc_placeholder(mut g, 132)
+    // dec r9 ; mov byte [r9], 45 ('-')
+    x64_u8(mut g, 73); x64_u8(mut g, 255); x64_u8(mut g, 201)
+    x64_u8(mut g, 65); x64_u8(mut g, 198); x64_u8(mut g, 1); x64_u8(mut g, 45)
+    // .do_write: mov rdi, r9 ; mov rsi, r8 ; sub rsi, r9 ; call __stone_write_str ; add rsp, 32 ; ret
+    x64_patch_rel32(mut g, jz_write, x64_pos(g))
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 207) // mov rdi, r9
+    x64_u8(mut g, 76); x64_u8(mut g, 137); x64_u8(mut g, 198) // mov rsi, r8
+    x64_u8(mut g, 76); x64_u8(mut g, 41); x64_u8(mut g, 206)  // sub rsi, r9
+    let ws_off = g.write_str_off
+    x64_emit_call_off(mut g, ws_off)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 196); x64_u8(mut g, 32)
+    x64_u8(mut g, 195)
+}
+
+pub fn x64_emit_runtime_stubs(mut g: X64Gen) {
+    // 1. _start (at offset 120 = 0x78):
+    // xor rbp, rbp ; call main ; mov rdi, rax ; mov eax, 60 ; syscall
+    x64_u8(mut g, 72); x64_u8(mut g, 49); x64_u8(mut g, 237)
+    x64_emit_call_sym(mut g, "main")
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199)
+    x64_u8(mut g, 184); x64_u32(mut g, 60)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+
+    // 2. __stone_trap(): mov edi, 101 ; mov eax, 60 ; syscall
+    g.trap_off = x64_pos(g)
+    x64_u8(mut g, 191); x64_u32(mut g, 101)
+    x64_u8(mut g, 184); x64_u32(mut g, 60)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+
+    // 3. __stone_write_str(rdi=ptr, rsi=len):
+    // mov rdx, rsi ; mov rsi, rdi ; mov edi, 1 ; mov eax, 1 ; syscall ; ret
+    g.write_str_off = x64_pos(g)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 242)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 254)
+    x64_u8(mut g, 191); x64_u32(mut g, 1)
+    x64_u8(mut g, 184); x64_u32(mut g, 1)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+    x64_u8(mut g, 195)
+
+    // 4-6. __stone_print_i64, __stone_println_i64, __stone_fmt_i64
+    x64_emit_fmt_i64_stubs(mut g)
+
+    // 7. __stone_print_f64, __stone_println_f64, __stone_fmt_f64 (SSE2, zero libc)
+    x64_emit_fmt_f64_stubs(mut g)
+
+    // 8. __stone_alloc(rdi=size) -> rax=ptr via Linux mmap(NULL, size, PROT_RW, MAP_PRIVATE|MAP_ANON, -1, 0)
+    g.alloc_off = x64_pos(g)
+    // test rdi, rdi ; jnz +5 ; mov edi, 8
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 255)
+    x64_u8(mut g, 117); x64_u8(mut g, 5)
+    x64_u8(mut g, 191); x64_u32(mut g, 8)
+    // mov rsi, rdi ; xor edi, edi ; mov edx, 3 ; mov r10d, 34 (0x22) ; mov r8, -1 ; xor r9d, r9d ; mov eax, 9 ; syscall ; ret
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 254)
+    x64_u8(mut g, 49); x64_u8(mut g, 255)
+    x64_u8(mut g, 186); x64_u32(mut g, 3)
+    x64_u8(mut g, 65); x64_u8(mut g, 186); x64_u32(mut g, 34)
+    x64_u8(mut g, 73); x64_u8(mut g, 199); x64_u8(mut g, 192); x64_u32(mut g, -1)
+    x64_u8(mut g, 69); x64_u8(mut g, 49); x64_u8(mut g, 201)
+    x64_u8(mut g, 184); x64_u32(mut g, 9)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+    x64_u8(mut g, 195)
+
+    // 9. __stone_vec_new, __stone_vec_push, __stone_vec_get, __stone_vec_set
+    x64_emit_vec_stubs(mut g)
+}
+
+@sanctuary
+pub fn x64_lookup_struct_field_idx(g: X64Gen, struct_ty: str, fname: str) -> i64 {
+    let base = str_base_type_name(norm_type(struct_ty))
+    let sidx = vec_index_of_str(g.struct_names, base)
+    if sidx < 0 { return -1 }
+    let fstart = g.struct_field_start[sidx]
+    let fcnt = g.struct_field_count[sidx]
+    let mut i = 0
+    while i < fcnt invariant { i >= 0 && i <= fcnt } {
+        if g.struct_field_names[fstart + i] == fname {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn x64_lookup_struct_field_ty(g: X64Gen, struct_ty: str, fname: str) -> str {
+    let base = str_base_type_name(norm_type(struct_ty))
+    let sidx = vec_index_of_str(g.struct_names, base)
+    if sidx < 0 { return "" }
+    let fstart = g.struct_field_start[sidx]
+    let fcnt = g.struct_field_count[sidx]
+    let mut i = 0
+    while i < fcnt invariant { i >= 0 && i <= fcnt } {
+        if g.struct_field_names[fstart + i] == fname {
+            return g.struct_field_types[fstart + i]
+        }
+        i += 1
+    }
+    ""
+}
+
+@sanctuary
+pub fn x64_expr_ty(g: X64Gen, expr_id: i64) -> str {
+    if expr_id < 0 || expr_id >= g.prog.exprs.len().to_i64() { return "i64" }
+    let e = g.prog.exprs[expr_id]
+    if e.kind == EK_FLOAT { return "f64" }
+    if e.kind == EK_INT {
+        if !e.fval.is_empty() { return norm_type(e.fval) }
+        return "i64"
+    }
+    if e.kind == EK_CHAR { return "i64" }
+    if e.kind == EK_BOOL { return "bool" }
+    if e.kind == EK_UNIT { return "()" }
+    if e.kind == EK_STRUCT_LIT { return e.sval.clone() }
+    if e.kind == EK_ARRAY_LIT {
+        if !e.args.is_empty() && is_float_type(x64_expr_ty(g, e.args[0])) {
+            return "Vec<f64>"
+        }
+        return "Vec<i64>"
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY {
+        return x64_expr_ty(g, e.left)
+    }
+    if e.kind == EK_CAST { return norm_type(e.sval) }
+    if e.kind == EK_IDENT {
+        let lidx = x64_lookup_local_idx(g, e.sval)
+        if lidx >= 0 && lidx < g.local_tys.len().to_i64() {
+            return g.local_tys[lidx]
+        }
+        let cidx = vec_index_of_str(g.const_names, e.sval)
+        if cidx >= 0 && cidx < g.const_tys.len().to_i64() {
+            return g.const_tys[cidx]
+        }
+        return "i64"
+    }
+    if e.kind == EK_FIELD {
+        let recv = g.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && vec_contains_str(g.enum_names, recv.sval) {
+            return recv.sval.clone()
+        }
+        let rty = x64_expr_ty(g, e.left)
+        let fty = x64_lookup_struct_field_ty(g, rty, e.sval)
+        if !fty.is_empty() { return fty }
+        return "i64"
+    }
+    if e.kind == EK_INDEX {
+        let bty = norm_type(x64_expr_ty(g, e.left))
+        if is_vec_type(bty) {
+            let et = norm_type(container_elem_type(bty))
+            if et != "unknown" && !et.is_empty() { return et }
+        }
+        return "i64"
+    }
+    if e.kind == EK_UNARY {
+        if e.sval == "!" { return "bool" }
+        return x64_expr_ty(g, e.left)
+    }
+    if e.kind == EK_BINARY {
+        if e.sval == "==" || e.sval == "!=" || e.sval == "<" || e.sval == "<=" || e.sval == ">" || e.sval == ">=" || e.sval == "&&" || e.sval == "||" || e.sval == "=>" {
+            return "bool"
+        }
+        let lt = x64_expr_ty(g, e.left)
+        let rt = x64_expr_ty(g, e.right)
+        if is_float_type(lt) || is_float_type(rt) { return "f64" }
+        if e.sval == "<<" || e.sval == ">>" { return lt }
+        let is_u = x64_is_unsigned_ty(lt) || x64_is_unsigned_ty(rt)
+        let lb = int_type_bits_name(lt)
+        let rb = int_type_bits_name(rt)
+        let eb = if lb < 64 && rb < 64 {
+            if lb > rb { lb } else { rb }
+        } else if lb < 64 && e.right >= 0 && g.prog.exprs[e.right].kind == EK_INT && g.prog.exprs[e.right].fval.is_empty() {
+            lb
+        } else if rb < 64 && e.left >= 0 && g.prog.exprs[e.left].kind == EK_INT && g.prog.exprs[e.left].fval.is_empty() {
+            rb
+        } else {
+            64
+        }
+        if eb == 8 { return if is_u { "u8" } else { "i8" } }
+        if eb == 16 { return if is_u { "u16" } else { "i16" } }
+        if eb == 32 { return if is_u { "u32" } else { "i32" } }
+        if is_u { return "u64" }
+        return "i64"
+    }
+    if e.kind == EK_CALL {
+        let callee = g.prog.exprs[e.left]
+        if callee.kind == EK_IDENT {
+            let fidx = vec_index_of_str(g.fn_decl_names, callee.sval)
+            if fidx >= 0 && fidx < g.fn_ret_tys.len().to_i64() {
+                return g.fn_ret_tys[fidx]
+            }
+        }
+        return "i64"
+    }
+    if e.kind == EK_METHOD {
+        let recv = g.prog.exprs[e.left]
+        let m = e.sval.clone()
+        if recv.kind == EK_IDENT && recv.sval == "Vec" { return "Vec<i64>" }
+        if recv.kind == EK_IDENT && vec_contains_str(g.struct_names, recv.sval) {
+            let fidx = vec_index_of_str(g.fn_decl_names, recv.sval + "::" + m)
+            if fidx >= 0 && fidx < g.fn_ret_tys.len().to_i64() { return g.fn_ret_tys[fidx] }
+        }
+        if m == "to_f64" || m == "to_f32" || m == "sqrt" || m == "fmod" { return "f64" }
+        if m == "to_u64" || m == "to_usize" { return "u64" }
+        if m == "to_u32" { return "u32" }
+        if m == "to_u16" { return "u16" }
+        if m == "to_u8" { return "u8" }
+        if m == "to_i64" || m == "to_isize" || m == "to_char" || m == "len" { return "i64" }
+        if m == "to_i32" { return "i32" }
+        if m == "to_i16" { return "i16" }
+        if m == "to_i8" { return "i8" }
+        if m == "abs" || m == "clone" { return x64_expr_ty(g, e.left) }
+        let rbase = str_base_type_name(norm_type(x64_expr_ty(g, e.left)))
+        if !rbase.is_empty() {
+            let midx = vec_index_of_str(g.fn_decl_names, rbase + "::" + m)
+            if midx >= 0 && midx < g.fn_ret_tys.len().to_i64() { return g.fn_ret_tys[midx] }
+        }
+        return "i64"
+    }
+    if e.kind == EK_IF && e.extra >= 0 {
+        return x64_expr_ty(g, e.right)
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 {
+        return x64_expr_ty(g, e.left)
+    }
+    if e.kind == EK_MATCH && !e.args.is_empty() {
+        return x64_expr_ty(g, g.prog.match_arms[e.args[0]].body)
+    }
+    "i64"
+}
+
+pub fn x64_fail(mut g: X64Gen, msg: str) {
+    g.ok = false
+    if g.error.is_empty() {
+        g.error = msg.clone()
+    }
+}
+
+pub fn x64_is_str_expr(g: X64Gen, expr_id: i64) -> bool {
+    if expr_id < 0 { return false }
+    let e = g.prog.exprs[expr_id]
+    if e.kind == EK_STR { return true }
+    if e.kind == EK_METHOD && (e.sval == "to_str" || e.sval == "show") { return true }
+    if e.kind == EK_BINARY && e.sval == "+" {
+        return x64_is_str_expr(g, e.left) || x64_is_str_expr(g, e.right)
+    }
+    if e.kind == EK_IF && e.extra >= 0 {
+        return x64_is_str_expr(g, e.right) || x64_is_str_expr(g, e.extra)
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 {
+        return x64_is_str_expr(g, e.left)
+    }
+    false
+}
+
+pub fn x64_emit_div_op(mut g: X64Gen, is_mod: bool, is_unsigned: bool, rhs_expr_id: i64) {
+    // Assumes dividend in rax, divisor in rcx. Result in rax.
+    g.total_checks += 1
+    let rhs_bits = int_type_bits_name(x64_expr_ty(g, rhs_expr_id))
+    let proven_nz = is_proven_nonzero_typed(g.prog, rhs_expr_id, g.facts, is_unsigned, rhs_bits)
+    if proven_nz {
+        g.elided_checks += 1
+    } else {
+        // test rcx, rcx ; jnz +5 ; call __stone_trap
+        x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 201)
+        x64_u8(mut g, 117); x64_u8(mut g, 5)
+        let toff = g.trap_off
+        x64_emit_call_off(mut g, toff)
+    }
+    if is_unsigned {
+        // xor edx, edx ; div rcx
+        x64_u8(mut g, 49); x64_u8(mut g, 210)
+        x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 241)
+        if is_mod {
+            // mov rax, rdx
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 208)
+        }
+        return
+    }
+    let proven_not_m1 = is_proven_not_neg1_typed(g.prog, rhs_expr_id, g.facts, rhs_bits)
+    if !proven_not_m1 {
+        // cmp rcx, -1 ; jne .div_ok
+        x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 249); x64_u8(mut g, 255)
+        let jne_ok1 = x64_emit_jcc_placeholder(mut g, 133)
+        // movabs rdx, 0x8000000000000000 (INT64_MIN)
+        x64_u8(mut g, 72); x64_u8(mut g, 186)
+        x64_u8(mut g, 0); x64_u8(mut g, 0); x64_u8(mut g, 0); x64_u8(mut g, 0)
+        x64_u8(mut g, 0); x64_u8(mut g, 0); x64_u8(mut g, 0); x64_u8(mut g, 128)
+        // cmp rax, rdx ; jne .div_ok
+        x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 208)
+        let jne_ok2 = x64_emit_jcc_placeholder(mut g, 133)
+        // call __stone_trap
+        let toff2 = g.trap_off
+        x64_emit_call_off(mut g, toff2)
+        // .div_ok:
+        let ok_off = x64_pos(g)
+        x64_patch_rel32(mut g, jne_ok1, ok_off)
+        x64_patch_rel32(mut g, jne_ok2, ok_off)
+    }
+    // cqo ; idiv rcx
+    x64_u8(mut g, 72); x64_u8(mut g, 153)
+    x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 249)
+    if is_mod {
+        // mov rax, rdx
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 208)
+    }
+}
+
+pub fn x64_emit_compound_int_op(mut g: X64Gen, op: str, is_u: bool, rhs_id: i64) {
+    if op == "+=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 1); x64_u8(mut g, 200)
+    } else if op == "-=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 41); x64_u8(mut g, 200)
+    } else if op == "*=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 175); x64_u8(mut g, 193)
+    } else if op == "/=" {
+        x64_emit_div_op(mut g, false, is_u, rhs_id)
+    } else if op == "%=" {
+        x64_emit_div_op(mut g, true, is_u, rhs_id)
+    } else if op == "&=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 33); x64_u8(mut g, 200)
+    } else if op == "|=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 9); x64_u8(mut g, 200)
+    } else if op == "^=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 49); x64_u8(mut g, 200)
+    } else if op == "<<=" {
+        x64_u8(mut g, 72); x64_u8(mut g, 211); x64_u8(mut g, 224)
+    } else if op == ">>=" {
+        if is_u {
+            x64_u8(mut g, 72); x64_u8(mut g, 211); x64_u8(mut g, 232)
+        } else {
+            x64_u8(mut g, 72); x64_u8(mut g, 211); x64_u8(mut g, 248)
+        }
+    }
+}
+
+pub fn x64_emit_print(mut g: X64Gen, expr_id: i64, with_nl: bool) {
+    if expr_id < 0 {
+        if with_nl {
+            x64_emit_write_str_lit(mut g, "\n")
+        }
+        return
+    }
+    let e = g.prog.exprs[expr_id]
+    if e.kind == EK_STR {
+        let s = if with_nl { e.sval + "\n" } else { e.sval.clone() }
+        x64_emit_write_str_lit(mut g, s)
+        return
+    }
+    if e.kind == EK_METHOD && (e.sval == "to_str" || e.sval == "show") {
+        x64_emit_print(mut g, e.left, with_nl)
+        return
+    }
+    if e.kind == EK_BINARY && e.sval == "+" && x64_is_str_expr(g, expr_id) {
+        x64_emit_print(mut g, e.left, false)
+        x64_emit_print(mut g, e.right, with_nl)
+        return
+    }
+    if e.kind == EK_IF && e.extra >= 0 && x64_is_str_expr(g, expr_id) {
+        x64_emit_expr(mut g, e.left)
+        x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+        let jz_else = x64_emit_jcc_placeholder(mut g, 132)
+        x64_emit_print(mut g, e.right, with_nl)
+        let jmp_end = x64_emit_jmp_placeholder(mut g)
+        x64_patch_rel32(mut g, jz_else, x64_pos(g))
+        x64_emit_print(mut g, e.extra, with_nl)
+        x64_patch_rel32(mut g, jmp_end, x64_pos(g))
+        return
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 && x64_is_str_expr(g, expr_id) {
+        x64_push_scope(mut g)
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            x64_emit_stmt(mut g, e.args[i])
+            i += 1
+        }
+        x64_emit_print(mut g, e.left, with_nl)
+        x64_pop_scope(mut g)
+        return
+    }
+    // Numeric / scalar expression -> evaluate to rax, print via integer or SSE2 f64 stub
+    let ety = x64_expr_ty(g, expr_id)
+    x64_emit_expr(mut g, expr_id)
+    // mov rdi, rax
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199)
+    if is_float_type(ety) {
+        if with_nl {
+            let pf_off = g.println_f64_off
+            x64_emit_call_off(mut g, pf_off)
+        } else {
+            let pf_off = g.print_f64_off
+            x64_emit_call_off(mut g, pf_off)
+        }
+    } else if with_nl {
+        let p_off = g.println_i64_off
+        x64_emit_call_off(mut g, p_off)
+    } else {
+        let p_off = g.print_i64_off
+        x64_emit_call_off(mut g, p_off)
+    }
+}
+
+pub fn x64_emit_call_arg(mut g: X64Gen, arg_id: i64, is_mut_arg: bool) {
+    if !is_mut_arg {
+        x64_emit_expr(mut g, arg_id)
+        return
+    }
+    let mut cur_id = arg_id
+    while cur_id >= 0 && cur_id < g.prog.exprs.len().to_i64() {
+        let ce = g.prog.exprs[cur_id]
+        if ce.kind == EK_MOVE || ce.kind == EK_VIEW {
+            cur_id = ce.left
+        } else {
+            break
+        }
+    }
+    if cur_id < 0 || cur_id >= g.prog.exprs.len().to_i64() {
+        x64_fail(mut g, "invalid 'mut' argument in direct x86-64 backend")
+        return
+    }
+    let ae = g.prog.exprs[cur_id]
+    if ae.kind != EK_IDENT {
+        x64_fail(mut g, "non-identifier 'mut' argument in direct x86-64 backend (line " + ae.line.to_str() + ")")
+        return
+    }
+    let lidx = x64_lookup_local_idx(g, ae.sval)
+    if lidx < 0 {
+        x64_fail(mut g, "unknown 'mut' argument '" + ae.sval + "' in direct x86-64 backend (line " + ae.line.to_str() + ")")
+        return
+    }
+    let loff = g.local_offs[lidx]
+    if g.local_is_ptr[lidx] == 1 {
+        x64_emit_load_rax_rbp(mut g, loff)
+    } else {
+        x64_emit_lea_rax_rbp(mut g, loff)
+    }
+    invalidate_fact(mut g.facts, ae.sval)
+}
+
+pub fn x64_emit_call_direct(mut g: X64Gen, fname: str, args: Vec<i64>, flags: Vec<i64>) {
+    let n = args.len().to_i64()
+    let fc = flags.len().to_i64()
+    let fidx = vec_index_of_str(g.fn_decl_names, fname)
+    let pstart = if fidx >= 0 { g.fn_param_start[fidx] } else { 0 }
+    let pcnt = if fidx >= 0 { g.fn_param_count[fidx] } else { 0 }
+
+    if n <= 6 {
+        let mut i = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let is_m = (i < fc && flags[i] == 1) || (fidx >= 0 && i < pcnt && g.fn_param_is_mut[pstart + i] == 1)
+            x64_emit_call_arg(mut g, args[i], is_m)
+            // push rax
+            x64_u8(mut g, 80)
+            i += 1
+        }
+        // Pop up to 6 args in reverse order into r9..rdi
+        let mut r = n - 1
+        while r >= 0 invariant { r >= -1 } {
+            x64_emit_pop_arg_reg(mut g, r)
+            r -= 1
+        }
+        x64_emit_call_sym(mut g, fname)
+        return
+    }
+
+    // > 6 arguments: evaluate left-to-right into temp slots, push args 6..n-1 in reverse with 16-byte stack alignment
+    let mut tmp_slots: Vec<i64> = Vec.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let is_m = (i < fc && flags[i] == 1) || (fidx >= 0 && i < pcnt && g.fn_param_is_mut[pstart + i] == 1)
+        x64_emit_call_arg(mut g, args[i], is_m)
+        let ts = x64_alloc_slot(mut g)
+        x64_emit_store_rax_rbp(mut g, ts)
+        tmp_slots.push(ts)
+        i += 1
+    }
+    let stack_args = n - 6
+    let pad = if stack_args % 2 == 1 { 1 } else { 0 }
+    if pad == 1 {
+        // sub rsp, 8  (48 83 EC 08)
+        x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 8)
+    }
+    let mut si = n - 1
+    while si >= 6 invariant { si >= 5 } {
+        x64_emit_load_rax_rbp(mut g, tmp_slots[si])
+        x64_u8(mut g, 80) // push rax
+        si -= 1
+    }
+    let mut ri = 0
+    while ri < 6 invariant { ri >= 0 && ri <= 6 } {
+        x64_emit_load_rax_rbp(mut g, tmp_slots[ri])
+        x64_u8(mut g, 80) // push rax
+        ri += 1
+    }
+    let mut pr = 5
+    while pr >= 0 invariant { pr >= -1 } {
+        x64_emit_pop_arg_reg(mut g, pr)
+        pr -= 1
+    }
+    x64_emit_call_sym(mut g, fname)
+    let cleanup = (stack_args + pad) * 8
+    // add rsp, cleanup  (48 81 C4 imm32)
+    x64_u8(mut g, 72); x64_u8(mut g, 129); x64_u8(mut g, 196); x64_u32(mut g, cleanup)
+}
+
+pub fn x64_emit_expr(mut g: X64Gen, expr_id: i64) {
+    if !g.ok {
+        return
+    }
+    if expr_id < 0 {
+        x64_emit_mov_rax_imm(mut g, 0)
+        return
+    }
+    let e = g.prog.exprs[expr_id]
+
+    if e.kind == EK_UNIT {
+        x64_emit_mov_rax_imm(mut g, 0)
+        return
+    }
+    if e.kind == EK_INT {
+        x64_emit_mov_rax_imm(mut g, x64_mask_narrow(e.ival, e.fval))
+        return
+    }
+    if e.kind == EK_CHAR {
+        x64_emit_mov_rax_imm(mut g, e.ival)
+        return
+    }
+    if e.kind == EK_BOOL {
+        x64_emit_mov_rax_imm(mut g, if e.ival != 0 { 1 } else { 0 })
+        return
+    }
+    if e.kind == EK_FLOAT {
+        x64_emit_mov_rax_imm(mut g, x64_parse_f64_bits(e.fval))
+        return
+    }
+    if e.kind == EK_IDENT {
+        let lidx = x64_lookup_local_idx(g, e.sval)
+        if lidx >= 0 {
+            x64_emit_load_rax_rbp(mut g, g.local_offs[lidx])
+            if g.local_is_ptr[lidx] == 1 {
+                // mov rax, [rax]  (48 8B 00)
+                x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 0)
+            }
+            return
+        }
+        let cidx = vec_index_of_str(g.const_names, e.sval)
+        if cidx >= 0 {
+            let cv = g.const_vals[cidx]
+            x64_emit_mov_rax_imm(mut g, cv)
+            return
+        }
+        let bidx = vec_index_of_str(g.bare_var_names, e.sval)
+        if bidx >= 0 {
+            let bv = g.bare_var_tags[bidx]
+            x64_emit_mov_rax_imm(mut g, bv)
+            return
+        }
+        x64_fail(mut g, "unresolved identifier '" + e.sval + "' in direct x86-64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY {
+        x64_emit_expr(mut g, e.left)
+        return
+    }
+    if e.kind == EK_FIELD {
+        let recv = g.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && vec_contains_str(g.enum_names, recv.sval) {
+            let kidx = vec_index_of_str(g.enum_var_keys, recv.sval + "." + e.sval)
+            if kidx >= 0 {
+                let ev = g.enum_var_tags[kidx]
+                x64_emit_mov_rax_imm(mut g, ev)
+                return
+            }
+        }
+        if recv.kind == EK_IDENT && vec_contains_str(g.mod_names, recv.sval) {
+            let cidx = vec_index_of_str(g.const_names, e.sval)
+            if cidx >= 0 {
+                let cv = g.const_vals[cidx]
+                x64_emit_mov_rax_imm(mut g, cv)
+                return
+            }
+        }
+        let rty_f = x64_expr_ty(g, e.left)
+        let fidx = x64_lookup_struct_field_idx(g, rty_f, e.sval)
+        if fidx >= 0 {
+            x64_emit_expr(mut g, e.left)
+            // mov rax, [rax + fidx*8]  (48 8B 80 disp32)
+            x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 128); x64_u32(mut g, fidx * 8)
+            return
+        }
+        x64_fail(mut g, "unsupported struct/field access '." + e.sval + "' in direct x86-64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == EK_UNARY {
+        let uty = x64_expr_ty(g, e.left)
+        x64_emit_expr(mut g, e.left)
+        if e.sval == "-" {
+            if is_float_type(uty) {
+                // Toggle IEEE-754 sign bit: movabs rcx, 0x8000000000000000 ; xor rax, rcx
+                x64_u8(mut g, 72); x64_u8(mut g, 185)
+                x64_u64(mut g, 1 << 63)
+                x64_u8(mut g, 72); x64_u8(mut g, 49); x64_u8(mut g, 200)
+            } else {
+                // neg rax
+                x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 216)
+                x64_emit_mask_narrow(mut g, uty)
+            }
+        } else if e.sval == "!" {
+            // test rax, rax ; sete al ; movzx eax, al
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 148); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+        } else if e.sval == "~" {
+            // not rax  (48 F7 D0)
+            x64_u8(mut g, 72); x64_u8(mut g, 247); x64_u8(mut g, 208)
+            x64_emit_mask_narrow(mut g, uty)
+        }
+        return
+    }
+    if e.kind == EK_CAST {
+        if !x64_is_supported_ty_full(e.sval, g.enum_names, g.struct_names) {
+            x64_fail(mut g, "unsupported cast to '" + e.sval + "' in direct x86-64 backend (line " + e.line.to_str() + ")")
+            return
+        }
+        let src_ty = x64_expr_ty(g, e.left)
+        x64_emit_expr(mut g, e.left)
+        if is_float_type(e.sval) && !is_float_type(src_ty) {
+            if x64_is_unsigned_ty(src_ty) {
+                x64_emit_u64_to_f64(mut g)
+            } else {
+                // cvtsi2sd xmm0, rax ; movq rax, xmm0
+                x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 42); x64_u8(mut g, 192)
+                x64_emit_movq_rax_xmm0(mut g)
+            }
+        } else if !is_float_type(e.sval) && is_float_type(src_ty) {
+            if x64_is_unsigned_ty(e.sval) {
+                x64_emit_f64_to_u64(mut g)
+            } else {
+                // movq xmm0, rax ; cvttsd2si rax, xmm0
+                x64_emit_movq_xmm0_rax(mut g)
+                x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 44); x64_u8(mut g, 192)
+            }
+        }
+        let tgt_c = norm_type(e.sval)
+        if tgt_c == "bool" {
+            // test rax, rax ; setne al ; movzx eax, al
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 149); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+        } else {
+            x64_emit_mask_narrow(mut g, tgt_c)
+        }
+        return
+    }
+    if e.kind == EK_BINARY {
+        if e.sval == "&&" {
+            x64_emit_expr(mut g, e.left)
+            // test rax, rax ; jz .false
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            let jz_false = x64_emit_jcc_placeholder(mut g, 132)
+            x64_emit_expr(mut g, e.right)
+            // test rax, rax ; setne al ; movzx eax, al
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 149); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+            let jmp_done = x64_emit_jmp_placeholder(mut g)
+            x64_patch_rel32(mut g, jz_false, x64_pos(g))
+            x64_emit_mov_rax_imm(mut g, 0)
+            x64_patch_rel32(mut g, jmp_done, x64_pos(g))
+            return
+        }
+        if e.sval == "||" {
+            x64_emit_expr(mut g, e.left)
+            // test rax, rax ; jnz .true
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            let jnz_true = x64_emit_jcc_placeholder(mut g, 133)
+            x64_emit_expr(mut g, e.right)
+            // test rax, rax ; setne al ; movzx eax, al
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 149); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+            let jmp_done = x64_emit_jmp_placeholder(mut g)
+            x64_patch_rel32(mut g, jnz_true, x64_pos(g))
+            x64_emit_mov_rax_imm(mut g, 1)
+            x64_patch_rel32(mut g, jmp_done, x64_pos(g))
+            return
+        }
+        if e.sval == "=>" {
+            x64_emit_expr(mut g, e.left)
+            // test rax, rax ; jz .true
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            let jz_true = x64_emit_jcc_placeholder(mut g, 132)
+            x64_emit_expr(mut g, e.right)
+            // test rax, rax ; setne al ; movzx eax, al
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 149); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+            let jmp_done = x64_emit_jmp_placeholder(mut g)
+            x64_patch_rel32(mut g, jz_true, x64_pos(g))
+            x64_emit_mov_rax_imm(mut g, 1)
+            x64_patch_rel32(mut g, jmp_done, x64_pos(g))
+            return
+        }
+
+        // Standard binary op: eval left, push rax, eval right, mov rcx, rax, pop rax
+        let lhs_ty = x64_expr_ty(g, e.left)
+        let rhs_ty = x64_expr_ty(g, e.right)
+        let is_fp = is_float_type(lhs_ty) || is_float_type(rhs_ty)
+        x64_emit_expr(mut g, e.left)
+        x64_u8(mut g, 80) // push rax
+        x64_emit_expr(mut g, e.right)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 193) // mov rcx, rax
+        x64_u8(mut g, 88) // pop rax
+
+        if is_fp {
+            x64_emit_sse2_binop(mut g, e.sval)
+            return
+        }
+
+        let is_u = x64_is_unsigned_ty(lhs_ty) || x64_is_unsigned_ty(rhs_ty)
+        let res_ty_b = x64_expr_ty(g, expr_id)
+        if e.sval == "+" {
+            x64_u8(mut g, 72); x64_u8(mut g, 1); x64_u8(mut g, 200) // add rax, rcx
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "-" {
+            x64_u8(mut g, 72); x64_u8(mut g, 41); x64_u8(mut g, 200) // sub rax, rcx
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "*" {
+            x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 175); x64_u8(mut g, 193) // imul rax, rcx
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "/" {
+            x64_emit_div_op(mut g, false, is_u, e.right)
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "%" {
+            x64_emit_div_op(mut g, true, is_u, e.right)
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "&" {
+            x64_u8(mut g, 72); x64_u8(mut g, 33); x64_u8(mut g, 200) // and rax, rcx
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "|" {
+            x64_u8(mut g, 72); x64_u8(mut g, 9); x64_u8(mut g, 200)  // or rax, rcx
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "^" {
+            x64_u8(mut g, 72); x64_u8(mut g, 49); x64_u8(mut g, 200) // xor rax, rcx
+            x64_emit_mask_narrow(mut g, res_ty_b)
+        } else if e.sval == "<<" {
+            x64_u8(mut g, 72); x64_u8(mut g, 211); x64_u8(mut g, 224) // shl rax, cl
+            x64_emit_mask_narrow(mut g, lhs_ty)
+        } else if e.sval == ">>" {
+            if x64_is_unsigned_ty(lhs_ty) {
+                x64_u8(mut g, 72); x64_u8(mut g, 211); x64_u8(mut g, 232) // shr rax, cl
+            } else {
+                x64_u8(mut g, 72); x64_u8(mut g, 211); x64_u8(mut g, 248) // sar rax, cl
+            }
+            x64_emit_mask_narrow(mut g, lhs_ty)
+        } else if e.sval == "==" || e.sval == "!=" || e.sval == "<" || e.sval == "<=" || e.sval == ">" || e.sval == ">=" {
+            // cmp rax, rcx
+            x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+            let mut setcc = 148 // sete (0x94)
+            if e.sval == "!=" { setcc = 149 }      // 0x95
+            else if e.sval == "<" { setcc = if is_u { 146 } else { 156 } }  // setb(0x92) / setl(0x9C)
+            else if e.sval == "<=" { setcc = if is_u { 150 } else { 158 } } // setbe(0x96) / setle(0x9E)
+            else if e.sval == ">" { setcc = if is_u { 151 } else { 159 } }  // seta(0x97) / setg(0x9F)
+            else if e.sval == ">=" { setcc = if is_u { 147 } else { 157 } } // setae(0x93) / setge(0x9D)
+            x64_u8(mut g, 15); x64_u8(mut g, setcc); x64_u8(mut g, 192)
+            x64_u8(mut g, 15); x64_u8(mut g, 182); x64_u8(mut g, 192)
+        }
+        return
+    }
+    if e.kind == EK_CALL {
+        let callee = g.prog.exprs[e.left]
+        if callee.kind == EK_IDENT {
+            x64_emit_call_direct(mut g, callee.sval, e.args, e.flags)
+            return
+        }
+        x64_fail(mut g, "unsupported indirect call in direct x86-64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == EK_METHOD {
+        let recv = g.prog.exprs[e.left]
+        let m = e.sval.clone()
+        if recv.kind == EK_IDENT && recv.sval == "Stdio" {
+            let arg_id = if e.args.is_empty() { -1 } else { e.args[0] }
+            if m == "println" {
+                x64_emit_print(mut g, arg_id, true)
+                x64_emit_mov_rax_imm(mut g, 0)
+                return
+            } else if m == "print" {
+                x64_emit_print(mut g, arg_id, false)
+                x64_emit_mov_rax_imm(mut g, 0)
+                return
+            }
+            x64_fail(mut g, "unsupported Stdio method '." + m + "()' in direct x86-64 backend (line " + e.line.to_str() + ")")
+            return
+        }
+        if recv.kind == EK_IDENT && vec_contains_str(g.mod_names, recv.sval) {
+            x64_emit_call_direct(mut g, m, e.args, e.flags)
+            return
+        }
+        if recv.kind == EK_IDENT && recv.sval == "Vec" && (m == "new" || m == "with_capacity") {
+            let vn_off = g.vec_new_off
+            x64_emit_call_off(mut g, vn_off)
+            return
+        }
+        if recv.kind == EK_IDENT && vec_contains_str(g.struct_names, recv.sval) {
+            let assoc = recv.sval + "::" + m
+            if vec_contains_str(g.fn_decl_names, assoc) {
+                x64_emit_call_direct(mut g, assoc, e.args, e.flags)
+                return
+            }
+        }
+        let rty_m = x64_expr_ty(g, e.left)
+        let rbase_m = str_base_type_name(norm_type(rty_m))
+        if !rbase_m.is_empty() && vec_contains_str(g.fn_decl_names, rbase_m + "::" + m) {
+            let mut margs: Vec<i64> = Vec.new()
+            let mut mflags: Vec<i64> = Vec.new()
+            margs.push(e.left)
+            let midx = vec_index_of_str(g.fn_decl_names, rbase_m + "::" + m)
+            let sm = if midx >= 0 && g.fn_param_count[midx] > 0 && g.fn_param_is_mut[g.fn_param_start[midx]] == 1 { 1 } else { 0 }
+            mflags.push(sm)
+            let ac_m = e.args.len().to_i64()
+            let mut mi = 0
+            while mi < ac_m invariant { mi >= 0 && mi <= ac_m } {
+                margs.push(e.args[mi])
+                mflags.push(if mi < e.flags.len().to_i64() { e.flags[mi] } else { 0 })
+                mi += 1
+            }
+            x64_emit_call_direct(mut g, rbase_m + "::" + m, margs, mflags)
+            return
+        }
+        if m == "push" && e.args.len().to_i64() == 1 {
+            x64_emit_expr(mut g, e.left)
+            x64_u8(mut g, 80) // push rax (hdr)
+            x64_emit_expr(mut g, e.args[0])
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 198) // mov rsi, rax (val)
+            x64_u8(mut g, 95) // pop rdi (hdr)
+            let vp_off = g.vec_push_off
+            x64_emit_call_off(mut g, vp_off)
+            x64_emit_mov_rax_imm(mut g, 0)
+            return
+        }
+        if m == "len" && e.args.is_empty() {
+            x64_emit_expr(mut g, e.left)
+            // mov rax, [rax + 8]  (48 8B 40 08)
+            x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 64); x64_u8(mut g, 8)
+            return
+        }
+        if m == "abs" {
+            x64_emit_expr(mut g, e.left)
+            if x64_is_unsigned_ty(rty_m) { return }
+            if is_float_type(rty_m) {
+                // Clear IEEE-754 sign bit: movabs rcx, 0x7FFFFFFFFFFFFFFF ; and rax, rcx
+                x64_u8(mut g, 72); x64_u8(mut g, 185)
+                x64_u64(mut g, 9223372036854775807)
+                x64_u8(mut g, 72); x64_u8(mut g, 33); x64_u8(mut g, 200)
+                return
+            }
+            // mov rdx, rax ; sar rdx, 63 ; xor rax, rdx ; sub rax, rdx
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 194)
+            x64_u8(mut g, 72); x64_u8(mut g, 193); x64_u8(mut g, 250); x64_u8(mut g, 63)
+            x64_u8(mut g, 72); x64_u8(mut g, 49); x64_u8(mut g, 208)
+            x64_u8(mut g, 72); x64_u8(mut g, 41); x64_u8(mut g, 208)
+            x64_emit_mask_narrow(mut g, rty_m)
+            return
+        }
+        if m == "sqrt" {
+            x64_emit_expr(mut g, e.left)
+            if !is_float_type(rty_m) {
+                if x64_is_unsigned_ty(rty_m) {
+                    x64_emit_u64_to_f64(mut g)
+                    x64_emit_movq_xmm0_rax(mut g)
+                } else {
+                    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 42); x64_u8(mut g, 192)
+                }
+            } else {
+                x64_emit_movq_xmm0_rax(mut g)
+            }
+            // sqrtsd xmm0, xmm0  (F2 0F 51 C0)
+            x64_u8(mut g, 242); x64_u8(mut g, 15); x64_u8(mut g, 81); x64_u8(mut g, 192)
+            x64_emit_movq_rax_xmm0(mut g)
+            return
+        }
+        if m == "fmod" && e.args.len().to_i64() == 1 {
+            x64_emit_expr(mut g, e.left)
+            x64_u8(mut g, 80) // push rax
+            x64_emit_expr(mut g, e.args[0])
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 193) // mov rcx, rax
+            x64_u8(mut g, 88) // pop rax
+            x64_emit_sse2_binop(mut g, "%")
+            return
+        }
+        if m == "to_f64" || m == "to_f32" {
+            x64_emit_expr(mut g, e.left)
+            if !is_float_type(rty_m) {
+                if x64_is_unsigned_ty(rty_m) {
+                    x64_emit_u64_to_f64(mut g)
+                } else {
+                    // cvtsi2sd xmm0, rax ; movq rax, xmm0
+                    x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 42); x64_u8(mut g, 192)
+                    x64_emit_movq_rax_xmm0(mut g)
+                }
+            }
+            return
+        }
+        if m == "to_u64" || m == "to_usize" || m == "to_u32" || m == "to_u16" || m == "to_u8" {
+            x64_emit_expr(mut g, e.left)
+            if is_float_type(rty_m) {
+                x64_emit_f64_to_u64(mut g)
+            }
+            if m == "to_u32" { x64_emit_mask_narrow(mut g, "u32") }
+            else if m == "to_u16" { x64_emit_mask_narrow(mut g, "u16") }
+            else if m == "to_u8" { x64_emit_mask_narrow(mut g, "u8") }
+            return
+        }
+        if m == "to_i64" || m == "to_isize" || m == "to_i32" || m == "to_i16" || m == "to_i8" || m == "to_char" {
+            x64_emit_expr(mut g, e.left)
+            if is_float_type(rty_m) {
+                // movq xmm0, rax ; cvttsd2si rax, xmm0
+                x64_emit_movq_xmm0_rax(mut g)
+                x64_u8(mut g, 242); x64_u8(mut g, 72); x64_u8(mut g, 15); x64_u8(mut g, 44); x64_u8(mut g, 192)
+            }
+            if m == "to_i32" { x64_emit_mask_narrow(mut g, "i32") }
+            else if m == "to_i16" { x64_emit_mask_narrow(mut g, "i16") }
+            else if m == "to_i8" { x64_emit_mask_narrow(mut g, "i8") }
+            return
+        }
+        if m == "clone" && e.args.is_empty() {
+            x64_emit_expr(mut g, e.left)
+            if is_vec_type(norm_type(rty_m)) {
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199) // mov rdi, rax
+                let vc_off = g.vec_clone_off
+                x64_emit_call_off(mut g, vc_off)
+                return
+            }
+            let sidx_c = vec_index_of_str(g.struct_names, rbase_m)
+            if sidx_c >= 0 {
+                let fcnt_c = g.struct_field_count[sidx_c]
+                let sz_c = if fcnt_c > 0 { fcnt_c * 8 } else { 8 }
+                let src_slot = x64_alloc_slot(mut g)
+                x64_emit_store_rax_rbp(mut g, src_slot)
+                x64_u8(mut g, 191); x64_u32(mut g, sz_c) // mov edi, sz_c
+                let al_c = g.alloc_off
+                x64_emit_call_off(mut g, al_c)
+                x64_emit_load_rcx_rbp(mut g, src_slot)
+                let mut fci = 0
+                while fci < fcnt_c invariant { fci >= 0 && fci <= fcnt_c } {
+                    // mov rdx, [rcx + fci*8] ; mov [rax + fci*8], rdx
+                    x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 145); x64_u32(mut g, fci * 8)
+                    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 144); x64_u32(mut g, fci * 8)
+                    fci += 1
+                }
+                return
+            }
+            return
+        }
+        x64_fail(mut g, "unsupported method '." + m + "()' in direct x86-64 backend (line " + e.line.to_str() + ")")
+        return
+    }
+    if e.kind == EK_IF {
+        x64_emit_expr(mut g, e.left)
+        // test rax, rax ; jz .else_or_end
+        x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+        let jz_else = x64_emit_jcc_placeholder(mut g, 132)
+
+        invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+        let saved_facts = clone_facts(g.facts)
+        extract_proof_facts_typed(g.prog, e.left, mut g.facts, g.local_names, g.local_tys)
+        invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+        x64_emit_expr(mut g, e.right)
+        g.facts = saved_facts
+
+        if e.extra >= 0 {
+            let jmp_end = x64_emit_jmp_placeholder(mut g)
+            x64_patch_rel32(mut g, jz_else, x64_pos(g))
+            x64_emit_expr(mut g, e.extra)
+            x64_patch_rel32(mut g, jmp_end, x64_pos(g))
+            invalidate_written_in_expr(g.prog, e.extra, mut g.facts)
+        } else {
+            x64_patch_rel32(mut g, jz_else, x64_pos(g))
+            x64_emit_mov_rax_imm(mut g, 0)
+        }
+        invalidate_written_in_expr(g.prog, e.right, mut g.facts)
+        return
+    }
+    if e.kind == EK_BLOCK {
+        x64_push_scope(mut g)
+        let saved_facts = clone_facts(g.facts)
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            x64_emit_stmt(mut g, e.args[i])
+            i += 1
+        }
+        if e.left >= 0 {
+            x64_emit_expr(mut g, e.left)
+        } else {
+            x64_emit_mov_rax_imm(mut g, 0)
+        }
+        g.facts = saved_facts
+        invalidate_written_in_expr(g.prog, expr_id, mut g.facts)
+        x64_pop_scope(mut g)
+        return
+    }
+    if e.kind == EK_STRUCT_LIT {
+        let sidx = vec_index_of_str(g.struct_names, e.sval)
+        if sidx < 0 {
+            x64_fail(mut g, "unknown struct '" + e.sval + "' in direct x86-64 backend (line " + e.line.to_str() + ")")
+            return
+        }
+        let fcnt = g.struct_field_count[sidx]
+        let sz = if fcnt > 0 { fcnt * 8 } else { 8 }
+        // mov edi, sz ; call __stone_alloc
+        x64_u8(mut g, 191); x64_u32(mut g, sz)
+        let al_off = g.alloc_off
+        x64_emit_call_off(mut g, al_off)
+        let ptr_slot = x64_alloc_slot(mut g)
+        x64_emit_store_rax_rbp(mut g, ptr_slot)
+        let n_init = e.args.len().to_i64()
+        let mut fi = 0
+        while fi < n_init invariant { fi >= 0 && fi <= n_init } {
+            let fname = e.names[fi]
+            let fidx = x64_lookup_struct_field_idx(g, e.sval, fname)
+            if fidx >= 0 {
+                x64_emit_expr(mut g, e.args[fi])
+                x64_emit_load_rcx_rbp(mut g, ptr_slot)
+                // mov [rcx + fidx*8], rax  (48 89 81 disp32)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 129); x64_u32(mut g, fidx * 8)
+            }
+            fi += 1
+        }
+        x64_emit_load_rax_rbp(mut g, ptr_slot)
+        return
+    }
+    if e.kind == EK_ARRAY_LIT {
+        let vn_off = g.vec_new_off
+        x64_emit_call_off(mut g, vn_off)
+        let hdr_slot = x64_alloc_slot(mut g)
+        x64_emit_store_rax_rbp(mut g, hdr_slot)
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            x64_emit_expr(mut g, e.args[i])
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 198) // mov rsi, rax
+            x64_emit_load_rax_rbp(mut g, hdr_slot)
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199) // mov rdi, rax
+            let vp_off = g.vec_push_off
+            x64_emit_call_off(mut g, vp_off)
+            i += 1
+        }
+        x64_emit_load_rax_rbp(mut g, hdr_slot)
+        return
+    }
+    if e.kind == EK_INDEX {
+        x64_emit_expr(mut g, e.left)
+        x64_u8(mut g, 80) // push rax (hdr)
+        x64_emit_expr(mut g, e.right)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 198) // mov rsi, rax (idx)
+        x64_u8(mut g, 95) // pop rdi (hdr)
+        let vg_off = g.vec_get_off
+        x64_emit_call_off(mut g, vg_off)
+        return
+    }
+    if e.kind == EK_STR {
+        x64_fail(mut g, "unsupported string value in direct x86-64 backend (line " + e.line.to_str() + ")")
+    } else if e.kind == EK_TRY_CATCH {
+        x64_fail(mut g, "unsupported try/catch expression in direct x86-64 backend (line " + e.line.to_str() + ")")
+    } else if e.kind == EK_MATCH {
+        x64_emit_expr(mut g, e.left)
+        let scrut_slot = x64_alloc_slot(mut g)
+        x64_emit_store_rax_rbp(mut g, scrut_slot)
+        let ac = e.args.len().to_i64()
+        let mut end_jmps: Vec<i64> = Vec.new()
+        let mut saved_facts = clone_facts(g.facts)
+        let mut ai = 0
+        while ai < ac invariant { ai >= 0 && ai <= ac } {
+            let arm = g.prog.match_arms[e.args[ai]]
+            x64_push_scope(mut g)
+            let mut j_next_pat: i64 = -1
+            let mut j_next_guard: i64 = -1
+            if arm.pat_kind == PK_INT || arm.pat_kind == PK_BOOL || arm.pat_kind == PK_CHAR {
+                x64_emit_load_rcx_rbp(mut g, scrut_slot)
+                x64_emit_mov_rax_imm(mut g, arm.ival)
+                // cmp rax, rcx ; jne .next_arm
+                x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+                j_next_pat = x64_emit_jcc_placeholder(mut g, 133)
+            } else if arm.pat_kind == PK_VARIANT {
+                let mut tag_val: i64 = -1
+                if !arm.enum_name.is_empty() {
+                    let kidx = vec_index_of_str(g.enum_var_keys, arm.enum_name + "." + arm.variant_name)
+                    if kidx >= 0 { tag_val = g.enum_var_tags[kidx] }
+                } else {
+                    let bidx = vec_index_of_str(g.bare_var_names, arm.variant_name)
+                    if bidx >= 0 { tag_val = g.bare_var_tags[bidx] }
+                }
+                if tag_val < 0 {
+                    x64_fail(mut g, "unknown enum variant '" + arm.variant_name + "' in match (direct x86-64 backend, line " + arm.line.to_str() + ")")
+                    x64_pop_scope(mut g)
+                    return
+                }
+                x64_emit_load_rcx_rbp(mut g, scrut_slot)
+                x64_emit_mov_rax_imm(mut g, tag_val)
+                x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+                j_next_pat = x64_emit_jcc_placeholder(mut g, 133)
+            } else if arm.pat_kind == PK_BIND {
+                let cidx = vec_index_of_str(g.const_names, arm.variant_name)
+                let bidx = vec_index_of_str(g.bare_var_names, arm.variant_name)
+                if cidx >= 0 {
+                    x64_emit_load_rcx_rbp(mut g, scrut_slot)
+                    x64_emit_mov_rax_imm(mut g, g.const_vals[cidx])
+                    x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+                    j_next_pat = x64_emit_jcc_placeholder(mut g, 133)
+                } else if bidx >= 0 {
+                    x64_emit_load_rcx_rbp(mut g, scrut_slot)
+                    x64_emit_mov_rax_imm(mut g, g.bare_var_tags[bidx])
+                    x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+                    j_next_pat = x64_emit_jcc_placeholder(mut g, 133)
+                } else if !arm.variant_name.is_empty() && arm.variant_name != "_" {
+                    let bslot = x64_alloc_local(mut g, arm.variant_name)
+                    x64_emit_load_rax_rbp(mut g, scrut_slot)
+                    x64_emit_store_rax_rbp(mut g, bslot)
+                }
+            } else if arm.pat_kind == PK_WILDCARD {
+                // Always matches
+            } else {
+                x64_fail(mut g, "unsupported match pattern kind in direct x86-64 backend (line " + arm.line.to_str() + ")")
+                x64_pop_scope(mut g)
+                return
+            }
+
+            if arm.guard >= 0 {
+                g.facts = clone_facts(saved_facts)
+                if arm.pat_kind == PK_BIND && !arm.variant_name.is_empty() && arm.variant_name != "_" {
+                    invalidate_fact(mut g.facts, arm.variant_name)
+                }
+                ck_invalidate_pat_facts(g.prog, e.args[ai], mut g.facts)
+                x64_emit_expr(mut g, arm.guard)
+                invalidate_written_in_expr(g.prog, arm.guard, mut saved_facts)
+                x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+                j_next_guard = x64_emit_jcc_placeholder(mut g, 132)
+            }
+
+            g.facts = clone_facts(saved_facts)
+            if arm.pat_kind == PK_BIND && !arm.variant_name.is_empty() && arm.variant_name != "_" {
+                invalidate_fact(mut g.facts, arm.variant_name)
+            }
+            ck_invalidate_pat_facts(g.prog, e.args[ai], mut g.facts)
+            if arm.guard >= 0 {
+                invalidate_written_in_expr(g.prog, arm.guard, mut g.facts)
+            }
+            x64_emit_expr(mut g, arm.body)
+            end_jmps.push(x64_emit_jmp_placeholder(mut g))
+
+            let next_off = x64_pos(g)
+            if j_next_pat >= 0 { x64_patch_rel32(mut g, j_next_pat, next_off) }
+            if j_next_guard >= 0 { x64_patch_rel32(mut g, j_next_guard, next_off) }
+            x64_pop_scope(mut g)
+            ai += 1
+        }
+        x64_emit_mov_rax_imm(mut g, 0)
+        let end_off = x64_pos(g)
+        let ejc = end_jmps.len().to_i64()
+        let mut eji = 0
+        while eji < ejc invariant { eji >= 0 && eji <= ejc } {
+            x64_patch_rel32(mut g, end_jmps[eji], end_off)
+            eji += 1
+        }
+        g.facts = saved_facts
+        invalidate_written_in_expr(g.prog, expr_id, mut g.facts)
+    } else {
+        x64_fail(mut g, "unsupported expression kind " + e.kind.to_str() + " in direct x86-64 backend (line " + e.line.to_str() + ")")
+    }
+}
+
+pub fn x64_patch_loop_jumps(mut g: X64Gen, depth: i64, end_off: i64, cont_off: i64) {
+    while !g.break_patch_depths.is_empty() {
+        let n = g.break_patch_depths.len().to_i64()
+        if g.break_patch_depths[n - 1] != depth { break }
+        let poff = g.break_patch_offs[n - 1]
+        let _ = g.break_patch_depths.pop()
+        let _ = g.break_patch_offs.pop()
+        x64_patch_rel32(mut g, poff, end_off)
+    }
+    while !g.cont_patch_depths.is_empty() {
+        let n = g.cont_patch_depths.len().to_i64()
+        if g.cont_patch_depths[n - 1] != depth { break }
+        let poff = g.cont_patch_offs[n - 1]
+        let _ = g.cont_patch_depths.pop()
+        let _ = g.cont_patch_offs.pop()
+        x64_patch_rel32(mut g, poff, cont_off)
+    }
+}
+
+pub fn x64_emit_stmt(mut g: X64Gen, stmt_id: i64) {
+    if !g.ok {
+        return
+    }
+    let st = g.prog.stmts[stmt_id]
+
+    if st.kind == SK_LET {
+        if !st.ty_name.is_empty() && !x64_is_supported_ty_full(st.ty_name, g.enum_names, g.struct_names) {
+            x64_fail(mut g, "unsupported local type '" + st.ty_name + "' for '" + st.name + "' in direct x86-64 backend (line " + st.line.to_str() + ")")
+            return
+        }
+        let eff_ty = if !st.ty_name.is_empty() { norm_type(st.ty_name) } else { x64_expr_ty(g, st.expr) }
+        x64_emit_expr(mut g, st.expr)
+        x64_emit_mask_narrow(mut g, eff_ty)
+        if st.name != "_" {
+            let slot = x64_alloc_local_ty(mut g, st.name, eff_ty)
+            x64_emit_store_rax_rbp(mut g, slot)
+            invalidate_fact(mut g.facts, st.name)
+            if st.expr >= 0 {
+                let init = g.prog.exprs[st.expr]
+                if init.kind == EK_INT {
+                    let eff_iv = ck_mask_int_const(init.ival, eff_ty)
+                    if eff_iv > 0 { add_positive(mut g.facts, st.name) }
+                    else if eff_iv != 0 { add_nonzero(mut g.facts, st.name) }
+                    else { add_zero(mut g.facts, st.name) }
+                }
+            }
+        }
+        return
+    }
+    if st.kind == SK_ASSIGN {
+        let te = g.prog.exprs[st.target]
+        // Target A: struct field mutation `s.field = val` / `s.field += val`
+        if te.kind == EK_FIELD {
+            let bty = x64_expr_ty(g, te.left)
+            let fidx = x64_lookup_struct_field_idx(g, bty, te.sval)
+            let fty = x64_lookup_struct_field_ty(g, bty, te.sval)
+            if fidx < 0 {
+                x64_fail(mut g, "unknown struct field '." + te.sval + "' in assignment (direct x86-64 backend, line " + st.line.to_str() + ")")
+                return
+            }
+            let foff = fidx * 8
+            if st.name == "=" {
+                x64_emit_expr(mut g, te.left)
+                x64_u8(mut g, 80) // push rax (struct ptr)
+                x64_emit_expr(mut g, st.expr)
+                x64_emit_mask_narrow(mut g, fty)
+                x64_u8(mut g, 89) // pop rcx (struct ptr)
+                // mov [rcx + foff], rax  (48 89 81 disp32)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 129); x64_u32(mut g, foff)
+            } else {
+                x64_emit_expr(mut g, te.left)
+                let pslot = x64_alloc_slot(mut g)
+                x64_emit_store_rax_rbp(mut g, pslot)
+                x64_emit_expr(mut g, st.expr)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 193) // mov rcx, rax (rhs)
+                x64_emit_load_rax_rbp(mut g, pslot)
+                // mov rax, [rax + foff]  (48 8B 80 disp32)
+                x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 128); x64_u32(mut g, foff)
+                let is_fp_f = is_float_type(fty)
+                if is_fp_f {
+                    let op_ch = if st.name == "+=" { "+" } else if st.name == "-=" { "-" } else if st.name == "*=" { "*" } else if st.name == "%=" { "%" } else { "/" }
+                    x64_emit_sse2_binop(mut g, op_ch)
+                } else {
+                    x64_emit_compound_int_op(mut g, st.name, x64_is_unsigned_ty(fty), st.expr)
+                    x64_emit_mask_narrow(mut g, fty)
+                }
+                x64_emit_load_rcx_rbp(mut g, pslot)
+                // mov [rcx + foff], rax
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 129); x64_u32(mut g, foff)
+            }
+            invalidate_fact(mut g.facts, expr_root_ident(g.prog, st.target))
+            return
+        }
+        // Target B: Vec/array index mutation `v[i] = val` / `v[i] += val`
+        if te.kind == EK_INDEX {
+            let ety_i = x64_expr_ty(g, st.target)
+            if st.name == "=" {
+                x64_emit_expr(mut g, te.left)
+                x64_u8(mut g, 80) // push hdr
+                x64_emit_expr(mut g, te.right)
+                x64_u8(mut g, 80) // push idx
+                x64_emit_expr(mut g, st.expr)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 194) // mov rdx, rax (val)
+                x64_u8(mut g, 94) // pop rsi (idx)
+                x64_u8(mut g, 95) // pop rdi (hdr)
+                let vs_off = g.vec_set_off
+                x64_emit_call_off(mut g, vs_off)
+            } else {
+                x64_emit_expr(mut g, te.left)
+                let hslot = x64_alloc_slot(mut g)
+                x64_emit_store_rax_rbp(mut g, hslot)
+                x64_emit_expr(mut g, te.right)
+                let islot = x64_alloc_slot(mut g)
+                x64_emit_store_rax_rbp(mut g, islot)
+                x64_emit_load_rax_rbp(mut g, hslot)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199) // mov rdi, hdr
+                x64_emit_load_rax_rbp(mut g, islot)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 198) // mov rsi, idx
+                let vg_off = g.vec_get_off
+                x64_emit_call_off(mut g, vg_off)
+                x64_u8(mut g, 80) // push old_val
+                x64_emit_expr(mut g, st.expr)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 193) // mov rcx, rhs
+                x64_u8(mut g, 88) // pop rax (old_val)
+                if is_float_type(ety_i) {
+                    let op_ch = if st.name == "+=" { "+" } else if st.name == "-=" { "-" } else if st.name == "*=" { "*" } else if st.name == "%=" { "%" } else { "/" }
+                    x64_emit_sse2_binop(mut g, op_ch)
+                } else {
+                    x64_emit_compound_int_op(mut g, st.name, x64_is_unsigned_ty(ety_i), st.expr)
+                }
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 194) // mov rdx, new_val
+                x64_emit_load_rax_rbp(mut g, hslot)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199) // mov rdi, hdr
+                x64_emit_load_rax_rbp(mut g, islot)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 198) // mov rsi, idx
+                let vs_off2 = g.vec_set_off
+                x64_emit_call_off(mut g, vs_off2)
+            }
+            invalidate_fact(mut g.facts, expr_root_ident(g.prog, st.target))
+            return
+        }
+        if te.kind != EK_IDENT {
+            x64_fail(mut g, "unsupported non-identifier assignment target in direct x86-64 backend (line " + st.line.to_str() + ")")
+            return
+        }
+        let lidx = x64_lookup_local_idx(g, te.sval)
+        if lidx < 0 {
+            x64_fail(mut g, "unknown assignment target '" + te.sval + "' in direct x86-64 backend (line " + st.line.to_str() + ")")
+            return
+        }
+        let loff = g.local_offs[lidx]
+        let is_ptr = g.local_is_ptr[lidx] == 1
+        let loc_ty = if lidx < g.local_tys.len().to_i64() { g.local_tys[lidx] } else { "i64" }
+        let is_fp_loc = is_float_type(loc_ty)
+        if st.name == "=" {
+            x64_emit_expr(mut g, st.expr)
+            if !is_fp_loc { x64_emit_mask_narrow(mut g, loc_ty) }
+            if is_ptr {
+                x64_emit_load_rcx_rbp(mut g, loff)
+                // mov [rcx], rax  (48 89 01)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 1)
+            } else {
+                x64_emit_store_rax_rbp(mut g, loff)
+            }
+        } else {
+            x64_emit_expr(mut g, st.expr)
+            // mov rcx, rax
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 193)
+            x64_emit_load_rax_rbp(mut g, loff)
+            if is_ptr {
+                // mov rax, [rax]  (48 8B 00)
+                x64_u8(mut g, 72); x64_u8(mut g, 139); x64_u8(mut g, 0)
+            }
+            if is_fp_loc {
+                let op_ch = if st.name == "+=" { "+" } else if st.name == "-=" { "-" } else if st.name == "*=" { "*" } else if st.name == "%=" { "%" } else { "/" }
+                x64_emit_sse2_binop(mut g, op_ch)
+            } else {
+                let is_u_loc = x64_is_unsigned_ty(loc_ty)
+                x64_emit_compound_int_op(mut g, st.name, is_u_loc, st.expr)
+                x64_emit_mask_narrow(mut g, loc_ty)
+            }
+            if is_ptr {
+                x64_emit_load_rcx_rbp(mut g, loff)
+                // mov [rcx], rax  (48 89 01)
+                x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 1)
+            } else {
+                x64_emit_store_rax_rbp(mut g, loff)
+            }
+        }
+        invalidate_fact(mut g.facts, te.sval)
+        return
+    }
+    if st.kind == SK_EXPR {
+        x64_emit_expr(mut g, st.expr)
+        return
+    }
+    if st.kind == SK_RETURN {
+        if st.expr >= 0 {
+            x64_emit_expr(mut g, st.expr)
+            if !is_float_type(g.cur_ret_ty) { x64_emit_mask_narrow(mut g, g.cur_ret_ty) }
+        } else {
+            x64_emit_mov_rax_imm(mut g, 0)
+        }
+        x64_emit_epilogue(mut g)
+        return
+    }
+    if st.kind == SK_BREAK {
+        // Restore pre-loop rsp (preserving any outer expression eval stack pushes while dropping inner loop temps)
+        if !g.loop_sp_slots.is_empty() {
+            let lsp = g.loop_sp_slots[g.loop_sp_slots.len().to_i64() - 1]
+            x64_emit_load_rax_rbp(mut g, lsp)
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 196) // mov rsp, rax
+        } else {
+            x64_u8(mut g, 72); x64_u8(mut g, 141); x64_u8(mut g, 165) // lea rsp, [rbp + disp32]
+            g.rsp_patch_offs.push(x64_pos(g))
+            x64_u32(mut g, 0)
+        }
+        let poff = x64_emit_jmp_placeholder(mut g)
+        g.break_patch_offs.push(poff)
+        g.break_patch_depths.push(g.loop_depth)
+        return
+    }
+    if st.kind == SK_CONTINUE {
+        if !g.loop_sp_slots.is_empty() {
+            let lsp = g.loop_sp_slots[g.loop_sp_slots.len().to_i64() - 1]
+            x64_emit_load_rax_rbp(mut g, lsp)
+            x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 196) // mov rsp, rax
+        } else {
+            x64_u8(mut g, 72); x64_u8(mut g, 141); x64_u8(mut g, 165) // lea rsp, [rbp + disp32]
+            g.rsp_patch_offs.push(x64_pos(g))
+            x64_u32(mut g, 0)
+        }
+        let poff = x64_emit_jmp_placeholder(mut g)
+        g.cont_patch_offs.push(poff)
+        g.cont_patch_depths.push(g.loop_depth)
+        return
+    }
+    if st.kind == SK_ASSERT {
+        x64_emit_expr(mut g, st.expr)
+        // test rax, rax ; jnz +5 ; call __stone_trap
+        x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+        x64_u8(mut g, 117); x64_u8(mut g, 5)
+        let toff = g.trap_off
+        x64_emit_call_off(mut g, toff)
+        return
+    }
+    if st.kind == SK_WHILE {
+        invalidate_written_in_expr(g.prog, st.expr, mut g.facts)
+        invalidate_written_in_expr(g.prog, st.target, mut g.facts)
+        let lsp = x64_alloc_slot(mut g)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 224) // mov rax, rsp
+        x64_emit_store_rax_rbp(mut g, lsp)
+        g.loop_sp_slots.push(lsp)
+        let cond_off = x64_pos(g)
+        x64_emit_expr(mut g, st.expr)
+        // test rax, rax ; jz .end
+        x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+        let jz_end = x64_emit_jcc_placeholder(mut g, 132)
+
+        g.loop_depth += 1
+        let depth = g.loop_depth
+        let saved_facts = clone_facts(g.facts)
+        extract_proof_facts_typed(g.prog, st.expr, mut g.facts, g.local_names, g.local_tys)
+        invalidate_written_in_expr(g.prog, st.expr, mut g.facts)
+        x64_emit_expr(mut g, st.target)
+        g.facts = saved_facts
+        x64_emit_jmp_to(mut g, cond_off)
+
+        let end_off = x64_pos(g)
+        x64_patch_rel32(mut g, jz_end, end_off)
+        x64_patch_loop_jumps(mut g, depth, end_off, cond_off)
+        g.loop_depth -= 1
+        let _ = g.loop_sp_slots.pop()
+        return
+    }
+    if st.kind == SK_LOOP {
+        invalidate_written_in_expr(g.prog, st.target, mut g.facts)
+        let lsp = x64_alloc_slot(mut g)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 224) // mov rax, rsp
+        x64_emit_store_rax_rbp(mut g, lsp)
+        g.loop_sp_slots.push(lsp)
+        let head_off = x64_pos(g)
+        g.loop_depth += 1
+        let depth = g.loop_depth
+        x64_emit_expr(mut g, st.target)
+        x64_emit_jmp_to(mut g, head_off)
+        let end_off = x64_pos(g)
+        x64_patch_loop_jumps(mut g, depth, end_off, head_off)
+        g.loop_depth -= 1
+        let _ = g.loop_sp_slots.pop()
+        return
+    }
+    if st.kind == SK_FOR {
+        if !st.body.is_empty() {
+            invalidate_written_in_expr(g.prog, st.body[0], mut g.facts)
+        }
+        // Evaluate BOTH start and end bounds BEFORE binding loop var `st.name` (`for n in 0..n`)
+        x64_emit_expr(mut g, st.expr)
+        let start_tmp = x64_alloc_slot(mut g)
+        x64_emit_store_rax_rbp(mut g, start_tmp)
+
+        x64_emit_expr(mut g, st.target)
+        let end_slot = x64_alloc_slot(mut g)
+        x64_emit_store_rax_rbp(mut g, end_slot)
+
+        x64_push_scope(mut g)
+        x64_emit_load_rax_rbp(mut g, start_tmp)
+        let idx_slot = x64_alloc_local(mut g, st.name)
+        x64_emit_store_rax_rbp(mut g, idx_slot)
+
+        let lsp = x64_alloc_slot(mut g)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 224) // mov rax, rsp
+        x64_emit_store_rax_rbp(mut g, lsp)
+        g.loop_sp_slots.push(lsp)
+
+        let cond_off = x64_pos(g)
+        x64_emit_load_rax_rbp(mut g, idx_slot)
+        x64_emit_load_rcx_rbp(mut g, end_slot)
+        // cmp rax, rcx
+        x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+        // inclusive (..=): exit if idx > end (jg = 0x8F = 143); exclusive (..): exit if idx >= end (jge = 0x8D = 141)
+        let exit_cc = if st.extra_flag { 143 } else { 141 }
+        let j_exit = x64_emit_jcc_placeholder(mut g, exit_cc)
+
+        g.loop_depth += 1
+        let depth = g.loop_depth
+        let saved_facts = clone_facts(g.facts)
+        invalidate_fact(mut g.facts, st.name)
+        if !st.body.is_empty() {
+            x64_emit_expr(mut g, st.body[0])
+        }
+        g.facts = saved_facts
+        let step_off = x64_pos(g)
+        let mut j_inc_exit: i64 = -1
+        if st.extra_flag {
+            // Inclusive ..= overflow-safe termination: check idx >= end BEFORE incrementing!
+            x64_emit_load_rax_rbp(mut g, idx_slot)
+            x64_emit_load_rcx_rbp(mut g, end_slot)
+            x64_u8(mut g, 72); x64_u8(mut g, 57); x64_u8(mut g, 200)
+            j_inc_exit = x64_emit_jcc_placeholder(mut g, 141) // jge end_off
+        }
+        x64_emit_load_rax_rbp(mut g, idx_slot)
+        // add rax, 1
+        x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 192); x64_u8(mut g, 1)
+        x64_emit_store_rax_rbp(mut g, idx_slot)
+        x64_emit_jmp_to(mut g, cond_off)
+
+        let end_off = x64_pos(g)
+        x64_patch_rel32(mut g, j_exit, end_off)
+        if j_inc_exit >= 0 {
+            x64_patch_rel32(mut g, j_inc_exit, end_off)
+        }
+        x64_patch_loop_jumps(mut g, depth, end_off, step_off)
+        g.loop_depth -= 1
+        let _ = g.loop_sp_slots.pop()
+        x64_pop_scope(mut g)
+        return
+    }
+    if st.kind == SK_ENTRUST || st.kind == SK_SANCTUARY {
+        x64_emit_expr(mut g, st.target)
+        return
+    }
+    if st.kind == SK_DEFER {
+        x64_fail(mut g, "unsupported defer/errdefer statement in direct x86-64 backend (line " + st.line.to_str() + ")")
+        return
+    }
+    x64_fail(mut g, "unsupported statement kind " + st.kind.to_str() + " in direct x86-64 backend (line " + st.line.to_str() + ")")
+}
+
+pub fn x64_init_gen(prog: Program) -> X64Gen {
+    let mut g = X64Gen {
+        prog: prog.clone(),
+        bytes: Vec.new(),
+        elided_checks: 0,
+        total_checks: 0,
+        trap_off: 0,
+        write_str_off: 0,
+        print_i64_off: 0,
+        println_i64_off: 0,
+        print_f64_off: 0,
+        println_f64_off: 0,
+        alloc_off: 0,
+        vec_new_off: 0,
+        vec_push_off: 0,
+        vec_get_off: 0,
+        vec_set_off: 0,
+        vec_clone_off: 0,
+        fn_names: Vec.new(),
+        fn_offs: Vec.new(),
+        call_patch_offs: Vec.new(),
+        call_patch_names: Vec.new(),
+        str_pool: Vec.new(),
+        str_patch_offs: Vec.new(),
+        str_patch_idxs: Vec.new(),
+        local_names: Vec.new(),
+        local_offs: Vec.new(),
+        local_is_ptr: Vec.new(),
+        local_tys: Vec.new(),
+        fn_decl_names: Vec.new(),
+        fn_ret_tys: Vec.new(),
+        fn_param_start: Vec.new(),
+        fn_param_count: Vec.new(),
+        fn_param_is_mut: Vec.new(),
+        fn_param_tys: Vec.new(),
+        struct_names: Vec.new(),
+        struct_field_start: Vec.new(),
+        struct_field_count: Vec.new(),
+        struct_field_names: Vec.new(),
+        struct_field_types: Vec.new(),
+        scope_marks: Vec.new(),
+        next_slot_off: 0,
+        max_slot_off: 0,
+        loop_depth: 0,
+        break_patch_offs: Vec.new(),
+        break_patch_depths: Vec.new(),
+        cont_patch_offs: Vec.new(),
+        cont_patch_depths: Vec.new(),
+        rsp_patch_offs: Vec.new(),
+        loop_sp_slots: Vec.new(),
+        const_names: Vec.new(),
+        const_vals: Vec.new(),
+        const_tys: Vec.new(),
+        enum_names: Vec.new(),
+        enum_var_keys: Vec.new(),
+        enum_var_tags: Vec.new(),
+        bare_var_names: Vec.new(),
+        bare_var_tags: Vec.new(),
+        mod_names: Vec.new(),
+        facts: empty_facts(),
+        cur_ret_ty: "",
+        ok: true,
+        error: "",
+    }
+
+    // Index enums
+    let ne = g.prog.enums.len().to_i64()
+    let mut ei = 0
+    while ei < ne invariant { ei >= 0 && ei <= ne } {
+        let ed = g.prog.enums[ei]
+        g.enum_names.push(ed.name)
+        let vc = ed.variants.len().to_i64()
+        let mut vi = 0
+        while vi < vc invariant { vi >= 0 && vi <= vc } {
+            g.enum_var_keys.push(ed.name + "." + ed.variants[vi])
+            g.enum_var_tags.push(vi)
+            g.bare_var_names.push(ed.variants[vi])
+            g.bare_var_tags.push(vi)
+            vi += 1
+        }
+        ei += 1
+    }
+
+    // Index imported module names
+    let nu = g.prog.uses.len().to_i64()
+    let mut ui = 0
+    while ui < nu invariant { ui >= 0 && ui <= nu } {
+        let ud = g.prog.uses[ui]
+        let mut mname = ud.alias.clone()
+        if mname.is_empty() && !ud.segments.is_empty() {
+            mname = ud.segments[ud.segments.len().to_i64() - 1]
+        }
+        if !mname.is_empty() && !vec_contains_str(g.mod_names, mname) {
+            g.mod_names.push(mname)
+        }
+        ui += 1
+    }
+
+    // Index structs (fixed-size 8-byte fields allocated from arena)
+    let nst = g.prog.structs.len().to_i64()
+    let mut sti = 0
+    while sti < nst invariant { sti >= 0 && sti <= nst } {
+        let sd = g.prog.structs[sti]
+        g.struct_names.push(sd.name.clone())
+        g.struct_field_start.push(g.struct_field_names.len().to_i64())
+        let fcnt = sd.fields.len().to_i64()
+        g.struct_field_count.push(fcnt)
+        let mut sfi = 0
+        while sfi < fcnt invariant { sfi >= 0 && sfi <= fcnt } {
+            g.struct_field_names.push(sd.fields[sfi].clone())
+            let ft = if sfi < sd.field_types.len().to_i64() { norm_type(sd.field_types[sfi]) } else { "i64" }
+            g.struct_field_types.push(ft)
+            sfi += 1
+        }
+        sti += 1
+    }
+
+    // Index integer and f64 consts (with constant folding!)
+    let nc = g.prog.consts.len().to_i64()
+    let mut ci = 0
+    while ci < nc invariant { ci >= 0 && ci <= nc } {
+        let cd = g.prog.consts[ci]
+        let ce = g.prog.exprs[cd.expr]
+        if ce.kind == EK_FLOAT {
+            g.const_names.push(cd.name)
+            g.const_vals.push(x64_parse_f64_bits(ce.fval))
+            g.const_tys.push("f64")
+        } else if ce.kind == EK_UNARY && ce.sval == "-" && ce.left >= 0 && g.prog.exprs[ce.left].kind == EK_FLOAT {
+            let bits = x64_parse_f64_bits(g.prog.exprs[ce.left].fval) ^ (1 << 63)
+            g.const_names.push(cd.name)
+            g.const_vals.push(bits)
+            g.const_tys.push("f64")
+        } else {
+            if (!cd.ty_name.is_empty() && !x64_is_supported_ty_full(cd.ty_name, g.enum_names, g.struct_names)) ||
+               !x64_is_const_int_ctx(g.prog, cd.expr, g.const_names, g.const_vals, g.enum_names, g.enum_var_keys, g.bare_var_names, g.mod_names) {
+                x64_fail(mut g, "unsupported non-integer const '" + cd.name + "' in direct x86-64 backend (line " + cd.line.to_str() + ")")
+            }
+            let mut cv = x64_eval_const_int_typed(g.prog, cd.expr, g.const_names, g.const_vals, g.const_tys, g.enum_names, g.enum_var_keys, g.enum_var_tags, g.bare_var_names, g.bare_var_tags, g.mod_names)
+            let cty_s = if cd.ty_name.is_empty() {
+                x64_const_expr_ty(g.prog, cd.expr, g.const_names, g.const_tys, g.mod_names)
+            } else {
+                norm_type(cd.ty_name)
+            }
+            if !cd.ty_name.is_empty() {
+                cv = x64_mask_narrow(cv, cd.ty_name)
+            }
+            g.const_names.push(cd.name)
+            g.const_vals.push(cv)
+            g.const_tys.push(cty_s)
+        }
+        ci += 1
+    }
+
+    // Pre-index function signatures & parameter mutability metadata for forward calls
+    let nf_sig = g.prog.fns.len().to_i64()
+    let mut fsi = 0
+    while fsi < nf_sig invariant { fsi >= 0 && fsi <= nf_sig } {
+        let fd = g.prog.fns[fsi]
+        g.fn_decl_names.push(fd.name.clone())
+        g.fn_ret_tys.push(norm_type(fd.ret_ty))
+        g.fn_param_start.push(g.fn_param_is_mut.len().to_i64())
+        let pc = fd.params.len().to_i64()
+        g.fn_param_count.push(pc)
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            g.fn_param_is_mut.push(if fd.params[pi].is_mut { 1 } else { 0 })
+            g.fn_param_tys.push(norm_type(fd.params[pi].ty_name))
+            pi += 1
+        }
+        fsi += 1
+    }
+    g
+}
+
+@sanctuary
+pub fn x64_has_main(prog: Program) -> bool {
+    let nf = prog.fns.len().to_i64()
+    let mut i = 0
+    while i < nf invariant { i >= 0 && i <= nf } {
+        if prog.fns[i].name == "main" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn x64_emit_all_fns(mut g: X64Gen) {
+    let nf = g.prog.fns.len().to_i64()
+    let mut fi = 0
+    while fi < nf invariant { fi >= 0 && fi <= nf } {
+        if !g.ok { break }
+        let fd = g.prog.fns[fi]
+        if fd.is_extern {
+            fi += 1
+            continue
+        }
+        let pc = fd.params.len().to_i64()
+        if !x64_is_supported_ty_full(fd.ret_ty, g.enum_names, g.struct_names) {
+            x64_fail(mut g, "unsupported return type '" + fd.ret_ty + "' in fn '" + fd.name + "' in direct x86-64 backend")
+            return
+        }
+        let mut seen_params: Vec<str> = Vec.new()
+        let mut pci = 0
+        while pci < pc invariant { pci >= 0 && pci <= pc } {
+            let par = fd.params[pci]
+            if !x64_is_supported_ty_full(par.ty_name, g.enum_names, g.struct_names) {
+                x64_fail(mut g, "unsupported parameter type '" + par.ty_name + "' for '" + par.name + "' in fn '" + fd.name + "' in direct x86-64 backend")
+                return
+            }
+            if par.name != "_" && vec_contains_str(seen_params, par.name) {
+                x64_fail(mut g, "duplicate parameter '" + par.name + "' in fn '" + fd.name + "'")
+                return
+            }
+            seen_params.push(par.name.clone())
+            pci += 1
+        }
+
+        let fn_off = x64_pos(g)
+        g.fn_names.push(fd.name)
+        g.fn_offs.push(fn_off)
+
+        g.local_names.clear()
+        g.local_offs.clear()
+        g.local_is_ptr.clear()
+        g.local_tys.clear()
+        g.scope_marks.clear()
+        g.next_slot_off = 0
+        g.max_slot_off = 0
+        g.loop_depth = 0
+        g.break_patch_offs.clear()
+        g.break_patch_depths.clear()
+        g.cont_patch_offs.clear()
+        g.cont_patch_depths.clear()
+        g.rsp_patch_offs.clear()
+        g.loop_sp_slots.clear()
+        g.facts = empty_facts()
+        g.cur_ret_ty = norm_type(fd.ret_ty)
+
+        // Function prologue: push rbp ; mov rbp, rsp ; sub rsp, <frame_size>
+        x64_u8(mut g, 85)
+        x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+        x64_u8(mut g, 72); x64_u8(mut g, 129); x64_u8(mut g, 236)
+        let frame_patch_off = x64_pos(g)
+        x64_u32(mut g, 0)
+
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            let slot = if fd.params[pi].is_mut {
+                x64_alloc_ptr_local_ty(mut g, fd.params[pi].name, fd.params[pi].ty_name)
+            } else {
+                x64_alloc_local_ty(mut g, fd.params[pi].name, fd.params[pi].ty_name)
+            }
+            if pi < 6 {
+                x64_emit_store_arg_reg(mut g, pi, slot)
+            } else {
+                let src_off = 16 + (pi - 6) * 8
+                x64_emit_load_rax_rbp(mut g, -src_off)
+                x64_emit_store_rax_rbp(mut g, slot)
+            }
+            pi += 1
+        }
+
+        // Runtime `requires` guards at function entry, then record Demonstratio facts
+        let rc = fd.requires_exprs.len().to_i64()
+        let mut ri = 0
+        while ri < rc invariant { ri >= 0 && ri <= rc } {
+            let req_e = fd.requires_exprs[ri]
+            x64_emit_expr(mut g, req_e)
+            // test rax, rax ; jnz +5 ; call __stone_trap
+            x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 192)
+            x64_u8(mut g, 117); x64_u8(mut g, 5)
+            let toff = g.trap_off
+            x64_emit_call_off(mut g, toff)
+            extract_proof_facts_typed(g.prog, req_e, mut g.facts, g.local_names, g.local_tys)
+            invalidate_written_in_expr(g.prog, req_e, mut g.facts)
+            ri += 1
+        }
+
+        let sc = fd.body.len().to_i64()
+        let mut bi = 0
+        while bi < sc invariant { bi >= 0 && bi <= sc } {
+            x64_emit_stmt(mut g, fd.body[bi])
+            bi += 1
+        }
+
+        if fd.tail_expr >= 0 {
+            x64_emit_expr(mut g, fd.tail_expr)
+            if !is_float_type(g.cur_ret_ty) { x64_emit_mask_narrow(mut g, g.cur_ret_ty) }
+        } else {
+            x64_emit_mov_rax_imm(mut g, 0)
+        }
+        x64_emit_epilogue(mut g)
+
+        let aligned_frame = ((g.max_slot_off + 15) / 16) * 16
+        x64_patch_u32(mut g, frame_patch_off, aligned_frame)
+        let nrsp = g.rsp_patch_offs.len().to_i64()
+        let mut rpi = 0
+        while rpi < nrsp invariant { rpi >= 0 && rpi <= nrsp } {
+            x64_patch_u32(mut g, g.rsp_patch_offs[rpi], -aligned_frame)
+            rpi += 1
+        }
+        fi += 1
+    }
+}
+
+pub fn x64_resolve_calls(mut g: X64Gen) -> str {
+    let ncalls = g.call_patch_offs.len().to_i64()
+    let mut cpi = 0
+    while cpi < ncalls invariant { cpi >= 0 && cpi <= ncalls } {
+        let cname = g.call_patch_names[cpi]
+        let fidx = vec_index_of_str(g.fn_names, cname)
+        if fidx < 0 {
+            return cname
+        }
+        let c_poff = g.call_patch_offs[cpi]
+        let c_foff = g.fn_offs[fidx]
+        x64_patch_rel32(mut g, c_poff, c_foff)
+        cpi += 1
+    }
+    ""
+}
+
+pub fn emit_elf_program(prog: Program) -> X64Report {
+    let nf = prog.fns.len().to_i64()
+    if !x64_has_main(prog) {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: 0,
+            total_checks: 0,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-elf: missing 'main' entry function",
+        }
+    }
+    let mut g = x64_init_gen(prog)
+
+    // 1. Emit static Linux ELF64 header + PT_LOAD Phdr (120 bytes)
+    x64_emit_elf_headers(mut g)
+
+    // 2. Emit built-in x86-64 Linux syscall stubs (_start, trap, write_str, print_i64, println_i64)
+    x64_emit_runtime_stubs(mut g)
+
+    // 3. Emit all compiled Stone functions
+    x64_emit_all_fns(mut g)
+    if !g.ok {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: g.elided_checks,
+            total_checks: g.total_checks,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-elf: " + g.error,
+        }
+    }
+
+    // 4. Resolve all function call relocations (including _start -> main & recursion)
+    let missing = x64_resolve_calls(mut g)
+    if !missing.is_empty() {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: g.elided_checks,
+            total_checks: g.total_checks,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-elf: unresolved call target '" + missing + "'",
+        }
+    }
+
+    // 5. Append .rodata string pool after .text and patch `lea rdi, [rip + rel32]`
+    let nstrs = g.str_pool.len().to_i64()
+    let mut str_offs: Vec<i64> = Vec.new()
+    let mut si = 0
+    while si < nstrs invariant { si >= 0 && si <= nstrs } {
+        str_offs.push(x64_pos(g))
+        let sval = g.str_pool[si]
+        x64_emit_utf8(mut g, sval)
+        si += 1
+    }
+    let nsp = g.str_patch_offs.len().to_i64()
+    let mut spi = 0
+    while spi < nsp invariant { spi >= 0 && spi <= nsp } {
+        let sidx = g.str_patch_idxs[spi]
+        let sp_off = g.str_patch_offs[spi]
+        let st_off = str_offs[sidx]
+        x64_patch_rel32(mut g, sp_off, st_off)
+        spi += 1
+    }
+
+    // 6. Patch ELF64 PT_LOAD p_filesz (offset 96) and p_memsz (offset 104)
+    let total_size = x64_pos(g)
+    x64_patch_u64(mut g, 96, total_size)
+    x64_patch_u64(mut g, 104, total_size)
+
+    X64Report {
+        bytes: g.bytes,
+        elided_checks: g.elided_checks,
+        total_checks: g.total_checks,
+        fn_count: nf,
+        ok: true,
+        error: "",
+    }
+}
+
+// ============================================================================
+// Section 8C: Direct Windows 11 x64 PE32+ Console Executable Backend (`emit-pe`)
+//             (ZERO clang, ZERO gcc, ZERO MSVC, ZERO link.exe — imports KERNEL32.dll only)
+// ============================================================================
+
+pub fn emit_pe_program(prog: Program) -> X64Report {
+    let nf = prog.fns.len().to_i64()
+    if !x64_has_main(prog) {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: 0,
+            total_checks: 0,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-pe: missing 'main' entry function",
+        }
+    }
+    let mut g = x64_init_gen(prog)
+
+    // 1. DOS Header (64 bytes, 0x00..0x40) + 64-byte DOS stub (0x40..0x80)
+    x64_u8(mut g, 77) // 'M'
+    x64_u8(mut g, 90) // 'Z'
+    x64_pad_zeros(mut g, 58)
+    x64_u32(mut g, 128) // e_lfanew = 0x80
+    x64_pad_zeros(mut g, 64)
+
+    // 2. PE Signature (4 bytes, 0x80..0x84)
+    x64_u8(mut g, 80); x64_u8(mut g, 69); x64_u8(mut g, 0); x64_u8(mut g, 0) // "PE\0\0"
+
+    // 3. COFF File Header (20 bytes, 0x84..0x98)
+    x64_u16(mut g, 34404) // Machine = 0x8664 (AMD64)
+    x64_u16(mut g, 2)     // NumberOfSections = 2 (.text, .rdata)
+    x64_u32(mut g, 0)     // TimeDateStamp = 0 (deterministic)
+    x64_u32(mut g, 0)     // PointerToSymbolTable = 0
+    x64_u32(mut g, 0)     // NumberOfSymbols = 0
+    x64_u16(mut g, 240)   // SizeOfOptionalHeader = 0xF0
+    x64_u16(mut g, 34)    // Characteristics = EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE (0x0022)
+
+    // 4. Optional Header PE32+ (240 bytes, 0x98..0x188)
+    x64_u16(mut g, 523)        // Magic = 0x020B (PE32+)
+    x64_u8(mut g, 14)          // MajorLinkerVersion
+    x64_u8(mut g, 0)           // MinorLinkerVersion
+    let p_size_of_code = x64_pos(g)
+    x64_u32(mut g, 0)          // SizeOfCode
+    let p_size_of_init = x64_pos(g)
+    x64_u32(mut g, 0)          // SizeOfInitializedData
+    x64_u32(mut g, 0)          // SizeOfUninitializedData
+    x64_u32(mut g, 4096)       // AddressOfEntryPoint = 0x1000
+    x64_u32(mut g, 4096)       // BaseOfCode = 0x1000
+    x64_u64(mut g, 5368709120) // ImageBase = 0x140000000
+    x64_u32(mut g, 4096)       // SectionAlignment = 0x1000
+    x64_u32(mut g, 512)        // FileAlignment = 0x200
+    x64_u16(mut g, 6); x64_u16(mut g, 0) // Major/MinorOperatingSystemVersion = 6.0
+    x64_u16(mut g, 0); x64_u16(mut g, 0) // Major/MinorImageVersion = 0.0
+    x64_u16(mut g, 6); x64_u16(mut g, 0) // Major/MinorSubsystemVersion = 6.0
+    x64_u32(mut g, 0)          // Win32VersionValue = 0
+    let p_size_of_image = x64_pos(g)
+    x64_u32(mut g, 0)          // SizeOfImage
+    x64_u32(mut g, 512)        // SizeOfHeaders = 0x200
+    x64_u32(mut g, 0)          // CheckSum = 0
+    x64_u16(mut g, 3)          // Subsystem = 3 (WINDOWS_CUI Console)
+    x64_u16(mut g, 33120)      // DllCharacteristics = 0x8160 (HIGH_ENTROPY_VA|DYNAMIC_BASE|NX_COMPAT|TSA)
+    x64_u64(mut g, 1048576)    // SizeOfStackReserve = 1 MB
+    x64_u64(mut g, 4096)       // SizeOfStackCommit = 4 KB
+    x64_u64(mut g, 1048576)    // SizeOfHeapReserve = 1 MB
+    x64_u64(mut g, 4096)       // SizeOfHeapCommit = 4 KB
+    x64_u32(mut g, 0)          // LoaderFlags = 0
+    x64_u32(mut g, 16)         // NumberOfRvaAndSizes = 16
+
+    // Data Directories (16 x 8 = 128 bytes)
+    x64_u32(mut g, 0); x64_u32(mut g, 0) // [0] Export
+    let p_dd_import_rva = x64_pos(g)
+    x64_u32(mut g, 0); x64_u32(mut g, 40) // [1] Import Table (2 descriptors = 40 bytes)
+    x64_pad_zeros(mut g, 80)              // [2..11] unused
+    let p_dd_iat_rva = x64_pos(g)
+    x64_u32(mut g, 0); x64_u32(mut g, 40) // [12] IAT (5 x u64 = 40 bytes)
+    x64_pad_zeros(mut g, 24)              // [13..15] unused
+
+    // 5. Section Headers (2 x 40 = 80 bytes)
+    // Section 0: .text
+    x64_emit_cstr_padded(mut g, ".text", 8)
+    let p_text_vsize = x64_pos(g)
+    x64_u32(mut g, 0)          // VirtualSize
+    x64_u32(mut g, 4096)       // VirtualAddress = 0x1000
+    let p_text_rawsz = x64_pos(g)
+    x64_u32(mut g, 0)          // SizeOfRawData
+    x64_u32(mut g, 512)        // PointerToRawData = 0x200
+    x64_pad_zeros(mut g, 12)   // relocs / linenums
+    x64_u32(mut g, 1610612768) // Characteristics = 0x60000020 (CNT_CODE | MEM_EXECUTE | MEM_READ)
+
+    // Section 1: .rdata
+    x64_emit_cstr_padded(mut g, ".rdata", 8)
+    let p_rdata_vsize = x64_pos(g)
+    x64_u32(mut g, 0)          // VirtualSize
+    let p_rdata_rva = x64_pos(g)
+    x64_u32(mut g, 0)          // VirtualAddress
+    let p_rdata_rawsz = x64_pos(g)
+    x64_u32(mut g, 0)          // SizeOfRawData
+    let p_rdata_rawoff = x64_pos(g)
+    x64_u32(mut g, 0)          // PointerToRawData
+    x64_pad_zeros(mut g, 12)   // relocs / linenums
+    x64_u32(mut g, 1073741888) // Characteristics = 0x40000040 (CNT_INITIALIZED_DATA | MEM_READ)
+
+    // Pad headers to 0x200 (512 bytes)
+    x64_pad_to(mut g, 512)
+    let text_raw_off = x64_pos(g) // 512
+
+    // 6. Emit Windows 11 Microsoft x64 ABI Runtime Stubs in .text
+    // 6a. _start (RVA 0x1000): push rbp ; mov rbp, rsp ; and rsp, -16 ; sub rsp, 32 ; call main ; mov ecx, eax ; call [rip + iat_ExitProcess] ; ud2
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 228); x64_u8(mut g, 240)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 32)
+    x64_emit_call_sym(mut g, "main")
+    x64_u8(mut g, 137); x64_u8(mut g, 193) // mov ecx, eax
+    x64_u8(mut g, 255); x64_u8(mut g, 21)  // call qword ptr [rip + rel32]
+    let pe_exit_p1 = x64_pos(g)
+    x64_u32(mut g, 0)
+    x64_u8(mut g, 15); x64_u8(mut g, 11)   // ud2
+
+    // 6b. __stone_trap(): push rbp ; mov rbp, rsp ; and rsp, -16 ; sub rsp, 32 ; mov ecx, 101 ; call [rip + iat_ExitProcess] ; ud2
+    g.trap_off = x64_pos(g)
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 228); x64_u8(mut g, 240)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 32)
+    x64_u8(mut g, 185); x64_u32(mut g, 101) // mov ecx, 101
+    x64_u8(mut g, 255); x64_u8(mut g, 21)   // call [rip + iat_ExitProcess]
+    let pe_exit_p2 = x64_pos(g)
+    x64_u32(mut g, 0)
+    x64_u8(mut g, 15); x64_u8(mut g, 11)
+
+    // 6c. __stone_write_str(rdi=ptr, rsi=len) via KERNEL32!GetStdHandle + KERNEL32!WriteFile
+    //     Microsoft x64 ABI preserves rdi and rsi across calls!
+    g.write_str_off = x64_pos(g)
+    x64_u8(mut g, 85)                                                            // push rbp
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)                    // mov rbp, rsp
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 228); x64_u8(mut g, 240) // and rsp, -16
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 48)  // sub rsp, 48
+    x64_u8(mut g, 185); x64_u32(mut g, -11)                                      // mov ecx, -11 (STD_OUTPUT_HANDLE)
+    x64_u8(mut g, 255); x64_u8(mut g, 21)                                        // call [rip + iat_GetStdHandle]
+    let pe_getstd_p = x64_pos(g)
+    x64_u32(mut g, 0)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 193)                    // mov rcx, rax (hStdOut)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 250)                    // mov rdx, rdi (lpBuffer)
+    x64_u8(mut g, 65); x64_u8(mut g, 137); x64_u8(mut g, 240)                    // mov r8d, esi (nNumberOfBytesToWrite)
+    x64_u8(mut g, 76); x64_u8(mut g, 141); x64_u8(mut g, 76); x64_u8(mut g, 36); x64_u8(mut g, 40) // lea r9, [rsp + 40]
+    x64_u8(mut g, 72); x64_u8(mut g, 199); x64_u8(mut g, 68); x64_u8(mut g, 36); x64_u8(mut g, 32); x64_u32(mut g, 0) // mov qword ptr [rsp+32], 0
+    x64_u8(mut g, 255); x64_u8(mut g, 21)                                        // call [rip + iat_WriteFile]
+    let pe_writefile_p = x64_pos(g)
+    x64_u32(mut g, 0)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 236)                    // mov rsp, rbp
+    x64_u8(mut g, 93)                                                            // pop rbp
+    x64_u8(mut g, 195)                                                           // ret
+
+    // 6d. Shared integer & SSE2 f64 decimal formatters calling __stone_write_str
+    x64_emit_fmt_i64_stubs(mut g)
+    x64_emit_fmt_f64_stubs(mut g)
+
+    // 6e. __stone_alloc(rdi=size) -> rax=ptr via KERNEL32!VirtualAlloc(NULL, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE)
+    g.alloc_off = x64_pos(g)
+    // test rdi, rdi ; jnz +5 ; mov edi, 8
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 255)
+    x64_u8(mut g, 117); x64_u8(mut g, 5)
+    x64_u8(mut g, 191); x64_u32(mut g, 8)
+    // push rbp ; mov rbp, rsp ; and rsp, -16 ; sub rsp, 32
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 228); x64_u8(mut g, 240)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 236); x64_u8(mut g, 32)
+    // xor ecx, ecx ; mov rdx, rdi ; mov r8d, 0x3000 ; mov r9d, 4 ; call [rip + iat_VirtualAlloc]
+    x64_u8(mut g, 49); x64_u8(mut g, 201)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 250)
+    x64_u8(mut g, 65); x64_u8(mut g, 184); x64_u32(mut g, 12288)
+    x64_u8(mut g, 65); x64_u8(mut g, 185); x64_u32(mut g, 4)
+    x64_u8(mut g, 255); x64_u8(mut g, 21)
+    let pe_valloc_p = x64_pos(g)
+    x64_u32(mut g, 0)
+    // mov rsp, rbp ; pop rbp ; ret
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 236)
+    x64_u8(mut g, 93)
+    x64_u8(mut g, 195)
+
+    // 6f. Shared Vec<i64> stubs calling __stone_alloc and __stone_trap
+    x64_emit_vec_stubs(mut g)
+
+    // 7. Emit all compiled Stone functions & resolve internal calls
+    x64_emit_all_fns(mut g)
+    if !g.ok {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: g.elided_checks,
+            total_checks: g.total_checks,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-pe: " + g.error,
+        }
+    }
+    let missing = x64_resolve_calls(mut g)
+    if !missing.is_empty() {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: g.elided_checks,
+            total_checks: g.total_checks,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-pe: unresolved call target '" + missing + "'",
+        }
+    }
+
+    let text_end_off = x64_pos(g)
+    let text_vsize = text_end_off - text_raw_off
+    x64_pad_to(mut g, 512)
+    let text_raw_size = x64_pos(g) - text_raw_off
+    let rdata_rva = 4096 + x64_align_up(text_vsize, 4096)
+    let rdata_raw_off = x64_pos(g)
+
+    // 8. Emit .rdata section (IAT + IDT + ILT + KERNEL32.dll + Hint/Name + String Pool)
+    let idt_rva = rdata_rva + 40             // +0x28
+    let ilt_rva = rdata_rva + 80             // +0x50
+    let dll_name_rva = rdata_rva + 120       // +0x78
+    let hint_getstd_rva = rdata_rva + 136    // +0x88
+    let hint_writefile_rva = rdata_rva + 152 // +0x98
+    let hint_exitproc_rva = rdata_rva + 164  // +0xA4
+    let hint_valloc_rva = rdata_rva + 180    // +0xB4
+
+    // +0x00 (40B): IAT (4 imports + null terminator)
+    x64_u64(mut g, hint_getstd_rva)
+    x64_u64(mut g, hint_writefile_rva)
+    x64_u64(mut g, hint_exitproc_rva)
+    x64_u64(mut g, hint_valloc_rva)
+    x64_u64(mut g, 0)
+
+    // +0x28 (40B): IDT (1 descriptor for KERNEL32.dll + 1 null descriptor)
+    x64_u32(mut g, ilt_rva)      // OriginalFirstThunk
+    x64_u32(mut g, 0)            // TimeDateStamp
+    x64_u32(mut g, 0)            // ForwarderChain
+    x64_u32(mut g, dll_name_rva) // Name
+    x64_u32(mut g, rdata_rva)    // FirstThunk (IAT)
+    x64_pad_zeros(mut g, 20)     // Null terminator descriptor
+
+    // +0x50 (40B): ILT
+    x64_u64(mut g, hint_getstd_rva)
+    x64_u64(mut g, hint_writefile_rva)
+    x64_u64(mut g, hint_exitproc_rva)
+    x64_u64(mut g, hint_valloc_rva)
+    x64_u64(mut g, 0)
+
+    // +0x78 (16B): DLL Name
+    x64_emit_cstr_padded(mut g, "KERNEL32.dll", 16)
+
+    // +0x88 (16B): Hint/Name 0 (GetStdHandle)
+    x64_u16(mut g, 0)
+    x64_emit_cstr_padded(mut g, "GetStdHandle", 14)
+
+    // +0x98 (12B): Hint/Name 1 (WriteFile)
+    x64_u16(mut g, 0)
+    x64_emit_cstr_padded(mut g, "WriteFile", 10)
+
+    // +0xA4 (16B): Hint/Name 2 (ExitProcess)
+    x64_u16(mut g, 0)
+    x64_emit_cstr_padded(mut g, "ExitProcess", 14)
+
+    // +0xB4 (16B): Hint/Name 3 (VirtualAlloc, ends at +0xC4)
+    x64_u16(mut g, 0)
+    x64_emit_cstr_padded(mut g, "VirtualAlloc", 14)
+
+    // +0xC4: UTF-8 string pool
+    let nstrs = g.str_pool.len().to_i64()
+    let mut str_rvas: Vec<i64> = Vec.new()
+    let mut si = 0
+    while si < nstrs invariant { si >= 0 && si <= nstrs } {
+        let s_rva = rdata_rva + (x64_pos(g) - rdata_raw_off)
+        str_rvas.push(s_rva)
+        let sval = g.str_pool[si]
+        x64_emit_utf8(mut g, sval)
+        si += 1
+    }
+
+    let rdata_vsize = x64_pos(g) - rdata_raw_off
+    x64_pad_to(mut g, 512)
+    let rdata_raw_size = x64_pos(g) - rdata_raw_off
+
+    // 9. Patch RIP-relative IAT calls and string references in .text
+    let iat_getstd_rva = rdata_rva
+    let iat_writefile_rva = rdata_rva + 8
+    let iat_exitproc_rva = rdata_rva + 16
+    let iat_valloc_rva = rdata_rva + 24
+    x64_patch_u32(mut g, pe_getstd_p, iat_getstd_rva - (4096 + (pe_getstd_p - text_raw_off) + 4))
+    x64_patch_u32(mut g, pe_writefile_p, iat_writefile_rva - (4096 + (pe_writefile_p - text_raw_off) + 4))
+    x64_patch_u32(mut g, pe_exit_p1, iat_exitproc_rva - (4096 + (pe_exit_p1 - text_raw_off) + 4))
+    x64_patch_u32(mut g, pe_exit_p2, iat_exitproc_rva - (4096 + (pe_exit_p2 - text_raw_off) + 4))
+    x64_patch_u32(mut g, pe_valloc_p, iat_valloc_rva - (4096 + (pe_valloc_p - text_raw_off) + 4))
+
+    let nsp = g.str_patch_offs.len().to_i64()
+    let mut spi = 0
+    while spi < nsp invariant { spi >= 0 && spi <= nsp } {
+        let sidx = g.str_patch_idxs[spi]
+        let sp_off = g.str_patch_offs[spi]
+        let st_rva = str_rvas[sidx]
+        let next_rip_rva = 4096 + (sp_off - text_raw_off) + 4
+        x64_patch_u32(mut g, sp_off, st_rva - next_rip_rva)
+        spi += 1
+    }
+
+    // 10. Patch PE32+ Optional Header & Section Table fields
+    let size_of_image = rdata_rva + x64_align_up(rdata_vsize, 4096)
+    x64_patch_u32(mut g, p_size_of_code, text_raw_size)
+    x64_patch_u32(mut g, p_size_of_init, rdata_raw_size)
+    x64_patch_u32(mut g, p_size_of_image, size_of_image)
+    x64_patch_u32(mut g, p_dd_import_rva, idt_rva)
+    x64_patch_u32(mut g, p_dd_iat_rva, rdata_rva)
+    x64_patch_u32(mut g, p_text_vsize, text_vsize)
+    x64_patch_u32(mut g, p_text_rawsz, text_raw_size)
+    x64_patch_u32(mut g, p_rdata_vsize, rdata_vsize)
+    x64_patch_u32(mut g, p_rdata_rva, rdata_rva)
+    x64_patch_u32(mut g, p_rdata_rawsz, rdata_raw_size)
+    x64_patch_u32(mut g, p_rdata_rawoff, rdata_raw_off)
+
+    X64Report {
+        bytes: g.bytes,
+        elided_checks: g.elided_checks,
+        total_checks: g.total_checks,
+        fn_count: nf,
+        ok: true,
+        error: "",
+    }
+}
+
+// ============================================================================
+// Section 8D: Direct macOS x86-64 Mach-O 64-bit Executable Backend (`emit-macho`)
+//             (ZERO clang, ZERO ld, ZERO codesign — pure-Stone SHA-256 ad-hoc signed)
+// ============================================================================
+
+pub fn emit_macho_program(prog: Program) -> X64Report {
+    let nf = prog.fns.len().to_i64()
+    if !x64_has_main(prog) {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: 0,
+            total_checks: 0,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-macho: missing 'main' entry function",
+        }
+    }
+    let mut g = x64_init_gen(prog)
+
+    // 1. mach_header_64 (32 bytes)
+    x64_u32(mut g, 4277009103) // MH_MAGIC_64 = 0xFEEDFACF
+    x64_u32(mut g, 16777223)   // CPU_TYPE_X86_64 = 0x01000007
+    x64_u32(mut g, 3)          // CPU_SUBTYPE_X86_64_ALL = 3
+    x64_u32(mut g, 2)          // MH_EXECUTE = 2
+    x64_u32(mut g, 11)         // ncmds = 11
+    let p_sizeofcmds = x64_pos(g)
+    x64_u32(mut g, 0)          // sizeofcmds (patched below)
+    x64_u32(mut g, 2097285)    // flags = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE (0x200085)
+    x64_u32(mut g, 0)          // reserved
+
+    let cmds_start = x64_pos(g)
+
+    // Cmd 1: LC_SEGMENT_64 __PAGEZERO (72 bytes)
+    x64_u32(mut g, 25)         // LC_SEGMENT_64 (0x19)
+    x64_u32(mut g, 72)         // cmdsize
+    x64_emit_cstr_padded(mut g, "__PAGEZERO", 16)
+    x64_u64(mut g, 0)          // vmaddr
+    x64_u64(mut g, 4294967296) // vmsize = 0x100000000 (4 GB)
+    x64_u64(mut g, 0)          // fileoff
+    x64_u64(mut g, 0)          // filesize
+    x64_u32(mut g, 0)          // maxprot
+    x64_u32(mut g, 0)          // initprot
+    x64_u32(mut g, 0)          // nsects
+    x64_u32(mut g, 0)          // flags
+
+    // Cmd 2: LC_SEGMENT_64 __TEXT + 2 sections (__text, __const) (72 + 160 = 232 bytes)
+    x64_u32(mut g, 25)         // LC_SEGMENT_64
+    x64_u32(mut g, 232)        // cmdsize
+    x64_emit_cstr_padded(mut g, "__TEXT", 16)
+    x64_u64(mut g, 4294967296) // vmaddr = 0x100000000
+    let p_text_vmsize = x64_pos(g)
+    x64_u64(mut g, 0)          // vmsize
+    x64_u64(mut g, 0)          // fileoff = 0
+    let p_text_filesz = x64_pos(g)
+    x64_u64(mut g, 0)          // filesize
+    x64_u32(mut g, 5)          // maxprot = R | X
+    x64_u32(mut g, 5)          // initprot = R | X
+    x64_u32(mut g, 2)          // nsects = 2
+    x64_u32(mut g, 0)          // flags
+
+    // Section 0: __TEXT,__text (80 bytes)
+    x64_emit_cstr_padded(mut g, "__text", 16)
+    x64_emit_cstr_padded(mut g, "__TEXT", 16)
+    let p_s_text_addr = x64_pos(g)
+    x64_u64(mut g, 0)          // addr
+    let p_s_text_size = x64_pos(g)
+    x64_u64(mut g, 0)          // size
+    let p_s_text_off = x64_pos(g)
+    x64_u32(mut g, 0)          // offset
+    x64_u32(mut g, 4)          // align = 2^4 (16B)
+    x64_u32(mut g, 0)          // reloff
+    x64_u32(mut g, 0)          // nreloc
+    x64_u32(mut g, 2147484672) // flags = S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS (0x80000400)
+    x64_u32(mut g, 0); x64_u32(mut g, 0); x64_u32(mut g, 0)
+
+    // Section 1: __TEXT,__const (80 bytes)
+    x64_emit_cstr_padded(mut g, "__const", 16)
+    x64_emit_cstr_padded(mut g, "__TEXT", 16)
+    let p_s_const_addr = x64_pos(g)
+    x64_u64(mut g, 0)          // addr
+    let p_s_const_size = x64_pos(g)
+    x64_u64(mut g, 0)          // size
+    let p_s_const_off = x64_pos(g)
+    x64_u32(mut g, 0)          // offset
+    x64_u32(mut g, 0)          // align
+    x64_u32(mut g, 0)          // reloff
+    x64_u32(mut g, 0)          // nreloc
+    x64_u32(mut g, 0)          // flags = S_REGULAR
+    x64_u32(mut g, 0); x64_u32(mut g, 0); x64_u32(mut g, 0)
+
+    // Cmd 3: LC_SEGMENT_64 __LINKEDIT (72 bytes)
+    x64_u32(mut g, 25)         // LC_SEGMENT_64
+    x64_u32(mut g, 72)         // cmdsize
+    x64_emit_cstr_padded(mut g, "__LINKEDIT", 16)
+    let p_le_vmaddr = x64_pos(g)
+    x64_u64(mut g, 0)          // vmaddr
+    let p_le_vmsize = x64_pos(g)
+    x64_u64(mut g, 0)          // vmsize
+    let p_le_fileoff = x64_pos(g)
+    x64_u64(mut g, 0)          // fileoff
+    let p_le_filesz = x64_pos(g)
+    x64_u64(mut g, 0)          // filesize
+    x64_u32(mut g, 1)          // maxprot = R
+    x64_u32(mut g, 1)          // initprot = R
+    x64_u32(mut g, 0)          // nsects
+    x64_u32(mut g, 0)          // flags
+
+    // Cmd 4: LC_DYLD_INFO_ONLY (48 bytes)
+    x64_u32(mut g, 2147483682) // 0x80000022
+    x64_u32(mut g, 48)
+    x64_pad_zeros(mut g, 40)
+
+    // Cmd 5: LC_SYMTAB (24 bytes)
+    x64_u32(mut g, 2)
+    x64_u32(mut g, 24)
+    let p_symoff = x64_pos(g)
+    x64_u32(mut g, 0)          // symoff
+    x64_u32(mut g, 0)          // nsyms
+    let p_stroff = x64_pos(g)
+    x64_u32(mut g, 0)          // stroff
+    x64_u32(mut g, 0)          // strsize
+
+    // Cmd 6: LC_DYSYMTAB (80 bytes)
+    x64_u32(mut g, 11)
+    x64_u32(mut g, 80)
+    x64_pad_zeros(mut g, 72)
+
+    // Cmd 7: LC_LOAD_DYLINKER (32 bytes)
+    x64_u32(mut g, 14)         // 0x0E
+    x64_u32(mut g, 32)
+    x64_u32(mut g, 12)         // name.offset
+    x64_emit_cstr_padded(mut g, "/usr/lib/dyld", 20)
+
+    // Cmd 8: LC_BUILD_VERSION (24 bytes) — macOS 11.0
+    x64_u32(mut g, 50)         // 0x32
+    x64_u32(mut g, 24)
+    x64_u32(mut g, 1)          // PLATFORM_MACOS
+    x64_u32(mut g, 720896)     // minos = 11.0.0 (0x000B0000)
+    x64_u32(mut g, 720896)     // sdk = 11.0.0
+    x64_u32(mut g, 0)          // ntools = 0
+
+    // Cmd 9: LC_LOAD_DYLIB (56 bytes) — /usr/lib/libSystem.B.dylib
+    x64_u32(mut g, 12)         // 0x0C
+    x64_u32(mut g, 56)
+    x64_u32(mut g, 24)         // name.offset
+    x64_u32(mut g, 2)          // timestamp
+    x64_u32(mut g, 65536)      // current_version = 1.0.0
+    x64_u32(mut g, 65536)      // compatibility_version = 1.0.0
+    x64_emit_cstr_padded(mut g, "/usr/lib/libSystem.B.dylib", 32)
+
+    // Cmd 10: LC_MAIN (24 bytes)
+    x64_u32(mut g, 2147483688) // 0x80000028
+    x64_u32(mut g, 24)
+    let p_entryoff = x64_pos(g)
+    x64_u64(mut g, 0)          // entryoff
+    x64_u64(mut g, 0)          // stacksize = 0
+
+    // Cmd 11: LC_CODE_SIGNATURE (16 bytes)
+    x64_u32(mut g, 29)         // 0x1D
+    x64_u32(mut g, 16)
+    let p_cs_dataoff = x64_pos(g)
+    x64_u32(mut g, 0)          // dataoff
+    let p_cs_datasize = x64_pos(g)
+    x64_u32(mut g, 0)          // datasize
+
+    let cmds_end = x64_pos(g)
+    x64_patch_u32(mut g, p_sizeofcmds, cmds_end - cmds_start)
+
+    // Align __text start to 16 bytes
+    x64_pad_to(mut g, 16)
+    let code_off = x64_pos(g)
+
+    // 2. Emit Darwin x86-64 Syscall Runtime Stubs
+    // 2a. _start: push rbp ; mov rbp, rsp ; and rsp, -16 ; call main ; mov rdi, rax ; mov eax, 0x2000001 ; syscall
+    x64_u8(mut g, 85)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 229)
+    x64_u8(mut g, 72); x64_u8(mut g, 131); x64_u8(mut g, 228); x64_u8(mut g, 240)
+    x64_emit_call_sym(mut g, "main")
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 199) // mov rdi, rax
+    x64_u8(mut g, 184); x64_u32(mut g, 33554433)              // mov eax, 0x2000001 (SYS_exit)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)                       // syscall
+
+    // 2b. __stone_trap(): mov edi, 101 ; mov eax, 0x2000001 ; syscall
+    g.trap_off = x64_pos(g)
+    x64_u8(mut g, 191); x64_u32(mut g, 101)
+    x64_u8(mut g, 184); x64_u32(mut g, 33554433) // 0x2000001 (SYS_exit)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+
+    // 2c. __stone_write_str(rdi=ptr, rsi=len):
+    // mov rdx, rsi ; mov rsi, rdi ; mov edi, 1 ; mov eax, 0x2000004 ; syscall ; ret
+    g.write_str_off = x64_pos(g)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 242)
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 254)
+    x64_u8(mut g, 191); x64_u32(mut g, 1)
+    x64_u8(mut g, 184); x64_u32(mut g, 33554436) // 0x2000004 (SYS_write)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+    x64_u8(mut g, 195)
+
+    // 2d. Shared integer & SSE2 f64 decimal formatters calling __stone_write_str
+    x64_emit_fmt_i64_stubs(mut g)
+    x64_emit_fmt_f64_stubs(mut g)
+
+    // 2e. __stone_alloc(rdi=size) -> rax=ptr via Darwin mmap(NULL, size, PROT_RW, MAP_PRIVATE|MAP_ANON=0x1002, -1, 0)
+    g.alloc_off = x64_pos(g)
+    // test rdi, rdi ; jnz +5 ; mov edi, 8
+    x64_u8(mut g, 72); x64_u8(mut g, 133); x64_u8(mut g, 255)
+    x64_u8(mut g, 117); x64_u8(mut g, 5)
+    x64_u8(mut g, 191); x64_u32(mut g, 8)
+    // mov rsi, rdi ; xor edi, edi ; mov edx, 3 ; mov r10d, 0x1002 ; mov r8, -1 ; xor r9d, r9d ; mov eax, 0x20000c5 ; syscall ; ret
+    x64_u8(mut g, 72); x64_u8(mut g, 137); x64_u8(mut g, 254)
+    x64_u8(mut g, 49); x64_u8(mut g, 255)
+    x64_u8(mut g, 186); x64_u32(mut g, 3)
+    x64_u8(mut g, 65); x64_u8(mut g, 186); x64_u32(mut g, 4098)
+    x64_u8(mut g, 73); x64_u8(mut g, 199); x64_u8(mut g, 192); x64_u32(mut g, -1)
+    x64_u8(mut g, 69); x64_u8(mut g, 49); x64_u8(mut g, 201)
+    x64_u8(mut g, 184); x64_u32(mut g, 33554629)
+    x64_u8(mut g, 15); x64_u8(mut g, 5)
+    x64_u8(mut g, 195)
+
+    // 2f. Shared Vec<i64> stubs calling __stone_alloc and __stone_trap
+    x64_emit_vec_stubs(mut g)
+
+    // 3. Emit all compiled Stone functions & resolve internal calls
+    x64_emit_all_fns(mut g)
+    if !g.ok {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: g.elided_checks,
+            total_checks: g.total_checks,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-macho: " + g.error,
+        }
+    }
+    let missing = x64_resolve_calls(mut g)
+    if !missing.is_empty() {
+        return X64Report {
+            bytes: Vec.new(),
+            elided_checks: g.elided_checks,
+            total_checks: g.total_checks,
+            fn_count: nf,
+            ok: false,
+            error: "stonec emit-macho: unresolved call target '" + missing + "'",
+        }
+    }
+    let code_end = x64_pos(g)
+
+    // 4. Emit __const string pool and resolve RIP-relative `lea rdi, [rip + rel32]`
+    let const_off = x64_pos(g)
+    let nstrs = g.str_pool.len().to_i64()
+    let mut str_offs: Vec<i64> = Vec.new()
+    let mut si = 0
+    while si < nstrs invariant { si >= 0 && si <= nstrs } {
+        str_offs.push(x64_pos(g))
+        let sval = g.str_pool[si]
+        x64_emit_utf8(mut g, sval)
+        si += 1
+    }
+    let const_end = x64_pos(g)
+    let nsp = g.str_patch_offs.len().to_i64()
+    let mut spi = 0
+    while spi < nsp invariant { spi >= 0 && spi <= nsp } {
+        let sidx = g.str_patch_idxs[spi]
+        let sp_off = g.str_patch_offs[spi]
+        let st_off = str_offs[sidx]
+        x64_patch_rel32(mut g, sp_off, st_off)
+        spi += 1
+    }
+
+    // 5. Pad __TEXT to 4096-byte page boundary; compute __LINKEDIT & CodeSignature sizes
+    x64_pad_to(mut g, 4096)
+    let text_seg_size = x64_pos(g)
+    let n_pages = text_seg_size / 4096
+    let cd_size = 96 + n_pages * 32
+    let sig_size = 20 + cd_size
+    let le_vmsize = x64_align_up(sig_size, 4096)
+
+    // 6. Patch all Mach-O segment, section, entry, and code-signature fields BEFORE hashing
+    x64_patch_u64(mut g, p_text_vmsize, text_seg_size)
+    x64_patch_u64(mut g, p_text_filesz, text_seg_size)
+    x64_patch_u64(mut g, p_s_text_addr, 4294967296 + code_off)
+    x64_patch_u64(mut g, p_s_text_size, code_end - code_off)
+    x64_patch_u32(mut g, p_s_text_off, code_off)
+    x64_patch_u64(mut g, p_s_const_addr, 4294967296 + const_off)
+    x64_patch_u64(mut g, p_s_const_size, const_end - const_off)
+    x64_patch_u32(mut g, p_s_const_off, const_off)
+    x64_patch_u64(mut g, p_le_vmaddr, 4294967296 + text_seg_size)
+    x64_patch_u64(mut g, p_le_vmsize, le_vmsize)
+    x64_patch_u64(mut g, p_le_fileoff, text_seg_size)
+    x64_patch_u64(mut g, p_le_filesz, sig_size)
+    x64_patch_u32(mut g, p_symoff, text_seg_size)
+    x64_patch_u32(mut g, p_stroff, text_seg_size)
+    x64_patch_u64(mut g, p_entryoff, code_off)
+    x64_patch_u32(mut g, p_cs_dataoff, text_seg_size)
+    x64_patch_u32(mut g, p_cs_datasize, sig_size)
+
+    // 7. Compute pure-Stone SHA-256 hashes of every 4096-byte page in [0 .. text_seg_size]
+    let mut page_hashes: Vec<i64> = Vec.new()
+    let mut pi = 0
+    while pi < n_pages invariant { pi >= 0 && pi <= n_pages } {
+        let dig = sha256_range(g.bytes, pi * 4096, 4096)
+        let mut di = 0
+        while di < 32 invariant { di >= 0 && di <= 32 } {
+            page_hashes.push(dig[di])
+            di += 1
+        }
+        pi += 1
+    }
+
+    // 8. Append Apple Ad-Hoc CS_SuperBlob + CS_CodeDirectory (big-endian) in __LINKEDIT
+    // CS_SuperBlob (20 bytes)
+    x64_u32_be(mut g, 4208856256) // CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+    x64_u32_be(mut g, sig_size)   // length
+    x64_u32_be(mut g, 1)          // count = 1
+    x64_u32_be(mut g, 0)          // BlobIndex[0].type = CSSLOT_CODEDIRECTORY
+    x64_u32_be(mut g, 20)         // BlobIndex[0].offset = 20
+
+    // CS_CodeDirectory v0x20400 (88-byte header + 8-byte ident + n_pages * 32B SHA-256 digests)
+    x64_u32_be(mut g, 4208856066) // CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+    x64_u32_be(mut g, cd_size)    // length
+    x64_u32_be(mut g, 132096)     // version = 0x00020400
+    x64_u32_be(mut g, 131074)     // flags = CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+    x64_u32_be(mut g, 96)         // hashOffset = 88 + 8 = 96
+    x64_u32_be(mut g, 88)         // identOffset = 88
+    x64_u32_be(mut g, 0)          // nSpecialSlots = 0
+    x64_u32_be(mut g, n_pages)    // nCodeSlots
+    x64_u32_be(mut g, text_seg_size) // codeLimit
+    x64_u8(mut g, 32)             // hashSize = 32 (SHA-256)
+    x64_u8(mut g, 2)              // hashType = 2 (CS_HASHTYPE_SHA256)
+    x64_u8(mut g, 0)              // platform = 0
+    x64_u8(mut g, 12)             // pageSize = 12 (2^12 = 4096)
+    x64_u32_be(mut g, 0)          // spare2
+    x64_u32_be(mut g, 0)          // scatterOffset
+    x64_u32_be(mut g, 0)          // teamOffset
+    x64_u32_be(mut g, 0)          // spare3
+    x64_u64_be(mut g, 0)          // codeLimit64
+    x64_u64_be(mut g, 0)          // execSegBase = 0
+    x64_u64_be(mut g, text_seg_size) // execSegLimit = __TEXT filesize
+    x64_u64_be(mut g, 1)          // execSegFlags = CS_EXECSEG_MAIN_BINARY (0x1)
+    x64_emit_cstr_padded(mut g, "stone_a", 8) // NUL-terminated identifier (8 bytes)
+
+    let ph_len = page_hashes.len().to_i64()
+    let mut hi = 0
+    while hi < ph_len invariant { hi >= 0 && hi <= ph_len } {
+        x64_u8(mut g, page_hashes[hi])
+        hi += 1
+    }
+
+    X64Report {
+        bytes: g.bytes,
+        elided_checks: g.elided_checks,
+        total_checks: g.total_checks,
+        fn_count: nf,
+        ok: true,
+        error: "",
+    }
+}
+
+// ============================================================================
+// Section 8E: Direct Zero-LLVM AArch64 (ARM64) Bridge (`emit-arm64-elf/macho`)
+// ============================================================================
+
+pub fn a64_mark_proven_expr(prog: Program, eid: i64, mut facts: ProofFacts, mut proven_exprs: Vec<i64>, mut var_names: Vec<str>, mut var_tys: Vec<str>) {
+    if eid < 0 || eid >= prog.exprs.len().to_i64() { return }
+    let e = prog.exprs[eid]
+    if e.kind == EK_BINARY {
+        if e.sval == "&&" || e.sval == "||" {
+            a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            invalidate_written_in_expr(prog, e.left, mut facts)
+            let saved_sc = clone_facts(facts)
+            if e.sval == "&&" {
+                extract_proof_facts_typed(prog, e.left, mut facts, var_names, var_tys)
+                invalidate_written_in_expr(prog, e.left, mut facts)
+            }
+            a64_mark_proven_expr(prog, e.right, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            facts = saved_sc
+            invalidate_written_in_expr(prog, e.right, mut facts)
+            return
+        }
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        a64_mark_proven_expr(prog, e.right, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        if e.sval == "/" || e.sval == "%" {
+            let a_bits = infer_expr_int_bits_simple(prog, e.right, var_names, var_tys)
+            let a_rhs_u = (prog.exprs[e.right].kind == EK_INT && is_unsigned_type_name(prog.exprs[e.right].fval)) ||
+                          (prog.exprs[e.right].kind == EK_IDENT && lookup_local_is_unsigned(prog.exprs[e.right].sval, var_names, var_tys)) ||
+                          (prog.exprs[e.left].kind == EK_IDENT && lookup_local_is_unsigned(prog.exprs[e.left].sval, var_names, var_tys))
+            let pnz = is_proven_nonzero_typed(prog, e.right, facts, a_rhs_u, a_bits)
+            let pnm1 = if a_rhs_u { true } else { is_proven_not_neg1_typed(prog, e.right, facts, a_bits) }
+            if pnz && pnm1 {
+                proven_exprs.set(eid, 1)
+            }
+        }
+        return
+    }
+    if e.kind == EK_IF {
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        invalidate_written_in_expr(prog, e.left, mut facts)
+        let saved_if = clone_facts(facts)
+        extract_proof_facts_typed(prog, e.left, mut facts, var_names, var_tys)
+        invalidate_written_in_expr(prog, e.left, mut facts)
+        a64_mark_proven_expr(prog, e.right, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        facts = clone_facts(saved_if)
+        if e.extra >= 0 {
+            a64_mark_proven_expr(prog, e.extra, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        }
+        facts = saved_if
+        invalidate_written_in_expr(prog, e.right, mut facts)
+        if e.extra >= 0 {
+            invalidate_written_in_expr(prog, e.extra, mut facts)
+        }
+        return
+    }
+    if e.kind == EK_BLOCK {
+        let saved_blk = clone_facts(facts)
+        let vn_mark = var_names.len().to_i64()
+        let ns = e.args.len().to_i64()
+        let mut si = 0
+        while si < ns invariant { si >= 0 && si <= ns } {
+            a64_mark_proven_stmt(prog, e.args[si], mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            si += 1
+        }
+        if e.left >= 0 {
+            a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        }
+        while var_names.len().to_i64() > vn_mark {
+            let _pn = var_names.pop()
+            let _pt = var_tys.pop()
+        }
+        facts = saved_blk
+        invalidate_written_in_expr(prog, eid, mut facts)
+        return
+    }
+    if e.kind == EK_SANCTUARY || e.kind == EK_MOVE || e.kind == EK_VIEW {
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        return
+    }
+    if e.kind == EK_ENTRUST {
+        let na_en = e.args.len().to_i64()
+        let mut aie = 0
+        while aie < na_en invariant { aie >= 0 && aie <= na_en } {
+            a64_mark_proven_expr(prog, e.args[aie], mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            invalidate_written_in_expr(prog, e.args[aie], mut facts)
+            aie += 1
+        }
+        if e.right >= 0 {
+            a64_mark_proven_expr(prog, e.right, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            invalidate_written_in_expr(prog, e.right, mut facts)
+        }
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        return
+    }
+    if e.kind == EK_MATCH {
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        invalidate_written_in_expr(prog, e.left, mut facts)
+        let mut saved_m = clone_facts(facts)
+        let na = e.args.len().to_i64()
+        let mut ai = 0
+        while ai < na invariant { ai >= 0 && ai <= na } {
+            let mid = e.args[ai]
+            if mid >= 0 && mid < prog.match_arms.len().to_i64() {
+                let arm = prog.match_arms[mid]
+                let mut af = clone_facts(saved_m)
+                ck_invalidate_pat_facts(prog, mid, mut af)
+                if arm.guard >= 0 {
+                    a64_mark_proven_expr(prog, arm.guard, mut af, mut proven_exprs, mut var_names, mut var_tys)
+                    invalidate_written_in_expr(prog, arm.guard, mut af)
+                    invalidate_written_in_expr(prog, arm.guard, mut saved_m)
+                }
+                a64_mark_proven_expr(prog, arm.body, mut af, mut proven_exprs, mut var_names, mut var_tys)
+            }
+            ai += 1
+        }
+        facts = saved_m
+        invalidate_written_in_expr(prog, eid, mut facts)
+        return
+    }
+    if e.kind == EK_HANDLE {
+        let mut hfacts = empty_facts()
+        a64_mark_proven_expr(prog, e.left, mut hfacts, mut proven_exprs, mut var_names, mut var_tys)
+        if e.right >= 0 {
+            let mut rf = empty_facts()
+            a64_mark_proven_expr(prog, e.right, mut rf, mut proven_exprs, mut var_names, mut var_tys)
+        }
+        let na_h = e.args.len().to_i64()
+        let mut hi_a = 0
+        while hi_a < na_h invariant { hi_a >= 0 && hi_a <= na_h } {
+            let aid = e.args[hi_a]
+            if aid >= 0 && aid < prog.handle_arms.len().to_i64() {
+                let mut af_h = empty_facts()
+                a64_mark_proven_expr(prog, prog.handle_arms[aid].body, mut af_h, mut proven_exprs, mut var_names, mut var_tys)
+            }
+            hi_a += 1
+        }
+        invalidate_written_in_expr(prog, eid, mut facts)
+        return
+    }
+    if e.kind == EK_LOOP {
+        let ic = e.args.len().to_i64()
+        let mut ii = 0
+        while ii < ic invariant { ii >= 0 && ii <= ic } {
+            a64_mark_proven_expr(prog, e.args[ii], mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            ii += 1
+        }
+        let saved_lp = clone_facts(facts)
+        let mut pi = 0
+        while pi < e.extra invariant { pi >= 0 && pi <= e.extra } {
+            let pidx = e.right + pi
+            if pidx >= 0 && pidx < prog.closure_params.len().to_i64() {
+                invalidate_fact(mut facts, prog.closure_params[pidx].name)
+            }
+            pi += 1
+        }
+        invalidate_written_in_expr(prog, e.left, mut facts)
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        facts = saved_lp
+        invalidate_written_in_expr(prog, e.left, mut facts)
+        return
+    }
+    if e.kind == EK_CALL || e.kind == EK_METHOD {
+        a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        let na = e.args.len().to_i64()
+        let nf = e.flags.len().to_i64()
+        let mut ai = 0
+        while ai < na invariant { ai >= 0 && ai <= na } {
+            a64_mark_proven_expr(prog, e.args[ai], mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            if ai < nf && e.flags[ai] == 1 {
+                let root = expr_root_ident(prog, e.args[ai])
+                if !root.is_empty() { invalidate_fact(mut facts, root) }
+            }
+            ai += 1
+        }
+        if e.kind == EK_CALL && e.left >= 0 && prog.exprs[e.left].kind == EK_IDENT {
+            let cname = prog.exprs[e.left].sval
+            let nfn = prog.fns.len().to_i64()
+            let mut fi = 0
+            while fi < nfn invariant { fi >= 0 && fi <= nfn } {
+                if prog.fns[fi].name == cname {
+                    let pc = prog.fns[fi].params.len().to_i64()
+                    let mut pi = 0
+                    while pi < pc && pi < na invariant { pi >= 0 && pi <= pc } {
+                        if prog.fns[fi].params[pi].is_mut {
+                            let root = expr_root_ident(prog, e.args[pi])
+                            if !root.is_empty() { invalidate_fact(mut facts, root) }
+                        }
+                        pi += 1
+                    }
+                    break
+                }
+                fi += 1
+            }
+        }
+        if e.kind == EK_METHOD {
+            let root = expr_root_ident(prog, e.left)
+            if !root.is_empty() { invalidate_fact(mut facts, root) }
+        }
+        return
+    }
+    a64_mark_proven_expr(prog, e.left, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+    a64_mark_proven_expr(prog, e.right, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+    a64_mark_proven_expr(prog, e.extra, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+    let na = e.args.len().to_i64()
+    let mut ai = 0
+    while ai < na invariant { ai >= 0 && ai <= na } {
+        a64_mark_proven_expr(prog, e.args[ai], mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        ai += 1
+    }
+}
+
+pub fn a64_mark_proven_stmt(prog: Program, sid: i64, mut facts: ProofFacts, mut proven_exprs: Vec<i64>, mut var_names: Vec<str>, mut var_tys: Vec<str>) {
+    if sid < 0 || sid >= prog.stmts.len().to_i64() { return }
+    let s = prog.stmts[sid]
+    if s.kind == SK_LET {
+        a64_mark_proven_expr(prog, s.expr, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        if s.target >= 0 {
+            a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        }
+        if s.extra_flag && !s.body.is_empty() {
+            ck_invalidate_pat_facts(prog, s.body[0], mut facts)
+        } else if !s.name.is_empty() && s.name != "_" {
+            invalidate_fact(mut facts, s.name)
+            let mut lty = norm_type(s.ty_name)
+            if lty.is_empty() && s.expr >= 0 && prog.exprs[s.expr].kind == EK_INT && !prog.exprs[s.expr].sval.is_empty() {
+                lty = norm_type(prog.exprs[s.expr].sval)
+            }
+            var_names.push(s.name.clone())
+            var_tys.push(lty.clone())
+            if s.expr >= 0 {
+                let init = prog.exprs[s.expr]
+                if init.kind == EK_INT {
+                    let eff_iv = ck_mask_int_const(init.ival, s.ty_name)
+                    if is_unsigned_type_name(lty) {
+                        if eff_iv != 0 { add_nonzero(mut facts, s.name) }
+                        else { add_zero(mut facts, s.name) }
+                    } else if eff_iv > 0 { add_positive(mut facts, s.name) }
+                    else if eff_iv != 0 { add_nonzero(mut facts, s.name) }
+                    else { add_zero(mut facts, s.name) }
+                }
+            }
+        }
+        return
+    }
+    if s.kind == SK_ASSIGN {
+        a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        a64_mark_proven_expr(prog, s.expr, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        let root = expr_root_ident(prog, s.target)
+        if !root.is_empty() { invalidate_fact(mut facts, root) }
+        return
+    }
+    if s.kind == SK_WHILE {
+        invalidate_written_in_expr(prog, s.expr, mut facts)
+        invalidate_written_in_expr(prog, s.target, mut facts)
+        a64_mark_proven_expr(prog, s.expr, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        let saved_w = clone_facts(facts)
+        extract_proof_facts_typed(prog, s.expr, mut facts, var_names, var_tys)
+        invalidate_written_in_expr(prog, s.expr, mut facts)
+        a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        facts = saved_w
+        return
+    }
+    if s.kind == SK_LOOP {
+        invalidate_written_in_expr(prog, s.target, mut facts)
+        a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        return
+    }
+    if s.kind == SK_FOR {
+        a64_mark_proven_expr(prog, s.expr, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        let body_eid = if !s.body.is_empty() { s.body[0] } else { -1 }
+        if body_eid >= 0 {
+            invalidate_written_in_expr(prog, body_eid, mut facts)
+        }
+        let saved_f = clone_facts(facts)
+        invalidate_fact(mut facts, s.name)
+        if body_eid >= 0 {
+            a64_mark_proven_expr(prog, body_eid, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        }
+        facts = saved_f
+        return
+    }
+    if s.kind == SK_CONTINUE {
+        let nb = s.body.len().to_i64()
+        let mut bi = 0
+        while bi < nb invariant { bi >= 0 && bi <= nb } {
+            a64_mark_proven_expr(prog, s.body[bi], mut facts, mut proven_exprs, mut var_names, mut var_tys)
+            bi += 1
+        }
+        return
+    }
+    if s.kind == SK_ENTRUST {
+        a64_mark_proven_expr(prog, if s.expr >= 0 { s.expr } else { s.target }, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        return
+    }
+    if s.kind == SK_SANCTUARY {
+        a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+        return
+    }
+    a64_mark_proven_expr(prog, s.expr, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+    a64_mark_proven_expr(prog, s.target, mut facts, mut proven_exprs, mut var_names, mut var_tys)
+}
+
+pub fn prog_to_arm64_mod(prog: Program) -> Arm64Mod {
+    let ne = prog.exprs.len().to_i64()
+    let mut proven_exprs: Vec<i64> = Vec.with_capacity(ne)
+    let mut pei = 0
+    while pei < ne invariant { pei >= 0 && pei <= ne } {
+        proven_exprs.push(0)
+        pei += 1
+    }
+
+    let mut const_names: Vec<str> = Vec.new()
+    let mut const_vals: Vec<i64> = Vec.new()
+    let mut const_tys: Vec<str> = Vec.new()
+    let mut a64_consts: Vec<Arm64Const> = Vec.new()
+    let nc = prog.consts.len().to_i64()
+    let mut ci = 0
+    while ci < nc invariant { ci >= 0 && ci <= nc } {
+        let cd = prog.consts[ci]
+        if x64_is_const_int_ctx(prog, cd.expr, const_names, const_vals, Vec.new(), Vec.new(), Vec.new(), Vec.new()) {
+            let mut cv = x64_eval_const_int_typed(prog, cd.expr, const_names, const_vals, const_tys, Vec.new(), Vec.new(), Vec.new(), Vec.new(), Vec.new(), Vec.new())
+            let cty_s = if cd.ty_name.is_empty() {
+                x64_const_expr_ty(prog, cd.expr, const_names, const_tys, Vec.new())
+            } else {
+                norm_type(cd.ty_name)
+            }
+            if !cd.ty_name.is_empty() {
+                cv = x64_mask_narrow(cv, cd.ty_name)
+            }
+            const_names.push(cd.name.clone())
+            const_vals.push(cv)
+            const_tys.push(cty_s.clone())
+            a64_consts.push(Arm64Const { name: cd.name.clone(), val: cv, ty_name: cty_s })
+        }
+        ci += 1
+    }
+
+    let nf = prog.fns.len().to_i64()
+    let mut a64_fns: Vec<Arm64Fn> = Vec.new()
+    let mut fi = 0
+    while fi < nf invariant { fi >= 0 && fi <= nf } {
+        let f = prog.fns[fi]
+        if f.is_extern {
+            fi += 1
+            continue
+        }
+        let mut facts = empty_facts()
+        let mut cci = 0
+        while cci < const_names.len().to_i64() invariant { cci >= 0 } {
+            if const_vals[cci] > 0 {
+                facts.positive.push(const_names[cci])
+                facts.nonzero.push(const_names[cci])
+            } else if const_vals[cci] < 0 {
+                facts.nonzero.push(const_names[cci])
+            }
+            cci += 1
+        }
+        let mut a64_vnames: Vec<str> = Vec.new()
+        let mut a64_vtys: Vec<str> = Vec.new()
+        let np0 = f.params.len().to_i64()
+        let mut pi0 = 0
+        while pi0 < np0 invariant { pi0 >= 0 && pi0 <= np0 } {
+            invalidate_fact(mut facts, f.params[pi0].name)
+            a64_vnames.push(f.params[pi0].name.clone())
+            a64_vtys.push(norm_type(f.params[pi0].ty_name))
+            pi0 += 1
+        }
+        let nreq = f.requires_exprs.len().to_i64()
+        let mut ri = 0
+        while ri < nreq invariant { ri >= 0 && ri <= nreq } {
+            extract_proof_facts_typed(prog, f.requires_exprs[ri], mut facts, a64_vnames, a64_vtys)
+            invalidate_written_in_expr(prog, f.requires_exprs[ri], mut facts)
+            ri += 1
+        }
+        let nbs = f.body.len().to_i64()
+        let mut bi = 0
+        while bi < nbs invariant { bi >= 0 && bi <= nbs } {
+            a64_mark_proven_stmt(prog, f.body[bi], mut facts, mut proven_exprs, mut a64_vnames, mut a64_vtys)
+            bi += 1
+        }
+        a64_mark_proven_expr(prog, f.tail_expr, mut facts, mut proven_exprs, mut a64_vnames, mut a64_vtys)
+
+        let mut ap: Vec<Arm64Param> = Vec.new()
+        let np = f.params.len().to_i64()
+        let mut pi = 0
+        while pi < np invariant { pi >= 0 && pi <= np } {
+            ap.push(Arm64Param {
+                name: f.params[pi].name.clone(),
+                ty_name: f.params[pi].ty_name.clone(),
+                is_mut: f.params[pi].is_mut,
+            })
+            pi += 1
+        }
+        a64_fns.push(Arm64Fn {
+            name: f.name.clone(),
+            params: ap,
+            ret_ty: f.ret_ty.clone(),
+            body: f.body.clone(),
+            tail_expr: f.tail_expr,
+            requires_exprs: f.requires_exprs.clone(),
+        })
+        fi += 1
+    }
+
+    let mut a64_structs: Vec<Arm64Struct> = Vec.new()
+    let nst = prog.structs.len().to_i64()
+    let mut sti = 0
+    while sti < nst invariant { sti >= 0 && sti <= nst } {
+        let sd = prog.structs[sti]
+        a64_structs.push(Arm64Struct {
+            name: sd.name.clone(),
+            field_names: sd.fields.clone(),
+            field_types: sd.field_types.clone(),
+        })
+        sti += 1
+    }
+
+    let mut a64_exprs: Vec<Arm64Expr> = Vec.with_capacity(ne)
+    let mut ei = 0
+    while ei < ne invariant { ei >= 0 && ei <= ne } {
+        let e = prog.exprs[ei]
+        a64_exprs.push(Arm64Expr {
+            kind: e.kind,
+            sval: e.sval.clone(),
+            ival: e.ival,
+            fval: e.fval.clone(),
+            left: e.left,
+            right: e.right,
+            extra: e.extra,
+            args: e.args.clone(),
+            names: e.names.clone(),
+            flags: e.flags.clone(),
+            proven_div: proven_exprs[ei] != 0,
+            line: e.line,
+        })
+        ei += 1
+    }
+
+    let ns = prog.stmts.len().to_i64()
+    let mut a64_stmts: Vec<Arm64Stmt> = Vec.with_capacity(ns)
+    let mut si = 0
+    while si < ns invariant { si >= 0 && si <= ns } {
+        let s = prog.stmts[si]
+        a64_stmts.push(Arm64Stmt {
+            kind: s.kind,
+            name: s.name.clone(),
+            ty_name: s.ty_name.clone(),
+            is_mut: s.is_mut,
+            expr: s.expr,
+            target: s.target,
+            body: s.body.clone(),
+            extra_flag: s.extra_flag,
+            proven_div: false,
+            line: s.line,
+        })
+        si += 1
+    }
+
+    let nm = prog.match_arms.len().to_i64()
+    let mut a64_arms: Vec<Arm64MatchArm> = Vec.with_capacity(nm)
+    let mut mi = 0
+    while mi < nm invariant { mi >= 0 && mi <= nm } {
+        let m = prog.match_arms[mi]
+        let bname = if m.pat_kind == PK_BIND && !m.variant_name.is_empty() {
+            m.variant_name.clone()
+        } else if m.bindings.len().to_i64() > 0 {
+            m.bindings[0].clone()
+        } else {
+            ""
+        }
+        a64_arms.push(Arm64MatchArm {
+            pat_kind: m.pat_kind,
+            ival: m.ival,
+            bind_name: bname,
+            guard: m.guard,
+            body: m.body,
+        })
+        mi += 1
+    }
+
+    Arm64Mod {
+        fns: a64_fns,
+        consts: a64_consts,
+        structs: a64_structs,
+        exprs: a64_exprs,
+        stmts: a64_stmts,
+        match_arms: a64_arms,
+    }
+}
+
+pub fn emit_arm64_elf_program(prog: Program) -> Arm64BinReport {
+    a64_compile_elf(prog_to_arm64_mod(prog))
+}
+
+pub fn emit_arm64_macho_program(prog: Program) -> Arm64BinReport {
+    a64_compile_macho(prog_to_arm64_mod(prog))
+}
+
+// ============================================================================
+// Zero-LLVM Native Machine-Code Codegen Unit Tests
+// ============================================================================
+
+test "codegen_x64 emits valid ELF64 magic and ARM64 bridge output" {
+    let src = "pub fn main() -> i64 { 42 }\n"
+    let prog = parse_source(src)
+    let xrep = emit_elf_program(prog)
+    assert xrep.ok
+    assert xrep.bytes.len().to_i64() > 64
+    assert xrep.bytes[0].to_i64() == 127 && xrep.bytes[1].to_i64() == 69 && xrep.bytes[2].to_i64() == 76 && xrep.bytes[3].to_i64() == 70
+    let arep = emit_arm64_elf_program(prog)
+    assert arep.ok
+    assert arep.bytes.len().to_i64() > 64
+    assert arep.bytes[0].to_i64() == 127 && arep.bytes[1].to_i64() == 69 && arep.bytes[2].to_i64() == 76 && arep.bytes[3].to_i64() == 70
+}

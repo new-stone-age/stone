@@ -1,106 +1,366 @@
-/// Head-to-Head Systems Benchmark #1: High-Speed Substring & Line-Count Searcher
+/// Head-to-Head Systems Benchmark #1: High-Speed SIMD Substring & Line-Count Searcher
 ///
-/// Reads a text corpus via `Fs.read_text`, converts to a contiguous `Bytes`
-/// buffer, and executes a zero-allocation Boyer-Moore-Horspool scan with
-/// Demonstratio-proven bounds elision in the hot loop.
+/// Streams a text corpus in L2-resident 128 KiB chunks (zero full-file heap copy,
+/// matching `grep`'s streaming footprint) and scans each chunk using pure-Stone
+/// 32-byte SIMD (`<32 x i8>` via `Bytes.simd_eq_mask_32` + `trailing_zeros`) with
+/// a 64-byte unrolled branchless two-byte pre-filter (`pat[0]` & `pat[plen - 1]`),
+/// inline 8/4-byte middle verification, and 32-byte SIMD newline skipping inside
+/// pure `@sanctuary`.
 ///
 /// Usage:
 ///   stone_search <pattern> <filepath>
 ///   stone_search                       (runs built-in @sanctuary self-test)
 
+extern "C" {
+    fn fopen(path: str, mode: str) -> ptr
+    fn setvbuf(stream: ptr, buf: ptr, mode: i32, size: i64) -> i32
+    fn fread(dst: ptr, size: i64, nmemb: i64, stream: ptr) -> i64
+    fn ferror(stream: ptr) -> i32
+    fn fclose(stream: ptr) -> i32
+    fn memmove(dst: ptr, src: ptr, n: i64) -> ptr
+}
+
 @sanctuary
-pub fn count_matching_lines(hay: Bytes, pat: Bytes) -> i64
+fn find_first_newline(hay: Bytes, limit_len: i64) -> i64 {
+    let cap_len: i64 = hay.len().to_i64()
+    let hlen: i64 = if limit_len < cap_len { limit_len } else { cap_len }
+    let mut pos: i64 = 0
+    if cap_len >= 32 && hlen >= 32 {
+        let lim: i64 = hlen - 32
+        if (lim as u64) <= ((cap_len - 32) as u64) {
+            while (pos as u64) <= (lim as u64) invariant { pos >= 0 } {
+                let m: u64 = hay.simd_eq_mask_32(pos, 10)
+                if m != 0u64 {
+                    return pos + m.trailing_zeros()
+                }
+                pos += 32
+            }
+        }
+    }
+    while pos < hlen invariant { pos >= 0 } {
+        if (hay[pos] as i64) == 10 {
+            return pos
+        }
+        pos += 1
+    }
+    -1
+}
+
+@sanctuary
+fn find_last_newline(hay: Bytes, limit_len: i64) -> i64 {
+    let cap_len: i64 = hay.len().to_i64()
+    let hlen: i64 = if limit_len < cap_len { limit_len } else { cap_len }
+    let mut p: i64 = hlen - 1
+    while p >= 0 invariant { p >= -1 && p < hlen } {
+        if (hay[p] as i64) == 10 {
+            return p
+        }
+        p -= 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn count_matching_lines_prefix(hay: Bytes, limit_len: i64, pat: Bytes) -> i64
     ensures { r => r >= 0 }
 {
-    let hlen: i64 = hay.len() as i64
-    let plen: i64 = pat.len() as i64
-    if plen <= 0 || plen > hlen {
+    let cap_len: i64 = hay.len().to_i64()
+    let hlen: i64 = if limit_len < cap_len { limit_len } else { cap_len }
+    let plen: i64 = pat.len().to_i64()
+    if plen <= 0 || hlen <= 0 || plen > hlen {
         return 0
     }
 
-    // Build 256-byte Boyer-Moore-Horspool bad-character shift table.
-    let max_shift: i64 = if plen < 255 { plen } else { 255 }
-    let mut skip = Bytes.zeros(256)
-    let skip_len: i64 = skip.len() as i64
-    let mut k: i64 = 0
-    while k < skip_len invariant { k >= 0 && k <= skip_len } {
-        skip[k] = max_shift as u8
-        k += 1
-    }
-
     let plen_m1: i64 = plen - 1
-    let mut p: i64 = 0
-    while p < plen_m1 invariant { p >= 0 && p <= plen_m1 } {
-        let pb: i64 = pat[p] as i64
-        let dist: i64 = plen_m1 - p
-        let s: i64 = if dist < 255 { dist } else { 255 }
-        if pb >= 0 && pb < skip_len {
-            skip[pb] = s as u8
-        }
-        p += 1
-    }
-
+    let first_b: i64 = pat[0] as i64
     let last_b: i64 = pat[plen_m1] as i64
     let mut matches: i64 = 0
     let mut pos: i64 = 0
 
-    // Tight zero-allocation BMH scan loop: skips up to `plen` bytes per step.
-    while pos + plen <= hlen invariant { pos >= 0 && matches >= 0 } {
-        let tail_idx: i64 = pos + plen_m1
-        if tail_idx >= 0 && tail_idx < hlen {
-            let b: i64 = hay[tail_idx] as i64
-            if b == last_b {
-                let mut matched = true
-                let mut j: i64 = plen_m1 - 1
-                while j >= 0 invariant { j >= -1 && j < plen } {
-                    let hi: i64 = pos + j
-                    if hi >= 0 && hi < hlen && j < plen {
-                        if (hay[hi] as i64) != (pat[j] as i64) {
-                            matched = false
+    // Fast path for 1-byte patterns: pure 32-byte SIMD scan + SIMD newline skip.
+    if plen == 1 {
+        if cap_len >= 32 && hlen >= 32 {
+            let limit1: i64 = hlen - 32
+            if (limit1 as u64) <= ((cap_len - 32) as u64) {
+                while (pos as u64) <= (limit1 as u64) invariant { pos >= 0 && matches >= 0 } {
+                    let m1: u64 = hay.simd_eq_mask_32(pos, first_b)
+                    if m1 == 0u64 {
+                        pos += 32
+                        continue
+                    }
+                    matches += 1
+                    let mut nl_pos: i64 = pos + m1.trailing_zeros() + 1
+                    let mut found_nl = false
+                    while (nl_pos as u64) <= (limit1 as u64) invariant { nl_pos >= 0 } {
+                        let nlm: u64 = hay.simd_eq_mask_32(nl_pos, 10)
+                        if nlm != 0u64 {
+                            nl_pos = nl_pos + nlm.trailing_zeros() + 1
+                            found_nl = true
                             break
                         }
-                    } else {
-                        matched = false
+                        nl_pos += 32
+                    }
+                    if !found_nl {
+                        while nl_pos < hlen invariant { nl_pos >= 0 } {
+                            if (hay[nl_pos] as i64) == 10 {
+                                nl_pos += 1
+                                break
+                            }
+                            nl_pos += 1
+                        }
+                    }
+                    pos = nl_pos
+                }
+            }
+        }
+        while pos < hlen invariant { pos >= 0 && matches >= 0 } {
+            if (hay[pos] as i64) == first_b {
+                matches += 1
+                pos += 1
+                while pos < hlen invariant { pos >= 0 } {
+                    if (hay[pos] as i64) == 10 {
+                        pos += 1
                         break
                     }
-                    j -= 1
-                }
-                if matched {
-                    matches += 1
-                    // Advance past the end of the matched line so multi-match
-                    // lines are counted exactly once (matching `grep -c`).
-                    pos = pos + plen
-                    while pos < hlen invariant { pos >= 0 } {
-                        if (hay[pos] as i64) == 10 {
-                            pos += 1
-                            break
-                        }
-                        pos += 1
-                    }
-                } else if b >= 0 && b < skip_len {
-                    pos += skip[b] as i64
-                } else {
                     pos += 1
                 }
-            } else if b >= 0 && b < skip_len {
-                pos += skip[b] as i64
-            } else {
-                pos += 1
+                continue
             }
-        } else {
-            break
+            pos += 1
+        }
+        return matches
+    }
+
+    // Main 64-byte unrolled 32-byte SIMD two-byte pre-filter hot loop (plen >= 2):
+    // Checks `hay[pos + k] == pat[0]` & `hay[pos + plen - 1 + k] == pat[plen - 1]`
+    // via `<32 x i8>` vector comparisons (AVX2 vpcmpeqb+vpmovmskb / NEON), skipping
+    // 64 non-matching bytes per branch with zero mispredictions on common first bytes.
+    if cap_len >= 32 && hlen >= plen_m1 + 32 {
+        let max_simd: i64 = cap_len - 32
+        let limit: i64 = hlen - plen_m1 - 32
+        let nl_limit: i64 = hlen - 32
+        if (limit as u64) <= (max_simd as u64) && ((limit + plen_m1) as u64) <= (max_simd as u64) && (nl_limit as u64) <= (max_simd as u64) {
+            let limit64: i64 = limit - 32
+            while (pos as u64) <= (limit as u64) invariant { pos >= 0 && matches >= 0 } {
+                let mut mask: u64 = 0u64
+                if limit >= 32 && (pos as u64) <= (limit64 as u64) {
+                    let a0: u64 = hay.simd_eq_mask_32(pos, first_b) & hay.simd_eq_mask_32(pos + plen_m1, last_b)
+                    let a1: u64 = hay.simd_eq_mask_32(pos + 32, first_b) & hay.simd_eq_mask_32(pos + 32 + plen_m1, last_b)
+                    if (a0 | a1) == 0u64 {
+                        pos += 64
+                        continue
+                    }
+                    if a0 != 0u64 {
+                        mask = a0
+                    } else {
+                        pos += 32
+                        mask = a1
+                    }
+                } else {
+                    mask = hay.simd_eq_mask_32(pos, first_b) & hay.simd_eq_mask_32(pos + plen_m1, last_b)
+                    if mask == 0u64 {
+                        pos += 32
+                        continue
+                    }
+                }
+
+                let mut jumped = false
+                while mask != 0u64 invariant { pos >= 0 && matches >= 0 } {
+                    let bit: i64 = mask.trailing_zeros()
+                    let cand: i64 = pos + bit
+                    let mut ok = true
+                    let mut j: i64 = 1
+                    while j + 8 <= plen_m1 invariant { j >= 1 && j <= plen_m1 } {
+                        if hay.read_i64_le(cand + j) != pat.read_i64_le(j) {
+                            ok = false
+                            break
+                        }
+                        j += 8
+                    }
+                    if ok && j + 4 <= plen_m1 {
+                        if hay.read_u32_le(cand + j) != pat.read_u32_le(j) {
+                            ok = false
+                        }
+                        j += 4
+                    }
+                    if ok {
+                        while j < plen_m1 invariant { j >= 1 && j <= plen_m1 } {
+                            if (hay[cand + j] as i64) != (pat[j] as i64) {
+                                ok = false
+                                break
+                            }
+                            j += 1
+                        }
+                    }
+                    if ok {
+                        matches += 1
+                        // Advance past the end of the matched line via 32-byte SIMD
+                        // so multi-match lines are counted exactly once (matching `grep -c`).
+                        let mut nl_pos: i64 = cand + plen
+                        let mut found_nl = false
+                        while (nl_pos as u64) <= (nl_limit as u64) invariant { nl_pos >= 0 } {
+                            let nlm: u64 = hay.simd_eq_mask_32(nl_pos, 10)
+                            if nlm != 0u64 {
+                                nl_pos = nl_pos + nlm.trailing_zeros() + 1
+                                found_nl = true
+                                break
+                            }
+                            nl_pos += 32
+                        }
+                        if !found_nl {
+                            while nl_pos < hlen invariant { nl_pos >= 0 } {
+                                if (hay[nl_pos] as i64) == 10 {
+                                    nl_pos += 1
+                                    break
+                                }
+                                nl_pos += 1
+                            }
+                        }
+                        pos = nl_pos
+                        jumped = true
+                        break
+                    }
+                    mask = mask & (mask - 1u64)
+                }
+                if !jumped {
+                    pos += 32
+                }
+            }
         }
     }
+
+    // Scalar tail loop for remaining bytes (< plen + 31 bytes before EOF).
+    while pos + plen <= hlen invariant { pos >= 0 && matches >= 0 } {
+        if (hay[pos] as i64) == first_b && (hay[pos + plen_m1] as i64) == last_b {
+            let mut ok = true
+            let mut j: i64 = 1
+            while j < plen_m1 invariant { j >= 1 && j <= plen_m1 } {
+                if (hay[pos + j] as i64) != (pat[j] as i64) {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                matches += 1
+                pos = pos + plen
+                while pos < hlen invariant { pos >= 0 } {
+                    if (hay[pos] as i64) == 10 {
+                        pos += 1
+                        break
+                    }
+                    pos += 1
+                }
+                continue
+            }
+        }
+        pos += 1
+    }
+
     matches
+}
+
+@sanctuary
+pub fn count_matching_lines(hay: Bytes, pat: Bytes) -> i64
+    ensures { r => r >= 0 }
+{
+    count_matching_lines_prefix(hay, hay.len().to_i64(), pat)
 }
 
 pub fn search_file(pattern: str, path: str) -> i64
     needs { Fs }
     fails { IoError }
 {
-    let hay = Fs.read_bytes(path)?
     let pat = pattern.as_bytes()
-    hay.count_lines_containing(pat)
+    let plen: i64 = pat.len().to_i64()
+
+    // Streaming 128 KiB chunked scan (L2-resident reusable Bytes buffer, ~2.4 MB Peak RSS).
+    // Uses portable ANSI C `fopen`/`fread`/`fclose` and falls back cleanly to
+    // `Fs.read_bytes(path)?` for MemFs sandboxes, huge patterns, directories, or I/O errors.
+    let buf_cap: i64 = 131072
+    if plen > 0 && plen < 32768 {
+        entrust { Unsafe } {
+            let fp: ptr = fopen(path, "rb")
+            if fp != 0 {
+                // Unbuffered stdio (_IONBF = 2 on POSIX, 4 on Windows UCRT) so large
+                // fread() calls issue a single direct read() syscall into `buf` with
+                // zero double-buffering even when `carry > 0`.
+                let ionbf: i32 = if Ptr.target_os() == 2 { 4 } else { 2 }
+                let _ = setvbuf(fp, 0, ionbf, 0)
+                let buf = Bytes.zeros(buf_cap)
+                let bptr = buf.as_ptr()
+                let mut total: i64 = 0
+                let mut carry: i64 = 0
+                let mut skip_line = false
+                let mut io_err = false
+
+                while true invariant { total >= 0 && carry >= 0 && carry <= buf_cap } {
+                    let n: i64 = fread(bptr + carry, 1, buf_cap - carry, fp)
+                    if n == 0 && ferror(fp) != 0 {
+                        io_err = true
+                        break
+                    }
+                    let mut valid: i64 = carry + n
+                    if n == 0 {
+                        if !skip_line && valid > 0 {
+                            total += count_matching_lines_prefix(buf, valid, pat)
+                        }
+                        break
+                    }
+                    if skip_line {
+                        let first_nl: i64 = find_first_newline(buf, valid)
+                        if first_nl < 0 {
+                            carry = 0
+                            continue
+                        }
+                        skip_line = false
+                        let rem_after: i64 = valid - (first_nl + 1)
+                        if rem_after > 0 {
+                            let _ = memmove(bptr, bptr + first_nl + 1, rem_after)
+                        }
+                        valid = rem_after
+                        if valid == 0 {
+                            carry = 0
+                            continue
+                        }
+                    }
+
+                    let last_nl: i64 = find_last_newline(buf, valid)
+                    if last_nl >= 0 {
+                        total += count_matching_lines_prefix(buf, last_nl + 1, pat)
+                        let rem: i64 = valid - (last_nl + 1)
+                        if rem > 0 {
+                            let _ = memmove(bptr, bptr + last_nl + 1, rem)
+                        }
+                        carry = rem
+                    } else if valid < buf_cap {
+                        carry = valid
+                    } else {
+                        // Ultra-long single line (>128 KiB without '\n')
+                        if count_matching_lines_prefix(buf, valid, pat) > 0 {
+                            total += 1
+                            skip_line = true
+                            carry = 0
+                        } else {
+                            let overlap: i64 = plen - 1
+                            if overlap > 0 {
+                                let _ = memmove(bptr, bptr + (valid - overlap), overlap)
+                            }
+                            carry = overlap
+                        }
+                    }
+                }
+
+                let _ = fclose(fp)
+                if !io_err {
+                    return total
+                }
+            }
+        }
+    }
+
+    let hay = Fs.read_bytes(path)?
+    count_matching_lines(hay, pat)
 }
 
 pub fn main() -> u8 {
@@ -127,7 +387,7 @@ pub fn main() -> u8 {
     0
 }
 
-test "bmh counts matching lines identically to grep -c" {
+test "simd counts matching lines identically to grep -c" {
     let sample = "line1 normal\nline2 CATHEDRAL_FAULT here\nline3 CATHEDRAL_FAULT and CATHEDRAL_FAULT again\nline4 normal\nCATHEDRAL_FAULT"
     let hay = sample.as_bytes()
     let pat = "CATHEDRAL_FAULT".as_bytes()
@@ -136,14 +396,95 @@ test "bmh counts matching lines identically to grep -c" {
     assert count_matching_lines("".as_bytes(), pat) == 0
     assert count_matching_lines(pat, pat) == 1
     assert count_matching_lines("ab\nabc\nab".as_bytes(), "abc".as_bytes()) == 1
+    assert count_matching_lines("CATHEDRAL_FAULT\nCATHEDRAL_FAULT\n".as_bytes(), pat) == 2
+    assert count_matching_lines("xxCATHEDRAL_FAULTyy\nno match\nCATHEDRAL_FAULT".as_bytes(), pat) == 2
+}
 
-    assert hay.count_lines_containing(pat) == 3
-    assert hay.count_lines_containing("ABSENT_TOKEN".as_bytes()) == 0
-    assert "".as_bytes().count_lines_containing(pat) == 0
-    assert pat.count_lines_containing(pat) == 1
-    assert "ab\nabc\nab".as_bytes().count_lines_containing("abc".as_bytes()) == 1
+test "simd edge cases: 1-byte, 2-byte, >32-byte, 31/32 & 63/64 boundaries, false positives, CRLF, EOF" {
+    let pat = "CATHEDRAL_FAULT".as_bytes()
 
-    assert hay.find_from(pat, 0) == 19
-    assert hay.find_from(pat, 20) == 46
-    assert hay.find_from("ABSENT_TOKEN".as_bytes(), 0) == -1
+    // 1-byte pattern across SIMD (>64B), same-line duplicates, separate lines, and EOF without '\n'
+    let s1 = "0123456789012345678901234567890Z\nZ_and_Z_on_same_line_012345678901234567890\nno_hit_0123456789012345678901234567890\nZ\nZ\nendZ"
+    assert count_matching_lines(s1.as_bytes(), "Z".as_bytes()) == 5
+    assert count_matching_lines("aaa".as_bytes(), "a".as_bytes()) == 1
+    assert count_matching_lines("a\na\na".as_bytes(), "a".as_bytes()) == 3
+
+    // 2-byte pattern: multiple matches in same 32-byte chunk (same line vs separate lines) + overlap
+    let same_line_32 = "ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab_ab\n"
+    assert count_matching_lines(same_line_32.as_bytes(), "ab".as_bytes()) == 1
+    let sep_lines_32 = "ab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab"
+    assert count_matching_lines(sep_lines_32.as_bytes(), "ab".as_bytes()) == 23
+    let overlap_aa = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbb\naa\nccc\naa"
+    assert count_matching_lines(overlap_aa.as_bytes(), "aa".as_bytes()) == 3
+
+    // >32-byte pattern (38 bytes) straddling 32-byte and 64-byte boundaries + near-miss false positives
+    let long_pat = "LONG_SIMD_PATTERN_OVER_THIRTY_TWO_BYTE".as_bytes()
+    let mut long_hay = "0123456789012345678901234567890" // 31 bytes -> match starts at offset 31!
+    long_hay.push_str("LONG_SIMD_PATTERN_OVER_THIRTY_TWO_BYTE\n")
+    long_hay.push_str("LONG_SIMD_PATTERN_DIFF_THIRTY_TWO_BYTE\n") // same first+last, middle differs
+    long_hay.push_str("012345678901234567890123456789012345678901234567890123456789012") // 63 bytes
+    long_hay.push_str("LONG_SIMD_PATTERN_OVER_THIRTY_TWO_BYTE") // EOF without '\n'
+    assert count_matching_lines(long_hay.as_bytes(), long_pat) == 2
+
+    // Match straddling exact offset 31/32 and 63/64 boundaries
+    let b31 = "0123456789012345678901234567890CATHEDRAL_FAULT\n" // starts at 31
+    assert count_matching_lines(b31.as_bytes(), pat) == 1
+    let b63 = "012345678901234567890123456789012345678901234567890123456789012CATHEDRAL_FAULT\n" // starts at 63
+    assert count_matching_lines(b63.as_bytes(), pat) == 1
+
+    // False positive (same first 'C' & last 'T') BEFORE real match in the SAME 32-byte window
+    let fp_same_win = "C1234567890123T CATHEDRAL_FAULT\nCxxxxxxxxxxxxxT_padding_012345678901234567890\nC0000000000000T CATHEDRAL_FAULT"
+    assert count_matching_lines(fp_same_win.as_bytes(), pat) == 2
+
+    // CRLF lines and exact-tail EOF match without '\n'
+    let crlf = "pad_0123456789012345678901234567890123456789\r\nhit CATHEDRAL_FAULT\r\nmiss\r\nCATHEDRAL_FAULT"
+    assert count_matching_lines(crlf.as_bytes(), pat) == 2
+}
+
+test "streaming search_file handles chunk boundaries, >128KiB single line, and MemFs fallback" {
+    // 1. MemFs fallback (path does not exist on host OS)
+    entrust { MemFs } {
+        Fs.write_text("stone_search_memfs_only_fixture.log", "alpha\nCATHEDRAL_FAULT one\nCATHEDRAL_FAULT two CATHEDRAL_FAULT\n")
+        assert search_file("CATHEDRAL_FAULT", "stone_search_memfs_only_fixture.log") == 2
+        assert search_file("ABSENT", "stone_search_memfs_only_fixture.log") == 0
+    }
+
+    // 2. Host streaming across >128 KiB boundaries (normal lines + >200 KiB single line with boundary-straddling match)
+    entrust { Host } {
+        let mut block = ""
+        let mut i: i64 = 0
+        while i < 1024 {
+            block.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+            i += 1
+        }
+        // Build a ~270 KiB file:
+        // - Line 1: 131065 'x' + "CATHEDRAL_FAULT" (straddles exact 131072 chunk boundary!) + 65536 'x' + "CATHEDRAL_FAULT" + "\n" -> 1 line
+        // - Line 2: 65536 'x' + "\n" -> 0
+        // - Line 3: 65536 'x' + "CATHEDRAL_FAULT" (no trailing '\n') -> 1 line
+        let mut prefix128 = ""
+        prefix128.push_str(block) // 65536
+        let mut j: i64 = 0
+        while j < 1023 {
+            prefix128.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+            j += 1
+        }
+        prefix128.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") // 57 bytes -> 65536 + 65472 + 57 = 131065!
+        let mut payload = ""
+        payload.push_str(prefix128)
+        payload.push_str("CATHEDRAL_FAULT") // straddles 131072 (bytes 131065..131080)!
+        payload.push_str(block) // another 65536 bytes on the SAME >196 KiB line
+        payload.push_str("CATHEDRAL_FAULT\n") // second match on SAME ultra-long line -> must count ONCE!
+        payload.push_str(block)
+        payload.push_str("\n")
+        payload.push_str(block)
+        payload.push_str("CATHEDRAL_FAULT") // EOF without '\n'
+
+        let tmp_path = "/tmp/stone_search_u2_stream_test.log"
+        Fs.write_text(tmp_path, payload)
+        let got = search_file("CATHEDRAL_FAULT", tmp_path)
+        let expected = count_matching_lines(payload.as_bytes(), "CATHEDRAL_FAULT".as_bytes())
+        let _ = try { Fs.remove(tmp_path) } catch { IoError => () }
+        assert expected == 2
+        assert got == 2
+    }
 }

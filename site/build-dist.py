@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_BASE = "https://modulardevlabs.github.io/stone"
+DEFAULT_BASE = "https://new-stone-age.github.io/stone"
 
 
 def main() -> None:

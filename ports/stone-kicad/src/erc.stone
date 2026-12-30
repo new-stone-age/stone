@@ -31,24 +31,27 @@ pub struct ErcReport {
 //   bits 16..31: pin count
 //   bits 32..47: label count
 //   bits 48..55: junction count
-//   bits 56..62: no-connect count
+//   bits 56..61: no-connect count (max 63)
+//   bit  62    : hierarchical sheet pin presence flag
 const PT_WIRE_INC: i64 = 1
 const PT_PIN_INC: i64 = 65536
 const PT_LABEL_INC: i64 = 4294967296
 const PT_JUNC_INC: i64 = 281474976710656
 const PT_NC_INC: i64 = 72057594037927936
+const PT_SHEET_PIN_BIT: i64 = 4611686018427387904
 
-/// Packs `(sheet_idx, round(x * 100), round(y * 100))` into a collision-free
-/// 64-bit integer key (16 bits sheet, 24 bits biased X, 24 bits biased Y).
+/// Packs `(sheet_idx, round(x * 10000), round(y * 10000))` at 0.0001 mm (100 nm)
+/// precision into a collision-free 64-bit integer key:
+///   12 bits sheet (`0..4095`), 26 bits biased X (`±3355 mm`), 26 bits biased Y (`±3355 mm`).
 @inline
 @sanctuary
 fn erc_coord_key(sheet: i64, x: f64, y: f64) -> i64 {
-    let qx = (x * 100.0).round().to_i64()
-    let qy = (y * 100.0).round().to_i64()
-    let bs = (sheet & 65535).to_u64()
-    let bx = ((qx + 8388608) & 16777215).to_u64()
-    let by = ((qy + 8388608) & 16777215).to_u64()
-    let packed = (bs << 48u64) | (bx << 24u64) | by
+    let qx = (x * 10000.0).round().to_i64()
+    let qy = (y * 10000.0).round().to_i64()
+    let bs = (sheet & 4095).to_u64()
+    let bx = ((qx + 33554432) & 67108863).to_u64()
+    let by = ((qy + 33554432) & 67108863).to_u64()
+    let packed = (bs << 52u64) | (bx << 26u64) | by
     packed.to_i64()
 }
 
@@ -291,7 +294,9 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
                     sheet: sh,
                 })
             } else {
-                let prev = seen_refs.get_or(refdes.clone(), -1)
+                // Multi-unit symbols (e.g. U1 unit 1 vs U1 unit 2) are distinguished by (refdes, unit)!
+                let ref_unit_key = refdes.clone() + "\n" + doc.symbols[si].unit.to_str()
+                let prev = seen_refs.get_or(ref_unit_key.clone(), -1)
                 if prev >= 0 {
                     violations.push(ErcViolation {
                         rule: "duplicate_reference",
@@ -302,7 +307,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
                         sheet: sh,
                     })
                 } else {
-                    let _ = seen_refs.insert(refdes, si)
+                    let _ = seen_refs.insert(ref_unit_key, si)
                 }
             }
         }
@@ -312,7 +317,8 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
     // ------------------------------------------------------------------------
     // Netlist Extraction via Flat Open-Addressed Hash Table + Union-Find
     // ------------------------------------------------------------------------
-    let est_pts: i64 = pins_checked + num_wires * 2 + num_juncs + num_ncs + num_labels + 16
+    let num_sheet_pins = doc.sheet_pins.len().to_i64()
+    let est_pts: i64 = pins_checked + num_wires * 2 + num_juncs + num_ncs + num_labels + num_sheet_pins + 16
     let ht_cap: i64 = erc_next_pow2(est_pts * 2)
     let ht_mask: i64 = ht_cap - 1
 
@@ -399,10 +405,10 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
         wire_n1.push(n1)
         wire_n2.push(n2)
 
-        let qx1 = (x1 * 100.0).round().to_i64()
-        let qy1 = (y1 * 100.0).round().to_i64()
-        let qx2 = (x2 * 100.0).round().to_i64()
-        let qy2 = (y2 * 100.0).round().to_i64()
+        let qx1 = (x1 * 10000.0).round().to_i64()
+        let qy1 = (y1 * 10000.0).round().to_i64()
+        let qx2 = (x2 * 10000.0).round().to_i64()
+        let qy2 = (y2 * 10000.0).round().to_i64()
         if qy1 == qy2 {
             let hb = erc_hash_key(erc_coord_key(sh, 0.0, y1), w_mask)
             hwire_next.set(wi, h_head[hb])
@@ -449,7 +455,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
                 let wx2 = wires_v[hcur].x2
                 let lo = if wx1 <= wx2 { wx1 } else { wx2 }
                 let hi = if wx1 >= wx2 { wx1 } else { wx2 }
-                if jx >= lo - 0.01 && jx <= hi + 0.01 && (jy - wires_v[hcur].y1).abs() <= 0.01 {
+                if jx >= lo - 0.0001 && jx <= hi + 0.0001 && (jy - wires_v[hcur].y1).abs() <= 0.0001 {
                     erc_uf_union(mut parent, mut rank, nid, wire_n1_v[hcur])
                 }
             }
@@ -462,7 +468,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
                 let wy2 = wires_v[vcur].y2
                 let lo = if wy1 <= wy2 { wy1 } else { wy2 }
                 let hi = if wy1 >= wy2 { wy1 } else { wy2 }
-                if jy >= lo - 0.01 && jy <= hi + 0.01 && (jx - wires_v[vcur].x1).abs() <= 0.01 {
+                if jy >= lo - 0.0001 && jy <= hi + 0.0001 && (jx - wires_v[vcur].x1).abs() <= 0.0001 {
                     erc_uf_union(mut parent, mut rank, nid, wire_n1_v[vcur])
                 }
             }
@@ -473,7 +479,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
             let dw = diag_wires_v[di]
             if wires_v[dw].sheet_idx == sh {
                 let d2 = erc_pt_seg_dist_sq(jx, jy, wires_v[dw].x1, wires_v[dw].y1, wires_v[dw].x2, wires_v[dw].y2)
-                if d2 <= 1.0e-4 {
+                if d2 <= 1.0e-8 {
                     erc_uf_union(mut parent, mut rank, nid, wire_n1_v[dw])
                 }
             }
@@ -497,6 +503,76 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
         )
         nc_nodes.push(nid)
         ni += 1
+    }
+
+    // Register parent hierarchical sheet pins in Union-Find and bind wires touching them
+    let mut sheet_pin_by_target: Map<str, i64> = Map.new()
+    let mut sp_nodes: Vec<i64> = Vec.with_capacity(num_sheet_pins)
+    let mut spi0: i64 = 0
+    while spi0 < num_sheet_pins {
+        let sp_sh = doc.sheet_pins[spi0].sheet_idx
+        let sp_x = doc.sheet_pins[spi0].x
+        let sp_y = doc.sheet_pins[spi0].y
+        let sp_nid = erc_uf_node(
+            mut ht_keys,
+            mut ht_vals,
+            ht_mask,
+            mut parent,
+            mut rank,
+            mut pt_bits,
+            erc_coord_key(sp_sh, sp_x, sp_y),
+            0,
+        )
+        pt_bits.set(sp_nid, pt_bits[sp_nid] | PT_SHEET_PIN_BIT)
+        sp_nodes.push(sp_nid)
+
+        // Attach sheet pin to any wire passing through its coordinate on the parent sheet
+        let mut hcur = h_head_v[erc_hash_key(erc_coord_key(sp_sh, 0.0, sp_y), w_mask)]
+        while hcur >= 0 {
+            if wires_v[hcur].sheet_idx == sp_sh {
+                let wx1 = wires_v[hcur].x1; let wx2 = wires_v[hcur].x2
+                let lo = if wx1 <= wx2 { wx1 } else { wx2 }
+                let hi = if wx1 >= wx2 { wx1 } else { wx2 }
+                if sp_x >= lo - 0.0001 && sp_x <= hi + 0.0001 && (sp_y - wires_v[hcur].y1).abs() <= 0.0001 {
+                    erc_uf_union(mut parent, mut rank, sp_nid, wire_n1_v[hcur])
+                }
+            }
+            hcur = hwire_next_v[hcur]
+        }
+        let mut vcur = v_head_v[erc_hash_key(erc_coord_key(sp_sh, sp_x, 0.0), w_mask)]
+        while vcur >= 0 {
+            if wires_v[vcur].sheet_idx == sp_sh {
+                let wy1 = wires_v[vcur].y1; let wy2 = wires_v[vcur].y2
+                let lo = if wy1 <= wy2 { wy1 } else { wy2 }
+                let hi = if wy1 >= wy2 { wy1 } else { wy2 }
+                if sp_y >= lo - 0.0001 && sp_y <= hi + 0.0001 && (sp_x - wires_v[vcur].x1).abs() <= 0.0001 {
+                    erc_uf_union(mut parent, mut rank, sp_nid, wire_n1_v[vcur])
+                }
+            }
+            vcur = vwire_next_v[vcur]
+        }
+        let mut di: i64 = 0
+        while di < n_diag {
+            let dw = diag_wires_v[di]
+            if wires_v[dw].sheet_idx == sp_sh {
+                if erc_pt_seg_dist_sq(sp_x, sp_y, wires_v[dw].x1, wires_v[dw].y1, wires_v[dw].x2, wires_v[dw].y2) <= 1.0e-8 {
+                    erc_uf_union(mut parent, mut rank, sp_nid, wire_n1_v[dw])
+                }
+            }
+            di += 1
+        }
+
+        let target_sh = doc.sheet_pins[spi0].target_sheet_idx
+        if target_sh >= 0 {
+            let tkey = target_sh.to_str() + "\n" + doc.sheet_pins[spi0].name
+            let prev_sp = sheet_pin_by_target.get_or(tkey.clone(), -1)
+            if prev_sp >= 0 {
+                erc_uf_union(mut parent, mut rank, prev_sp, sp_nid)
+            } else {
+                let _ = sheet_pin_by_target.insert(tkey, sp_nid)
+            }
+        }
+        spi0 += 1
     }
 
     let mut root_local_labels: Map<str, i64> = Map.new()
@@ -529,7 +605,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
                 let wx2 = wires_v[hcur].x2
                 let lo = if wx1 <= wx2 { wx1 } else { wx2 }
                 let hi = if wx1 >= wx2 { wx1 } else { wx2 }
-                if lx >= lo - 0.01 && lx <= hi + 0.01 && (ly - wires_v[hcur].y1).abs() <= 0.01 {
+                if lx >= lo - 0.0001 && lx <= hi + 0.0001 && (ly - wires_v[hcur].y1).abs() <= 0.0001 {
                     erc_uf_union(mut parent, mut rank, nid, wire_n1_v[hcur])
                 }
             }
@@ -542,7 +618,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
                 let wy2 = wires_v[vcur].y2
                 let lo = if wy1 <= wy2 { wy1 } else { wy2 }
                 let hi = if wy1 >= wy2 { wy1 } else { wy2 }
-                if ly >= lo - 0.01 && ly <= hi + 0.01 && (lx - wires_v[vcur].x1).abs() <= 0.01 {
+                if ly >= lo - 0.0001 && ly <= hi + 0.0001 && (lx - wires_v[vcur].x1).abs() <= 0.0001 {
                     erc_uf_union(mut parent, mut rank, nid, wire_n1_v[vcur])
                 }
             }
@@ -553,7 +629,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
             let dw = diag_wires_v[di]
             if wires_v[dw].sheet_idx == sh {
                 let d2 = erc_pt_seg_dist_sq(lx, ly, wires_v[dw].x1, wires_v[dw].y1, wires_v[dw].x2, wires_v[dw].y2)
-                if d2 <= 1.0e-4 {
+                if d2 <= 1.0e-8 {
                     erc_uf_union(mut parent, mut rank, nid, wire_n1_v[dw])
                 }
             }
@@ -568,29 +644,39 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
             } else {
                 let _ = global_labels.insert(gkey, nid)
             }
-        } else if sh == 0 {
-            let rkey = doc.labels[li].text.clone()
-            let prev = root_local_labels.get_or(rkey.clone(), -1)
-            if prev >= 0 {
-                erc_uf_union(mut parent, mut rank, prev, nid)
-            } else {
-                let _ = root_local_labels.insert(rkey.clone(), nid)
-            }
-            if all_rules {
-                let cur_c = root_local_cnt.get_or(rkey.clone(), 0)
-                let _ = root_local_cnt.insert(rkey, cur_c + 1)
-            }
         } else {
-            let lkey = sh.to_str() + "\n" + doc.labels[li].text
-            let prev = local_labels.get_or(lkey.clone(), -1)
-            if prev >= 0 {
-                erc_uf_union(mut parent, mut rank, prev, nid)
-            } else {
-                let _ = local_labels.insert(lkey.clone(), nid)
+            // Hierarchical labels connect to their matching parent sheet pin AND same-sheet labels!
+            if doc.labels[li].is_hierarchical {
+                let sp_key = sh.to_str() + "\n" + doc.labels[li].text
+                let sp_node = sheet_pin_by_target.get_or(sp_key, -1)
+                if sp_node >= 0 {
+                    erc_uf_union(mut parent, mut rank, sp_node, nid)
+                }
             }
-            if all_rules {
-                let cur_c = local_label_cnt.get_or(lkey.clone(), 0)
-                let _ = local_label_cnt.insert(lkey, cur_c + 1)
+            if sh == 0 {
+                let rkey = doc.labels[li].text.clone()
+                let prev = root_local_labels.get_or(rkey.clone(), -1)
+                if prev >= 0 {
+                    erc_uf_union(mut parent, mut rank, prev, nid)
+                } else {
+                    let _ = root_local_labels.insert(rkey.clone(), nid)
+                }
+                if all_rules {
+                    let cur_c = root_local_cnt.get_or(rkey.clone(), 0)
+                    let _ = root_local_cnt.insert(rkey, cur_c + 1)
+                }
+            } else {
+                let lkey = sh.to_str() + "\n" + doc.labels[li].text
+                let prev = local_labels.get_or(lkey.clone(), -1)
+                if prev >= 0 {
+                    erc_uf_union(mut parent, mut rank, prev, nid)
+                } else {
+                    let _ = local_labels.insert(lkey.clone(), nid)
+                }
+                if all_rules {
+                    let cur_c = local_label_cnt.get_or(lkey.clone(), 0)
+                    let _ = local_label_cnt.insert(lkey, cur_c + 1)
+                }
             }
         }
         li += 1
@@ -667,7 +753,7 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
         let r = erc_uf_find(mut parent, pnode)
         let k = root_to_net_v[r]
         let etype = pin_etypes_v[pi]
-        let pin_has_nc = (pt_bits_v[pnode] >> 56) > 0
+        let pin_has_nc = ((pt_bits_v[pnode] >> 56) & 63) > 0
 
         net_total_pins.set(k, net_total_pins[k] + 1)
         if etype == PIN_INPUT {
@@ -899,14 +985,15 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
         }
 
         // Hierarchical sheet pins (`(sheet ... (pin ...))`) unconnected on parent sheet
-        let num_sheet_pins: i64 = doc.sheet_pins.len().to_i64()
+        let sp_nodes_v: view Vec<i64> = view sp_nodes
         let mut spi: i64 = 0
         while spi < num_sheet_pins {
             let sp_sh = doc.sheet_pins[spi].sheet_idx
             let sp_x = doc.sheet_pins[spi].x
             let sp_y = doc.sheet_pins[spi].y
-            let sp_node = erc_ht_lookup(ht_keys_v, ht_vals_v, ht_mask, erc_coord_key(sp_sh, sp_x, sp_y))
-            if sp_node < 0 || pt_bits_v[sp_node] == 0 {
+            let sp_node = sp_nodes_v[spi]
+            // Unconnected on parent sheet iff zero wires/pins/labels/junctions/NCs share its node (ignore bit 62!)
+            if (pt_bits_v[sp_node] & (PT_SHEET_PIN_BIT - 1)) == 0 {
                 violations.push(ErcViolation {
                     rule: "pin_not_connected",
                     severity: "error",
@@ -918,6 +1005,8 @@ fn run_sch_erc_impl(doc: SchDoc, all_rules: bool, sym_libs: SymbolLibraryIndex) 
             }
             spi += 1
         }
+        let _ = ht_keys_v
+        let _ = ht_vals_v
 
         // Extended Rule B: per-wire `endpoint_off_grid` (KiCad reports 1 off-grid marker per wire)
         wi = 0
@@ -1043,6 +1132,13 @@ pub fn run_sch_erc_all_rules(doc: SchDoc) -> ErcReport {
 }
 
 @sanctuary
+fn erc_hex_nibble(v: i64) -> str {
+    let hex = "0123456789abcdef"
+    let idx = v & 15
+    hex.slice_bytes(idx, idx + 1)
+}
+
+@sanctuary
 fn erc_json_escape(s: str) -> str {
     let n = s.len().to_i64()
     let mut out = ""
@@ -1050,7 +1146,7 @@ fn erc_json_escape(s: str) -> str {
     let mut i: i64 = 0
     while i < n {
         let b = s.byte(i).to_i64()
-        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+        if b == 34 || b == 92 || b < 32 {
             if i > seg_start {
                 out.push_str(s.slice_bytes(seg_start, i))
             }
@@ -1058,12 +1154,20 @@ fn erc_json_escape(s: str) -> str {
                 out.push_str("\\\"")
             } else if b == 92 {
                 out.push_str("\\\\")
+            } else if b == 8 {
+                out.push_str("\\b")
+            } else if b == 12 {
+                out.push_str("\\f")
             } else if b == 10 {
                 out.push_str("\\n")
             } else if b == 13 {
                 out.push_str("\\r")
-            } else {
+            } else if b == 9 {
                 out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_str(erc_hex_nibble(b >> 4))
+                out.push_str(erc_hex_nibble(b))
             }
             seg_start = i + 1
         }
@@ -1262,4 +1366,66 @@ verify "erc_pin_matrix_completeness" {
     invariant { !(err_pin_undriven && n_out >= 1) }
     invariant { !(err_pwr_undriven && n_pwr_out >= 1) }
     max_states = 2048
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+test "erc joins hierarchical labels to parent sheet pins, distinguishes multi-unit refs, and uses 0.0001mm grid" {
+    // Parent sheet: input pin at (10, 7.46) wired to sheet pin "SIG" at (30, 7.46);
+    // plus multi-unit symbol U1 unit 1 + U1 unit 2 (must NOT flag duplicate_reference!).
+    let mut parent_src = "(kicad_sch (version 20250114) (uuid \"root-1\")\n"
+    parent_src.push_str("  (lib_symbols\n")
+    parent_src.push_str("    (symbol \"Logic:In\"\n")
+    parent_src.push_str("      (symbol \"In_1_1\" (pin input line (at 0 2.54 0) (length 2.54) (name \"IN\") (number \"1\")))\n")
+    parent_src.push_str("      (symbol \"In_2_1\" (pin output line (at 0 2.54 0) (length 2.54) (name \"OUT\") (number \"2\")))\n")
+    parent_src.push_str("    )\n")
+    parent_src.push_str("  )\n")
+    parent_src.push_str("  (symbol (lib_id \"Logic:In\") (at 10 10 0) (unit 1) (property \"Reference\" \"U1\"))\n")
+    parent_src.push_str("  (symbol (lib_id \"Logic:In\") (at 60 10 0) (unit 2) (property \"Reference\" \"U1\"))\n")
+    parent_src.push_str("  (wire (pts (xy 10 7.46) (xy 30 7.46)))\n")
+    parent_src.push_str("  (sheet (at 30 5) (size 10 10) (uuid \"sh-a\") (property \"Sheetfile\" \"child.kicad_sch\") (property \"Sheetname\" \"ChA\")\n")
+    parent_src.push_str("    (pin \"SIG\" output (at 30 7.46 180)))\n")
+    parent_src.push_str(")\n")
+
+    // Child sheet: output pin driving hierarchical_label "SIG"
+    let mut child_src = "(kicad_sch (version 20250114) (uuid \"ch-file\")\n"
+    child_src.push_str("  (lib_symbols\n")
+    child_src.push_str("    (symbol \"Logic:Drv\"\n")
+    child_src.push_str("      (symbol \"Drv_1_1\" (pin output line (at 0 0 0) (length 2.54) (name \"Y\") (number \"1\")))\n")
+    child_src.push_str("    )\n")
+    child_src.push_str("  )\n")
+    child_src.push_str("  (symbol (lib_id \"Logic:Drv\") (at 10 10 0) (property \"Reference\" \"U2\"))\n")
+    child_src.push_str("  (wire (pts (xy 10 10) (xy 20 10)))\n")
+    child_src.push_str("  (hierarchical_label \"SIG\" (shape output) (at 20 10 0))\n")
+    child_src.push_str(")\n")
+
+    let mut doc = parse_kicad_sch(parent_src).unwrap()
+    assert doc.sheet_instances.len().to_i64() == 1
+    sch_bind_sheet_instance(mut doc, 0, 1)
+    assert parse_kicad_sch_append_subsheet_with_path(child_src, 1, "/root-1/sh-a", mut doc).is_ok()
+
+    let rep = run_sch_erc(doc)
+    // U1.1 input pin IS driven via parent sheet pin "SIG" <-> child hierarchical_label "SIG" -> 0 violations!
+    assert rep.violations.len().to_i64() == 0
+
+    // 5um (0.005mm) misalignment between pin (10, 7.46) and wire (10, 7.465) MUST NOT connect on 0.0001mm grid!
+    let mut gap_src = "(kicad_sch (version 20250114)\n"
+    gap_src.push_str("  (lib_symbols\n")
+    gap_src.push_str("    (symbol \"G:In\" (symbol \"In_1_1\" (pin input line (at 0 2.54 0) (length 2.54) (name \"A\") (number \"1\"))))\n")
+    gap_src.push_str("    (symbol \"G:Out\" (symbol \"Out_1_1\" (pin output line (at 0 2.54 0) (length 2.54) (name \"Y\") (number \"1\"))))\n")
+    gap_src.push_str("  )\n")
+    gap_src.push_str("  (symbol (lib_id \"G:In\") (at 10 10 0) (property \"Reference\" \"U1\"))\n")
+    gap_src.push_str("  (symbol (lib_id \"G:Out\") (at 20 10 0) (property \"Reference\" \"U2\"))\n")
+    gap_src.push_str("  (wire (pts (xy 10 7.465) (xy 20 7.46)))\n")
+    gap_src.push_str(")\n")
+    let gap_rep = run_sch_erc(parse_kicad_sch(gap_src).unwrap())
+    let mut saw_undriven = false
+    let mut i: i64 = 0
+    while i < gap_rep.violations.len().to_i64() {
+        if gap_rep.violations[i].rule == "pin_not_driven" { saw_undriven = true }
+        i += 1
+    }
+    assert saw_undriven
 }

@@ -239,19 +239,35 @@ fn mm_to_gerber_nm(v: f64) -> i64 {
     (v * 1000000.0).round().to_i64()
 }
 
-/// Appends a Gerber `X<nx>Y<ny>D0<cmd>*\n` command directly into `out` with zero allocations.
+/// Appends a Gerber `X<nx>Y<ny><suffix>` command directly into `out` with zero allocations.
+/// Negates Y (`-y`) to convert KiCad Y-down board coordinates into KiCad 10 / RS-274X Y-up Gerber coordinates!
 @inline
 @sanctuary
 fn exp_push_gerber_xy(mut out: str, x: f64, y: f64, suffix: str, dig3: str) -> () {
     out.push_str("X")
     exp_push_i64_fast(mut out, mm_to_gerber_nm(x), dig3)
     out.push_str("Y")
-    exp_push_i64_fast(mut out, mm_to_gerber_nm(y), dig3)
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(0.0 - y), dig3)
     out.push_str(suffix)
 }
 
+/// Appends a Gerber circular arc `X<nx>Y<ny>I<ni>J<nj>D01*\n` command with Y negated.
+@inline
+@sanctuary
+fn exp_push_gerber_arc_ij(mut out: str, x2: f64, y2: f64, i_off: f64, j_off: f64, dig3: str) -> () {
+    out.push_str("X")
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(x2), dig3)
+    out.push_str("Y")
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(0.0 - y2), dig3)
+    out.push_str("I")
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(i_off), dig3)
+    out.push_str("J")
+    exp_push_i64_fast(mut out, mm_to_gerber_nm(j_off), dig3)
+    out.push_str("D01*\n")
+}
+
 /// Packs an aperture specification into a collision-free 64-bit integer key.
-/// `kind == 0` -> circle `(diam)`, `kind == 1` -> rectangle `(w, h)` quantized to `0.0001 mm`.
+/// `kind == 0` -> circle `(diam)`, `kind == 1` -> rectangle `(w, h)`, `kind == 2` -> obround/oval `(w, h)`.
 @inline
 @sanctuary
 fn aperture_key(kind: i64, w: f64, h: f64) -> i64 {
@@ -286,25 +302,58 @@ pub fn parse_layer_list_mask(layers_csv: str) -> u64 {
     mask
 }
 
-/// Maps a copper/profile layer bitmask to its Gerber X2 `%TF.FileFunction,...*%` attribute.
+/// Counts non-keepout copper zones matching `layer_mask` that have NO cached `(filled_polygon ...)`.
 @sanctuary
-fn gerber_file_function(layer_mask: u64, layer_name: str, has_inner: bool) -> str {
+pub fn count_unfilled_copper_zones(board: PcbBoard, layer_mask: u64) -> i64 {
+    let n = board.zones.len().to_i64()
+    let mut cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if !board.zones[i].is_keepout
+            && (board.zones[i].layer_mask & layer_mask) != 0u64
+            && board.zones[i].fill_layer_masks.is_empty()
+            && board.zones[i].pts_x.len().to_i64() >= 3
+        {
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+/// Converts a KiCad layer name (e.g. `"In5.Cu"`, `"B.Cu"`) into a Gerber filename (`"In5_Cu.gbr"`).
+@sanctuary
+pub fn gerber_layer_filename(layer_name: str) -> str {
+    let n = layer_name.len().to_i64()
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let c = layer_name.byte(i)
+        if c == 46u8 || c == 47u8 || c == 32u8 {
+            out.push_str("_")
+        } else {
+            out.push_str(layer_name.slice_bytes(i, i + 1))
+        }
+        i += 1
+    }
+    out.push_str(".gbr")
+    out
+}
+
+/// Maps a copper/profile layer bitmask to its Gerber X2 `%TF.FileFunction,...*%` attribute
+/// using the board's true copper stackup (`board_cu_mask`, supporting 2..32 copper layers!).
+@sanctuary
+fn gerber_file_function(board_cu_mask: u64, layer_mask: u64, layer_name: str) -> str {
     if (layer_mask & LAYER_F_CU) != 0u64 {
         "Copper,L1,Top"
-    } else if (layer_mask & LAYER_IN1_CU) != 0u64 {
-        "Copper,L2,Inr"
-    } else if (layer_mask & LAYER_IN2_CU) != 0u64 {
-        "Copper,L3,Inr"
-    } else if (layer_mask & LAYER_IN3_CU) != 0u64 {
-        "Copper,L4,Inr"
-    } else if (layer_mask & LAYER_IN4_CU) != 0u64 {
-        "Copper,L5,Inr"
     } else if (layer_mask & LAYER_B_CU) != 0u64 {
-        if has_inner {
-            "Copper,L6,Bot"
-        } else {
-            "Copper,L2,Bot"
-        }
+        let total = copper_layer_count(board_cu_mask)
+        let bot_idx = if total >= 2 { total } else { 2 }
+        "Copper,L" + bot_idx.to_str() + ",Bot"
+    } else if (layer_mask & LAYER_INNER_CU) != 0u64 {
+        let pos = copper_layer_stack_pos(board_cu_mask, layer_mask)
+        let lidx = if pos >= 2 { pos } else { 2 }
+        "Copper,L" + lidx.to_str() + ",Inr"
     } else if (layer_mask & LAYER_EDGE_CUTS) != 0u64 {
         "Profile,NP"
     } else {
@@ -325,26 +374,18 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
         layer_name.clone()
     }
     let track_cnt: i64 = board.tracks.len().to_i64()
+    let arc_cnt: i64 = board.arcs.len().to_i64()
     let via_cnt: i64 = board.vias.len().to_i64()
     let pad_cnt: i64 = board.pads.len().to_i64()
     let zone_cnt: i64 = board.zones.len().to_i64()
 
     let tracks_v: view Vec<TrackSeg> = view board.tracks
+    let arcs_v: view Vec<BoardArc> = view board.arcs
     let vias_v: view Vec<BoardVia> = view board.vias
     let pads_v: view Vec<BoardPad> = view board.pads
 
     let dig3 = exp_build_dig3()
-
-    let inner_mask: u64 = LAYER_IN1_CU | LAYER_IN2_CU | LAYER_IN3_CU | LAYER_IN4_CU
-    let mut has_inner: bool = false
-    let mut ti: i64 = 0
-    while ti < track_cnt {
-        if (tracks_v[ti].layer_mask & inner_mask) != 0u64 {
-            has_inner = true
-            break
-        }
-        ti += 1
-    }
+    let board_cu_mask: u64 = board_copper_layers_mask(board)
 
     let mut ap_map: Map<i64, i64> = Map.new()
     let mut ap_kind: Vec<i64> = Vec.with_capacity(16)
@@ -353,7 +394,7 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
 
     let mut match_track_idx: Vec<i64> = Vec.with_capacity(track_cnt / 2 + 16)
     let mut match_track_ap: Vec<i64> = Vec.with_capacity(track_cnt / 2 + 16)
-    ti = 0
+    let mut ti: i64 = 0
     while ti < track_cnt {
         if (tracks_v[ti].layer_mask & layer_mask) != 0u64 {
             let tw: f64 = tracks_v[ti].width
@@ -371,6 +412,28 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
             match_track_ap.push(dcode)
         }
         ti += 1
+    }
+
+    let mut match_arc_idx: Vec<i64> = Vec.with_capacity(arc_cnt)
+    let mut match_arc_ap: Vec<i64> = Vec.with_capacity(arc_cnt)
+    let mut ari: i64 = 0
+    while ari < arc_cnt {
+        if (arcs_v[ari].layer_mask & layer_mask) != 0u64 {
+            let aw: f64 = arcs_v[ari].width
+            let w: f64 = if aw > 0.0 { aw } else { 0.15 }
+            let key: i64 = aperture_key(0, w, w)
+            let mut dcode: i64 = ap_map.get_or(key, -1)
+            if dcode < 0 {
+                dcode = 10 + ap_kind.len().to_i64()
+                let _ = ap_map.insert(key, dcode)
+                ap_kind.push(0)
+                ap_w.push(w)
+                ap_h.push(w)
+            }
+            match_arc_idx.push(ari)
+            match_arc_ap.push(dcode)
+        }
+        ari += 1
     }
 
     let mut match_via_idx: Vec<i64> = Vec.with_capacity(via_cnt)
@@ -397,6 +460,7 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
 
     let mut match_pad_idx: Vec<i64> = Vec.with_capacity(pad_cnt)
     let mut match_pad_ap: Vec<i64> = Vec.with_capacity(pad_cnt)
+    let mut rot_pad_idx: Vec<i64> = Vec.new()
     let mut pi: i64 = 0
     while pi < pad_cnt {
         let pkind: i64 = pads_v[pi].pad_kind
@@ -405,27 +469,79 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
             let raw_sy: f64 = pads_v[pi].sy
             let sx: f64 = if raw_sx > 0.0 { raw_sx } else { 0.5 }
             let sy: f64 = if raw_sy > 0.0 { raw_sy } else { 0.5 }
-            let is_circle: bool = pkind == 1 && (sx - sy).abs() < 1.0e-5
-            let kind: i64 = if is_circle { 0 } else { 1 }
-            let key: i64 = aperture_key(kind, sx, sy)
-            let mut dcode: i64 = ap_map.get_or(key, -1)
-            if dcode < 0 {
-                dcode = 10 + ap_kind.len().to_i64()
-                let _ = ap_map.insert(key, dcode)
-                ap_kind.push(kind)
-                ap_w.push(sx)
-                ap_h.push(sy)
+            let pshape: i64 = pads_v[pi].pad_shape
+            let prot: f64 = pads_v[pi].rot
+            if pshape == PAD_SHAPE_CIRCLE {
+                let d: f64 = if sx > sy { sx } else { sy }
+                let key: i64 = aperture_key(0, d, d)
+                let mut dcode: i64 = ap_map.get_or(key, -1)
+                if dcode < 0 {
+                    dcode = 10 + ap_kind.len().to_i64()
+                    let _ = ap_map.insert(key, dcode)
+                    ap_kind.push(0)
+                    ap_w.push(d)
+                    ap_h.push(d)
+                }
+                match_pad_idx.push(pi)
+                match_pad_ap.push(dcode)
+            } else if pshape == PAD_SHAPE_ROUNDRECT {
+                let rr: f64 = if pads_v[pi].roundrect_rratio < 0.0 { 0.0 } else if pads_v[pi].roundrect_rratio > 0.5 { 0.5 } else { pads_v[pi].roundrect_rratio }
+                let cr: f64 = rr * (if sx < sy { sx } else { sy })
+                if cr > 1.0e-5 || prot.abs() > 1.0e-5 {
+                    // Unrotated/rotated roundrect -> tessellate true rounded-corner G36/G37 contour
+                    rot_pad_idx.push(pi)
+                } else {
+                    let key: i64 = aperture_key(1, sx, sy)
+                    let mut dcode: i64 = ap_map.get_or(key, -1)
+                    if dcode < 0 {
+                        dcode = 10 + ap_kind.len().to_i64()
+                        let _ = ap_map.insert(key, dcode)
+                        ap_kind.push(1)
+                        ap_w.push(sx)
+                        ap_h.push(sy)
+                    }
+                    match_pad_idx.push(pi)
+                    match_pad_ap.push(dcode)
+                }
+            } else if prot.abs() > 1.0e-5 {
+                // Arbitrarily rotated oval/rect pad -> emit exact rotated G36/G37 contour
+                rot_pad_idx.push(pi)
+            } else {
+                let kind: i64 = if pshape == PAD_SHAPE_OVAL { 2 } else { 1 }
+                let key: i64 = aperture_key(kind, sx, sy)
+                let mut dcode: i64 = ap_map.get_or(key, -1)
+                if dcode < 0 {
+                    dcode = 10 + ap_kind.len().to_i64()
+                    let _ = ap_map.insert(key, dcode)
+                    ap_kind.push(kind)
+                    ap_w.push(sx)
+                    ap_h.push(sy)
+                }
+                match_pad_idx.push(pi)
+                match_pad_ap.push(dcode)
             }
-            match_pad_idx.push(pi)
-            match_pad_ap.push(dcode)
         }
         pi += 1
+    }
+
+    let mut edge_ap: i64 = -1
+    if (layer_mask & LAYER_EDGE_CUTS) != 0u64 && !board.edge_cuts.is_empty() {
+        let key: i64 = aperture_key(0, 0.1, 0.1)
+        let mut dcode: i64 = ap_map.get_or(key, -1)
+        if dcode < 0 {
+            dcode = 10 + ap_kind.len().to_i64()
+            let _ = ap_map.insert(key, dcode)
+            ap_kind.push(0)
+            ap_w.push(0.1)
+            ap_h.push(0.1)
+        }
+        edge_ap = dcode
     }
 
     let mut out = "G04 Stone-KiCad 0.2.0 RS-274X Gerber ("
     out.push_str(eff_name)
     out.push_str(")*\n%FSLAX46Y46*%\n%MOMM*%\n%TF.GenerationSoftware,Stone-KiCad,0.2.0*%\n%TF.FileFunction,")
-    out.push_str(gerber_file_function(layer_mask, eff_name, has_inner))
+    out.push_str(gerber_file_function(board_cu_mask, layer_mask, eff_name))
     out.push_str("*%\n%LPD*%\n")
 
     let ap_cnt: i64 = ap_kind.len().to_i64()
@@ -437,6 +553,12 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
         if ap_kind[ai] == 0 {
             out.push_str("C,")
             exp_push_fixed4_fast(mut out, ap_w[ai], dig3)
+            out.push_str("*%\n")
+        } else if ap_kind[ai] == 2 {
+            out.push_str("O,")
+            exp_push_fixed4_fast(mut out, ap_w[ai], dig3)
+            out.push_str("X")
+            exp_push_fixed4_fast(mut out, ap_h[ai], dig3)
             out.push_str("*%\n")
         } else {
             out.push_str("R,")
@@ -450,10 +572,11 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
 
     out.push_str("G01*\n")
 
+    // Copper zones (P0-24): NEVER export keepout/rule areas and NEVER dump raw unfilled outlines!
     let mut zi: i64 = 0
     while zi < zone_cnt {
-        let nf: i64 = board.zones[zi].fill_layer_masks.len().to_i64()
-        if nf > 0 {
+        if !board.zones[zi].is_keepout {
+            let nf: i64 = board.zones[zi].fill_layer_masks.len().to_i64()
             let mut fi: i64 = 0
             while fi < nf {
                 if (board.zones[zi].fill_layer_masks[fi] & layer_mask) != 0u64 {
@@ -475,23 +598,138 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
                 }
                 fi += 1
             }
-        } else if (board.zones[zi].layer_mask & layer_mask) != 0u64 && zone_export_poly_count(board.zones[zi]) > 0 {
-            let pcnt: i64 = board.zones[zi].pts_x.len().to_i64()
-            if pcnt >= 3 && board.zones[zi].pts_y.len().to_i64() == pcnt {
-                out.push_str("G36*\n")
-                let z0x: f64 = board.zones[zi].pts_x[0]
-                let z0y: f64 = board.zones[zi].pts_y[0]
-                exp_push_gerber_xy(mut out, z0x, z0y, "D02*\n", dig3)
-                let mut k: i64 = 1
-                while k < pcnt {
-                    exp_push_gerber_xy(mut out, board.zones[zi].pts_x[k], board.zones[zi].pts_y[k], "D01*\n", dig3)
-                    k += 1
-                }
-                exp_push_gerber_xy(mut out, z0x, z0y, "D01*\n", dig3)
-                out.push_str("G37*\n")
-            }
         }
         zi += 1
+    }
+
+    // RoundRect (unrotated or rotated) and arbitrarily rotated Oval/Rect pads emitted as exact G36/G37 regions
+    let rpad_cnt: i64 = rot_pad_idx.len().to_i64()
+    let mut rpi: i64 = 0
+    let pi_val: f64 = 3.141592653589793
+    let half_pi: f64 = 1.5707963267948966
+    while rpi < rpad_cnt {
+        let idx = rot_pad_idx[rpi]
+        let px = pads_v[idx].x; let py = pads_v[idx].y
+        let sx = if pads_v[idx].sx > 0.0 { pads_v[idx].sx } else { 0.5 }
+        let sy = if pads_v[idx].sy > 0.0 { pads_v[idx].sy } else { 0.5 }
+        let hx = 0.5 * sx
+        let hy = 0.5 * sy
+        let pshape = pads_v[idx].pad_shape
+        let prot = pads_v[idx].rot
+        let mut ca = 1.0
+        let mut sa = 0.0
+        if prot.abs() > 1.0e-5 {
+            let rad = prot.to_radians()
+            ca = rad.cos(); sa = rad.sin()
+        }
+        out.push_str("G36*\n")
+        if pshape == PAD_SHAPE_ROUNDRECT {
+            let rr = if pads_v[idx].roundrect_rratio < 0.0 { 0.0 } else if pads_v[idx].roundrect_rratio > 0.5 { 0.5 } else { pads_v[idx].roundrect_rratio }
+            let cr = rr * (if sx < sy { sx } else { sy })
+            let ix = if hx > cr { hx - cr } else { 0.0 }
+            let iy = if hy > cr { hy - cr } else { 0.0 }
+            let segs: i64 = 8
+            let mut first_wx = 0.0
+            let mut first_wy = 0.0
+            let mut started = false
+            // 4 quarter-circle corner arcs: (+ix,+iy)[0..pi/2], (-ix,+iy)[pi/2..pi], (-ix,-iy)[pi..3pi/2], (+ix,-iy)[3pi/2..2pi]
+            let mut ci: i64 = 0
+            while ci < 4 {
+                let ccx = if ci == 0 || ci == 3 { ix } else { 0.0 - ix }
+                let ccy = if ci == 0 || ci == 1 { iy } else { 0.0 - iy }
+                let a0 = (ci.to_f64()) * half_pi
+                let mut k: i64 = 0
+                while k <= segs {
+                    let ang = a0 + half_pi * (k.to_f64() / segs.to_f64())
+                    let lx = ccx + cr * ang.cos()
+                    let ly = ccy + cr * ang.sin()
+                    let wx = px + lx * ca + ly * sa
+                    let wy = py - lx * sa + ly * ca
+                    if !started {
+                        first_wx = wx; first_wy = wy; started = true
+                        exp_push_gerber_xy(mut out, wx, wy, "D02*\n", dig3)
+                    } else {
+                        exp_push_gerber_xy(mut out, wx, wy, "D01*\n", dig3)
+                    }
+                    k += 1
+                }
+                ci += 1
+            }
+            exp_push_gerber_xy(mut out, first_wx, first_wy, "D01*\n", dig3)
+        } else if pshape == PAD_SHAPE_OVAL {
+            let segs: i64 = 16
+            let mut first_wx = 0.0
+            let mut first_wy = 0.0
+            let mut started = false
+            if hx >= hy {
+                let r = hy
+                let hl = hx - hy
+                // Right semicircle (+hl, 0) from -pi/2 to +pi/2, then left semicircle (-hl, 0) from +pi/2 to 3pi/2
+                let mut half_i: i64 = 0
+                while half_i < 2 {
+                    let ccx = if half_i == 0 { hl } else { 0.0 - hl }
+                    let a0 = if half_i == 0 { 0.0 - half_pi } else { half_pi }
+                    let mut k: i64 = 0
+                    while k <= segs {
+                        let ang = a0 + pi_val * (k.to_f64() / segs.to_f64())
+                        let lx = ccx + r * ang.cos()
+                        let ly = r * ang.sin()
+                        let wx = px + lx * ca + ly * sa
+                        let wy = py - lx * sa + ly * ca
+                        if !started {
+                            first_wx = wx; first_wy = wy; started = true
+                            exp_push_gerber_xy(mut out, wx, wy, "D02*\n", dig3)
+                        } else {
+                            exp_push_gerber_xy(mut out, wx, wy, "D01*\n", dig3)
+                        }
+                        k += 1
+                    }
+                    half_i += 1
+                }
+            } else {
+                let r = hx
+                let hl = hy - hx
+                // Bottom semicircle (0, +hl) from 0 to pi, then top semicircle (0, -hl) from pi to 2pi
+                let mut half_i: i64 = 0
+                while half_i < 2 {
+                    let ccy = if half_i == 0 { hl } else { 0.0 - hl }
+                    let a0 = if half_i == 0 { 0.0 } else { pi_val }
+                    let mut k: i64 = 0
+                    while k <= segs {
+                        let ang = a0 + pi_val * (k.to_f64() / segs.to_f64())
+                        let lx = r * ang.cos()
+                        let ly = ccy + r * ang.sin()
+                        let wx = px + lx * ca + ly * sa
+                        let wy = py - lx * sa + ly * ca
+                        if !started {
+                            first_wx = wx; first_wy = wy; started = true
+                            exp_push_gerber_xy(mut out, wx, wy, "D02*\n", dig3)
+                        } else {
+                            exp_push_gerber_xy(mut out, wx, wy, "D01*\n", dig3)
+                        }
+                        k += 1
+                    }
+                    half_i += 1
+                }
+            }
+            exp_push_gerber_xy(mut out, first_wx, first_wy, "D01*\n", dig3)
+        } else {
+            let c0x = px + (0.0 - hx) * ca + (0.0 - hy) * sa
+            let c0y = py - (0.0 - hx) * sa + (0.0 - hy) * ca
+            let c1x = px + hx * ca + (0.0 - hy) * sa
+            let c1y = py - hx * sa + (0.0 - hy) * ca
+            let c2x = px + hx * ca + hy * sa
+            let c2y = py - hx * sa + hy * ca
+            let c3x = px + (0.0 - hx) * ca + hy * sa
+            let c3y = py - (0.0 - hx) * sa + hy * ca
+            exp_push_gerber_xy(mut out, c0x, c0y, "D02*\n", dig3)
+            exp_push_gerber_xy(mut out, c1x, c1y, "D01*\n", dig3)
+            exp_push_gerber_xy(mut out, c2x, c2y, "D01*\n", dig3)
+            exp_push_gerber_xy(mut out, c3x, c3y, "D01*\n", dig3)
+            exp_push_gerber_xy(mut out, c0x, c0y, "D01*\n", dig3)
+        }
+        out.push_str("G37*\n")
+        rpi += 1
     }
 
     let mt_idx_v: view Vec<i64> = view match_track_idx
@@ -511,6 +749,78 @@ pub fn export_gerber_layer(board: PcbBoard, layer_mask: u64, layer_name: str) ->
         exp_push_gerber_xy(mut out, tracks_v[idx].x1, tracks_v[idx].y1, "D02*\n", dig3)
         exp_push_gerber_xy(mut out, tracks_v[idx].x2, tracks_v[idx].y2, "D01*\n", dig3)
         mti += 1
+    }
+
+    // Routed copper `(arc ...)` via RS-274X multi-quadrant G75* + G02*/G03*
+    let ma_idx_v: view Vec<i64> = view match_arc_idx
+    let ma_ap_v: view Vec<i64> = view match_arc_ap
+    let ma_cnt: i64 = match_arc_idx.len().to_i64()
+    if ma_cnt > 0 {
+        out.push_str("G75*\n")
+        let mut mai: i64 = 0
+        while mai < ma_cnt {
+            let dc: i64 = ma_ap_v[mai]
+            if dc != active_ap {
+                out.push_str("D")
+                exp_push_u64_fast(mut out, dc, dig3)
+                out.push_str("*\n")
+                active_ap = dc
+            }
+            let idx: i64 = ma_idx_v[mai]
+            let a = arcs_v[idx]
+            exp_push_gerber_xy(mut out, a.x1, a.y1, "D02*\n", dig3)
+            if a.radius > 1.0e-6 {
+                out.push_str(if a.is_cw { "G02*\n" } else { "G03*\n" })
+                let i_off = a.cx - a.x1
+                let j_off = a.y1 - a.cy
+                exp_push_gerber_arc_ij(mut out, a.x2, a.y2, i_off, j_off, dig3)
+                out.push_str("G01*\n")
+            } else {
+                out.push_str("G01*\n")
+                exp_push_gerber_xy(mut out, a.xm, a.ym, "D01*\n", dig3)
+                exp_push_gerber_xy(mut out, a.x2, a.y2, "D01*\n", dig3)
+            }
+            mai += 1
+        }
+    }
+
+    // Edge.Cuts profile primitives if exporting Edge.Cuts layer
+    if edge_ap >= 0 {
+        if edge_ap != active_ap {
+            out.push_str("D")
+            exp_push_u64_fast(mut out, edge_ap, dig3)
+            out.push_str("*\n")
+            active_ap = edge_ap
+        }
+        let nec = board.edge_cuts.len().to_i64()
+        let mut ei: i64 = 0
+        while ei < nec {
+            let ep = board.edge_cuts[ei]
+            if ep.kind == 0 {
+                exp_push_gerber_xy(mut out, ep.x1, ep.y1, "D02*\n", dig3)
+                exp_push_gerber_xy(mut out, ep.x2, ep.y2, "D01*\n", dig3)
+            } else if ep.kind == 1 {
+                exp_push_gerber_xy(mut out, ep.x1, ep.y1, "D02*\n", dig3)
+                exp_push_gerber_xy(mut out, ep.x2, ep.y1, "D01*\n", dig3)
+                exp_push_gerber_xy(mut out, ep.x2, ep.y2, "D01*\n", dig3)
+                exp_push_gerber_xy(mut out, ep.x1, ep.y2, "D01*\n", dig3)
+                exp_push_gerber_xy(mut out, ep.x1, ep.y1, "D01*\n", dig3)
+            } else {
+                let mut exs: Vec<f64> = Vec.with_capacity(32)
+                let mut eys: Vec<f64> = Vec.with_capacity(32)
+                tessellate_arc_3pt(ep.x1, ep.y1, ep.xm, ep.ym, ep.x2, ep.y2, mut exs, mut eys)
+                let np = exs.len().to_i64()
+                if np >= 2 {
+                    exp_push_gerber_xy(mut out, exs[0], eys[0], "D02*\n", dig3)
+                    let mut k: i64 = 1
+                    while k < np {
+                        exp_push_gerber_xy(mut out, exs[k], eys[k], "D01*\n", dig3)
+                        k += 1
+                    }
+                }
+            }
+            ei += 1
+        }
     }
 
     let mv_idx_v: view Vec<i64> = view match_via_idx
@@ -593,8 +903,11 @@ pub fn export_excellon_drill(board: PcbBoard) -> str {
     let mut tool_counts: Vec<i64> = Vec.with_capacity(16)
 
     let mut hit_tool: Vec<i64> = Vec.with_capacity(via_cnt + 16)
+    let mut hit_is_slot: Vec<i64> = Vec.with_capacity(via_cnt + 16)
     let mut hit_x: Vec<f64> = Vec.with_capacity(via_cnt + 16)
     let mut hit_y: Vec<f64> = Vec.with_capacity(via_cnt + 16)
+    let mut hit_x2: Vec<f64> = Vec.with_capacity(via_cnt + 16)
+    let mut hit_y2: Vec<f64> = Vec.with_capacity(via_cnt + 16)
 
     let mut vi: i64 = 0
     while vi < via_cnt {
@@ -611,30 +924,72 @@ pub fn export_excellon_drill(board: PcbBoard) -> str {
             }
             tool_counts.set(tidx, tool_counts[tidx] + 1)
             hit_tool.push(tidx)
+            hit_is_slot.push(0)
             hit_x.push(vias_v[vi].x)
             hit_y.push(vias_v[vi].y)
+            hit_x2.push(vias_v[vi].x)
+            hit_y2.push(vias_v[vi].y)
         }
         vi += 1
     }
 
     let mut pi: i64 = 0
     while pi < pad_cnt {
-        let d: f64 = pads_v[pi].drill
+        let d1: f64 = pads_v[pi].drill
         let pkind: i64 = pads_v[pi].pad_kind
-        if d > 0.0 && pkind != 0 {
-            let mut q: i64 = (d * 1000.0).round().to_i64()
+        if d1 > 0.0 && pkind != 0 {
+            let d2: f64 = if pads_v[pi].drill_is_oval && pads_v[pi].drill_y > 0.0 {
+                pads_v[pi].drill_y
+            } else {
+                d1
+            }
+            let is_slot: bool = pads_v[pi].drill_is_oval && (d1 - d2).abs() > 1.0e-5
+            let tool_d: f64 = if d1 < d2 { d1 } else { d2 }
+            let mut q: i64 = (tool_d * 1000.0).round().to_i64()
             if q < 1 { q = 1 }
             let mut tidx: i64 = tool_map.get_or(q, -1)
             if tidx < 0 {
                 tidx = tool_diams.len().to_i64()
                 let _ = tool_map.insert(q, tidx)
-                tool_diams.push(d)
+                tool_diams.push(tool_d)
                 tool_counts.push(0)
             }
             tool_counts.set(tidx, tool_counts[tidx] + 1)
             hit_tool.push(tidx)
-            hit_x.push(pads_v[pi].x)
-            hit_y.push(pads_v[pi].y)
+
+            let prot = pads_v[pi].rot
+            let mut ca = 1.0
+            let mut sa = 0.0
+            if prot != 0.0 {
+                let rad = prot.to_radians()
+                ca = rad.cos(); sa = rad.sin()
+            }
+            // Note: pcb.stone already rotated drill_off_x/drill_off_y into board world space
+            let cx = pads_v[pi].x + pads_v[pi].drill_off_x
+            let cy = pads_v[pi].y + pads_v[pi].drill_off_y
+
+            if is_slot {
+                let major: f64 = if d1 > d2 { d1 } else { d2 }
+                let half_len: f64 = 0.5 * (major - tool_d)
+                let mut lx1 = 0.0; let mut ly1 = 0.0
+                let mut lx2 = 0.0; let mut ly2 = 0.0
+                if d1 >= d2 {
+                    lx1 = 0.0 - half_len; lx2 = half_len
+                } else {
+                    ly1 = 0.0 - half_len; ly2 = half_len
+                }
+                hit_is_slot.push(1)
+                hit_x.push(cx + lx1 * ca + ly1 * sa)
+                hit_y.push(cy - lx1 * sa + ly1 * ca)
+                hit_x2.push(cx + lx2 * ca + ly2 * sa)
+                hit_y2.push(cy - lx2 * sa + ly2 * ca)
+            } else {
+                hit_is_slot.push(0)
+                hit_x.push(cx)
+                hit_y.push(cy)
+                hit_x2.push(cx)
+                hit_y2.push(cy)
+            }
         }
         pi += 1
     }
@@ -685,8 +1040,11 @@ pub fn export_excellon_drill(board: PcbBoard) -> str {
     out.push_str("%\nG90\nG05\n")
 
     let grouped_v: view Vec<i64> = view grouped_idx
+    let hit_slot_v: view Vec<i64> = view hit_is_slot
     let hit_x_v: view Vec<f64> = view hit_x
     let hit_y_v: view Vec<f64> = view hit_y
+    let hit_x2_v: view Vec<f64> = view hit_x2
+    let hit_y2_v: view Vec<f64> = view hit_y2
     ti = 0
     while ti < num_tools {
         let s: i64 = offsets[ti]
@@ -698,11 +1056,25 @@ pub fn export_excellon_drill(board: PcbBoard) -> str {
             let mut k: i64 = s
             while k < e {
                 let idx: i64 = grouped_v[k]
-                out.push_str("X")
-                exp_push_fixed3_fast(mut out, hit_x_v[idx], dig3, dot3)
-                out.push_str("Y")
-                exp_push_fixed3_fast(mut out, hit_y_v[idx], dig3, dot3)
-                out.push_str("\n")
+                if hit_slot_v[idx] != 0 {
+                    // Routed oblong slot (`G85`) with negated Y matching KiCad 10 convention
+                    out.push_str("X")
+                    exp_push_fixed3_fast(mut out, hit_x_v[idx], dig3, dot3)
+                    out.push_str("Y")
+                    exp_push_fixed3_fast(mut out, 0.0 - hit_y_v[idx], dig3, dot3)
+                    out.push_str("G85X")
+                    exp_push_fixed3_fast(mut out, hit_x2_v[idx], dig3, dot3)
+                    out.push_str("Y")
+                    exp_push_fixed3_fast(mut out, 0.0 - hit_y2_v[idx], dig3, dot3)
+                    out.push_str("\n")
+                } else {
+                    // Round drill hit with negated Y matching KiCad 10 convention
+                    out.push_str("X")
+                    exp_push_fixed3_fast(mut out, hit_x_v[idx], dig3, dot3)
+                    out.push_str("Y")
+                    exp_push_fixed3_fast(mut out, 0.0 - hit_y_v[idx], dig3, dot3)
+                    out.push_str("\n")
+                }
                 k += 1
             }
         }
@@ -847,7 +1219,9 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
     let mut in2_idx: Vec<i64> = Vec.with_capacity(if en_in2 { track_cnt / 4 + 8 } else { 0 })
     let mut in1_idx: Vec<i64> = Vec.with_capacity(if en_in1 { track_cnt / 4 + 8 } else { 0 })
     let mut f_idx: Vec<i64> = Vec.with_capacity(if en_f { track_cnt / 4 + 16 } else { 0 })
+    let mut inner_hi_idx: Vec<i64> = Vec.new()
     let mut edge_idx: Vec<i64> = Vec.new()
+    let hi_inner_mask: u64 = LAYER_INNER_CU & (0u64 - 1u64 - (LAYER_IN1_CU | LAYER_IN2_CU | LAYER_IN3_CU | LAYER_IN4_CU))
 
     let mut i: i64 = 0
     while i < track_cnt {
@@ -880,6 +1254,7 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
             if en_in2 && (lm & LAYER_IN2_CU) != 0u64 { in2_idx.push(i) }
             if en_in3 && (lm & LAYER_IN3_CU) != 0u64 { in3_idx.push(i) }
             if en_in4 && (lm & LAYER_IN4_CU) != 0u64 { in4_idx.push(i) }
+            if (lm & hi_inner_mask & eff_mask) != 0u64 { inner_hi_idx.push(i) }
             if en_edge && (lm & LAYER_EDGE_CUTS) != 0u64 { edge_idx.push(i) }
         }
         i += 1
@@ -981,6 +1356,44 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
         i += 1
     }
 
+    // Include Edge.Cuts primitives and copper arcs in SVG viewBox bounds
+    let n_ec_b: i64 = board.edge_cuts.len().to_i64()
+    i = 0
+    while i < n_ec_b {
+        let ep = board.edge_cuts[i]
+        let ex0 = if ep.x1 < ep.x2 { ep.x1 } else { ep.x2 }
+        let ex1 = if ep.x1 > ep.x2 { ep.x1 } else { ep.x2 }
+        let ey0 = if ep.y1 < ep.y2 { ep.y1 } else { ep.y2 }
+        let ey1 = if ep.y1 > ep.y2 { ep.y1 } else { ep.y2 }
+        if !has_bounds {
+            min_x = ex0; max_x = ex1; min_y = ey0; max_y = ey1; has_bounds = true
+        } else {
+            if ex0 < min_x { min_x = ex0 }
+            if ex1 > max_x { max_x = ex1 }
+            if ey0 < min_y { min_y = ey0 }
+            if ey1 > max_y { max_y = ey1 }
+        }
+        i += 1
+    }
+    let n_arcs_svg: i64 = board.arcs.len().to_i64()
+    i = 0
+    while i < n_arcs_svg {
+        let a = board.arcs[i]
+        let ax0 = if a.x1 < a.x2 { if a.x1 < a.xm { a.x1 } else { a.xm } } else { if a.x2 < a.xm { a.x2 } else { a.xm } }
+        let ax1 = if a.x1 > a.x2 { if a.x1 > a.xm { a.x1 } else { a.xm } } else { if a.x2 > a.xm { a.x2 } else { a.xm } }
+        let ay0 = if a.y1 < a.y2 { if a.y1 < a.ym { a.y1 } else { a.ym } } else { if a.y2 < a.ym { a.y2 } else { a.ym } }
+        let ay1 = if a.y1 > a.y2 { if a.y1 > a.ym { a.y1 } else { a.ym } } else { if a.y2 > a.ym { a.y2 } else { a.ym } }
+        if !has_bounds {
+            min_x = ax0; max_x = ax1; min_y = ay0; max_y = ay1; has_bounds = true
+        } else {
+            if ax0 < min_x { min_x = ax0 }
+            if ax1 > max_x { max_x = ax1 }
+            if ay0 < min_y { min_y = ay0 }
+            if ay1 > max_y { max_y = ay1 }
+        }
+        i += 1
+    }
+
     let pad_margin: f64 = 5.0
     let vx: f64 = min_x - pad_margin
     let vy: f64 = min_y - pad_margin
@@ -1011,12 +1424,12 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
     exp_push_fixed3_fast(mut out, vh, dig3, dot3)
     out.push_str("\" fill=\"#0d1b1e\"/>\n")
 
-    // Copper zones (real filled polygons when present, else zone outline fills)
+    // Copper zones (ONLY real filled copper polygons — never keepout areas as copper!)
     out.push_str("  <g id=\"zones\">\n")
     i = 0
     while i < zone_cnt {
-        let nf: i64 = board.zones[i].fill_layer_masks.len().to_i64()
-        if nf > 0 {
+        if !board.zones[i].is_keepout {
+            let nf: i64 = board.zones[i].fill_layer_masks.len().to_i64()
             let mut fi: i64 = 0
             while fi < nf {
                 let fm: u64 = board.zones[i].fill_layer_masks[fi]
@@ -1042,28 +1455,6 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
                     }
                 }
                 fi += 1
-            }
-        } else {
-            let zm: u64 = board.zones[i].layer_mask
-            if all_layers || (zm & eff_mask) != 0u64 {
-                let pcnt: i64 = board.zones[i].pts_x.len().to_i64()
-                if pcnt >= 3 && board.zones[i].pts_y.len().to_i64() == pcnt {
-                    let zcol = svg_layer_color(zm)
-                    out.push_str("    <polygon points=\"")
-                    let mut k: i64 = 0
-                    while k < pcnt {
-                        if k > 0 { out.push_str(" ") }
-                        exp_push_fixed3_fast(mut out, board.zones[i].pts_x[k], dig3, dot3)
-                        out.push_str(",")
-                        exp_push_fixed3_fast(mut out, board.zones[i].pts_y[k], dig3, dot3)
-                        k += 1
-                    }
-                    out.push_str("\" fill=\"")
-                    out.push_str(zcol)
-                    out.push_str("\" fill-opacity=\"0.22\" stroke=\"")
-                    out.push_str(zcol)
-                    out.push_str("\" stroke-width=\"0.08\" stroke-opacity=\"0.55\"/>\n")
-                }
             }
         }
         i += 1
@@ -1220,6 +1611,48 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
         }
     }
 
+    // Inner copper layers In5.Cu..In30.Cu (when present)
+    if !inner_hi_idx.is_empty() {
+        exp_append_svg_layer_header(mut out, "layer-Inner_Cu", "#22d3ee")
+        let v: view Vec<i64> = view inner_hi_idx
+        out.push_str(exp_format_svg_tracks_slice(tracks_v, v, 0, inner_hi_idx.len().to_i64(), dig3, dot3))
+        out.push_str("  </g>\n")
+    }
+
+    // Routed copper arcs
+    if n_arcs_svg > 0 {
+        out.push_str("  <g id=\"arcs\" fill=\"none\" stroke-linecap=\"round\">\n")
+        let mut txs: Vec<f64> = Vec.with_capacity(64)
+        let mut tys: Vec<f64> = Vec.with_capacity(64)
+        i = 0
+        while i < n_arcs_svg {
+            let a = board.arcs[i]
+            if all_layers || (a.layer_mask & eff_mask) != 0u64 {
+                txs.clear(); tys.clear()
+                tessellate_arc_3pt(a.x1, a.y1, a.xm, a.ym, a.x2, a.y2, mut txs, mut tys)
+                let np = txs.len().to_i64()
+                if np >= 2 {
+                    out.push_str("    <polyline points=\"")
+                    let mut k: i64 = 0
+                    while k < np {
+                        if k > 0 { out.push_str(" ") }
+                        exp_push_fixed3_fast(mut out, txs[k], dig3, dot3)
+                        out.push_str(",")
+                        exp_push_fixed3_fast(mut out, tys[k], dig3, dot3)
+                        k += 1
+                    }
+                    out.push_str("\" stroke=\"")
+                    out.push_str(svg_layer_color(a.layer_mask))
+                    out.push_str("\" stroke-width=\"")
+                    exp_push_fixed3_fast(mut out, if a.width > 0.0 { a.width } else { 0.15 }, dig3, dot3)
+                    out.push_str("\"/>\n")
+                }
+            }
+            i += 1
+        }
+        out.push_str("  </g>\n")
+    }
+
     // Gold pads (`#f59e0b`) + thru-hole drill cutouts
     out.push_str("  <g id=\"pads\">\n")
     i = 0
@@ -1325,24 +1758,62 @@ pub fn export_pcb_svg_layers(board: PcbBoard, layer_filter: u64) -> str {
         out.push_str("  </g>\n")
     }
 
-    // Board outline (`Edge.Cuts`) when explicitly requested via `--layers`
-    if !all_layers && en_edge {
+    // Board outline (`Edge.Cuts`) — emit ONLY actual parsed Edge.Cuts primitives (never fabricate 100x100!)
+    if en_edge && (!board.edge_cuts.is_empty() || !edge_idx.is_empty()) {
+        out.push_str("  <g id=\"layer-Edge_Cuts\" fill=\"none\" stroke=\"#f8fafc\" stroke-width=\"0.15\" stroke-linecap=\"round\">\n")
         if !edge_idx.is_empty() {
-            exp_append_svg_layer_header(mut out, "layer-Edge_Cuts", "#f8fafc")
             let ev: view Vec<i64> = view edge_idx
             out.push_str(exp_format_svg_tracks_slice(tracks_v, ev, 0, edge_idx.len().to_i64(), dig3, dot3))
-            out.push_str("  </g>\n")
-        } else {
-            out.push_str("  <g id=\"layer-Edge_Cuts\" fill=\"none\" stroke=\"#f8fafc\" stroke-width=\"0.15\">\n    <rect x=\"")
-            exp_push_fixed3_fast(mut out, min_x, dig3, dot3)
-            out.push_str("\" y=\"")
-            exp_push_fixed3_fast(mut out, min_y, dig3, dot3)
-            out.push_str("\" width=\"")
-            exp_push_fixed3_fast(mut out, if max_x > min_x { max_x - min_x } else { 10.0 }, dig3, dot3)
-            out.push_str("\" height=\"")
-            exp_push_fixed3_fast(mut out, if max_y > min_y { max_y - min_y } else { 10.0 }, dig3, dot3)
-            out.push_str("\"/>\n  </g>\n")
         }
+        let nec = board.edge_cuts.len().to_i64()
+        let mut ei: i64 = 0
+        while ei < nec {
+            let ep = board.edge_cuts[ei]
+            if ep.kind == 0 {
+                out.push_str("    <line x1=\"")
+                exp_push_fixed3_fast(mut out, ep.x1, dig3, dot3)
+                out.push_str("\" y1=\"")
+                exp_push_fixed3_fast(mut out, ep.y1, dig3, dot3)
+                out.push_str("\" x2=\"")
+                exp_push_fixed3_fast(mut out, ep.x2, dig3, dot3)
+                out.push_str("\" y2=\"")
+                exp_push_fixed3_fast(mut out, ep.y2, dig3, dot3)
+                out.push_str("\"/>\n")
+            } else if ep.kind == 1 {
+                let rx0 = if ep.x1 < ep.x2 { ep.x1 } else { ep.x2 }
+                let ry0 = if ep.y1 < ep.y2 { ep.y1 } else { ep.y2 }
+                let rw = (ep.x2 - ep.x1).abs()
+                let rh = (ep.y2 - ep.y1).abs()
+                out.push_str("    <rect x=\"")
+                exp_push_fixed3_fast(mut out, rx0, dig3, dot3)
+                out.push_str("\" y=\"")
+                exp_push_fixed3_fast(mut out, ry0, dig3, dot3)
+                out.push_str("\" width=\"")
+                exp_push_fixed3_fast(mut out, rw, dig3, dot3)
+                out.push_str("\" height=\"")
+                exp_push_fixed3_fast(mut out, rh, dig3, dot3)
+                out.push_str("\"/>\n")
+            } else {
+                let mut exs: Vec<f64> = Vec.with_capacity(32)
+                let mut eys: Vec<f64> = Vec.with_capacity(32)
+                tessellate_arc_3pt(ep.x1, ep.y1, ep.xm, ep.ym, ep.x2, ep.y2, mut exs, mut eys)
+                let np = exs.len().to_i64()
+                if np >= 2 {
+                    out.push_str("    <polyline points=\"")
+                    let mut k: i64 = 0
+                    while k < np {
+                        if k > 0 { out.push_str(" ") }
+                        exp_push_fixed3_fast(mut out, exs[k], dig3, dot3)
+                        out.push_str(",")
+                        exp_push_fixed3_fast(mut out, eys[k], dig3, dot3)
+                        k += 1
+                    }
+                    out.push_str("\"/>\n")
+                }
+            }
+            ei += 1
+        }
+        out.push_str("  </g>\n")
     }
 
     out.push_str("</svg>\n")
@@ -1376,8 +1847,10 @@ test "export gerber, excellon drill, and svg outputs are well-formed" {
     src.push_str("    (pad \"1\" smd rect (at -0.8 0) (size 0.9 0.8) (layers \"F.Cu\") (net 1 \"GND\"))\n")
     src.push_str("    (pad \"2\" thru_hole circle (at 0.8 0) (size 1.2 1.2) (drill 0.6) (layers \"*.Cu\") (net 1 \"GND\"))\n")
     src.push_str("  )\n")
+    src.push_str("  (gr_rect (start 0 0) (end 50 40) (layer \"Edge.Cuts\"))\n")
     src.push_str("  (zone (net 1) (layer \"B.Cu\") (min_thickness 0.2)\n")
     src.push_str("    (polygon (pts (xy 0 0) (xy 50 0) (xy 50 40) (xy 0 40)))\n")
+    src.push_str("    (filled_polygon (layer \"B.Cu\") (pts (xy 0 0) (xy 50 0) (xy 50 40) (xy 0 40)))\n")
     src.push_str("  )\n")
     src.push_str(")")
 
@@ -1393,9 +1866,10 @@ test "export gerber, excellon drill, and svg outputs are well-formed" {
             assert g_f.contains("%LPD*%")
             assert g_f.contains("%ADD10C,0.2500*%")
             assert g_f.contains("G01*")
-            assert g_f.contains("X10000000Y20000000D02*")
-            assert g_f.contains("X30000000Y20000000D01*")
-            assert g_f.contains("X30000000Y20000000D03*")
+            // Negated Y matches KiCad 10.0.9 manufacturing Gerber convention!
+            assert g_f.contains("X10000000Y-20000000D02*")
+            assert g_f.contains("X30000000Y-20000000D01*")
+            assert g_f.contains("X30000000Y-20000000D03*")
             assert g_f.contains("M02*")
 
             let g_b = export_gerber_layer(board, LAYER_B_CU, "B.Cu")
@@ -1412,7 +1886,7 @@ test "export gerber, excellon drill, and svg outputs are well-formed" {
             assert drl.contains("T2C0.600")
             assert drl.contains("G90")
             assert drl.contains("G05")
-            assert drl.contains("X30.000Y20.000")
+            assert drl.contains("X30.000Y-20.000")
             assert drl.contains("T0")
             assert drl.contains("M30")
 
@@ -1435,4 +1909,36 @@ test "export gerber, excellon drill, and svg outputs are well-formed" {
         Result.Err(_) => {}
     }
     assert ok
+}
+
+test "export excludes keepout copper, emits circular SMD aperture, copper arc G02, L4 Bot 4-layer, and G85 oval slots" {
+    let mut src = "(kicad_pcb (version 20241229)\n"
+    src.push_str("  (layers (0 \"F.Cu\" signal) (1 \"In1.Cu\" signal) (2 \"In2.Cu\" signal) (31 \"B.Cu\" signal))\n")
+    src.push_str("  (net 0 \"\") (net 1 \"A\")\n")
+    src.push_str("  (arc (start 10 10) (mid 15 5) (end 20 10) (width 0.25) (layer \"F.Cu\") (net 1))\n")
+    src.push_str("  (footprint \"T:F\" (layer \"F.Cu\") (at 30 10 0) (property \"Reference\" \"J1\")\n")
+    src.push_str("    (pad \"1\" smd circle (at 0 0) (size 1.0 1.0) (layers \"F.Cu\") (net 1 \"A\"))\n")
+    src.push_str("    (pad \"2\" thru_hole oval (at 5 0) (size 2.0 3.0) (drill oval 0.8 1.6) (layers \"*.Cu\") (net 1 \"A\"))\n")
+    src.push_str("  )\n")
+    src.push_str("  (zone (net 0) (layer \"F.Cu\")\n")
+    src.push_str("    (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))\n")
+    src.push_str("    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))\n")
+    src.push_str("  )\n")
+    src.push_str(")\n")
+    let board = parse_kicad_pcb(src).unwrap()
+
+    let gf = export_gerber_layer(board, LAYER_F_CU, "F.Cu")
+    assert !gf.contains("G36*")
+    assert !gf.contains("G37*")
+    assert gf.contains("C,1.0000*%")
+    assert gf.contains("G75*")
+    assert gf.contains("G02*")
+
+    let gb = export_gerber_layer(board, LAYER_B_CU, "B.Cu")
+    assert gb.contains("%TF.FileFunction,Copper,L4,Bot*%")
+
+    let drl = export_excellon_drill(board)
+    assert drl.contains("T1C0.800")
+    assert drl.contains("G85")
+    assert drl.contains("Y-10.400") || drl.contains("Y-9.600")
 }

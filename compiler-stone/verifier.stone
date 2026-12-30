@@ -1,0 +1,1164 @@
+/// Stone Compiler Bounded BFS Formal Model Verifier (`compiler-stone/verifier.stone`)
+///
+/// Section 6c: Exhaustive breadth-first state-space explorer for `verify "..." { ... }`
+/// models with shortest counterexample trace generation.
+
+use ast
+use parser
+use typeck
+
+// ============================================================================
+// Section 6c: Bounded BFS Formal Model Verifier (`verify "..." { ... }`)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct VerifyVal {
+    pub kind: i64,
+    pub ival: i64,
+    pub bval: bool,
+    pub sval: str,
+    pub is_unsigned: bool,
+    pub bits: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct VerifyEvalCtx {
+    pub names: Vec<str>,
+    pub vals: Vec<VerifyVal>,
+    pub tys: Vec<str>,
+    pub scope_marks: Vec<i64>,
+    pub const_names: Vec<str>,
+    pub const_vals: Vec<VerifyVal>,
+    pub read_only: bool,
+    pub state_count: i64,
+    pub loop_ctrl: i64,
+    pub loop_depth: i64,
+    pub ok: bool,
+    pub error: str,
+    pub steps: i64,
+}
+
+@derive(Clone, Eq, Show)
+pub struct VerifyInvCheck {
+    pub violated_idx: i64,
+    pub eval_err: str,
+}
+
+@sanctuary
+pub fn ve_mask_int(v: i64, ty: str) -> i64 {
+    let t = norm_type(ty)
+    if t == "u8" { return v & 255 }
+    if t == "u16" { return v & 65535 }
+    if t == "u32" { return v & 4294967295 }
+    if t == "i8" { return (v << 56) >> 56 }
+    if t == "i16" { return (v << 48) >> 48 }
+    if t == "i32" { return (v << 32) >> 32 }
+    v
+}
+
+@sanctuary
+pub fn ve_mask_int_bits(v: i64, is_u: bool, bits: i64) -> i64 {
+    if is_u {
+        if bits == 8 { return v & 255 }
+        if bits == 16 { return v & 65535 }
+        if bits == 32 { return v & 4294967295 }
+        return v
+    }
+    if bits == 8 { return (v << 56) >> 56 }
+    if bits == 16 { return (v << 48) >> 48 }
+    if bits == 32 { return (v << 32) >> 32 }
+    v
+}
+
+@sanctuary
+pub fn vv_unit() -> VerifyVal {
+    VerifyVal { kind: 0, ival: 0, bval: false, sval: "", is_unsigned: false, bits: 64 }
+}
+
+@sanctuary
+pub fn vv_int(v: i64) -> VerifyVal {
+    VerifyVal { kind: 1, ival: v, bval: false, sval: "", is_unsigned: false, bits: 64 }
+}
+
+@sanctuary
+pub fn vv_int_typed(v: i64, is_u: bool, bits: i64) -> VerifyVal {
+    let eb = if bits > 0 { bits } else { 64 }
+    VerifyVal { kind: 1, ival: ve_mask_int_bits(v, is_u, eb), bval: false, sval: "", is_unsigned: is_u, bits: eb }
+}
+
+@sanctuary
+pub fn vv_int_for_ty(v: i64, ty: str) -> VerifyVal {
+    let t = norm_type(ty)
+    if is_int_type(t) {
+        let is_u = is_unsigned_type_name(t)
+        let bits = int_type_bits_name(t)
+        return vv_int_typed(v, is_u, bits)
+    }
+    vv_int(v)
+}
+
+@sanctuary
+pub fn vv_bool(b: bool) -> VerifyVal {
+    VerifyVal { kind: 2, ival: if b { 1 } else { 0 }, bval: b, sval: "", is_unsigned: false, bits: 1 }
+}
+
+@sanctuary
+pub fn vv_str(s: str) -> VerifyVal {
+    VerifyVal { kind: 3, ival: 0, bval: false, sval: s.clone(), is_unsigned: false, bits: 64 }
+}
+
+@sanctuary
+pub fn vv_display(v: VerifyVal) -> str {
+    if v.kind == 1 {
+        if v.is_unsigned { return v.ival.to_u64().to_str() }
+        return v.ival.to_str()
+    }
+    if v.kind == 2 { return if v.bval { "true" } else { "false" } }
+    if v.kind == 3 { return v.sval.clone() }
+    "()"
+}
+
+@sanctuary
+pub fn vv_eq(a: VerifyVal, b: VerifyVal) -> bool {
+    if a.kind == 1 && b.kind == 1 { return a.ival == b.ival }
+    if a.kind == 2 && b.kind == 2 { return a.bval == b.bval }
+    if a.kind == 3 && b.kind == 3 { return a.sval == b.sval }
+    a.kind == b.kind
+}
+
+pub fn ve_push_scope(mut ctx: VerifyEvalCtx) {
+    ctx.scope_marks.push(ctx.names.len().to_i64())
+}
+
+pub fn ve_pop_scope(mut ctx: VerifyEvalCtx) {
+    let mlen = ctx.scope_marks.len().to_i64()
+    if mlen == 0 { return }
+    let target = ctx.scope_marks[mlen - 1]
+    let _ = ctx.scope_marks.pop()
+    while ctx.names.len().to_i64() > target {
+        let _ = ctx.names.pop()
+        let _ = ctx.vals.pop()
+        let _ = ctx.tys.pop()
+    }
+}
+
+@sanctuary
+pub fn ve_lookup(ctx: VerifyEvalCtx, name: str) -> i64 {
+    let mut i = ctx.names.len().to_i64() - 1
+    while i >= 0 invariant { i >= -1 } {
+        if ctx.names[i] == name { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn ve_eval_expr(prog: Program, mut ctx: VerifyEvalCtx, expr_id: i64) -> VerifyVal {
+    if !ctx.ok || expr_id < 0 || expr_id >= prog.exprs.len().to_i64() {
+        return vv_unit()
+    }
+    ctx.steps += 1
+    if ctx.steps > 100000 {
+        ctx.ok = false
+        ctx.error = "verify step limit exceeded"
+        return vv_unit()
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_UNIT { return vv_unit() }
+    if e.kind == EK_INT {
+        if !e.fval.is_empty() { return vv_int_for_ty(e.ival, e.fval) }
+        return vv_int(e.ival)
+    }
+    if e.kind == EK_CHAR { return vv_int(e.ival) }
+    if e.kind == EK_BOOL { return vv_bool(e.ival != 0) }
+    if e.kind == EK_STR { return vv_str(e.sval) }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_SANCTUARY {
+        return ve_eval_expr(prog, mut ctx, e.left)
+    }
+    if e.kind == EK_CAST {
+        let v = ve_eval_expr(prog, mut ctx, e.left)
+        if !ctx.ok { return vv_unit() }
+        let tgt = norm_type(e.sval)
+        if tgt == "bool" {
+            return vv_bool(if v.kind == 2 { v.bval } else { v.ival != 0 })
+        }
+        if is_int_type(tgt) || tgt == "char" {
+            let raw = if v.kind == 2 { if v.bval { 1 } else { 0 } } else { v.ival }
+            return vv_int_for_ty(raw, tgt)
+        }
+        ctx.ok = false
+        ctx.error = "unsupported cast to '" + tgt + "' in verify model"
+        return vv_unit()
+    }
+    if e.kind == EK_IDENT {
+        let idx = ve_lookup(ctx, e.sval)
+        if idx >= 0 {
+            return ctx.vals[idx]
+        }
+        let cidx = vec_index_of_str(ctx.const_names, e.sval)
+        if cidx >= 0 {
+            return ctx.const_vals[cidx]
+        }
+        ctx.ok = false
+        ctx.error = "undeclared verify identifier '" + e.sval + "'"
+        return vv_unit()
+    }
+    if e.kind == EK_UNARY {
+        let v = ve_eval_expr(prog, mut ctx, e.left)
+        if !ctx.ok { return vv_unit() }
+        if e.sval == "!" { return vv_bool(!v.bval) }
+        if e.sval == "-" { return vv_int_typed(0 - v.ival, v.is_unsigned, v.bits) }
+        if e.sval == "~" { return vv_int_typed(-1 - v.ival, v.is_unsigned, v.bits) }
+        return v
+    }
+    if e.kind == EK_BINARY {
+        if e.sval == "&&" {
+            let lv = ve_eval_expr(prog, mut ctx, e.left)
+            if !ctx.ok || !lv.bval { return vv_bool(false) }
+            let rv = ve_eval_expr(prog, mut ctx, e.right)
+            return vv_bool(rv.bval)
+        }
+        if e.sval == "||" {
+            let lv = ve_eval_expr(prog, mut ctx, e.left)
+            if !ctx.ok { return vv_bool(false) }
+            if lv.bval { return vv_bool(true) }
+            let rv = ve_eval_expr(prog, mut ctx, e.right)
+            return vv_bool(rv.bval)
+        }
+        if e.sval == "=>" {
+            let lv = ve_eval_expr(prog, mut ctx, e.left)
+            if !ctx.ok { return vv_bool(false) }
+            if !lv.bval { return vv_bool(true) }
+            let rv = ve_eval_expr(prog, mut ctx, e.right)
+            return vv_bool(rv.bval)
+        }
+        let lv = ve_eval_expr(prog, mut ctx, e.left)
+        let rv = ve_eval_expr(prog, mut ctx, e.right)
+        if !ctx.ok { return vv_unit() }
+        let is_u = lv.is_unsigned || rv.is_unsigned
+        let rbits = if lv.bits < 64 && rv.bits < 64 {
+            if lv.bits > rv.bits { lv.bits } else { rv.bits }
+        } else if lv.bits < 64 && e.right >= 0 && e.right < prog.exprs.len().to_i64() &&
+                  prog.exprs[e.right].kind == EK_INT && prog.exprs[e.right].fval.is_empty() {
+            lv.bits
+        } else if rv.bits < 64 && e.left >= 0 && e.left < prog.exprs.len().to_i64() &&
+                  prog.exprs[e.left].kind == EK_INT && prog.exprs[e.left].fval.is_empty() {
+            rv.bits
+        } else {
+            64
+        }
+        if e.sval == "+" {
+            if lv.kind == 3 || rv.kind == 3 { return vv_str(lv.sval + rv.sval) }
+            return vv_int_typed(lv.ival + rv.ival, is_u, rbits)
+        }
+        if e.sval == "-" { return vv_int_typed(lv.ival - rv.ival, is_u, rbits) }
+        if e.sval == "*" { return vv_int_typed(lv.ival * rv.ival, is_u, rbits) }
+        if e.sval == "/" {
+            if rv.ival == 0 {
+                ctx.ok = false
+                ctx.error = "division by zero in verify model"
+                return vv_int(0)
+            }
+            if is_u {
+                let q = (lv.ival.to_u64() / rv.ival.to_u64()).to_i64()
+                return vv_int_typed(q, true, rbits)
+            }
+            let min_i64 = (-9223372036854775807) - 1
+            if lv.ival == min_i64 && rv.ival == -1 {
+                return vv_int_typed(min_i64, false, rbits)
+            }
+            return vv_int_typed(lv.ival / rv.ival, false, rbits)
+        }
+        if e.sval == "%" {
+            if rv.ival == 0 {
+                ctx.ok = false
+                ctx.error = "modulo by zero in verify model"
+                return vv_int(0)
+            }
+            if is_u {
+                let rem = (lv.ival.to_u64() % rv.ival.to_u64()).to_i64()
+                return vv_int_typed(rem, true, rbits)
+            }
+            let min_i64 = (-9223372036854775807) - 1
+            if lv.ival == min_i64 && rv.ival == -1 {
+                return vv_int_typed(0, false, rbits)
+            }
+            return vv_int_typed(lv.ival % rv.ival, false, rbits)
+        }
+        if e.sval == "==" { return vv_bool(vv_eq(lv, rv)) }
+        if e.sval == "!=" { return vv_bool(!vv_eq(lv, rv)) }
+        if e.sval == "<" || e.sval == "<=" || e.sval == ">" || e.sval == ">=" {
+            if lv.kind != 1 || rv.kind != 1 {
+                ctx.ok = false
+                ctx.error = "ordering operator '" + e.sval + "' requires integer operands in verify model"
+                return vv_bool(false)
+            }
+            if is_u {
+                let lu = lv.ival.to_u64()
+                let ru = rv.ival.to_u64()
+                if e.sval == "<" { return vv_bool(lu < ru) }
+                if e.sval == "<=" { return vv_bool(lu <= ru) }
+                if e.sval == ">" { return vv_bool(lu > ru) }
+                return vv_bool(lu >= ru)
+            }
+            if e.sval == "<" { return vv_bool(lv.ival < rv.ival) }
+            if e.sval == "<=" { return vv_bool(lv.ival <= rv.ival) }
+            if e.sval == ">" { return vv_bool(lv.ival > rv.ival) }
+            return vv_bool(lv.ival >= rv.ival)
+        }
+        if e.sval == "&" { return vv_int_typed(lv.ival & rv.ival, is_u, rbits) }
+        if e.sval == "|" { return vv_int_typed(lv.ival | rv.ival, is_u, rbits) }
+        if e.sval == "^" { return vv_int_typed(lv.ival ^ rv.ival, is_u, rbits) }
+        if e.sval == "<<" {
+            let sh = rv.ival & 63
+            return vv_int_typed(lv.ival << sh, lv.is_unsigned, lv.bits)
+        }
+        if e.sval == ">>" {
+            let sh = rv.ival & 63
+            if lv.is_unsigned {
+                return vv_int_typed(lf_const_lshr_i64(lv.ival, sh), true, lv.bits)
+            }
+            return vv_int_typed(lv.ival >> sh, false, lv.bits)
+        }
+        ctx.ok = false
+        ctx.error = "unsupported binary operator '" + e.sval + "' in verify model"
+        return vv_unit()
+    }
+    if e.kind == EK_IF {
+        let cv = ve_eval_expr(prog, mut ctx, e.left)
+        if !ctx.ok { return vv_unit() }
+        if cv.bval {
+            return ve_eval_expr(prog, mut ctx, e.right)
+        }
+        if e.extra >= 0 {
+            return ve_eval_expr(prog, mut ctx, e.extra)
+        }
+        return vv_unit()
+    }
+    if e.kind == EK_METHOD {
+        let rv = ve_eval_expr(prog, mut ctx, e.left)
+        if !ctx.ok { return vv_unit() }
+        if e.sval == "abs" {
+            if rv.is_unsigned { return rv }
+            return vv_int_typed(if rv.ival < 0 { 0 - rv.ival } else { rv.ival }, false, rv.bits)
+        }
+        if e.sval == "min" && !e.args.is_empty() {
+            let av = ve_eval_expr(prog, mut ctx, e.args[0])
+            let is_u = rv.is_unsigned || av.is_unsigned
+            let rb = if rv.bits < 64 && av.bits < 64 { if rv.bits > av.bits { rv.bits } else { av.bits } } else { 64 }
+            if is_u {
+                return vv_int_typed(if rv.ival.to_u64() < av.ival.to_u64() { rv.ival } else { av.ival }, true, rb)
+            }
+            return vv_int_typed(if rv.ival < av.ival { rv.ival } else { av.ival }, false, rb)
+        }
+        if e.sval == "max" && !e.args.is_empty() {
+            let av = ve_eval_expr(prog, mut ctx, e.args[0])
+            let is_u = rv.is_unsigned || av.is_unsigned
+            let rb = if rv.bits < 64 && av.bits < 64 { if rv.bits > av.bits { rv.bits } else { av.bits } } else { 64 }
+            if is_u {
+                return vv_int_typed(if rv.ival.to_u64() > av.ival.to_u64() { rv.ival } else { av.ival }, true, rb)
+            }
+            return vv_int_typed(if rv.ival > av.ival { rv.ival } else { av.ival }, false, rb)
+        }
+        if e.sval == "to_i64" || e.sval == "to_isize" { return vv_int(rv.ival) }
+        if e.sval == "to_i32" { return vv_int_typed(rv.ival, false, 32) }
+        if e.sval == "to_i16" { return vv_int_typed(rv.ival, false, 16) }
+        if e.sval == "to_i8" { return vv_int_typed(rv.ival, false, 8) }
+        if e.sval == "to_u64" || e.sval == "to_usize" { return vv_int_typed(rv.ival, true, 64) }
+        if e.sval == "to_u32" { return vv_int_typed(rv.ival, true, 32) }
+        if e.sval == "to_u16" { return vv_int_typed(rv.ival, true, 16) }
+        if e.sval == "to_u8" { return vv_int_typed(rv.ival, true, 8) }
+        if e.sval == "to_str" { return vv_str(vv_display(rv)) }
+        ctx.ok = false
+        ctx.error = "unsupported method '." + e.sval + "()' in verify model"
+        return vv_unit()
+    }
+    if e.kind == EK_BLOCK {
+        ve_push_scope(mut ctx)
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc && ctx.ok && ctx.loop_ctrl == 0 invariant { i >= 0 && i <= sc } {
+            ve_eval_stmt(prog, mut ctx, e.args[i])
+            i += 1
+        }
+        let res = if ctx.ok && ctx.loop_ctrl == 0 && e.left >= 0 { ve_eval_expr(prog, mut ctx, e.left) } else { vv_unit() }
+        ve_pop_scope(mut ctx)
+        return res
+    }
+    ctx.ok = false
+    ctx.error = "unsupported expression kind in verify model"
+    vv_unit()
+}
+
+pub fn ve_eval_stmt(prog: Program, mut ctx: VerifyEvalCtx, stmt_id: i64) {
+    if !ctx.ok || ctx.loop_ctrl != 0 || stmt_id < 0 || stmt_id >= prog.stmts.len().to_i64() {
+        return
+    }
+    let st = prog.stmts[stmt_id]
+    if st.kind == SK_LET {
+        if st.extra_flag {
+            ctx.ok = false
+            ctx.error = "pattern let destructuring is unsupported in verify model"
+            return
+        }
+        let mut v = ve_eval_expr(prog, mut ctx, st.expr)
+        if !ctx.ok { return }
+        let lty = norm_type(st.ty_name)
+        if v.kind == 1 && !lty.is_empty() {
+            v = vv_int_for_ty(v.ival, lty)
+        }
+        if st.name != "_" {
+            ctx.names.push(st.name)
+            ctx.vals.push(v)
+            ctx.tys.push(lty)
+        }
+        return
+    }
+    if st.kind == SK_ASSIGN {
+        let rhs = ve_eval_expr(prog, mut ctx, st.expr)
+        if !ctx.ok { return }
+        if st.target < 0 || st.target >= prog.exprs.len().to_i64() {
+            ctx.ok = false
+            ctx.error = "invalid assignment target in verify model"
+            return
+        }
+        let te = prog.exprs[st.target]
+        if te.kind != EK_IDENT {
+            ctx.ok = false
+            ctx.error = "non-identifier assignment target is unsupported in verify model"
+            return
+        }
+        let idx = ve_lookup(ctx, te.sval)
+        if idx < 0 {
+            ctx.ok = false
+            ctx.error = "undeclared assignment target '" + te.sval + "' in verify model"
+            return
+        }
+        if ctx.read_only && idx < ctx.state_count {
+            ctx.ok = false
+            ctx.error = "state mutation of '" + te.sval + "' is forbidden inside verify invariant or guard"
+            return
+        }
+        let cur = ctx.vals[idx]
+        let is_u_loc = cur.is_unsigned || (idx < ctx.tys.len().to_i64() && is_unsigned_type_name(ctx.tys[idx]))
+        if st.name == "=" {
+            ctx.vals[idx] = rhs
+        } else if st.name == "+=" {
+            if cur.kind == 3 || rhs.kind == 3 {
+                ctx.vals[idx] = vv_str(cur.sval + rhs.sval)
+            } else {
+                ctx.vals[idx] = vv_int_typed(cur.ival + rhs.ival, is_u_loc, cur.bits)
+            }
+        } else if st.name == "-=" {
+            ctx.vals[idx] = vv_int_typed(cur.ival - rhs.ival, is_u_loc, cur.bits)
+        } else if st.name == "*=" {
+            ctx.vals[idx] = vv_int_typed(cur.ival * rhs.ival, is_u_loc, cur.bits)
+        } else if st.name == "/=" {
+            if rhs.ival == 0 {
+                ctx.ok = false
+                ctx.error = "division by zero in verify assignment"
+                return
+            }
+            if is_u_loc {
+                ctx.vals[idx] = vv_int_typed((cur.ival.to_u64() / rhs.ival.to_u64()).to_i64(), true, cur.bits)
+            } else {
+                let min_i64 = (-9223372036854775807) - 1
+                if cur.ival == min_i64 && rhs.ival == -1 {
+                    ctx.vals[idx] = vv_int_typed(min_i64, false, cur.bits)
+                } else {
+                    ctx.vals[idx] = vv_int_typed(cur.ival / rhs.ival, false, cur.bits)
+                }
+            }
+        } else if st.name == "%=" {
+            if rhs.ival == 0 {
+                ctx.ok = false
+                ctx.error = "modulo by zero in verify assignment"
+                return
+            }
+            if is_u_loc {
+                ctx.vals[idx] = vv_int_typed((cur.ival.to_u64() % rhs.ival.to_u64()).to_i64(), true, cur.bits)
+            } else {
+                let min_i64 = (-9223372036854775807) - 1
+                if cur.ival == min_i64 && rhs.ival == -1 {
+                    ctx.vals[idx] = vv_int_typed(0, false, cur.bits)
+                } else {
+                    ctx.vals[idx] = vv_int_typed(cur.ival % rhs.ival, false, cur.bits)
+                }
+            }
+        } else if st.name == "&=" {
+            ctx.vals[idx] = vv_int_typed(cur.ival & rhs.ival, is_u_loc, cur.bits)
+        } else if st.name == "|=" {
+            ctx.vals[idx] = vv_int_typed(cur.ival | rhs.ival, is_u_loc, cur.bits)
+        } else if st.name == "^=" {
+            ctx.vals[idx] = vv_int_typed(cur.ival ^ rhs.ival, is_u_loc, cur.bits)
+        } else if st.name == "<<=" {
+            let sh = rhs.ival & 63
+            ctx.vals[idx] = vv_int_typed(cur.ival << sh, is_u_loc, cur.bits)
+        } else if st.name == ">>=" {
+            let sh = rhs.ival & 63
+            if is_u_loc {
+                ctx.vals[idx] = vv_int_typed(lf_const_lshr_i64(cur.ival, sh), true, cur.bits)
+            } else {
+                ctx.vals[idx] = vv_int_typed(cur.ival >> sh, false, cur.bits)
+            }
+        } else {
+            ctx.ok = false
+            ctx.error = "unsupported assignment operator '" + st.name + "' in verify model"
+            return
+        }
+        if ctx.vals[idx].kind == 1 && idx < ctx.tys.len().to_i64() && !ctx.tys[idx].is_empty() {
+            ctx.vals[idx] = vv_int_for_ty(ctx.vals[idx].ival, ctx.tys[idx])
+        }
+        return
+    }
+    if st.kind == SK_EXPR {
+        let _ = ve_eval_expr(prog, mut ctx, st.expr)
+        return
+    }
+    if st.kind == SK_ASSERT {
+        let cv = ve_eval_expr(prog, mut ctx, st.expr)
+        if ctx.ok && !cv.bval {
+            ctx.ok = false
+            ctx.error = "assert failed in verify action"
+        }
+        return
+    }
+    if st.kind == SK_BREAK {
+        if ctx.loop_depth <= 0 {
+            ctx.ok = false
+            ctx.error = "break outside loop in verify model"
+            return
+        }
+        ctx.loop_ctrl = 1
+        return
+    }
+    if st.kind == SK_CONTINUE {
+        if ctx.loop_depth <= 0 {
+            ctx.ok = false
+            ctx.error = "continue outside loop in verify model"
+            return
+        }
+        ctx.loop_ctrl = 2
+        return
+    }
+    if st.kind == SK_WHILE {
+        ctx.loop_depth += 1
+        let mut iter: i64 = 0
+        while ctx.ok && iter < 10000 invariant { iter >= 0 } {
+            let cv = ve_eval_expr(prog, mut ctx, st.expr)
+            if ctx.loop_ctrl == 1 {
+                ctx.loop_ctrl = 0
+                break
+            }
+            if ctx.loop_ctrl == 2 {
+                ctx.loop_ctrl = 0
+                iter += 1
+                continue
+            }
+            if !ctx.ok || !cv.bval { break }
+            let _ = ve_eval_expr(prog, mut ctx, st.target)
+            if ctx.loop_ctrl == 1 {
+                ctx.loop_ctrl = 0
+                break
+            }
+            if ctx.loop_ctrl == 2 {
+                ctx.loop_ctrl = 0
+            }
+            iter += 1
+        }
+        ctx.loop_ctrl = 0
+        ctx.loop_depth -= 1
+        if ctx.ok && iter >= 10000 {
+            ctx.ok = false
+            ctx.error = "while loop exceeded 10000 iteration bound in verify model"
+        }
+        return
+    }
+    if st.kind == SK_LOOP {
+        ctx.loop_depth += 1
+        let mut iter: i64 = 0
+        while ctx.ok && iter < 10000 invariant { iter >= 0 } {
+            let _ = ve_eval_expr(prog, mut ctx, st.target)
+            if ctx.loop_ctrl == 1 {
+                ctx.loop_ctrl = 0
+                break
+            }
+            if ctx.loop_ctrl == 2 {
+                ctx.loop_ctrl = 0
+            }
+            iter += 1
+        }
+        ctx.loop_ctrl = 0
+        ctx.loop_depth -= 1
+        if ctx.ok && iter >= 10000 {
+            ctx.ok = false
+            ctx.error = "loop exceeded 10000 iteration bound in verify model"
+        }
+        return
+    }
+    if st.kind == SK_FOR {
+        let sv = ve_eval_expr(prog, mut ctx, st.expr)
+        let ev = ve_eval_expr(prog, mut ctx, st.target)
+        if !ctx.ok { return }
+        ctx.loop_depth += 1
+        let mut k = sv.ival
+        let mut iter: i64 = 0
+        while ctx.ok && iter < 10000 {
+            let in_rng = if st.extra_flag { k <= ev.ival } else { k < ev.ival }
+            if !in_rng { break }
+            ve_push_scope(mut ctx)
+            ctx.names.push(st.name)
+            ctx.vals.push(vv_int(k))
+            ctx.tys.push("i64")
+            if !st.body.is_empty() {
+                let _ = ve_eval_expr(prog, mut ctx, st.body[0])
+            }
+            ve_pop_scope(mut ctx)
+            if ctx.loop_ctrl == 1 {
+                ctx.loop_ctrl = 0
+                break
+            }
+            if ctx.loop_ctrl == 2 {
+                ctx.loop_ctrl = 0
+            }
+            if st.extra_flag && k >= ev.ival { break }
+            k += 1
+            iter += 1
+        }
+        ctx.loop_depth -= 1
+        if ctx.ok && iter >= 10000 {
+            ctx.ok = false
+            ctx.error = "for loop exceeded 10000 iteration bound in verify model"
+        }
+        return
+    }
+    if st.kind == SK_SANCTUARY {
+        let _ = ve_eval_expr(prog, mut ctx, st.target)
+        return
+    }
+    ctx.ok = false
+    ctx.error = "unsupported statement kind (" + st.kind.to_str() + ") in verify model"
+}
+
+@sanctuary
+pub fn verify_state_key(vals: Vec<VerifyVal>, offset: i64, count: i64) -> str {
+    let mut out = "S:"
+    let mut i = 0
+    while i < count invariant { i >= 0 && i <= count } {
+        if i > 0 { out.push_str(",") }
+        let v = vals[offset + i]
+        if v.kind == 1 {
+            out.push_str("i:")
+            out.push_str(v.ival.to_str())
+        } else if v.kind == 2 {
+            out.push_str(if v.bval { "b:T" } else { "b:F" })
+        } else if v.kind == 3 {
+            out.push_str("s:")
+            out.push_str(v.sval.len().to_i64().to_str())
+            out.push_str(":")
+            out.push_str(v.sval)
+        } else {
+            out.push_str("u:0")
+        }
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn verify_hash_key(s: str) -> i64 {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut h: i64 = 5381
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        h = ((h * 33) + chars[i].to_i64()) & 2147483647
+        i += 1
+    }
+    h
+}
+
+// Returns 0 = newly inserted, 1 = already present, 2 = table full
+pub fn verify_ht_contains_or_insert(mut table: Vec<str>, mask: i64, key: str) -> i64 {
+    let mut slot = verify_hash_key(key) & mask
+    let cap = mask + 1
+    let mut probes = 0
+    while probes < cap invariant { probes >= 0 && probes <= cap } {
+        let cur = table[slot]
+        if cur.is_empty() {
+            table[slot] = key.clone()
+            return 0
+        }
+        if cur == key {
+            return 1
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    2
+}
+
+@sanctuary
+pub fn verify_check_invs(
+    prog: Program,
+    state_names: Vec<str>,
+    state_vals: Vec<VerifyVal>,
+    state_tys: Vec<str>,
+    const_names: Vec<str>,
+    const_vals: Vec<VerifyVal>,
+    invariants: Vec<i64>,
+) -> VerifyInvCheck {
+    let nstates = state_names.len().to_i64()
+    let ic = invariants.len().to_i64()
+    let mut i = 0
+    while i < ic invariant { i >= 0 && i <= ic } {
+        // Evaluate each invariant against a fresh immutable snapshot of state
+        let mut ctx = VerifyEvalCtx {
+            names: state_names.clone(),
+            vals: state_vals.clone(),
+            tys: state_tys.clone(),
+            scope_marks: Vec.new(),
+            const_names: const_names.clone(),
+            const_vals: const_vals.clone(),
+            read_only: true,
+            state_count: nstates,
+            loop_ctrl: 0,
+            loop_depth: 0,
+            ok: true,
+            error: "",
+            steps: 0,
+        }
+        let rv = ve_eval_expr(prog, mut ctx, invariants[i])
+        if ctx.loop_ctrl != 0 && ctx.ok {
+            ctx.ok = false
+            ctx.error = "break/continue outside loop in verify invariant"
+        }
+        if !ctx.ok {
+            return VerifyInvCheck { violated_idx: -1, eval_err: "invariant #" + (i + 1).to_str() + " evaluation error: " + ctx.error }
+        }
+        if rv.kind != 2 {
+            return VerifyInvCheck { violated_idx: -1, eval_err: "invariant #" + (i + 1).to_str() + " did not evaluate to a bool" }
+        }
+        if !rv.bval {
+            return VerifyInvCheck { violated_idx: i, eval_err: "" }
+        }
+        i += 1
+    }
+    VerifyInvCheck { violated_idx: -1, eval_err: "" }
+}
+
+@sanctuary
+pub fn verify_build_trace(q_parent: Vec<i64>, q_action: Vec<str>, node_idx: i64, last_act: str) -> Vec<str> {
+    let mut rev: Vec<str> = Vec.new()
+    if !last_act.is_empty() {
+        rev.push(last_act)
+    }
+    let mut cur = node_idx
+    let mut guard: i64 = 0
+    while cur > 0 && guard < 10000 invariant { guard >= 0 } {
+        rev.push(q_action[cur])
+        cur = q_parent[cur]
+        guard += 1
+    }
+    let mut out: Vec<str> = Vec.new()
+    let mut i = rev.len().to_i64() - 1
+    while i >= 0 invariant { i >= -1 } {
+        out.push(rev[i])
+        i -= 1
+    }
+    out
+}
+
+@sanctuary
+pub fn verify_single_model(prog: Program, vd: VerifyDecl, const_names: Vec<str>, const_vals: Vec<VerifyVal>) -> VerifySingleReport {
+    let full_name = if vd.module_name.is_empty() { vd.name.clone() } else { vd.module_name + "::" + vd.name }
+    let max_states = if vd.max_states > 0 { vd.max_states } else { 10000 }
+    let nstates = vd.states.len().to_i64()
+
+    // 1. Evaluate initial state
+    let mut state_names: Vec<str> = Vec.new()
+    let mut state_tys: Vec<str> = Vec.new()
+    let mut init_ctx = VerifyEvalCtx {
+        names: Vec.new(),
+        vals: Vec.new(),
+        tys: Vec.new(),
+        scope_marks: Vec.new(),
+        const_names: const_names.clone(),
+        const_vals: const_vals.clone(),
+        read_only: false,
+        state_count: 0,
+        loop_ctrl: 0,
+        loop_depth: 0,
+        ok: true,
+        error: "",
+        steps: 0,
+    }
+    let mut si = 0
+    while si < nstates invariant { si >= 0 && si <= nstates } {
+        let sd = vd.states[si]
+        let mut v = ve_eval_expr(prog, mut init_ctx, sd.init_expr)
+        if !init_ctx.ok {
+            return VerifySingleReport {
+                name: full_name,
+                passed: false,
+                complete: false,
+                states_explored: 0,
+                trace: Vec.new(),
+                message: "failed to evaluate initial state '" + sd.name + "': " + init_ctx.error,
+            }
+        }
+        let sty = norm_type(sd.ty_name)
+        if v.kind == 1 && !sty.is_empty() {
+            v = vv_int_for_ty(v.ival, sty)
+        }
+        state_names.push(sd.name.clone())
+        state_tys.push(sty.clone())
+        init_ctx.names.push(sd.name)
+        init_ctx.vals.push(v)
+        init_ctx.tys.push(sty)
+        si += 1
+    }
+    let init_vals = init_ctx.vals.clone()
+
+    // 2. Check invariants on initial state
+    let init_chk = verify_check_invs(prog, state_names, init_vals, state_tys, const_names, const_vals, vd.invariants)
+    if !init_chk.eval_err.is_empty() {
+        return VerifySingleReport {
+            name: full_name,
+            passed: false,
+            complete: false,
+            states_explored: 1,
+            trace: Vec.new(),
+            message: init_chk.eval_err,
+        }
+    }
+    if init_chk.violated_idx >= 0 {
+        return VerifySingleReport {
+            name: full_name,
+            passed: false,
+            complete: true,
+            states_explored: 1,
+            trace: Vec.new(),
+            message: "initial state violates invariant #" + (init_chk.violated_idx + 1).to_str(),
+        }
+    }
+
+    // 3. BFS exploration with open-addressed hash table visited set
+    let mut ht_cap: i64 = 64
+    let want_cap = max_states * 4
+    while ht_cap < want_cap && ht_cap < 4194304 {
+        ht_cap = ht_cap * 2
+    }
+    let ht_mask = ht_cap - 1
+    let mut visited: Vec<str> = Vec.new()
+    let mut hi = 0
+    while hi < ht_cap invariant { hi >= 0 && hi <= ht_cap } {
+        visited.push("")
+        hi += 1
+    }
+
+    let mut q_vals: Vec<VerifyVal> = Vec.new()
+    let mut qi_init = 0
+    while qi_init < nstates invariant { qi_init >= 0 && qi_init <= nstates } {
+        q_vals.push(init_vals[qi_init])
+        qi_init += 1
+    }
+    let mut q_parent: Vec<i64> = Vec.new()
+    q_parent.push(-1)
+    let mut q_action: Vec<str> = Vec.new()
+    q_action.push("")
+
+    let init_key = verify_state_key(q_vals, 0, nstates)
+    let _ = verify_ht_contains_or_insert(mut visited, ht_mask, init_key)
+
+    let mut q_head: i64 = 0
+    let mut q_len: i64 = 1
+    let mut states_explored: i64 = 1
+    let mut truncated = false
+    let nactions = vd.actions.len().to_i64()
+
+    while q_head < q_len {
+        let base_off = q_head * nstates
+        let mut curr_vals: Vec<VerifyVal> = Vec.new()
+        let mut ci = 0
+        while ci < nstates invariant { ci >= 0 && ci <= nstates } {
+            curr_vals.push(q_vals[base_off + ci])
+            ci += 1
+        }
+
+        let mut ai = 0
+        while ai < nactions invariant { ai >= 0 && ai <= nactions } {
+            let act = vd.actions[ai]
+            let mut enabled = true
+            if act.guard_expr >= 0 {
+                let mut gctx = VerifyEvalCtx {
+                    names: state_names.clone(),
+                    vals: curr_vals.clone(),
+                    tys: state_tys.clone(),
+                    scope_marks: Vec.new(),
+                    const_names: const_names.clone(),
+                    const_vals: const_vals.clone(),
+                    read_only: true,
+                    state_count: nstates,
+                    loop_ctrl: 0,
+                    loop_depth: 0,
+                    ok: true,
+                    error: "",
+                    steps: 0,
+                }
+                let gv = ve_eval_expr(prog, mut gctx, act.guard_expr)
+                if gctx.loop_ctrl != 0 && gctx.ok {
+                    gctx.ok = false
+                    gctx.error = "break/continue outside loop in verify guard"
+                }
+                if !gctx.ok || gv.kind != 2 {
+                    let tr = verify_build_trace(q_parent, q_action, q_head, act.name)
+                    let gerr = if !gctx.ok { gctx.error } else { "guard did not evaluate to a bool" }
+                    return VerifySingleReport {
+                        name: full_name,
+                        passed: false,
+                        complete: false,
+                        states_explored: states_explored,
+                        trace: tr,
+                        message: "guard for action '" + act.name + "' failed: " + gerr,
+                    }
+                }
+                enabled = gv.bval
+            }
+
+            if enabled {
+                let mut bctx = VerifyEvalCtx {
+                    names: state_names.clone(),
+                    vals: curr_vals.clone(),
+                    tys: state_tys.clone(),
+                    scope_marks: Vec.new(),
+                    const_names: const_names.clone(),
+                    const_vals: const_vals.clone(),
+                    read_only: false,
+                    state_count: nstates,
+                    loop_ctrl: 0,
+                    loop_depth: 0,
+                    ok: true,
+                    error: "",
+                    steps: 0,
+                }
+                let _ = ve_eval_expr(prog, mut bctx, act.body_expr)
+                if bctx.loop_ctrl != 0 && bctx.ok {
+                    bctx.ok = false
+                    bctx.error = "break/continue outside loop in verify action"
+                }
+                if !bctx.ok {
+                    let tr = verify_build_trace(q_parent, q_action, q_head, act.name)
+                    return VerifySingleReport {
+                        name: full_name,
+                        passed: false,
+                        complete: false,
+                        states_explored: states_explored,
+                        trace: tr,
+                        message: "action '" + act.name + "' failed: " + bctx.error,
+                    }
+                }
+                let mut next_vals: Vec<VerifyVal> = Vec.new()
+                let mut ni = 0
+                while ni < nstates invariant { ni >= 0 && ni <= nstates } {
+                    let mut nv_i = bctx.vals[ni]
+                    if nv_i.kind == 1 && !state_tys[ni].is_empty() {
+                        nv_i = vv_int_for_ty(nv_i.ival, state_tys[ni])
+                    }
+                    next_vals.push(nv_i)
+                    ni += 1
+                }
+
+                let inv_chk = verify_check_invs(prog, state_names, next_vals, state_tys, const_names, const_vals, vd.invariants)
+                if !inv_chk.eval_err.is_empty() {
+                    let tr = verify_build_trace(q_parent, q_action, q_head, act.name)
+                    return VerifySingleReport {
+                        name: full_name,
+                        passed: false,
+                        complete: false,
+                        states_explored: states_explored + 1,
+                        trace: tr,
+                        message: inv_chk.eval_err + " after action '" + act.name + "'",
+                    }
+                }
+                if inv_chk.violated_idx >= 0 {
+                    let tr = verify_build_trace(q_parent, q_action, q_head, act.name)
+                    return VerifySingleReport {
+                        name: full_name,
+                        passed: false,
+                        complete: true,
+                        states_explored: states_explored + 1,
+                        trace: tr,
+                        message: "invariant #" + (inv_chk.violated_idx + 1).to_str() + " violated after action '" + act.name + "'",
+                    }
+                }
+
+                let nkey = verify_state_key(next_vals, 0, nstates)
+                let ht_st = verify_ht_contains_or_insert(mut visited, ht_mask, nkey)
+                if ht_st == 2 {
+                    truncated = true
+                } else if ht_st == 0 {
+                    if states_explored >= max_states {
+                        truncated = true
+                    } else {
+                        let mut pi = 0
+                        while pi < nstates invariant { pi >= 0 && pi <= nstates } {
+                            q_vals.push(next_vals[pi])
+                            pi += 1
+                        }
+                        q_parent.push(q_head)
+                        q_action.push(act.name.clone())
+                        q_len += 1
+                        states_explored += 1
+                    }
+                }
+            }
+            ai += 1
+        }
+        q_head += 1
+    }
+
+    if truncated {
+        return VerifySingleReport {
+            name: full_name,
+            passed: false,
+            complete: false,
+            states_explored: states_explored,
+            trace: Vec.new(),
+            message: "state limit (" + max_states.to_str() + ") reached before exhaustive exploration completed",
+        }
+    }
+    VerifySingleReport {
+        name: full_name,
+        passed: true,
+        complete: true,
+        states_explored: states_explored,
+        trace: Vec.new(),
+        message: "all invariants verified across " + states_explored.to_str() + " reachable states",
+    }
+}
+
+@sanctuary
+pub fn verify_program(prog: Program) -> VerifyReport {
+    // Pre-evaluate integer/bool/str top-level consts using fixed-point loop so forward-referencing consts resolve!
+    let mut cnames: Vec<str> = Vec.new()
+    let mut cvals: Vec<VerifyVal> = Vec.new()
+    let nc = prog.consts.len().to_i64()
+    let mut c_done: Vec<i64> = Vec.new()
+    let mut cdi = 0
+    while cdi < nc invariant { cdi >= 0 && cdi <= nc } {
+        c_done.push(0)
+        cdi += 1
+    }
+    let mut c_prog = true
+    while c_prog {
+        c_prog = false
+        let mut ci = 0
+        while ci < nc invariant { ci >= 0 && ci <= nc } {
+            if c_done[ci] == 0 {
+                let cd = prog.consts[ci]
+                let mut cctx = VerifyEvalCtx {
+                    names: Vec.new(),
+                    vals: Vec.new(),
+                    tys: Vec.new(),
+                    scope_marks: Vec.new(),
+                    const_names: cnames.clone(),
+                    const_vals: cvals.clone(),
+                    read_only: true,
+                    state_count: 0,
+                    loop_ctrl: 0,
+                    loop_depth: 0,
+                    ok: true,
+                    error: "",
+                    steps: 0,
+                }
+                let mut cv = ve_eval_expr(prog, mut cctx, cd.expr)
+                if cctx.ok {
+                    if cv.kind == 1 && !cd.ty_name.is_empty() {
+                        cv = vv_int_for_ty(cv.ival, cd.ty_name)
+                    }
+                    cnames.push(cd.name.clone())
+                    cvals.push(cv)
+                    c_done[ci] = 1
+                    c_prog = true
+                }
+            }
+            ci += 1
+        }
+    }
+
+    let mut results: Vec<VerifySingleReport> = Vec.new()
+    let mut verified: i64 = 0
+    let mut violated: i64 = 0
+    let mut inconclusive: i64 = 0
+    let nv = prog.verifies.len().to_i64()
+    let mut vi = 0
+    while vi < nv invariant { vi >= 0 && vi <= nv } {
+        let sr = verify_single_model(prog, prog.verifies[vi], cnames, cvals)
+        if sr.passed && sr.complete {
+            verified += 1
+        } else if !sr.complete {
+            inconclusive += 1
+        } else {
+            violated += 1
+        }
+        results.push(sr)
+        vi += 1
+    }
+
+    VerifyReport {
+        ok: violated == 0 && inconclusive == 0,
+        verified: verified,
+        violated: violated,
+        inconclusive: inconclusive,
+        results: results,
+    }
+}
+
+@sanctuary
+pub fn format_verify_report(vrep: VerifyReport) -> str {
+    let mut out = ""
+    let nr = vrep.results.len().to_i64()
+    let mut i = 0
+    while i < nr invariant { i >= 0 && i <= nr } {
+        let r = vrep.results[i]
+        let tag = if r.passed && r.complete {
+            "VERIFIED"
+        } else if !r.complete {
+            "INCONCLUSIVE"
+        } else {
+            "VIOLATED"
+        }
+        out.push_str("  [" + tag + "] " + r.name + " (" + r.states_explored.to_str() + " states explored)\n")
+        if !r.passed {
+            out.push_str("         " + r.message + "\n")
+            if !r.trace.is_empty() {
+                out.push_str("         counterexample trace: ")
+                let tc = r.trace.len().to_i64()
+                let mut ti = 0
+                while ti < tc invariant { ti >= 0 && ti <= tc } {
+                    if ti > 0 { out.push_str(" -> ") }
+                    out.push_str(r.trace[ti])
+                    ti += 1
+                }
+                out.push_str("\n")
+            }
+        }
+        i += 1
+    }
+    out.push_str("stonec verify: " + vrep.verified.to_str() + " verified, " + vrep.violated.to_str() + " violated, " + vrep.inconclusive.to_str() + " inconclusive")
+    out
+}
+
+// ============================================================================
+// Formal BFS Verifier Unit Tests
+// ============================================================================
+
+test "verify BFS model checker proves safe model and catches invariant failure" {
+    let safe_src = "verify \"bounded\" {\n    state n: i64 = 0\n    action step when n < 3 { n = n + 1 }\n    invariant { n >= 0 && n <= 3 }\n}\n"
+    let safe_rep = verify_program(parse_source(safe_src))
+    assert safe_rep.ok && safe_rep.verified == 1
+
+    let unsafe_src = "verify \"overflow\" {\n    state n: i64 = 0\n    action inc when n < 5 { n = n + 1 }\n    invariant { n < 2 }\n}\n"
+    let unsafe_rep = verify_program(parse_source(unsafe_src))
+    assert !unsafe_rep.ok && unsafe_rep.violated == 1
+}

@@ -53,23 +53,26 @@ if [ "$DESKTOP" -eq 1 ]; then
 
     mkdir -p "$MIME_DIR" "$APP_DIR"
 
-    cat > "$RUNNER" <<'EOF'
+    ESCAPED_BIN_DIR="$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")"
+    cat > "$RUNNER" <<EOF
 #!/bin/sh
-file="$1"
-stone_bin="${STONE_BIN_DIR:-$HOME/.local/bin}/stone"
-script='"$1" run "$2"; rc=$?; echo ""; echo "[Stone exited with code $rc — press Enter to close]"; read -r _'
+file="\$1"
+DEFAULT_BIN_DIR='$ESCAPED_BIN_DIR'
+stone_bin="\${STONE_BIN_DIR:-\$DEFAULT_BIN_DIR}/stone"
+script='"\$1" run "\$2"; rc=\$?; echo ""; echo "[Stone exited with code \$rc — press Enter to close]"; read -r _'
 for term in ptyxis konsole gnome-terminal alacritty kitty foot wezterm xfce4-terminal xterm; do
-    if command -v "$term" >/dev/null 2>&1; then
-        case "$term" in
-            ptyxis)         exec ptyxis -- sh -c "$script" _ "$stone_bin" "$file" ;;
-            konsole)        exec konsole -e sh -c "$script" _ "$stone_bin" "$file" ;;
-            gnome-terminal) exec gnome-terminal -- sh -c "$script" _ "$stone_bin" "$file" ;;
-            wezterm)        exec wezterm start -- sh -c "$script" _ "$stone_bin" "$file" ;;
-            *)              exec "$term" -e sh -c "$script" _ "$stone_bin" "$file" ;;
+    if command -v "\$term" >/dev/null 2>&1; then
+        case "\$term" in
+            ptyxis)         exec ptyxis -- sh -c "\$script" _ "\$stone_bin" "\$file" ;;
+            konsole)        exec konsole -e sh -c "\$script" _ "\$stone_bin" "\$file" ;;
+            gnome-terminal) exec gnome-terminal -- sh -c "\$script" _ "\$stone_bin" "\$file" ;;
+            wezterm)        exec wezterm start -- sh -c "\$script" _ "\$stone_bin" "\$file" ;;
+            xfce4-terminal) exec xfce4-terminal -x sh -c "\$script" _ "\$stone_bin" "\$file" ;;
+            *)              exec "\$term" -e sh -c "\$script" _ "\$stone_bin" "\$file" ;;
         esac
     fi
 done
-exec sh -c "$script" _ "$stone_bin" "$file"
+exec sh -c "\$script" _ "\$stone_bin" "\$file"
 EOF
     chmod +x "$RUNNER"
 
@@ -83,12 +86,13 @@ EOF
 </mime-info>
 EOF
 
+    ESCAPED_RUNNER="$(printf '%s' "$RUNNER" | sed 's/\\/\\\\/g; s/"/\\"/g; s/[$]/\\$/g; s/`/\\`/g; s/%/%%/g')"
     cat > "$APP_DIR/stone-run.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Run with Stone
 Comment=Compile and run a Stone program in a terminal
-Exec=$RUNNER %f
+Exec="$ESCAPED_RUNNER" %f
 Icon=$ROOT/assets/icon.svg
 Terminal=false
 MimeType=text/x-stone;

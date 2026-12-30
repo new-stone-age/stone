@@ -48,7 +48,7 @@ python3 -m http.server 8080 --directory opus/sanctum-playable/web
 
 ### Build & Run Automated `--demo` Walkthrough + FPS Benchmark
 ```bash
-./target/release/stone build --release opus/sanctum-playable/main.stone -o /tmp/sanctum_playable
+./bootstrap/bin/stone build --release opus/sanctum-playable/main.stone -o /tmp/sanctum_playable
 /tmp/sanctum_playable --demo
 ```
 
@@ -64,7 +64,7 @@ Commands: `w/s/a/d` move, `q/e` turn, `m` toggle 2.5D/3D Vista, `l` stoke lanter
 
 Compiled with:
 ```bash
-./target/release/stone build --emit wasm opus/sanctum-playable/wasm_engine.stone \
+./bootstrap/bin/stone build --emit wasm opus/sanctum-playable/wasm_engine.stone \
   -o opus/sanctum-playable/web/sanctum_engine.wasm
 ```
 

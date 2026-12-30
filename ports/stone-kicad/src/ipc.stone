@@ -18,6 +18,13 @@ use drc
 // ============================================================================
 
 @sanctuary
+fn ipc_hex_nibble(v: i64) -> str {
+    let hex = "0123456789abcdef"
+    let idx = v & 15
+    hex.slice_bytes(idx, idx + 1)
+}
+
+@sanctuary
 fn ipc_json_escape(s: str) -> str {
     let n: i64 = s.len().to_i64()
     let mut out = ""
@@ -25,7 +32,7 @@ fn ipc_json_escape(s: str) -> str {
     let mut i: i64 = 0
     while i < n {
         let b: i64 = s.byte(i).to_i64()
-        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+        if b == 34 || b == 92 || b < 32 {
             if i > seg_start {
                 out.push_str(s.slice_bytes(seg_start, i))
             }
@@ -33,12 +40,20 @@ fn ipc_json_escape(s: str) -> str {
                 out.push_str("\\\"")
             } else if b == 92 {
                 out.push_str("\\\\")
+            } else if b == 8 {
+                out.push_str("\\b")
+            } else if b == 12 {
+                out.push_str("\\f")
             } else if b == 10 {
                 out.push_str("\\n")
             } else if b == 13 {
                 out.push_str("\\r")
-            } else {
+            } else if b == 9 {
                 out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_str(ipc_hex_nibble(b >> 4))
+                out.push_str(ipc_hex_nibble(b))
             }
             seg_start = i + 1
         }
@@ -182,16 +197,20 @@ fn count_local_track_clearance_violations(
                     let py: f64 = board.pads[i].y + 0.0
                     let psx: f64 = board.pads[i].sx + 0.0
                     let psy: f64 = board.pads[i].sy + 0.0
-                    let pr: f64 = (if psx > psy { psx } else { psy }) * 0.5
-                    let margin: f64 = pr + min_clr
-                    if px + margin >= tmin_x
-                        && px - margin <= tmax_x
-                        && py + margin >= tmin_y
-                        && py - margin <= tmax_y
+                    let prot: f64 = board.pads[i].rot + 0.0
+                    let phx: f64 = pad_aabb_hx(psx, psy, prot)
+                    let phy: f64 = pad_aabb_hy(psx, psy, prot)
+                    if px + phx + min_clr >= tmin_x
+                        && px - phx - min_clr <= tmax_x
+                        && py + phy + min_clr >= tmin_y
+                        && py - phy - min_clr <= tmax_y
                     {
-                        let req: f64 = hw + pr + min_clr
-                        let dsq: f64 = pt_seg_dist_sq(px, py, nx1, ny1, nx2, ny2)
-                        if dsq + eps < req * req {
+                        let d_edge: f64 = seg_to_pad_dist(
+                            nx1, ny1, nx2, ny2,
+                            px, py, psx, psy, prot,
+                            board.pads[i].pad_shape, board.pads[i].roundrect_rratio,
+                        )
+                        if d_edge - hw < min_clr - 1.0e-9 {
                             violations += 1
                         }
                     }
@@ -208,23 +227,55 @@ fn count_local_track_clearance_violations(
 // Public Agentic IPC JSON-RPC Dispatcher
 // ============================================================================
 
-/// Handles a single KiCad IPC JSON-RPC method against `board` cleanly inside `@sanctuary`.
-/// Supported methods:
-/// - `"board.info"`
-/// - `"board.drc"`
-/// - `"board.move_track"` (uses `arg_id`, `dx`, `dy`)
-/// - `"board.save_incremental"` (if `arg_id >= 0`, simulates 1-track selective save at `(dx, dy)`;
-///   otherwise performs 0-dirty identity save via `save_pcb_incremental`)
+/// Formats a JSON-RPC 2.0 `"id"` field value: numeric integers pass through verbatim,
+/// `"null"` passes through as `null`, and any other non-empty string is JSON-quoted.
 @sanctuary
-pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy: f64) -> str {
+fn ipc_format_id_json(req_id: str) -> str {
+    let t = req_id.trim()
+    if t.is_empty() || t == "null" {
+        return "null"
+    }
+    let n = t.len().to_i64()
+    let mut is_int = true
+    let mut i: i64 = 0
+    if t.byte(0) == 45u8 { i = 1 }
+    if i >= n { is_int = false }
+    while i < n && is_int {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { is_int = false }
+        i += 1
+    }
+    if is_int {
+        let dig_start: i64 = if t.byte(0) == 45u8 { 1 } else { 0 }
+        let dig_len: i64 = n - dig_start
+        if dig_len == 1 || t.byte(dig_start) != 48u8 {
+            return t
+        }
+    }
+    let inner = if n >= 2 && t.byte(0) == 34u8 && t.byte(n - 1) == 34u8 {
+        t.slice_bytes(1, n - 1)
+    } else {
+        t
+    }
+    "\"" + ipc_json_escape(inner) + "\""
+}
+
+/// Handles a single KiCad IPC JSON-RPC 2.0 method against `board`, propagating `"id"`.
+@sanctuary
+pub fn handle_ipc_request_with_id(board: PcbBoard, req_id: str, method: str, arg_id: i64, dx: f64, dy: f64) -> str {
+    let id_json = ipc_format_id_json(req_id)
     if method == "board.info" {
-        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.info\",\"result\":{"
+        let mut out = "{\"jsonrpc\":\"2.0\",\"id\":"
+        out.push_str(id_json)
+        out.push_str(",\"method\":\"board.info\",\"result\":{")
         out.push_str("\"version\":")
         out.push_str((board.version + 0).to_str())
         out.push_str(",\"generator\":\"")
         out.push_str(ipc_json_escape(board.generator.clone()))
         out.push_str("\",\"tracks\":")
         out.push_str(board.tracks.len().to_i64().to_str())
+        out.push_str(",\"arcs\":")
+        out.push_str(board.arcs.len().to_i64().to_str())
         out.push_str(",\"vias\":")
         out.push_str(board.vias.len().to_i64().to_str())
         out.push_str(",\"pads\":")
@@ -246,7 +297,9 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
     if method == "board.drc" {
         let rep = run_pcb_drc(board)
         let drc_json = drc_report_to_json(rep, "ipc://board")
-        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.drc\",\"result\":"
+        let mut out = "{\"jsonrpc\":\"2.0\",\"id\":"
+        out.push_str(id_json)
+        out.push_str(",\"method\":\"board.drc\",\"result\":")
         out.push_str(drc_json.trim())
         out.push_str("}\n")
         return out
@@ -255,7 +308,9 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
     if method == "board.move_track" {
         let idx: i64 = find_track_index(board, arg_id)
         if idx < 0 {
-            let mut err = "{\"jsonrpc\":\"2.0\",\"method\":\"board.move_track\",\"error\":{\"code\":-32602,\"message\":\"track not found\",\"track_id\":"
+            let mut err = "{\"jsonrpc\":\"2.0\",\"id\":"
+            err.push_str(id_json)
+            err.push_str(",\"method\":\"board.move_track\",\"error\":{\"code\":-32602,\"message\":\"track not found\",\"track_id\":")
             err.push_str(arg_id.to_str())
             err.push_str("}}\n")
             return err
@@ -269,8 +324,6 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
         let width: f64 = board.tracks[idx].width + 0.0
         let mask: u64 = board.tracks[idx].layer_mask | 0u64
         let net: i64 = board.tracks[idx].net + 0
-        let sp_s: i64 = board.tracks[idx].span_start + 0
-        let sp_e: i64 = board.tracks[idx].span_end + 0
         let min_clr: f64 = board.rules.min_clearance + 0.0
 
         let moved = TrackSeg {
@@ -282,16 +335,22 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
             width: width,
             layer_mask: mask,
             net: net,
-            span_start: sp_s,
-            span_end: sp_e,
+            span_start: board.tracks[idx].span_start,
+            span_end: board.tracks[idx].span_end,
+            start_xy_s: board.tracks[idx].start_xy_s,
+            start_xy_e: board.tracks[idx].start_xy_e,
+            end_xy_s: board.tracks[idx].end_xy_s,
+            end_xy_e: board.tracks[idx].end_xy_e,
         }
-        let sexpr_str = format_track_sexpr(moved, layer_mask_to_name(mask))
+        let sexpr_str = patch_track_sexpr(board.src, moved)
         let local_viols: i64 = count_local_track_clearance_violations(
             board, idx, nx1, ny1, nx2, ny2, width, mask, net, min_clr
         )
         let clr_ok: bool = local_viols == 0
 
-        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.move_track\",\"result\":{"
+        let mut out = "{\"jsonrpc\":\"2.0\",\"id\":"
+        out.push_str(id_json)
+        out.push_str(",\"method\":\"board.move_track\",\"result\":{")
         out.push_str("\"track_id\":")
         out.push_str(tid.to_str())
         out.push_str(",\"x1\":")
@@ -324,21 +383,23 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
             let sp_s: i64 = board.tracks[idx].span_start + 0
             let sp_e: i64 = board.tracks[idx].span_end + 0
             if sp_s >= 0 && sp_e > sp_s && sp_e <= orig_bytes {
-                let tid: i64 = board.tracks[idx].id + 0
-                let mask: u64 = board.tracks[idx].layer_mask | 0u64
                 let moved = TrackSeg {
-                    id: tid,
+                    id: board.tracks[idx].id + 0,
                     x1: board.tracks[idx].x1 + dx,
                     y1: board.tracks[idx].y1 + dy,
                     x2: board.tracks[idx].x2 + dx,
                     y2: board.tracks[idx].y2 + dy,
                     width: board.tracks[idx].width + 0.0,
-                    layer_mask: mask,
+                    layer_mask: board.tracks[idx].layer_mask | 0u64,
                     net: board.tracks[idx].net + 0,
                     span_start: sp_s,
                     span_end: sp_e,
+                    start_xy_s: board.tracks[idx].start_xy_s,
+                    start_xy_e: board.tracks[idx].start_xy_e,
+                    end_xy_s: board.tracks[idx].end_xy_s,
+                    end_xy_e: board.tracks[idx].end_xy_e,
                 }
-                let rep = format_track_sexpr(moved, layer_mask_to_name(mask))
+                let rep = patch_track_sexpr(board.src, moved)
                 let mut edits: Vec<SpanEdit> = Vec.new()
                 edits.push(SpanEdit {
                     start: sp_s,
@@ -363,7 +424,9 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
         let unchanged_bytes: i64 = orig_bytes - replaced_bytes
         let identical: bool = saved == board.src
 
-        let mut out = "{\"jsonrpc\":\"2.0\",\"method\":\"board.save_incremental\",\"result\":{"
+        let mut out = "{\"jsonrpc\":\"2.0\",\"id\":"
+        out.push_str(id_json)
+        out.push_str(",\"method\":\"board.save_incremental\",\"result\":{")
         out.push_str("\"orig_bytes\":")
         out.push_str(orig_bytes.to_str())
         out.push_str(",\"saved_bytes\":")
@@ -384,10 +447,19 @@ pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy
         return out
     }
 
-    let mut err = "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\",\"method\":\""
+    let mut err = "{\"jsonrpc\":\"2.0\",\"id\":"
+    err.push_str(id_json)
+    err.push_str(",\"error\":{\"code\":-32601,\"message\":\"method not found\",\"method\":\"")
     err.push_str(ipc_json_escape(method))
     err.push_str("\"}}\n")
     err
+}
+
+/// Handles a single KiCad IPC JSON-RPC method against `board` cleanly inside `@sanctuary`
+/// (with default JSON-RPC `"id":1`).
+@sanctuary
+pub fn handle_ipc_request(board: PcbBoard, method: str, arg_id: i64, dx: f64, dy: f64) -> str {
+    handle_ipc_request_with_id(board, "1", method, arg_id, dx, dy)
 }
 
 // ============================================================================
@@ -437,6 +509,11 @@ test "ipc json-rpc dispatcher handles info, drc, move_track, and save_incrementa
 
             let unknown = handle_ipc_request(board, "board.nonexistent", 0, 0.0, 0.0)
             assert unknown.contains("-32601")
+            assert unknown.contains("\"id\":1")
+
+            let custom_id = handle_ipc_request_with_id(board, "req-42", "board.info", 0, 0.0, 0.0)
+            assert custom_id.contains("\"id\":\"req-42\"")
+            assert ipc_json_escape("a\x01b") == "a\\u0001b"
         }
         Result.Err(_) => {}
     }

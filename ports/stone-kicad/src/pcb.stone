@@ -31,6 +31,43 @@ pub struct TrackSeg {
     pub net: i64,
     pub span_start: i64,
     pub span_end: i64,
+    pub start_xy_s: i64,
+    pub start_xy_e: i64,
+    pub end_xy_s: i64,
+    pub end_xy_e: i64,
+}
+
+@derive(Copy, Clone)
+pub struct BoardArc {
+    pub id: i64,
+    pub x1: f64,
+    pub y1: f64,
+    pub xm: f64,
+    pub ym: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub radius: f64,
+    pub width: f64,
+    pub layer_mask: u64,
+    pub net: i64,
+    pub is_cw: bool,
+    pub span_start: i64,
+    pub span_end: i64,
+}
+
+/// Edge.Cuts graphic primitive (`kind`: `0 = gr_line`, `1 = gr_rect`, `2 = gr_arc`).
+@derive(Copy, Clone)
+pub struct EdgeCutPrim {
+    pub kind: i64,
+    pub x1: f64,
+    pub y1: f64,
+    pub xm: f64,
+    pub ym: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub width: f64,
 }
 
 @derive(Copy, Clone)
@@ -47,6 +84,7 @@ pub struct BoardVia {
 }
 
 /// Pad kind tags: `0 = smd`, `1 = thru_hole`, `2 = np_thru_hole`.
+/// Pad shape tags (`geom.PAD_SHAPE_*`): `0 = circle`, `1 = rect`, `2 = oval`, `3 = roundrect`, `4 = custom`.
 @derive(Copy, Clone)
 pub struct BoardPad {
     pub id: i64,
@@ -55,7 +93,14 @@ pub struct BoardPad {
     pub y: f64,
     pub sx: f64,
     pub sy: f64,
+    pub rot: f64,
+    pub pad_shape: i64,
+    pub roundrect_rratio: f64,
     pub drill: f64,
+    pub drill_y: f64,
+    pub drill_is_oval: bool,
+    pub drill_off_x: f64,
+    pub drill_off_y: f64,
     pub layer_mask: u64,
     pub net: i64,
     pub pad_kind: i64,
@@ -84,6 +129,15 @@ pub struct BoardZone {
     pub layer_mask: u64,
     pub clearance: f64,
     pub min_thickness: f64,
+    pub is_keepout: bool,
+    pub keepout_tracks: bool,
+    pub keepout_vias: bool,
+    pub keepout_pads: bool,
+    pub keepout_copperpour: bool,
+    pub keepout_footprints: bool,
+    pub thermal_gap: f64,
+    pub thermal_bridge_width: f64,
+    pub connect_pads_mode: i64,
     pub pts_x: Vec<f64>,
     pub pts_y: Vec<f64>,
     pub fill_layer_masks: Vec<u64>,
@@ -99,6 +153,8 @@ pub struct DesignRules {
     pub min_via_diameter: f64,
     pub min_via_drill: f64,
     pub min_annular_ring: f64,
+    pub min_hole_clearance: f64,
+    pub has_stone_rules: bool,
 }
 
 pub struct PcbBoard {
@@ -107,12 +163,16 @@ pub struct PcbBoard {
     pub generator: str,
     pub rules: DesignRules,
     pub net_names: Vec<str>,
+    pub net_classes: Map<str, str>,
     pub fp_refs: Vec<str>,
     pub tracks: Vec<TrackSeg>,
+    pub arcs: Vec<BoardArc>,
     pub vias: Vec<BoardVia>,
     pub pads: Vec<BoardPad>,
     pub footprints: Vec<BoardFootprint>,
     pub zones: Vec<BoardZone>,
+    pub edge_cuts: Vec<EdgeCutPrim>,
+    pub copper_layers_mask: u64,
     pub board_thickness: f64,
     pub has_edge_cuts: bool,
     pub edge_min_x: f64,
@@ -125,6 +185,9 @@ pub struct PcbBoard {
 // Design Rules & Zero-Allocation Byte-Streaming Helpers
 // ============================================================================
 
+const PCB_F64_ERR: f64 = -9.987654321e29
+const PCB_I64_ERR: i64 = -9223372036854775807
+
 /// Returns KiCad-compatible default design rules (in millimeters):
 /// clearance `0.2`, track width `0.15`, via diameter `0.4`, via drill `0.2`, annular ring `0.1`.
 @sanctuary
@@ -135,6 +198,20 @@ pub fn default_design_rules() -> DesignRules {
         min_via_diameter: 0.4,
         min_via_drill: 0.2,
         min_annular_ring: 0.1,
+        min_hole_clearance: 0.0,
+        has_stone_rules: false,
+    }
+}
+
+/// Returns the effective copper layer bitmask for `board` (always at least `F.Cu | B.Cu`
+/// unless explicitly narrower in `(layers ...)`).
+@sanctuary
+pub fn board_copper_layers_mask(board: PcbBoard) -> u64 {
+    let m = board.copper_layers_mask & LAYER_ALL_CU
+    if m != 0u64 {
+        m
+    } else {
+        LAYER_F_CU | LAYER_B_CU
     }
 }
 
@@ -199,6 +276,9 @@ fn pcb_scan_tok_end(src: str, n: i64, start: i64) -> i64 {
     let mut pos: i64 = start
     while pos < n && !pcb_is_delim(src.byte(pos)) {
         pos += 1
+    }
+    if pos <= start {
+        return -1
     }
     pos
 }
@@ -584,23 +664,30 @@ fn pcb_layer_bytes_to_mask(src: str, tok_s: i64, tok_e: i64) -> u64 {
         let c0 = src.byte(s)
         if c0 == 73u8 && src.byte(s + 1) == 110u8 && src.byte(s + 3) == 46u8 && src.byte(s + 4) == 67u8 && src.byte(s + 5) == 117u8 {
             let d = src.byte(s + 2)
-            if d == 49u8 { return LAYER_IN1_CU }
-            if d == 50u8 { return LAYER_IN2_CU }
-            if d == 51u8 { return LAYER_IN3_CU }
-            if d == 52u8 { return LAYER_IN4_CU }
+            if d >= 49u8 && d <= 57u8 {
+                return layer_inner_cu_mask((d - 48u8).to_i64())
+            }
         }
-        if pcb_bytes_eq(src, s, e, "F.Mask") { return 2048u64 }
-        if pcb_bytes_eq(src, s, e, "B.Mask") { return 4096u64 }
+        if pcb_bytes_eq(src, s, e, "F.Mask") { return LAYER_F_MASK }
+        if pcb_bytes_eq(src, s, e, "B.Mask") { return LAYER_B_MASK }
     } else if len == 7 {
+        let c0 = src.byte(s)
+        if c0 == 73u8 && src.byte(s + 1) == 110u8 && src.byte(s + 4) == 46u8 && src.byte(s + 5) == 67u8 && src.byte(s + 6) == 117u8 {
+            let d0 = src.byte(s + 2)
+            let d1 = src.byte(s + 3)
+            if d0 >= 49u8 && d0 <= 51u8 && d1 >= 48u8 && d1 <= 57u8 {
+                return layer_inner_cu_mask((d0 - 48u8).to_i64() * 10 + (d1 - 48u8).to_i64())
+            }
+        }
         if pcb_bytes_eq(src, s, e, "F.CrtYd") { return LAYER_F_CRTYD }
         if pcb_bytes_eq(src, s, e, "B.CrtYd") { return LAYER_B_CRTYD }
         if pcb_bytes_eq(src, s, e, "F.SilkS") { return LAYER_F_SILK }
         if pcb_bytes_eq(src, s, e, "B.SilkS") { return LAYER_B_SILK }
-        if pcb_bytes_eq(src, s, e, "F.Paste") { return 8192u64 }
-        if pcb_bytes_eq(src, s, e, "B.Paste") { return 16384u64 }
+        if pcb_bytes_eq(src, s, e, "F.Paste") { return LAYER_F_PASTE }
+        if pcb_bytes_eq(src, s, e, "B.Paste") { return LAYER_B_PASTE }
     } else if len == 5 {
-        if pcb_bytes_eq(src, s, e, "F.Fab") { return 32768u64 }
-        if pcb_bytes_eq(src, s, e, "B.Fab") { return 65536u64 }
+        if pcb_bytes_eq(src, s, e, "F.Fab") { return LAYER_F_FAB }
+        if pcb_bytes_eq(src, s, e, "B.Fab") { return LAYER_B_FAB }
     } else if len == 9 {
         if pcb_bytes_eq(src, s, e, "Edge.Cuts") { return LAYER_EDGE_CUTS }
     }
@@ -672,14 +759,210 @@ fn pcb_extract_str_token(src: str, tok_s: i64, tok_e: i64) -> str {
     src.slice_bytes(tok_s, tok_e)
 }
 
+/// Interns a net name into `net_names` / `net_map`, returning a stable integer net ID (`0` for `""`).
+@sanctuary
+fn pcb_intern_net_name(
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
+    name: str,
+) -> i64 {
+    if name.is_empty() {
+        if net_names.len().to_i64() == 0 {
+            net_names.push("")
+        }
+        return 0
+    }
+    let existing: i64 = net_map.get_or(name.clone(), -1)
+    if existing >= 0 {
+        return existing
+    }
+    if net_names.len().to_i64() == 0 {
+        net_names.push("")
+    }
+    let id: i64 = net_names.len().to_i64()
+    net_names.push(name.clone())
+    let _ = net_map.insert(name, id)
+    id
+}
+
+/// Registers an explicit numeric `(net <id> "<name>")` mapping into `net_names` / `net_map`.
+@sanctuary
+fn pcb_register_net_id_name(
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
+    net_id: i64,
+    name: str,
+) -> () {
+    if net_id >= 0 && net_id < 1048576 {
+        while net_names.len().to_i64() <= net_id {
+            net_names.push("")
+        }
+        if net_names[net_id].is_empty() && !name.is_empty() {
+            net_names[net_id] = name.clone()
+        }
+        if !name.is_empty() && net_map.get_or(name.clone(), -1) < 0 {
+            let _ = net_map.insert(name, net_id)
+        }
+    }
+}
+
+/// Resolves a `(net <a1> [<a2>])` clause supporting BOTH legacy numeric IDs `(net 3 ["NAME"])`
+/// and modern KiCad 10 named nets `(net "+12V")`.
+@sanctuary
+fn pcb_resolve_net_clause(
+    src: str,
+    n: i64,
+    pos_in: i64,
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
+    mut out_net: Vec<i64>,
+) -> i64 {
+    let mut pos = pcb_skip_ws(src, n, pos_in)
+    let a1_s: i64 = pos
+    let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+    if a1_e <= a1_s {
+        return pos
+    }
+    pos = a1_e
+    let is_quoted = src.byte(a1_s) == 34u8
+    if !is_quoted {
+        let nid = pcb_parse_i64_bytes(src, a1_s, a1_e, PCB_I64_ERR)
+        if nid != PCB_I64_ERR {
+            let mut resolved_id: i64 = nid
+            let p2 = pcb_skip_ws(src, n, pos)
+            if p2 < n && src.byte(p2) != 41u8 && src.byte(p2) != 40u8 {
+                let a2_e = pcb_scan_tok_end(src, n, p2)
+                if a2_e > p2 {
+                    let nname = pcb_extract_str_token(src, p2, a2_e)
+                    if !nname.is_empty() {
+                        let mapped = net_map.get_or(nname.clone(), -1)
+                        if mapped >= 0 {
+                            resolved_id = mapped
+                        } else if nid >= 0 && nid < net_names.len().to_i64() && !net_names[nid].is_empty() && net_names[nid] != nname {
+                            resolved_id = pcb_intern_net_name(mut net_names, mut net_map, nname)
+                        } else {
+                            pcb_register_net_id_name(mut net_names, mut net_map, nid, nname)
+                        }
+                    } else {
+                        pcb_register_net_id_name(mut net_names, mut net_map, nid, "")
+                    }
+                    pos = a2_e
+                }
+            }
+            out_net.set(0, resolved_id)
+            return pos
+        }
+    }
+    let nname = pcb_extract_str_token(src, a1_s, a1_e)
+    let nid = pcb_intern_net_name(mut net_names, mut net_map, nname)
+    out_net.set(0, nid)
+    pos
+}
+
+/// Pre-scans all top-level `(net <id> "<name>")` and `(net "<name>")` declarations
+/// inside `(kicad_pcb ...)` BEFORE parsing segments, vias, pads, zones, or arcs.
+/// Registers all explicit numeric net IDs first, then interns any top-level named-only nets,
+/// ensuring mixed named + numeric nets never collide or split one net into two IDs.
+@sanctuary
+fn pcb_prescan_top_nets(
+    src: str,
+    n: i64,
+    pos_start: i64,
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
+) -> () {
+    let mut pending_named: Vec<str> = Vec.new()
+    let mut pos: i64 = pos_start
+    while pos < n {
+        pos = pcb_skip_ws(src, n, pos)
+        if pos >= n {
+            break
+        }
+        let ch = src.byte(pos)
+        if ch == 41u8 {
+            break
+        }
+        if ch != 40u8 {
+            let te: i64 = pcb_scan_tok_end(src, n, pos)
+            if te <= pos {
+                break
+            }
+            pos = te
+            continue
+        }
+        pos += 1
+        pos = pcb_skip_ws(src, n, pos)
+        if pos >= n {
+            break
+        }
+        if src.byte(pos) == 41u8 {
+            pos += 1
+            continue
+        }
+        if src.byte(pos) == 40u8 {
+            let next_p: i64 = pcb_skip_list_rest(src, n, pos)
+            if next_p < 0 {
+                break
+            }
+            pos = next_p
+            continue
+        }
+        let tag_s: i64 = pos
+        let tag_e: i64 = pcb_scan_tok_end(src, n, tag_s)
+        if tag_e <= tag_s {
+            break
+        }
+        pos = tag_e
+        if src.byte(tag_s) == 110u8 && pcb_bytes_eq(src, tag_s, tag_e, "net") {
+            pos = pcb_skip_ws(src, n, pos)
+            let id_s: i64 = pos
+            let id_e: i64 = pcb_scan_tok_end(src, n, id_s)
+            if id_e > id_s {
+                let is_quoted = src.byte(id_s) == 34u8
+                let net_id: i64 = if is_quoted { PCB_I64_ERR } else { pcb_parse_i64_bytes(src, id_s, id_e, PCB_I64_ERR) }
+                if net_id != PCB_I64_ERR && net_id >= 0 {
+                    pos = pcb_skip_ws(src, n, id_e)
+                    let nm_s: i64 = pos
+                    let nm_e: i64 = pcb_scan_tok_end(src, n, nm_s)
+                    if nm_e > nm_s {
+                        let net_name = pcb_extract_str_token(src, nm_s, nm_e)
+                        pos = nm_e
+                        pcb_register_net_id_name(mut net_names, mut net_map, net_id, net_name)
+                    } else {
+                        pcb_register_net_id_name(mut net_names, mut net_map, net_id, "")
+                    }
+                } else {
+                    let net_name = pcb_extract_str_token(src, id_s, id_e)
+                    pending_named.push(net_name)
+                    pos = id_e
+                }
+            }
+        }
+        let item_end: i64 = pcb_skip_list_rest(src, n, pos)
+        if item_end < 0 {
+            break
+        }
+        pos = item_end
+    }
+    let np: i64 = pending_named.len().to_i64()
+    let mut pi: i64 = 0
+    while pi < np {
+        let _ = pcb_intern_net_name(mut net_names, mut net_map, pending_named[pi].clone())
+        pi += 1
+    }
+}
+
 struct SegChunkRes {
     segs: Vec<TrackSeg>,
+    named_idx: Vec<i64>,
+    named_net: Vec<str>,
     end_pos: i64,
     ok: bool,
 }
 
 /// Zero-allocation scalar `(segment ...)` scanner pushing directly into `tracks`
 /// (avoids boxed `TrackSeg` return allocation!). Returns `span_end` or `-1` on syntax error.
+/// Rejects segments missing `(start x y)` / `(end x y)` or containing non-numeric coordinates.
 @sanctuary
 fn pcb_parse_segment_into(
     src: str,
@@ -688,6 +971,8 @@ fn pcb_parse_segment_into(
     item_start: i64,
     next_id: i64,
     mut tracks: Vec<TrackSeg>,
+    mut named_idx: Vec<i64>,
+    mut named_net: Vec<str>,
 ) -> i64 {
     let mut pos: i64 = pos_in
     let mut x1 = 0.0
@@ -697,6 +982,14 @@ fn pcb_parse_segment_into(
     let mut width = 0.0
     let mut layer_mask: u64 = 0u64
     let mut net: i64 = 0
+    let mut has_named_net = false
+    let mut net_name_str = ""
+    let mut has_start = false
+    let mut has_end = false
+    let mut start_xy_s: i64 = -1
+    let mut start_xy_e: i64 = -1
+    let mut end_xy_s: i64 = -1
+    let mut end_xy_e: i64 = -1
     let mut seg_closed = false
 
     while pos < n {
@@ -712,8 +1005,8 @@ fn pcb_parse_segment_into(
         }
         if sc != 40u8 {
             let te: i64 = pcb_scan_tok_end(src, n, pos)
-            if te < 0 {
-                break
+            if te <= pos {
+                return -1
             }
             pos = te
             continue
@@ -721,7 +1014,7 @@ fn pcb_parse_segment_into(
         pos += 1
         pos = pcb_skip_ws(src, n, pos)
         if pos >= n {
-            break
+            return -1
         }
         if src.byte(pos) == 41u8 {
             pos += 1
@@ -729,8 +1022,8 @@ fn pcb_parse_segment_into(
         }
         let st_s: i64 = pos
         let st_e: i64 = pcb_scan_tok_end(src, n, st_s)
-        if st_e < 0 {
-            break
+        if st_e <= st_s {
+            return -1
         }
         pos = st_e
         let c0 = src.byte(st_s)
@@ -738,38 +1031,69 @@ fn pcb_parse_segment_into(
             pos = pcb_skip_ws(src, n, pos)
             let a1_s: i64 = pos
             let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
-            if a1_e > a1_s {
-                x1 = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.0)
-                pos = pcb_skip_ws(src, n, a1_e)
-                let a2_s: i64 = pos
-                let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
-                if a2_e > a2_s {
-                    y1 = pcb_parse_f64_bytes(src, a2_s, a2_e, 0.0)
-                    pos = a2_e
-                }
+            if a1_e <= a1_s {
+                return -1
             }
+            let vx1 = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vx1 == PCB_F64_ERR || !vx1.is_finite() {
+                return -1
+            }
+            pos = pcb_skip_ws(src, n, a1_e)
+            let a2_s: i64 = pos
+            let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+            if a2_e <= a2_s {
+                return -1
+            }
+            let vy1 = pcb_parse_f64_bytes(src, a2_s, a2_e, PCB_F64_ERR)
+            if vy1 == PCB_F64_ERR || !vy1.is_finite() {
+                return -1
+            }
+            x1 = vx1
+            y1 = vy1
+            has_start = true
+            start_xy_s = a1_s
+            start_xy_e = a2_e
+            pos = a2_e
         } else if c0 == 101u8 && pcb_bytes_eq(src, st_s, st_e, "end") {
             pos = pcb_skip_ws(src, n, pos)
             let a1_s: i64 = pos
             let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
-            if a1_e > a1_s {
-                x2 = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.0)
-                pos = pcb_skip_ws(src, n, a1_e)
-                let a2_s: i64 = pos
-                let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
-                if a2_e > a2_s {
-                    y2 = pcb_parse_f64_bytes(src, a2_s, a2_e, 0.0)
-                    pos = a2_e
-                }
+            if a1_e <= a1_s {
+                return -1
             }
+            let vx2 = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vx2 == PCB_F64_ERR || !vx2.is_finite() {
+                return -1
+            }
+            pos = pcb_skip_ws(src, n, a1_e)
+            let a2_s: i64 = pos
+            let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+            if a2_e <= a2_s {
+                return -1
+            }
+            let vy2 = pcb_parse_f64_bytes(src, a2_s, a2_e, PCB_F64_ERR)
+            if vy2 == PCB_F64_ERR || !vy2.is_finite() {
+                return -1
+            }
+            x2 = vx2
+            y2 = vy2
+            has_end = true
+            end_xy_s = a1_s
+            end_xy_e = a2_e
+            pos = a2_e
         } else if c0 == 119u8 && pcb_bytes_eq(src, st_s, st_e, "width") {
             pos = pcb_skip_ws(src, n, pos)
             let a1_s: i64 = pos
             let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
-            if a1_e > a1_s {
-                width = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.0)
-                pos = a1_e
+            if a1_e <= a1_s {
+                return -1
             }
+            let vw = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vw == PCB_F64_ERR || !vw.is_finite() {
+                return -1
+            }
+            width = vw
+            pos = a1_e
         } else if c0 == 108u8 && pcb_bytes_eq(src, st_s, st_e, "layer") {
             pos = pcb_skip_ws(src, n, pos)
             let a1_s: i64 = pos
@@ -783,7 +1107,21 @@ fn pcb_parse_segment_into(
             let a1_s: i64 = pos
             let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
             if a1_e > a1_s {
-                net = pcb_parse_i64_bytes(src, a1_s, a1_e, 0)
+                if src.byte(a1_s) == 34u8 {
+                    net_name_str = pcb_extract_str_token(src, a1_s, a1_e)
+                    has_named_net = true
+                    net = 0
+                } else {
+                    let parsed_net = pcb_parse_i64_bytes(src, a1_s, a1_e, PCB_I64_ERR)
+                    if parsed_net != PCB_I64_ERR {
+                        net = parsed_net
+                        has_named_net = false
+                    } else {
+                        net_name_str = pcb_extract_str_token(src, a1_s, a1_e)
+                        has_named_net = true
+                        net = 0
+                    }
+                }
                 pos = a1_e
             }
         }
@@ -795,8 +1133,13 @@ fn pcb_parse_segment_into(
         pos = sub_end
     }
 
-    if !seg_closed {
+    if !seg_closed || !has_start || !has_end {
         return -1
+    }
+    let local_idx: i64 = tracks.len().to_i64()
+    if has_named_net {
+        named_idx.push(local_idx)
+        named_net.push(net_name_str)
     }
     tracks.push(TrackSeg {
         id: next_id,
@@ -807,6 +1150,176 @@ fn pcb_parse_segment_into(
         width: width,
         layer_mask: layer_mask,
         net: net,
+        span_start: item_start,
+        span_end: pos,
+        start_xy_s: start_xy_s,
+        start_xy_e: start_xy_e,
+        end_xy_s: end_xy_s,
+        end_xy_e: end_xy_e,
+    })
+    pos
+}
+
+/// Zero-allocation scalar routed copper `(arc (start ...) (mid ...) (end ...) (width ...) (layer ...) (net ...))` scanner.
+/// Computes circumcircle `(cx, cy, radius, is_cw)` and pushes into `arcs`. Returns `span_end` or `-1` on error.
+@sanctuary
+fn pcb_parse_arc_into(
+    src: str,
+    n: i64,
+    pos_in: i64,
+    item_start: i64,
+    next_id: i64,
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
+    mut arcs: Vec<BoardArc>,
+) -> i64 {
+    let mut pos: i64 = pos_in
+    let mut x1 = 0.0
+    let mut y1 = 0.0
+    let mut xm = 0.0
+    let mut ym = 0.0
+    let mut x2 = 0.0
+    let mut y2 = 0.0
+    let mut width = 0.0
+    let mut layer_mask: u64 = 0u64
+    let mut net_box: Vec<i64> = Vec.with_capacity(1)
+    net_box.push(0)
+    let mut has_start = false
+    let mut has_mid = false
+    let mut has_end = false
+    let mut arc_closed = false
+
+    while pos < n {
+        pos = pcb_skip_ws(src, n, pos)
+        if pos >= n {
+            return -1
+        }
+        let sc = src.byte(pos)
+        if sc == 41u8 {
+            pos += 1
+            arc_closed = true
+            break
+        }
+        if sc != 40u8 {
+            let te: i64 = pcb_scan_tok_end(src, n, pos)
+            if te <= pos { return -1 }
+            pos = te
+            continue
+        }
+        pos += 1
+        pos = pcb_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        let st_s: i64 = pos
+        let st_e: i64 = pcb_scan_tok_end(src, n, st_s)
+        if st_e <= st_s { return -1 }
+        pos = st_e
+        let c0 = src.byte(st_s)
+        if c0 == 115u8 && pcb_bytes_eq(src, st_s, st_e, "start") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e <= a1_s { return -1 }
+            let vx = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vx == PCB_F64_ERR || !vx.is_finite() { return -1 }
+            pos = pcb_skip_ws(src, n, a1_e)
+            let a2_s: i64 = pos
+            let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+            if a2_e <= a2_s { return -1 }
+            let vy = pcb_parse_f64_bytes(src, a2_s, a2_e, PCB_F64_ERR)
+            if vy == PCB_F64_ERR || !vy.is_finite() { return -1 }
+            x1 = vx; y1 = vy; has_start = true; pos = a2_e
+        } else if c0 == 109u8 && pcb_bytes_eq(src, st_s, st_e, "mid") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e <= a1_s { return -1 }
+            let vx = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vx == PCB_F64_ERR || !vx.is_finite() { return -1 }
+            pos = pcb_skip_ws(src, n, a1_e)
+            let a2_s: i64 = pos
+            let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+            if a2_e <= a2_s { return -1 }
+            let vy = pcb_parse_f64_bytes(src, a2_s, a2_e, PCB_F64_ERR)
+            if vy == PCB_F64_ERR || !vy.is_finite() { return -1 }
+            xm = vx; ym = vy; has_mid = true; pos = a2_e
+        } else if c0 == 101u8 && pcb_bytes_eq(src, st_s, st_e, "end") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e <= a1_s { return -1 }
+            let vx = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vx == PCB_F64_ERR || !vx.is_finite() { return -1 }
+            pos = pcb_skip_ws(src, n, a1_e)
+            let a2_s: i64 = pos
+            let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+            if a2_e <= a2_s { return -1 }
+            let vy = pcb_parse_f64_bytes(src, a2_s, a2_e, PCB_F64_ERR)
+            if vy == PCB_F64_ERR || !vy.is_finite() { return -1 }
+            x2 = vx; y2 = vy; has_end = true; pos = a2_e
+        } else if c0 == 119u8 && pcb_bytes_eq(src, st_s, st_e, "width") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e <= a1_s { return -1 }
+            let vw = pcb_parse_f64_bytes(src, a1_s, a1_e, PCB_F64_ERR)
+            if vw == PCB_F64_ERR || !vw.is_finite() { return -1 }
+            width = vw; pos = a1_e
+        } else if c0 == 108u8 && pcb_bytes_eq(src, st_s, st_e, "layer") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                layer_mask = pcb_layer_bytes_to_mask(src, a1_s, a1_e)
+                pos = a1_e
+            }
+        } else if c0 == 110u8 && pcb_bytes_eq(src, st_s, st_e, "net") {
+            pos = pcb_resolve_net_clause(src, n, pos, mut net_names, mut net_map, mut net_box)
+        }
+
+        let sub_end: i64 = pcb_skip_list_rest(src, n, pos)
+        if sub_end < 0 { return -1 }
+        pos = sub_end
+    }
+
+    if !arc_closed || !has_start || !has_mid || !has_end {
+        return -1
+    }
+
+    // Compute circumcircle (cx, cy, radius) and board Y-down orientation
+    let denom = 2.0 * (x1 * (ym - y2) + xm * (y2 - y1) + x2 * (y1 - ym))
+    let mut cx = 0.5 * (x1 + x2)
+    let mut cy = 0.5 * (y1 + y2)
+    let mut radius = 0.0
+    let mut is_cw = true
+    if denom.abs() >= 1.0e-12 {
+        let a2 = x1 * x1 + y1 * y1
+        let b2 = xm * xm + ym * ym
+        let c2 = x2 * x2 + y2 * y2
+        cx = (a2 * (ym - y2) + b2 * (y2 - y1) + c2 * (y1 - ym)) / denom
+        cy = (a2 * (x2 - xm) + b2 * (x1 - x2) + c2 * (xm - x1)) / denom
+        radius = ((x1 - cx) * (x1 - cx) + (y1 - cy) * (y1 - cy)).sqrt()
+        // Cross product (mid - start) x (end - mid) in board Y-down coords:
+        // > 0 means CW in Y-up Gerber (G02), < 0 means CCW in Y-up Gerber (G03).
+        let cross = (xm - x1) * (y2 - ym) - (ym - y1) * (x2 - xm)
+        is_cw = cross > 0.0
+    }
+
+    arcs.push(BoardArc {
+        id: next_id,
+        x1: x1,
+        y1: y1,
+        xm: xm,
+        ym: ym,
+        x2: x2,
+        y2: y2,
+        cx: cx,
+        cy: cy,
+        radius: radius,
+        width: width,
+        layer_mask: layer_mask,
+        net: net_box[0],
+        is_cw: is_cw,
         span_start: item_start,
         span_end: pos,
     })
@@ -867,17 +1380,19 @@ fn pcb_parse_segment_chunk_verified(
 ) -> SegChunkRes {
     let est: i64 = (limit - start_pos) / 120 + 16
     let mut out: Vec<TrackSeg> = Vec.with_capacity(if est > 65536 { 65536 } else { est })
+    let mut named_idx: Vec<i64> = Vec.new()
+    let mut named_net: Vec<str> = Vec.new()
     let mut pos: i64 = start_pos
     while true {
         let ws_pos: i64 = pcb_skip_ws(src, n, pos)
         if !is_last && ws_pos == limit {
-            return SegChunkRes { segs: move out, end_pos: ws_pos, ok: true }
+            return SegChunkRes { segs: move out, named_idx: move named_idx, named_net: move named_net, end_pos: ws_pos, ok: true }
         }
         if ws_pos >= limit {
-            return SegChunkRes { segs: move out, end_pos: ws_pos, ok: is_last }
+            return SegChunkRes { segs: move out, named_idx: move named_idx, named_net: move named_net, end_pos: ws_pos, ok: is_last }
         }
         if src.byte(ws_pos) != 40u8 {
-            return SegChunkRes { segs: move out, end_pos: ws_pos, ok: is_last }
+            return SegChunkRes { segs: move out, named_idx: move named_idx, named_net: move named_net, end_pos: ws_pos, ok: is_last }
         }
         let tag_s: i64 = pcb_skip_ws(src, n, ws_pos + 1)
         if tag_s + 7 >= n
@@ -885,27 +1400,36 @@ fn pcb_parse_segment_chunk_verified(
             || !pcb_bytes_eq(src, tag_s, tag_s + 7, "segment")
             || !pcb_is_delim(src.byte(tag_s + 7))
         {
-            return SegChunkRes { segs: move out, end_pos: ws_pos, ok: is_last }
+            return SegChunkRes { segs: move out, named_idx: move named_idx, named_net: move named_net, end_pos: ws_pos, ok: is_last }
         }
-        let end_p: i64 = pcb_parse_segment_into(src, n, tag_s + 7, ws_pos, 0, mut out)
+        let end_p: i64 = pcb_parse_segment_into(src, n, tag_s + 7, ws_pos, 0, mut out, mut named_idx, mut named_net)
         if end_p < 0 || end_p > limit {
-            return SegChunkRes { segs: move out, end_pos: -1, ok: false }
+            return SegChunkRes { segs: move out, named_idx: move named_idx, named_net: move named_net, end_pos: -1, ok: false }
         }
         pos = end_p
     }
-    SegChunkRes { segs: move out, end_pos: -1, ok: false }
+    SegChunkRes { segs: move out, named_idx: move named_idx, named_net: move named_net, end_pos: -1, ok: false }
 }
 
 /// Zero-allocation scalar `(via ...)` scanner. Returns `span_end = -1` on syntax error.
 @sanctuary
-fn pcb_parse_via(src: str, n: i64, pos_in: i64, item_start: i64, next_id: i64) -> BoardVia {
+fn pcb_parse_via(
+    src: str,
+    n: i64,
+    pos_in: i64,
+    item_start: i64,
+    next_id: i64,
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
+) -> BoardVia {
     let mut pos: i64 = pos_in
     let mut vx = 0.0
     let mut vy = 0.0
     let mut vsize = 0.0
     let mut vdrill = 0.0
     let mut vmask: u64 = LAYER_ALL_CU
-    let mut vnet: i64 = 0
+    let mut net_box: Vec<i64> = Vec.with_capacity(1)
+    net_box.push(0)
     let mut via_closed = false
 
     while pos < n {
@@ -921,7 +1445,7 @@ fn pcb_parse_via(src: str, n: i64, pos_in: i64, item_start: i64, next_id: i64) -
         }
         if sc != 40u8 {
             let te: i64 = pcb_scan_tok_end(src, n, pos)
-            if te < 0 {
+            if te <= pos {
                 break
             }
             pos = te
@@ -938,7 +1462,7 @@ fn pcb_parse_via(src: str, n: i64, pos_in: i64, item_start: i64, next_id: i64) -
         }
         let st_s: i64 = pos
         let st_e: i64 = pcb_scan_tok_end(src, n, st_s)
-        if st_e < 0 {
+        if st_e <= st_s {
             break
         }
         pos = st_e
@@ -984,9 +1508,13 @@ fn pcb_parse_via(src: str, n: i64, pos_in: i64, item_start: i64, next_id: i64) -
                 if pos >= n || src.byte(pos) == 41u8 {
                     break
                 }
+                if src.byte(pos) == 40u8 {
+                    bad = true
+                    break
+                }
                 let ls: i64 = pos
                 let le: i64 = pcb_scan_tok_end(src, n, ls)
-                if le < 0 {
+                if le <= ls {
                     bad = true
                     break
                 }
@@ -1011,13 +1539,7 @@ fn pcb_parse_via(src: str, n: i64, pos_in: i64, item_start: i64, next_id: i64) -
                 vmask = LAYER_ALL_CU
             }
         } else if c0 == 110u8 && pcb_bytes_eq(src, st_s, st_e, "net") {
-            pos = pcb_skip_ws(src, n, pos)
-            let a1_s: i64 = pos
-            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
-            if a1_e > a1_s {
-                vnet = pcb_parse_i64_bytes(src, a1_s, a1_e, 0)
-                pos = a1_e
-            }
+            pos = pcb_resolve_net_clause(src, n, pos, mut net_names, mut net_map, mut net_box)
         }
 
         let sub_end: i64 = pcb_skip_list_rest(src, n, pos)
@@ -1034,7 +1556,7 @@ fn pcb_parse_via(src: str, n: i64, pos_in: i64, item_start: i64, next_id: i64) -
         size: vsize,
         drill: vdrill,
         layer_mask: vmask,
-        net: vnet,
+        net: net_box[0],
         span_start: item_start,
         span_end: if via_closed { pos } else { -1 },
     }
@@ -1046,7 +1568,13 @@ struct LocalPadRaw {
     py: f64,
     sx: f64,
     sy: f64,
+    pad_shape: i64,
+    roundrect_rratio: f64,
     drill: f64,
+    drill_y: f64,
+    drill_is_oval: bool,
+    drill_off_x: f64,
+    drill_off_y: f64,
     pad_rot: f64,
     layer_mask: u64,
     net: i64,
@@ -1063,6 +1591,8 @@ fn pcb_parse_footprint_into(
     n: i64,
     pos_in: i64,
     item_start: i64,
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
     mut fp_refs: Vec<str>,
     mut footprints: Vec<BoardFootprint>,
     mut pads: Vec<BoardPad>,
@@ -1079,6 +1609,8 @@ fn pcb_parse_footprint_into(
     let mut local_pads: Vec<LocalPadRaw> = Vec.with_capacity(8)
     let mut crt_x: Vec<f64> = Vec.with_capacity(8)
     let mut crt_y: Vec<f64> = Vec.with_capacity(8)
+    let mut net_box: Vec<i64> = Vec.with_capacity(1)
+    net_box.push(0)
 
     while pos < n {
         pos = pcb_skip_ws(src, n, pos)
@@ -1093,7 +1625,7 @@ fn pcb_parse_footprint_into(
         }
         if sc != 40u8 {
             let te: i64 = pcb_scan_tok_end(src, n, pos)
-            if te < 0 {
+            if te <= pos {
                 return -1
             }
             pos = te
@@ -1110,7 +1642,7 @@ fn pcb_parse_footprint_into(
         }
         let st_s: i64 = pos
         let st_e: i64 = pcb_scan_tok_end(src, n, st_s)
-        if st_e < 0 {
+        if st_e <= st_s {
             return -1
         }
         pos = st_e
@@ -1136,14 +1668,40 @@ fn pcb_parse_footprint_into(
             } else {
                 0
             }
-            pos = pk_e
+            pos = pcb_skip_ws(src, n, pk_e)
+            // Parse pad shape token (`circle`, `rect`, `oval`, `roundrect`, `custom`/`trapezoid`)
+            let mut pshape: i64 = if pkind == 1 || pkind == 2 { PAD_SHAPE_CIRCLE } else { PAD_SHAPE_RECT }
+            if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                let ps_s: i64 = pos
+                let ps_e: i64 = pcb_scan_tok_end(src, n, ps_s)
+                if ps_e <= ps_s {
+                    return -1
+                }
+                if pcb_unquoted_eq(src, ps_s, ps_e, "circle") {
+                    pshape = PAD_SHAPE_CIRCLE
+                } else if pcb_unquoted_eq(src, ps_s, ps_e, "rect") {
+                    pshape = PAD_SHAPE_RECT
+                } else if pcb_unquoted_eq(src, ps_s, ps_e, "oval") {
+                    pshape = PAD_SHAPE_OVAL
+                } else if pcb_unquoted_eq(src, ps_s, ps_e, "roundrect") {
+                    pshape = PAD_SHAPE_ROUNDRECT
+                } else if pcb_unquoted_eq(src, ps_s, ps_e, "custom") || pcb_unquoted_eq(src, ps_s, ps_e, "trapezoid") {
+                    pshape = PAD_SHAPE_CUSTOM
+                }
+                pos = ps_e
+            }
             let mut px = 0.0
             let mut py = 0.0
             let mut has_pad_rot = false
             let mut pad_rot = 0.0
             let mut sx = 0.0
             let mut sy = 0.0
+            let mut rratio = 0.25
             let mut pdrill = 0.0
+            let mut pdrill_y = 0.0
+            let mut pdrill_oval = false
+            let mut pdrill_ox = 0.0
+            let mut pdrill_oy = 0.0
             let mut pmask: u64 = 0u64
             let mut pnet: i64 = 0
             let mut pad_closed = false
@@ -1161,7 +1719,7 @@ fn pcb_parse_footprint_into(
                 }
                 if pc != 40u8 {
                     let te: i64 = pcb_scan_tok_end(src, n, pos)
-                    if te < 0 {
+                    if te <= pos {
                         return -1
                     }
                     pos = te
@@ -1178,7 +1736,7 @@ fn pcb_parse_footprint_into(
                 }
                 let pt_s: i64 = pos
                 let pt_e: i64 = pcb_scan_tok_end(src, n, pt_s)
-                if pt_e < 0 {
+                if pt_e <= pt_s {
                     return -1
                 }
                 pos = pt_e
@@ -1220,23 +1778,82 @@ fn pcb_parse_footprint_into(
                             pos = a2_e
                         }
                     }
-                } else if pc0 == 100u8 && pcb_bytes_eq(src, pt_s, pt_e, "drill") {
+                } else if pc0 == 114u8 && pcb_bytes_eq(src, pt_s, pt_e, "roundrect_rratio") {
                     pos = pcb_skip_ws(src, n, pos)
                     let a1_s: i64 = pos
                     let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
                     if a1_e > a1_s {
-                        if pcb_unquoted_eq(src, a1_s, a1_e, "oval") {
-                            pos = pcb_skip_ws(src, n, a1_e)
-                            let a2_s: i64 = pos
-                            let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
-                            if a2_e > a2_s {
-                                pdrill = pcb_parse_f64_bytes(src, a2_s, a2_e, 0.0)
-                                pos = a2_e
+                        rratio = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.25)
+                        pos = a1_e
+                    }
+                } else if pc0 == 100u8 && pcb_bytes_eq(src, pt_s, pt_e, "drill") {
+                    pos = pcb_skip_ws(src, n, pos)
+                    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                        let a1_s: i64 = pos
+                        let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+                        if a1_e > a1_s {
+                            if pcb_unquoted_eq(src, a1_s, a1_e, "oval") {
+                                pdrill_oval = true
+                                pos = pcb_skip_ws(src, n, a1_e)
+                                let a2_s: i64 = pos
+                                let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+                                if a2_e > a2_s {
+                                    pdrill = pcb_parse_f64_bytes(src, a2_s, a2_e, 0.0)
+                                    pdrill_y = pdrill
+                                    pos = pcb_skip_ws(src, n, a2_e)
+                                    if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+                                        let a3_s: i64 = pos
+                                        let a3_e: i64 = pcb_scan_tok_end(src, n, a3_s)
+                                        if a3_e > a3_s {
+                                            pdrill_y = pcb_parse_f64_bytes(src, a3_s, a3_e, pdrill)
+                                            pos = a3_e
+                                        }
+                                    }
+                                }
+                            } else {
+                                pdrill = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.0)
+                                pdrill_y = pdrill
+                                pdrill_oval = false
+                                pos = a1_e
                             }
-                        } else {
-                            pdrill = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.0)
-                            pos = a1_e
                         }
+                    }
+                    // Scan optional `(offset <ox> <oy>)` inside `(drill ...)`
+                    while pos < n {
+                        pos = pcb_skip_ws(src, n, pos)
+                        if pos >= n || src.byte(pos) == 41u8 { break }
+                        if src.byte(pos) != 40u8 {
+                            let te = pcb_scan_tok_end(src, n, pos)
+                            if te <= pos { return -1 }
+                            pos = te
+                            continue
+                        }
+                        pos += 1
+                        pos = pcb_skip_ws(src, n, pos)
+                        if pos >= n { return -1 }
+                        if src.byte(pos) == 41u8 { pos += 1; continue }
+                        let ds_s = pos
+                        let ds_e = pcb_scan_tok_end(src, n, ds_s)
+                        if ds_e <= ds_s { return -1 }
+                        pos = ds_e
+                        if pcb_bytes_eq(src, ds_s, ds_e, "offset") {
+                            pos = pcb_skip_ws(src, n, pos)
+                            let ox_s = pos
+                            let ox_e = pcb_scan_tok_end(src, n, ox_s)
+                            if ox_e > ox_s {
+                                pdrill_ox = pcb_parse_f64_bytes(src, ox_s, ox_e, 0.0)
+                                pos = pcb_skip_ws(src, n, ox_e)
+                                let oy_s = pos
+                                let oy_e = pcb_scan_tok_end(src, n, oy_s)
+                                if oy_e > oy_s {
+                                    pdrill_oy = pcb_parse_f64_bytes(src, oy_s, oy_e, 0.0)
+                                    pos = oy_e
+                                }
+                            }
+                        }
+                        let dse = pcb_skip_list_rest(src, n, pos)
+                        if dse < 0 { return -1 }
+                        pos = dse
                     }
                 } else if pc0 == 108u8 && pcb_bytes_eq(src, pt_s, pt_e, "layers") {
                     while pos < n {
@@ -1244,22 +1861,21 @@ fn pcb_parse_footprint_into(
                         if pos >= n || src.byte(pos) == 41u8 {
                             break
                         }
+                        if src.byte(pos) == 40u8 {
+                            return -1
+                        }
                         let ls: i64 = pos
                         let le: i64 = pcb_scan_tok_end(src, n, ls)
-                        if le < 0 {
+                        if le <= ls {
                             return -1
                         }
                         pmask = pmask | pcb_layer_bytes_to_mask(src, ls, le)
                         pos = le
                     }
                 } else if pc0 == 110u8 && pcb_bytes_eq(src, pt_s, pt_e, "net") {
-                    pos = pcb_skip_ws(src, n, pos)
-                    let a1_s: i64 = pos
-                    let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
-                    if a1_e > a1_s {
-                        pnet = pcb_parse_i64_bytes(src, a1_s, a1_e, 0)
-                        pos = a1_e
-                    }
+                    net_box.set(0, 0)
+                    pos = pcb_resolve_net_clause(src, n, pos, mut net_names, mut net_map, mut net_box)
+                    pnet = net_box[0]
                 }
 
                 let psub_end: i64 = pcb_skip_list_rest(src, n, pos)
@@ -1276,7 +1892,13 @@ fn pcb_parse_footprint_into(
                 py: py,
                 sx: sx,
                 sy: sy,
+                pad_shape: pshape,
+                roundrect_rratio: rratio,
                 drill: pdrill,
+                drill_y: pdrill_y,
+                drill_is_oval: pdrill_oval,
+                drill_off_x: pdrill_ox,
+                drill_off_y: pdrill_oy,
                 pad_rot: pad_rot,
                 layer_mask: pmask,
                 net: pnet,
@@ -1548,14 +2170,35 @@ fn pcb_parse_footprint_into(
         let wx = fp_x + lp.px * cos_r + lp.py * sin_r
         let wy = fp_y - lp.px * sin_r + lp.py * cos_r
         let eff_rot = if lp.has_pad_rot { lp.pad_rot } else { fp_rot }
+        // Normalize angle to [0, 360) and fold exact orthogonal multiples (0/90/180/270)
+        // cleanly into axis-aligned (sx, sy) / (drill, drill_y), while preserving arbitrary angles!
+        let mut norm_rot = eff_rot % 360.0
+        if norm_rot < 0.0 { norm_rot = norm_rot + 360.0 }
         let mut eff_sx = lp.sx
         let mut eff_sy = lp.sy
-        if eff_rot != 0.0 {
-            let prad = eff_rot.to_radians()
-            if prad.sin().abs() > prad.cos().abs() {
-                eff_sx = lp.sy
-                eff_sy = lp.sx
-            }
+        let mut eff_dx = lp.drill
+        let mut eff_dy = lp.drill_y
+        let mut stored_rot = norm_rot
+        if norm_rot.abs() < 1.0e-5 || (norm_rot - 180.0).abs() < 1.0e-5 || (norm_rot - 360.0).abs() < 1.0e-5 {
+            stored_rot = 0.0
+        } else if (norm_rot - 90.0).abs() < 1.0e-5 || (norm_rot - 270.0).abs() < 1.0e-5 {
+            eff_sx = lp.sy
+            eff_sy = lp.sx
+            eff_dx = lp.drill_y
+            eff_dy = lp.drill
+            stored_rot = 0.0
+        }
+        // Transform local drill offset into board world coordinates using eff_rot
+        let mut dox = lp.drill_off_x
+        let mut doy = lp.drill_off_y
+        if (dox != 0.0 || doy != 0.0) && eff_rot != 0.0 {
+            let drad = eff_rot.to_radians()
+            let dc = drad.cos()
+            let ds = drad.sin()
+            let nx = dox * dc + doy * ds
+            let ny = 0.0 - dox * ds + doy * dc
+            dox = nx
+            doy = ny
         }
         pads.push(BoardPad {
             id: pads.len().to_i64(),
@@ -1564,7 +2207,14 @@ fn pcb_parse_footprint_into(
             y: wy,
             sx: eff_sx,
             sy: eff_sy,
-            drill: lp.drill,
+            rot: stored_rot,
+            pad_shape: lp.pad_shape,
+            roundrect_rratio: lp.roundrect_rratio,
+            drill: eff_dx,
+            drill_y: eff_dy,
+            drill_is_oval: lp.drill_is_oval,
+            drill_off_x: dox,
+            drill_off_y: doy,
             layer_mask: lp.layer_mask,
             net: lp.net,
             pad_kind: lp.pad_kind,
@@ -1640,6 +2290,7 @@ fn parse_setup_rules(doc: SExprDoc, setup_idx: i64, base: DesignRules) -> Design
         if doc.nodes[sub].kind == SNODE_LIST && doc.nodes[sub].children.len().to_i64() > 0 {
             let first: i64 = doc.nodes[sub].children[0]
             if doc.nodes[first].text == "stone_rules" {
+                rules.has_stone_rules = true
                 let rcnt: i64 = doc.nodes[sub].children.len().to_i64()
                 let mut j: i64 = 1
                 while j < rcnt invariant { j >= 1 && j <= rcnt } {
@@ -1734,20 +2385,34 @@ fn pcb_parse_pts_list(src: str, n: i64, pos_in: i64, mut xs: Vec<f64>, mut ys: V
 }
 
 /// Zero-AST streaming `(zone ...)` parser extracting net, net_name, layer(s),
-/// clearance, min_thickness, outline `(polygon ...)`, and all `(filled_polygon ...)` islands.
+/// clearance, min_thickness, keepout/rule-area flags, thermal relief metadata,
+/// outline `(polygon ...)`, and all `(filled_polygon ...)` islands.
 @sanctuary
 fn pcb_parse_zone_into(
     src: str,
     n: i64,
     pos_in: i64,
+    mut net_names: Vec<str>,
+    mut net_map: Map<str, i64>,
     mut zones: Vec<BoardZone>,
 ) -> i64 {
     let mut pos: i64 = pos_in
-    let mut znet: i64 = 0
+    let mut net_box: Vec<i64> = Vec.with_capacity(1)
+    net_box.push(0)
+    let mut has_net_id = false
     let mut znet_name = ""
     let mut zmask: u64 = 0u64
     let mut zclearance: f64 = 0.0
     let mut zmin_thick: f64 = 0.25
+    let mut is_keepout = false
+    let mut ko_tracks = false
+    let mut ko_vias = false
+    let mut ko_pads = false
+    let mut ko_copperpour = false
+    let mut ko_footprints = false
+    let mut thermal_gap: f64 = 0.5
+    let mut thermal_bridge_width: f64 = 0.5
+    let mut connect_pads_mode: i64 = 0
     let mut pts_x: Vec<f64> = Vec.new()
     let mut pts_y: Vec<f64> = Vec.new()
     let mut fill_layer_masks: Vec<u64> = Vec.new()
@@ -1770,7 +2435,7 @@ fn pcb_parse_zone_into(
         }
         if sc != 40u8 {
             let te: i64 = pcb_scan_tok_end(src, n, pos)
-            if te < 0 {
+            if te <= pos {
                 return -1
             }
             pos = te
@@ -1787,19 +2452,14 @@ fn pcb_parse_zone_into(
         }
         let st_s: i64 = pos
         let st_e: i64 = pcb_scan_tok_end(src, n, st_s)
-        if st_e < 0 {
+        if st_e <= st_s {
             return -1
         }
         pos = st_e
 
         if pcb_bytes_eq(src, st_s, st_e, "net") {
-            pos = pcb_skip_ws(src, n, pos)
-            let a1_s: i64 = pos
-            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
-            if a1_e > a1_s {
-                znet = pcb_parse_i64_bytes(src, a1_s, a1_e, 0)
-                pos = a1_e
-            }
+            pos = pcb_resolve_net_clause(src, n, pos, mut net_names, mut net_map, mut net_box)
+            has_net_id = true
         } else if pcb_bytes_eq(src, st_s, st_e, "net_name") {
             pos = pcb_skip_ws(src, n, pos)
             let a1_s: i64 = pos
@@ -1822,13 +2482,99 @@ fn pcb_parse_zone_into(
                 if pos >= n || src.byte(pos) == 41u8 {
                     break
                 }
+                if src.byte(pos) == 40u8 {
+                    return -1
+                }
                 let ls: i64 = pos
                 let le: i64 = pcb_scan_tok_end(src, n, ls)
-                if le < 0 {
+                if le <= ls {
                     return -1
                 }
                 zmask = zmask | pcb_layer_bytes_to_mask(src, ls, le)
                 pos = le
+            }
+        } else if pcb_bytes_eq(src, st_s, st_e, "keepout") {
+            is_keepout = true
+            while pos < n {
+                pos = pcb_skip_ws(src, n, pos)
+                if pos >= n || src.byte(pos) == 41u8 {
+                    break
+                }
+                if src.byte(pos) != 40u8 {
+                    let te: i64 = pcb_scan_tok_end(src, n, pos)
+                    if te <= pos { return -1 }
+                    pos = te
+                    continue
+                }
+                pos += 1
+                pos = pcb_skip_ws(src, n, pos)
+                if pos >= n { return -1 }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let kt_s: i64 = pos
+                let kt_e: i64 = pcb_scan_tok_end(src, n, kt_s)
+                if kt_e <= kt_s { return -1 }
+                pos = pcb_skip_ws(src, n, kt_e)
+                let kv_s: i64 = pos
+                let kv_e: i64 = pcb_scan_tok_end(src, n, kv_s)
+                if kv_e > kv_s {
+                    let is_not_allowed = pcb_unquoted_eq(src, kv_s, kv_e, "not_allowed")
+                    if pcb_bytes_eq(src, kt_s, kt_e, "tracks") {
+                        ko_tracks = is_not_allowed
+                    } else if pcb_bytes_eq(src, kt_s, kt_e, "vias") {
+                        ko_vias = is_not_allowed
+                    } else if pcb_bytes_eq(src, kt_s, kt_e, "pads") {
+                        ko_pads = is_not_allowed
+                    } else if pcb_bytes_eq(src, kt_s, kt_e, "copperpour") {
+                        ko_copperpour = is_not_allowed
+                    } else if pcb_bytes_eq(src, kt_s, kt_e, "footprints") {
+                        ko_footprints = is_not_allowed
+                    }
+                    pos = kv_e
+                }
+                let k_end: i64 = pcb_skip_list_rest(src, n, pos)
+                if k_end < 0 { return -1 }
+                pos = k_end
+            }
+        } else if pcb_bytes_eq(src, st_s, st_e, "fill") {
+            while pos < n {
+                pos = pcb_skip_ws(src, n, pos)
+                if pos >= n || src.byte(pos) == 41u8 {
+                    break
+                }
+                if src.byte(pos) != 40u8 {
+                    let te: i64 = pcb_scan_tok_end(src, n, pos)
+                    if te <= pos { return -1 }
+                    pos = te
+                    continue
+                }
+                pos += 1
+                pos = pcb_skip_ws(src, n, pos)
+                if pos >= n { return -1 }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let ft_s: i64 = pos
+                let ft_e: i64 = pcb_scan_tok_end(src, n, ft_s)
+                if ft_e <= ft_s { return -1 }
+                pos = ft_e
+                if pcb_bytes_eq(src, ft_s, ft_e, "thermal_gap") {
+                    pos = pcb_skip_ws(src, n, pos)
+                    let a1_s: i64 = pos
+                    let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+                    if a1_e > a1_s {
+                        thermal_gap = pcb_parse_f64_bytes(src, a1_s, a1_e, thermal_gap)
+                        pos = a1_e
+                    }
+                } else if pcb_bytes_eq(src, ft_s, ft_e, "thermal_bridge_width") {
+                    pos = pcb_skip_ws(src, n, pos)
+                    let a1_s: i64 = pos
+                    let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+                    if a1_e > a1_s {
+                        thermal_bridge_width = pcb_parse_f64_bytes(src, a1_s, a1_e, thermal_bridge_width)
+                        pos = a1_e
+                    }
+                }
+                let f_end: i64 = pcb_skip_list_rest(src, n, pos)
+                if f_end < 0 { return -1 }
+                pos = f_end
             }
         } else if pcb_bytes_eq(src, st_s, st_e, "connect_pads") {
             while pos < n {
@@ -1838,8 +2584,15 @@ fn pcb_parse_zone_into(
                 }
                 if src.byte(pos) != 40u8 {
                     let te: i64 = pcb_scan_tok_end(src, n, pos)
-                    if te < 0 {
+                    if te <= pos {
                         return -1
+                    }
+                    if pcb_unquoted_eq(src, pos, te, "yes") || pcb_unquoted_eq(src, pos, te, "full") {
+                        connect_pads_mode = 1
+                    } else if pcb_unquoted_eq(src, pos, te, "no") {
+                        connect_pads_mode = 2
+                    } else if pcb_unquoted_eq(src, pos, te, "thru_hole_only") {
+                        connect_pads_mode = 3
                     }
                     pos = te
                     continue
@@ -1855,7 +2608,7 @@ fn pcb_parse_zone_into(
                 }
                 let ct_s: i64 = pos
                 let ct_e: i64 = pcb_scan_tok_end(src, n, ct_s)
-                if ct_e < 0 {
+                if ct_e <= ct_s {
                     return -1
                 }
                 pos = ct_e
@@ -1890,7 +2643,7 @@ fn pcb_parse_zone_into(
                 }
                 if src.byte(pos) != 40u8 {
                     let te: i64 = pcb_scan_tok_end(src, n, pos)
-                    if te < 0 {
+                    if te <= pos {
                         return -1
                     }
                     pos = te
@@ -1900,7 +2653,7 @@ fn pcb_parse_zone_into(
                 pos = pcb_skip_ws(src, n, pos)
                 let pt_s: i64 = pos
                 let pt_e: i64 = pcb_scan_tok_end(src, n, pt_s)
-                if pt_e < 0 {
+                if pt_e <= pt_s {
                     return -1
                 }
                 pos = pt_e
@@ -1928,7 +2681,7 @@ fn pcb_parse_zone_into(
                 }
                 if src.byte(pos) != 40u8 {
                     let te: i64 = pcb_scan_tok_end(src, n, pos)
-                    if te < 0 {
+                    if te <= pos {
                         return -1
                     }
                     pos = te
@@ -1938,7 +2691,7 @@ fn pcb_parse_zone_into(
                 pos = pcb_skip_ws(src, n, pos)
                 let ft_s: i64 = pos
                 let ft_e: i64 = pcb_scan_tok_end(src, n, ft_s)
-                if ft_e < 0 {
+                if ft_e <= ft_s {
                     return -1
                 }
                 pos = ft_e
@@ -1990,6 +2743,20 @@ fn pcb_parse_zone_into(
         return -1
     }
 
+    let mut znet: i64 = net_box[0]
+    if !is_keepout && znet == 0 && !znet_name.is_empty() {
+        znet = pcb_intern_net_name(mut net_names, mut net_map, znet_name.clone())
+    } else if !is_keepout && has_net_id && znet > 0 && !znet_name.is_empty() {
+        let mapped = net_map.get_or(znet_name.clone(), -1)
+        if mapped >= 0 {
+            znet = mapped
+        } else if znet < net_names.len().to_i64() && !net_names[znet].is_empty() && net_names[znet] != znet_name {
+            znet = pcb_intern_net_name(mut net_names, mut net_map, znet_name.clone())
+        } else {
+            pcb_register_net_id_name(mut net_names, mut net_map, znet, znet_name.clone())
+        }
+    }
+
     zones.push(BoardZone {
         id: zones.len().to_i64(),
         net: znet,
@@ -1997,6 +2764,15 @@ fn pcb_parse_zone_into(
         layer_mask: zmask,
         clearance: zclearance,
         min_thickness: zmin_thick,
+        is_keepout: is_keepout,
+        keepout_tracks: ko_tracks,
+        keepout_vias: ko_vias,
+        keepout_pads: ko_pads,
+        keepout_copperpour: ko_copperpour,
+        keepout_footprints: ko_footprints,
+        thermal_gap: thermal_gap,
+        thermal_bridge_width: thermal_bridge_width,
+        connect_pads_mode: connect_pads_mode,
         pts_x: pts_x,
         pts_y: pts_y,
         fill_layer_masks: fill_layer_masks,
@@ -2007,20 +2783,27 @@ fn pcb_parse_zone_into(
     pos
 }
 
-/// Fast zero-allocation Edge.Cuts bounding-box updater for `(gr_line ...)` / `(gr_rect ...)`.
+/// Fast zero-allocation Edge.Cuts scanner for `(gr_line ...)`, `(gr_rect ...)`, and `(gr_arc ...)`.
+/// Updates `edge_box` AND appends actual `EdgeCutPrim` geometry to `edge_cuts`.
 @sanctuary
 fn pcb_scan_gr_edge(
     src: str,
     n: i64,
     pos_in: i64,
+    gr_kind: i64,
     mut edge_box: Vec<f64>,
+    mut edge_cuts: Vec<EdgeCutPrim>,
 ) -> i64 {
     let mut pos: i64 = pos_in
     let mut x1 = 0.0
     let mut y1 = 0.0
+    let mut xm = 0.0
+    let mut ym = 0.0
     let mut x2 = 0.0
     let mut y2 = 0.0
+    let mut width = 0.15
     let mut has_s = false
+    let mut has_m = false
     let mut has_e = false
     let mut is_edge = false
     let mut closed = false
@@ -2038,7 +2821,7 @@ fn pcb_scan_gr_edge(
         }
         if sc != 40u8 {
             let te: i64 = pcb_scan_tok_end(src, n, pos)
-            if te < 0 {
+            if te <= pos {
                 return -1
             }
             pos = te
@@ -2055,7 +2838,7 @@ fn pcb_scan_gr_edge(
         }
         let st_s: i64 = pos
         let st_e: i64 = pcb_scan_tok_end(src, n, st_s)
-        if st_e < 0 {
+        if st_e <= st_s {
             return -1
         }
         pos = st_e
@@ -2075,6 +2858,21 @@ fn pcb_scan_gr_edge(
                     pos = a2_e
                 }
             }
+        } else if c0 == 109u8 && pcb_bytes_eq(src, st_s, st_e, "mid") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                xm = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.0)
+                pos = pcb_skip_ws(src, n, a1_e)
+                let a2_s: i64 = pos
+                let a2_e: i64 = pcb_scan_tok_end(src, n, a2_s)
+                if a2_e > a2_s {
+                    ym = pcb_parse_f64_bytes(src, a2_s, a2_e, 0.0)
+                    has_m = true
+                    pos = a2_e
+                }
+            }
         } else if c0 == 101u8 && pcb_bytes_eq(src, st_s, st_e, "end") {
             pos = pcb_skip_ws(src, n, pos)
             let a1_s: i64 = pos
@@ -2089,6 +2887,47 @@ fn pcb_scan_gr_edge(
                     has_e = true
                     pos = a2_e
                 }
+            }
+        } else if c0 == 119u8 && pcb_bytes_eq(src, st_s, st_e, "width") {
+            pos = pcb_skip_ws(src, n, pos)
+            let a1_s: i64 = pos
+            let a1_e: i64 = pcb_scan_tok_end(src, n, a1_s)
+            if a1_e > a1_s {
+                let wv = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.15)
+                if wv > 0.0 { width = wv }
+                pos = a1_e
+            }
+        } else if c0 == 115u8 && pcb_bytes_eq(src, st_s, st_e, "stroke") {
+            while pos < n {
+                pos = pcb_skip_ws(src, n, pos)
+                if pos >= n || src.byte(pos) == 41u8 { break }
+                if src.byte(pos) != 40u8 {
+                    let te = pcb_scan_tok_end(src, n, pos)
+                    if te <= pos { return -1 }
+                    pos = te
+                    continue
+                }
+                pos += 1
+                pos = pcb_skip_ws(src, n, pos)
+                if pos >= n { return -1 }
+                if src.byte(pos) == 41u8 { pos += 1; continue }
+                let wt_s = pos
+                let wt_e = pcb_scan_tok_end(src, n, wt_s)
+                if wt_e <= wt_s { return -1 }
+                pos = wt_e
+                if pcb_bytes_eq(src, wt_s, wt_e, "width") {
+                    pos = pcb_skip_ws(src, n, pos)
+                    let a1_s = pos
+                    let a1_e = pcb_scan_tok_end(src, n, a1_s)
+                    if a1_e > a1_s {
+                        let wv = pcb_parse_f64_bytes(src, a1_s, a1_e, 0.15)
+                        if wv > 0.0 { width = wv }
+                        pos = a1_e
+                    }
+                }
+                let we = pcb_skip_list_rest(src, n, pos)
+                if we < 0 { return -1 }
+                pos = we
             }
         } else if c0 == 108u8 && pcb_bytes_eq(src, st_s, st_e, "layer") {
             pos = pcb_skip_ws(src, n, pos)
@@ -2111,11 +2950,27 @@ fn pcb_scan_gr_edge(
     if !closed {
         return -1
     }
-    if is_edge && has_s && has_e {
-        let lo_x = if x1 < x2 { x1 } else { x2 }
-        let hi_x = if x1 > x2 { x1 } else { x2 }
-        let lo_y = if y1 < y2 { y1 } else { y2 }
-        let hi_y = if y1 > y2 { y1 } else { y2 }
+    if is_edge && has_s && has_e && (gr_kind != 2 || has_m) {
+        edge_cuts.push(EdgeCutPrim {
+            kind: gr_kind,
+            x1: x1,
+            y1: y1,
+            xm: xm,
+            ym: ym,
+            x2: x2,
+            y2: y2,
+            width: width,
+        })
+        let mut lo_x = if x1 < x2 { x1 } else { x2 }
+        let mut hi_x = if x1 > x2 { x1 } else { x2 }
+        let mut lo_y = if y1 < y2 { y1 } else { y2 }
+        let mut hi_y = if y1 > y2 { y1 } else { y2 }
+        if gr_kind == 2 {
+            if xm < lo_x { lo_x = xm }
+            if xm > hi_x { hi_x = xm }
+            if ym < lo_y { lo_y = ym }
+            if ym > hi_y { hi_y = ym }
+        }
         if edge_box[0] == 0.0 {
             edge_box.set(0, 1.0)
             edge_box.set(1, lo_x)
@@ -2132,11 +2987,53 @@ fn pcb_scan_gr_edge(
     pos
 }
 
-/// Parses a KiCad 10 `.kicad_pcb` S-expression string into a `PcbBoard`.
-/// Streams `src.as_bytes()` directly in ONE linear pass with zero temporary AST
-/// allocation for segments, vias, and zones, and O(1)-peak per-footprint parsing.
+/// Scans top-level `(layers (0 "F.Cu" signal) (1 "In1.Cu" signal) ...)` declaration
+/// and extracts the board's active copper layer bitmask into `cu_mask_box[0]`.
 @sanctuary
-pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
+fn pcb_parse_layers_decl(src: str, n: i64, pos_in: i64, mut cu_mask_box: Vec<u64>) -> i64 {
+    let mut pos: i64 = pos_in
+    while pos < n {
+        pos = pcb_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        let c = src.byte(pos)
+        if c == 41u8 { return pos + 1 }
+        if c != 40u8 {
+            let te = pcb_scan_tok_end(src, n, pos)
+            if te <= pos { return -1 }
+            pos = te
+            continue
+        }
+        pos += 1
+        pos = pcb_skip_ws(src, n, pos)
+        if pos >= n { return -1 }
+        if src.byte(pos) == 41u8 { pos += 1; continue }
+        // First token: layer ordinal (e.g. 0, 1, 2, ..., 31)
+        let id_e = pcb_scan_tok_end(src, n, pos)
+        if id_e <= pos { return -1 }
+        pos = pcb_skip_ws(src, n, id_e)
+        if pos < n && src.byte(pos) != 40u8 && src.byte(pos) != 41u8 {
+            let nm_s = pos
+            let nm_e = pcb_scan_tok_end(src, n, nm_s)
+            if nm_e > nm_s {
+                let lm = pcb_layer_bytes_to_mask(src, nm_s, nm_e)
+                if (lm & LAYER_ALL_CU) != 0u64 && lm != LAYER_ALL_CU {
+                    cu_mask_box.set(0, cu_mask_box[0] | (lm & LAYER_ALL_CU))
+                }
+                pos = nm_e
+            }
+        }
+        let le = pcb_skip_list_rest(src, n, pos)
+        if le < 0 { return -1 }
+        pos = le
+    }
+    -1
+}
+
+/// Parses a KiCad 10 `.kicad_pcb` S-expression string into a `PcbBoard`, honoring
+/// `threads` (`threads == 1` stays strictly single-threaded; `threads > 1` caps parallel
+/// workers to `threads`; `threads <= 0` chooses automatically).
+@sanctuary
+pub fn parse_kicad_pcb_threads(src: str, threads: i64) -> Result<PcbBoard, str> {
     let n: i64 = src.len().to_i64()
     let mut pos: i64 = 0
 
@@ -2162,6 +3059,8 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
     let mut generator = ""
     let mut rules = default_design_rules()
     let mut net_names: Vec<str> = Vec.new()
+    let mut net_map: Map<str, i64> = Map.new()
+    pcb_prescan_top_nets(src, n, pos, mut net_names, mut net_map)
     let mut fp_refs: Vec<str> = Vec.new()
 
     let mut est_tracks: i64 = (n / 128) + 16
@@ -2169,10 +3068,15 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
         est_tracks = 262144
     }
     let mut tracks: Vec<TrackSeg> = Vec.with_capacity(est_tracks)
+    let mut arcs: Vec<BoardArc> = Vec.new()
     let mut vias: Vec<BoardVia> = Vec.new()
     let mut pads: Vec<BoardPad> = Vec.new()
     let mut footprints: Vec<BoardFootprint> = Vec.new()
     let mut zones: Vec<BoardZone> = Vec.new()
+    let mut edge_cuts: Vec<EdgeCutPrim> = Vec.new()
+    let mut decl_cu_box: Vec<u64> = Vec.with_capacity(1)
+    decl_cu_box.push(0u64)
+    let mut used_cu_mask: u64 = 0u64
     let mut board_thickness: f64 = 1.6
     let mut edge_box: Vec<f64> = Vec.with_capacity(5)
     edge_box.push(0.0)
@@ -2181,6 +3085,8 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
     edge_box.push(0.0)
     edge_box.push(0.0)
 
+    let mut seq_named_idx: Vec<i64> = Vec.new()
+    let mut seq_named_net: Vec<str> = Vec.new()
     let mut closed_root = false
 
     while pos < n {
@@ -2196,7 +3102,7 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
         }
         if ch != 40u8 {
             let te: i64 = pcb_scan_tok_end(src, n, pos)
-            if te < 0 {
+            if te <= pos {
                 return Result.Err("unterminated string token at byte ${pos}")
             }
             pos = te
@@ -2225,98 +3131,153 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
 
         let tag_s: i64 = pos
         let tag_e: i64 = pcb_scan_tok_end(src, n, tag_s)
-        if tag_e < 0 {
+        if tag_e <= tag_s {
             return Result.Err("unterminated string token at byte ${tag_s}")
         }
         pos = tag_e
         let tc0 = src.byte(tag_s)
 
         // --------------------------------------------------------------------
-        // Hot path 1: `(segment ...)` — O(C) inductive parallel parsing on large runs!
+        // Hot path 1: `(segment ...)` — O(C) inductive parallel parsing (respecting --threads!)
         // --------------------------------------------------------------------
         if tc0 == 115u8 && pcb_bytes_eq(src, tag_s, tag_e, "segment") {
             let mut handled_par = false
-            if n - item_start >= 131072 {
-                let target_c: i64 = if n - item_start >= 4194304 { 8 } else { 4 }
-                let cuts = pcb_find_fast_segment_cuts(src, n, item_start, target_c)
-                let nc: i64 = cuts.len().to_i64() - 1
-                if nc >= 2 {
-                    let chunk_res: Vec<SegChunkRes> = Parallel.chunk_collect(
-                        nc,
-                        nc,
-                        |c_lo: i64, c_hi: i64| -> Vec<SegChunkRes> {
-                            let mut rv: Vec<SegChunkRes> = Vec.with_capacity(c_hi - c_lo)
-                            let mut ci: i64 = c_lo
-                            while ci < c_hi {
-                                rv.push(pcb_parse_segment_chunk_verified(
-                                    src,
-                                    n,
-                                    cuts[ci],
-                                    cuts[ci + 1],
-                                    ci + 1 == nc,
-                                ))
-                                ci += 1
-                            }
-                            rv
-                        },
-                    )
-                    // Inductively verify all `nc` chunks joined seamlessly with zero gaps!
-                    let mut all_ok = chunk_res.len().to_i64() == nc
-                    let mut ci: i64 = 0
-                    while all_ok && ci < nc {
-                        if !chunk_res[ci].ok {
-                            all_ok = false
-                        } else if ci + 1 < nc && chunk_res[ci].end_pos != cuts[ci + 1] {
-                            all_ok = false
-                        } else if ci + 1 == nc && chunk_res[ci].end_pos <= cuts[ci] {
-                            all_ok = false
-                        }
-                        ci += 1
-                    }
-                    if all_ok {
-                        let mut next_id: i64 = tracks.len().to_i64()
-                        ci = 0
-                        while ci < nc {
-                            let segs_v: view Vec<TrackSeg> = view chunk_res[ci].segs
-                            let nseg: i64 = chunk_res[ci].segs.len().to_i64()
-                            let mut si: i64 = 0
-                            while si < nseg {
-                                tracks.push(TrackSeg {
-                                    id: next_id,
-                                    x1: segs_v[si].x1,
-                                    y1: segs_v[si].y1,
-                                    x2: segs_v[si].x2,
-                                    y2: segs_v[si].y2,
-                                    width: segs_v[si].width,
-                                    layer_mask: segs_v[si].layer_mask,
-                                    net: segs_v[si].net,
-                                    span_start: segs_v[si].span_start,
-                                    span_end: segs_v[si].span_end,
-                                })
-                                next_id += 1
-                                si += 1
+            if threads != 1 && n - item_start >= 131072 {
+                let mut target_c: i64 = if n - item_start >= 4194304 { 8 } else { 4 }
+                if threads > 1 && threads < target_c {
+                    target_c = threads
+                }
+                if target_c >= 2 {
+                    let cuts = pcb_find_fast_segment_cuts(src, n, item_start, target_c)
+                    let nc: i64 = cuts.len().to_i64() - 1
+                    if nc >= 2 {
+                        let workers: i64 = if threads > 1 && threads < nc { threads } else { nc }
+                        let chunk_res: Vec<SegChunkRes> = Parallel.chunk_collect(
+                            nc,
+                            workers,
+                            |c_lo: i64, c_hi: i64| -> Vec<SegChunkRes> {
+                                let mut rv: Vec<SegChunkRes> = Vec.with_capacity(c_hi - c_lo)
+                                let mut ci: i64 = c_lo
+                                while ci < c_hi {
+                                    rv.push(pcb_parse_segment_chunk_verified(
+                                        src,
+                                        n,
+                                        cuts[ci],
+                                        cuts[ci + 1],
+                                        ci + 1 == nc,
+                                    ))
+                                    ci += 1
+                                }
+                                rv
+                            },
+                        )
+                        // Inductively verify all `nc` chunks joined seamlessly with zero gaps!
+                        let mut all_ok = chunk_res.len().to_i64() == nc
+                        let mut ci: i64 = 0
+                        while all_ok && ci < nc {
+                            if !chunk_res[ci].ok {
+                                all_ok = false
+                            } else if ci + 1 < nc && chunk_res[ci].end_pos != cuts[ci + 1] {
+                                all_ok = false
+                            } else if ci + 1 == nc && chunk_res[ci].end_pos <= cuts[ci] {
+                                all_ok = false
                             }
                             ci += 1
                         }
-                        pos = chunk_res[nc - 1].end_pos
-                        handled_par = true
+                        if all_ok {
+                            let mut next_id: i64 = tracks.len().to_i64()
+                            ci = 0
+                            while ci < nc {
+                                let base_off: i64 = tracks.len().to_i64()
+                                let segs_v: view Vec<TrackSeg> = view chunk_res[ci].segs
+                                let nseg: i64 = chunk_res[ci].segs.len().to_i64()
+                                let mut si: i64 = 0
+                                while si < nseg {
+                                    let lm = segs_v[si].layer_mask
+                                    if (lm & LAYER_ALL_CU) != 0u64 && lm != LAYER_ALL_CU {
+                                        used_cu_mask = used_cu_mask | (lm & LAYER_ALL_CU)
+                                    }
+                                    tracks.push(TrackSeg {
+                                        id: next_id,
+                                        x1: segs_v[si].x1,
+                                        y1: segs_v[si].y1,
+                                        x2: segs_v[si].x2,
+                                        y2: segs_v[si].y2,
+                                        width: segs_v[si].width,
+                                        layer_mask: lm,
+                                        net: segs_v[si].net,
+                                        span_start: segs_v[si].span_start,
+                                        span_end: segs_v[si].span_end,
+                                        start_xy_s: segs_v[si].start_xy_s,
+                                        start_xy_e: segs_v[si].start_xy_e,
+                                        end_xy_s: segs_v[si].end_xy_s,
+                                        end_xy_e: segs_v[si].end_xy_e,
+                                    })
+                                    next_id += 1
+                                    si += 1
+                                }
+                                // Resolve any KiCad 10 named nets in this chunk
+                                let nn_cnt: i64 = chunk_res[ci].named_idx.len().to_i64()
+                                let mut ni: i64 = 0
+                                while ni < nn_cnt {
+                                    let gidx: i64 = base_off + chunk_res[ci].named_idx[ni]
+                                    let nid = pcb_intern_net_name(mut net_names, mut net_map, chunk_res[ci].named_net[ni].clone())
+                                    let mut ts = tracks[gidx]
+                                    ts.net = nid
+                                    tracks.set(gidx, ts)
+                                    ni += 1
+                                }
+                                ci += 1
+                            }
+                            pos = chunk_res[nc - 1].end_pos
+                            handled_par = true
+                        }
                     }
                 }
             }
             if !handled_par {
-                let seg_end: i64 = pcb_parse_segment_into(src, n, pos, item_start, tracks.len().to_i64(), mut tracks)
+                seq_named_idx.clear()
+                seq_named_net.clear()
+                let t_idx: i64 = tracks.len().to_i64()
+                let seg_end: i64 = pcb_parse_segment_into(
+                    src, n, pos, item_start, t_idx, mut tracks, mut seq_named_idx, mut seq_named_net,
+                )
                 if seg_end < 0 {
-                    return Result.Err("unclosed '(segment' starting at byte ${item_start}")
+                    return Result.Err("malformed or incomplete '(segment' starting at byte ${item_start}")
+                }
+                if !seq_named_idx.is_empty() {
+                    let nid = pcb_intern_net_name(mut net_names, mut net_map, seq_named_net[0].clone())
+                    let mut ts = tracks[t_idx]
+                    ts.net = nid
+                    tracks.set(t_idx, ts)
+                }
+                let lm = tracks[t_idx].layer_mask
+                if (lm & LAYER_ALL_CU) != 0u64 && lm != LAYER_ALL_CU {
+                    used_cu_mask = used_cu_mask | (lm & LAYER_ALL_CU)
                 }
                 pos = seg_end
             }
         // --------------------------------------------------------------------
+        // Routed copper `(arc ...)`
+        // --------------------------------------------------------------------
+        } else if tc0 == 97u8 && pcb_bytes_eq(src, tag_s, tag_e, "arc") {
+            let a_idx: i64 = arcs.len().to_i64()
+            let arc_end: i64 = pcb_parse_arc_into(src, n, pos, item_start, a_idx, mut net_names, mut net_map, mut arcs)
+            if arc_end < 0 {
+                return Result.Err("malformed or incomplete '(arc' starting at byte ${item_start}")
+            }
+            let lm = arcs[a_idx].layer_mask
+            if (lm & LAYER_ALL_CU) != 0u64 && lm != LAYER_ALL_CU {
+                used_cu_mask = used_cu_mask | (lm & LAYER_ALL_CU)
+            }
+            pos = arc_end
+        // --------------------------------------------------------------------
         // Hot path 2: `(via ...)` — zero temporary heap allocations!
         // --------------------------------------------------------------------
         } else if tc0 == 118u8 && pcb_bytes_eq(src, tag_s, tag_e, "via") {
-            let via = pcb_parse_via(src, n, pos, item_start, vias.len().to_i64())
+            let via = pcb_parse_via(src, n, pos, item_start, vias.len().to_i64(), mut net_names, mut net_map)
             if via.span_end < 0 {
-                return Result.Err("unclosed '(via' starting at byte ${item_start}")
+                return Result.Err("unclosed or malformed '(via' starting at byte ${item_start}")
             }
             pos = via.span_end
             vias.push(via)
@@ -2326,43 +3287,37 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
         } else if (tc0 == 102u8 && pcb_bytes_eq(src, tag_s, tag_e, "footprint"))
             || (tc0 == 109u8 && pcb_bytes_eq(src, tag_s, tag_e, "module"))
         {
-            let fp_end = pcb_parse_footprint_into(src, n, pos, item_start, mut fp_refs, mut footprints, mut pads)
+            let fp_end = pcb_parse_footprint_into(src, n, pos, item_start, mut net_names, mut net_map, mut fp_refs, mut footprints, mut pads)
             if fp_end < 0 {
-                return Result.Err("unclosed '(footprint' starting at byte ${item_start}")
+                return Result.Err("unclosed or malformed '(footprint' starting at byte ${item_start}")
             }
             pos = fp_end
         // --------------------------------------------------------------------
         // Hot path 4: `(zone ...)` — zero-AST streaming vertex scanner!
         // --------------------------------------------------------------------
         } else if tc0 == 122u8 && pcb_bytes_eq(src, tag_s, tag_e, "zone") {
-            let z_end = pcb_parse_zone_into(src, n, pos, mut zones)
+            let z_idx: i64 = zones.len().to_i64()
+            let z_end = pcb_parse_zone_into(src, n, pos, mut net_names, mut net_map, mut zones)
             if z_end < 0 {
-                return Result.Err("unclosed '(zone' starting at byte ${item_start}")
+                return Result.Err("unclosed or malformed '(zone' starting at byte ${item_start}")
+            }
+            let zlm = zones[z_idx].layer_mask
+            if !zones[z_idx].is_keepout && (zlm & LAYER_ALL_CU) != 0u64 && zlm != LAYER_ALL_CU {
+                used_cu_mask = used_cu_mask | (zlm & LAYER_ALL_CU)
             }
             pos = z_end
         // --------------------------------------------------------------------
-        // Board metadata: `net`, `version`, `generator`, `general`, `gr_*`, `setup`
+        // Board metadata: `layers`, `net`, `version`, `generator`, `general`, `gr_*`, `setup`
         // --------------------------------------------------------------------
-        } else if tc0 == 110u8 && pcb_bytes_eq(src, tag_s, tag_e, "net") {
-            pos = pcb_skip_ws(src, n, pos)
-            let id_s: i64 = pos
-            let id_e: i64 = pcb_scan_tok_end(src, n, id_s)
-            if id_e > id_s {
-                let net_id: i64 = pcb_parse_i64_bytes(src, id_s, id_e, -1)
-                pos = pcb_skip_ws(src, n, id_e)
-                let nm_s: i64 = pos
-                let nm_e: i64 = pcb_scan_tok_end(src, n, nm_s)
-                if nm_e > nm_s {
-                    let net_name = pcb_extract_str_token(src, nm_s, nm_e)
-                    pos = nm_e
-                    if net_id >= 0 && net_id < 1048576 {
-                        while net_names.len().to_i64() <= net_id {
-                            net_names.push("")
-                        }
-                        net_names[net_id] = net_name
-                    }
-                }
+        } else if tc0 == 108u8 && pcb_bytes_eq(src, tag_s, tag_e, "layers") {
+            let l_end = pcb_parse_layers_decl(src, n, pos, mut decl_cu_box)
+            if l_end < 0 {
+                return Result.Err("unclosed or malformed '(layers' starting at byte ${item_start}")
             }
+            pos = l_end
+        } else if tc0 == 110u8 && pcb_bytes_eq(src, tag_s, tag_e, "net") {
+            // Top-level `(net ...)` declarations were already pre-scanned before geometry parsing;
+            // still validate balanced closing `)` here for exact syntax error reporting.
             let item_end: i64 = pcb_skip_list_rest(src, n, pos)
             if item_end < 0 {
                 return Result.Err("unclosed '(net' starting at byte ${item_start}")
@@ -2409,7 +3364,7 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
                 }
                 if gc != 40u8 {
                     let te: i64 = pcb_scan_tok_end(src, n, pos)
-                    if te < 0 {
+                    if te <= pos {
                         return Result.Err("unterminated token in general at byte ${pos}")
                     }
                     pos = te
@@ -2426,7 +3381,7 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
                 }
                 let gt_s: i64 = pos
                 let gt_e: i64 = pcb_scan_tok_end(src, n, gt_s)
-                if gt_e < 0 {
+                if gt_e <= gt_s {
                     return Result.Err("unterminated token in general at byte ${gt_s}")
                 }
                 pos = gt_e
@@ -2451,8 +3406,15 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
             if !gen_closed {
                 return Result.Err("unclosed '(general' starting at byte ${item_start}")
             }
-        } else if tc0 == 103u8 && (pcb_bytes_eq(src, tag_s, tag_e, "gr_line") || pcb_bytes_eq(src, tag_s, tag_e, "gr_rect")) {
-            let gr_end = pcb_scan_gr_edge(src, n, pos, mut edge_box)
+        } else if tc0 == 103u8 && (pcb_bytes_eq(src, tag_s, tag_e, "gr_line") || pcb_bytes_eq(src, tag_s, tag_e, "gr_rect") || pcb_bytes_eq(src, tag_s, tag_e, "gr_arc")) {
+            let gr_kind: i64 = if pcb_bytes_eq(src, tag_s, tag_e, "gr_rect") {
+                1
+            } else if pcb_bytes_eq(src, tag_s, tag_e, "gr_arc") {
+                2
+            } else {
+                0
+            }
+            let gr_end = pcb_scan_gr_edge(src, n, pos, gr_kind, mut edge_box, mut edge_cuts)
             if gr_end < 0 {
                 return Result.Err("unclosed '(gr_*' starting at byte ${item_start}")
             }
@@ -2485,18 +3447,30 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
         return Result.Err("unexpected trailing tokens after '(kicad_pcb ...)' at byte ${pos}")
     }
 
+    let mut eff_cu_mask: u64 = decl_cu_box[0] | used_cu_mask
+    if eff_cu_mask == 0u64 {
+        eff_cu_mask = LAYER_F_CU | LAYER_B_CU
+    } else if decl_cu_box[0] == 0u64 {
+        // No explicit (layers ...) block: ensure outer F.Cu and B.Cu are present in stackup
+        eff_cu_mask = eff_cu_mask | LAYER_F_CU | LAYER_B_CU
+    }
+
     Result.Ok(PcbBoard {
         src: src.clone(),
         version: version,
         generator: move generator,
         rules: rules,
         net_names: move net_names,
+        net_classes: Map.new(),
         fp_refs: move fp_refs,
         tracks: move tracks,
+        arcs: move arcs,
         vias: move vias,
         pads: move pads,
         footprints: move footprints,
         zones: move zones,
+        edge_cuts: move edge_cuts,
+        copper_layers_mask: eff_cu_mask,
         board_thickness: board_thickness,
         has_edge_cuts: edge_box[0] != 0.0,
         edge_min_x: edge_box[1],
@@ -2504,6 +3478,235 @@ pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
         edge_max_x: edge_box[3],
         edge_max_y: edge_box[4],
     })
+}
+
+/// Parses a KiCad 10 `.kicad_pcb` S-expression string into a `PcbBoard`.
+/// Streams `src.as_bytes()` directly in ONE linear pass with zero temporary AST
+/// allocation for segments, vias, and zones, and O(1)-peak per-footprint parsing.
+@sanctuary
+pub fn parse_kicad_pcb(src: str) -> Result<PcbBoard, str> {
+    parse_kicad_pcb_threads(src, 0)
+}
+
+// ============================================================================
+// KiCad 10 `.kicad_pro` Project Design Rules Loader (`@sanctuary` Pure JSON)
+// ============================================================================
+
+@sanctuary
+fn pro_skip_ws(s: str, n: i64, start: i64) -> i64 {
+    let mut p = start
+    while p < n {
+        let c = s.byte(p)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p += 1
+        } else {
+            break
+        }
+    }
+    p
+}
+
+@sanctuary
+fn pro_scan_str_end(s: str, n: i64, start: i64) -> i64 {
+    if start >= n || s.byte(start) != 34u8 { return -1 }
+    let mut p = start + 1
+    while p < n {
+        let c = s.byte(p)
+        if c == 92u8 {
+            if p + 1 >= n { return -1 }
+            p += 2
+        } else if c == 34u8 {
+            return p + 1
+        } else {
+            p += 1
+        }
+    }
+    -1
+}
+
+@sanctuary
+fn pro_skip_val(s: str, n: i64, start: i64) -> i64 {
+    let p0 = pro_skip_ws(s, n, start)
+    if p0 >= n { return -1 }
+    let c0 = s.byte(p0)
+    if c0 == 34u8 {
+        return pro_scan_str_end(s, n, p0)
+    }
+    if c0 == 123u8 || c0 == 91u8 {
+        let mut p = p0 + 1
+        let mut depth: i64 = 1
+        while p < n && depth > 0 {
+            let c = s.byte(p)
+            if c == 34u8 {
+                let se = pro_scan_str_end(s, n, p)
+                if se < 0 { return -1 }
+                p = se
+            } else if c == 123u8 || c == 91u8 {
+                depth += 1
+                p += 1
+            } else if c == 125u8 || c == 93u8 {
+                depth -= 1
+                p += 1
+            } else {
+                p += 1
+            }
+        }
+        return if depth == 0 { p } else { -1 }
+    }
+    let mut p = p0
+    while p < n {
+        let c = s.byte(p)
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        p += 1
+    }
+    p
+}
+
+/// Finds the value span `[val_start, val_end)` for top-level key `target_key` inside JSON object `s[obj_s..obj_e)`.
+@sanctuary
+fn pro_find_obj_key(s: str, obj_s: i64, obj_e: i64, target_key: str, mut out_span: Vec<i64>) -> bool {
+    let mut p = pro_skip_ws(s, obj_e, obj_s)
+    if p >= obj_e || s.byte(p) != 123u8 { return false }
+    p += 1
+    while p < obj_e {
+        p = pro_skip_ws(s, obj_e, p)
+        if p >= obj_e || s.byte(p) == 125u8 { return false }
+        if s.byte(p) == 44u8 { p += 1; continue }
+        let ke = pro_scan_str_end(s, obj_e, p)
+        if ke < 0 { return false }
+        let key_match = pcb_bytes_eq(s, p + 1, ke - 1, target_key)
+        p = pro_skip_ws(s, obj_e, ke)
+        if p >= obj_e || s.byte(p) != 58u8 { return false }
+        p = pro_skip_ws(s, obj_e, p + 1)
+        let ve = pro_skip_val(s, obj_e, p)
+        if ve < 0 { return false }
+        if key_match {
+            out_span.set(0, p)
+            out_span.set(1, ve)
+            return true
+        }
+        p = ve
+    }
+    false
+}
+
+@sanctuary
+fn pro_get_f64_key(s: str, obj_s: i64, obj_e: i64, key: str, fallback: f64) -> f64 {
+    let mut sp: Vec<i64> = Vec.with_capacity(2)
+    sp.push(0); sp.push(0)
+    if !pro_find_obj_key(s, obj_s, obj_e, key, mut sp) {
+        return fallback
+    }
+    let v = pcb_parse_f64_bytes(s, sp[0], sp[1], PCB_F64_ERR)
+    if v == PCB_F64_ERR || !v.is_finite() { fallback } else { v }
+}
+
+/// Applies sibling KiCad 10 `.kicad_pro` JSON design rules (`board.design_settings.rules`
+/// and `net_settings.classes` / `netclass_assignments`) onto `board`.
+@sanctuary
+pub fn apply_kicad_pro(pro_src: str, mut board: PcbBoard) -> () {
+    let n = pro_src.len().to_i64()
+    if n < 2 { return () }
+    let mut sp1: Vec<i64> = Vec.with_capacity(2); sp1.push(0); sp1.push(0)
+    let mut sp2: Vec<i64> = Vec.with_capacity(2); sp2.push(0); sp2.push(0)
+    let mut sp3: Vec<i64> = Vec.with_capacity(2); sp3.push(0); sp3.push(0)
+
+    if !board.rules.has_stone_rules {
+        let mut r = board.rules
+        let mut got_board_clr = false
+        if pro_find_obj_key(pro_src, 0, n, "board", mut sp1) {
+            if pro_find_obj_key(pro_src, sp1[0], sp1[1], "design_settings", mut sp2) {
+                if pro_find_obj_key(pro_src, sp2[0], sp2[1], "rules", mut sp3) {
+                    let rs = sp3[0]
+                    let re = sp3[1]
+                    let mc = pro_get_f64_key(pro_src, rs, re, "min_clearance", -1.0)
+                    if mc >= 0.0 {
+                        r.min_clearance = mc
+                        got_board_clr = true
+                    }
+                    let mtw = pro_get_f64_key(pro_src, rs, re, "min_track_width", -1.0)
+                    if mtw >= 0.0 { r.min_track_width = mtw }
+                    let mvd = pro_get_f64_key(pro_src, rs, re, "min_via_diameter", -1.0)
+                    if mvd >= 0.0 { r.min_via_diameter = mvd }
+                    let mav = pro_get_f64_key(pro_src, rs, re, "min_via_annular_width", -1.0)
+                    if mav >= 0.0 { r.min_annular_ring = mav }
+                    let mthd = pro_get_f64_key(pro_src, rs, re, "min_through_hole_diameter", -1.0)
+                    if mthd >= 0.0 { r.min_via_drill = mthd }
+                    let mvd2 = pro_get_f64_key(pro_src, rs, re, "min_via_drill", -1.0)
+                    if mvd2 >= 0.0 { r.min_via_drill = mvd2 }
+                    let mhc = pro_get_f64_key(pro_src, rs, re, "min_hole_clearance", -1.0)
+                    if mhc >= 0.0 { r.min_hole_clearance = mhc }
+                }
+            }
+        }
+        // Also inspect `net_settings.classes` for "Default" netclass clearance
+        if pro_find_obj_key(pro_src, 0, n, "net_settings", mut sp1) {
+            if pro_find_obj_key(pro_src, sp1[0], sp1[1], "classes", mut sp2) {
+                let mut p = pro_skip_ws(pro_src, sp2[1], sp2[0])
+                if p < sp2[1] && pro_src.byte(p) == 91u8 {
+                    p += 1
+                    while p < sp2[1] {
+                        p = pro_skip_ws(pro_src, sp2[1], p)
+                        if p >= sp2[1] || pro_src.byte(p) == 93u8 { break }
+                        if pro_src.byte(p) == 44u8 { p += 1; continue }
+                        let ve = pro_skip_val(pro_src, sp2[1], p)
+                        if ve < 0 { break }
+                        if pro_src.byte(p) == 123u8 {
+                            if pro_find_obj_key(pro_src, p, ve, "name", mut sp3) {
+                                if pcb_unquoted_eq(pro_src, sp3[0], sp3[1], "Default") {
+                                    let dc = pro_get_f64_key(pro_src, p, ve, "clearance", -1.0)
+                                    if dc >= 0.0 && (!got_board_clr || dc > r.min_clearance) {
+                                        r.min_clearance = dc
+                                    }
+                                }
+                            }
+                        }
+                        p = ve
+                    }
+                }
+            }
+        }
+        board.rules = r
+    }
+
+    // Extract optional `net_settings.netclass_assignments` map (`{ "NET": ["Class"] }` or `{ "NET": "Class" }`)
+    if pro_find_obj_key(pro_src, 0, n, "net_settings", mut sp1) {
+        if pro_find_obj_key(pro_src, sp1[0], sp1[1], "netclass_assignments", mut sp2) {
+            let mut p = pro_skip_ws(pro_src, sp2[1], sp2[0])
+            if p < sp2[1] && pro_src.byte(p) == 123u8 {
+                p += 1
+                while p < sp2[1] {
+                    p = pro_skip_ws(pro_src, sp2[1], p)
+                    if p >= sp2[1] || pro_src.byte(p) == 125u8 { break }
+                    if pro_src.byte(p) == 44u8 { p += 1; continue }
+                    let ke = pro_scan_str_end(pro_src, sp2[1], p)
+                    if ke < 0 { break }
+                    let net_key = pcb_extract_str_token(pro_src, p, ke)
+                    p = pro_skip_ws(pro_src, sp2[1], ke)
+                    if p >= sp2[1] || pro_src.byte(p) != 58u8 { break }
+                    p = pro_skip_ws(pro_src, sp2[1], p + 1)
+                    let ve = pro_skip_val(pro_src, sp2[1], p)
+                    if ve < 0 { break }
+                    if pro_src.byte(p) == 34u8 {
+                        let cls = pcb_extract_str_token(pro_src, p, ve)
+                        let _ = board.net_classes.insert(net_key, cls)
+                    } else if pro_src.byte(p) == 91u8 {
+                        let fp = pro_skip_ws(pro_src, ve, p + 1)
+                        if fp < ve && pro_src.byte(fp) == 34u8 {
+                            let fe = pro_scan_str_end(pro_src, ve, fp)
+                            if fe > fp {
+                                let cls = pcb_extract_str_token(pro_src, fp, fe)
+                                let _ = board.net_classes.insert(net_key, cls)
+                            }
+                        }
+                    }
+                    p = ve
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -2521,8 +3724,63 @@ pub fn format_track_sexpr(t: TrackSeg, layer_name: str) -> str {
     "(segment (start ${t.x1} ${t.y1}) (end ${t.x2} ${t.y2}) (width ${t.width}) (layer \"${lname}\") (net ${t.net}))"
 }
 
-/// Performs KiCad Blood-style smart selective saving: patches ONLY the exact byte spans
-/// of tracks listed in `dirty_track_ids`, leaving 100% of untouched `.kicad_pcb` bytes verbatim.
+/// Checks whether the coordinate span `src[xy_s..xy_e)` already parses to `(tx, ty)` within 1e-12.
+@sanctuary
+fn pcb_xy_span_unchanged(src: str, xy_s: i64, xy_e: i64, tx: f64, ty: f64) -> bool {
+    let n = src.len().to_i64()
+    if xy_s < 0 || xy_e <= xy_s || xy_e > n {
+        return false
+    }
+    let a1_e = pcb_scan_tok_end(src, xy_e, xy_s)
+    if a1_e <= xy_s { return false }
+    let ox = pcb_parse_f64_bytes(src, xy_s, a1_e, PCB_F64_ERR)
+    if ox == PCB_F64_ERR { return false }
+    let a2_s = pcb_skip_ws(src, xy_e, a1_e)
+    let a2_e = pcb_scan_tok_end(src, xy_e, a2_s)
+    if a2_e <= a2_s { return false }
+    let oy = pcb_parse_f64_bytes(src, a2_s, a2_e, PCB_F64_ERR)
+    if oy == PCB_F64_ERR { return false }
+    (ox - tx).abs() <= 1.0e-12 && (oy - ty).abs() <= 1.0e-12
+}
+
+/// Patches ONLY the changed `(start x1 y1)` / `(end x2 y2)` coordinate tokens inside
+/// `src[t.span_start..t.span_end)`, preserving `(net ...)`, `(uuid ...)`, `(locked yes)`,
+/// and all original formatting verbatim!
+@sanctuary
+pub fn patch_track_sexpr(src: str, t: TrackSeg) -> str {
+    let src_len: i64 = src.len().to_i64()
+    if t.span_start >= 0 && t.span_end > t.span_start && t.span_end <= src_len
+        && t.start_xy_s >= t.span_start && t.start_xy_e <= t.span_end
+        && t.end_xy_s >= t.span_start && t.end_xy_e <= t.span_end
+    {
+        let seg_slice = src.slice_bytes(t.span_start, t.span_end)
+        let mut edits: Vec<SpanEdit> = Vec.with_capacity(2)
+        if !pcb_xy_span_unchanged(src, t.start_xy_s, t.start_xy_e, t.x1, t.y1) {
+            edits.push(SpanEdit {
+                start: t.start_xy_s - t.span_start,
+                end: t.start_xy_e - t.span_start,
+                replacement: "${t.x1} ${t.y1}",
+            })
+        }
+        if !pcb_xy_span_unchanged(src, t.end_xy_s, t.end_xy_e, t.x2, t.y2) {
+            edits.push(SpanEdit {
+                start: t.end_xy_s - t.span_start,
+                end: t.end_xy_e - t.span_start,
+                replacement: "${t.x2} ${t.y2}",
+            })
+        }
+        if edits.is_empty() {
+            return seg_slice
+        }
+        return apply_span_edits(seg_slice, edits)
+    }
+    format_track_sexpr(t, layer_mask_to_name(t.layer_mask))
+}
+
+/// Performs KiCad Blood-style smart selective saving: patches ONLY the exact changed
+/// coordinate tokens of tracks listed in `dirty_track_ids`, leaving `(net ...)`,
+/// `(uuid ...)`, `(locked yes)`, and 100% of untouched `.kicad_pcb` bytes verbatim.
+/// A zero-delta edit (`dx=0, dy=0`) returns the exact byte-identical input!
 @sanctuary
 pub fn save_pcb_incremental(board: PcbBoard, dirty_track_ids: Vec<i64>) -> str {
     let dirty_cnt: i64 = dirty_track_ids.len().to_i64()
@@ -2532,7 +3790,7 @@ pub fn save_pcb_incremental(board: PcbBoard, dirty_track_ids: Vec<i64>) -> str {
 
     let track_cnt: i64 = board.tracks.len().to_i64()
     let src_len: i64 = board.src.len().to_i64()
-    let mut edits: Vec<SpanEdit> = Vec.with_capacity(dirty_cnt)
+    let mut edits: Vec<SpanEdit> = Vec.with_capacity(dirty_cnt * 2)
 
     let mut i: i64 = 0
     while i < dirty_cnt invariant { i >= 0 && i <= dirty_cnt } {
@@ -2553,21 +3811,41 @@ pub fn save_pcb_incremental(board: PcbBoard, dirty_track_ids: Vec<i64>) -> str {
         }
 
         if found_idx >= 0 {
-            let s: i64 = board.tracks[found_idx].span_start + 0
-            let e: i64 = board.tracks[found_idx].span_end + 0
+            let t: TrackSeg = board.tracks[found_idx]
+            let s: i64 = t.span_start + 0
+            let e: i64 = t.span_end + 0
             if s >= 0 && e > s && e <= src_len {
-                let t: TrackSeg = board.tracks[found_idx]
-                let rep = format_track_sexpr(t, layer_mask_to_name(t.layer_mask))
-                edits.push(SpanEdit {
-                    start: s,
-                    end: e,
-                    replacement: rep,
-                })
+                if t.start_xy_s >= s && t.start_xy_e <= e && t.end_xy_s >= s && t.end_xy_e <= e {
+                    if !pcb_xy_span_unchanged(board.src, t.start_xy_s, t.start_xy_e, t.x1, t.y1) {
+                        edits.push(SpanEdit {
+                            start: t.start_xy_s,
+                            end: t.start_xy_e,
+                            replacement: "${t.x1} ${t.y1}",
+                        })
+                    }
+                    if !pcb_xy_span_unchanged(board.src, t.end_xy_s, t.end_xy_e, t.x2, t.y2) {
+                        edits.push(SpanEdit {
+                            start: t.end_xy_s,
+                            end: t.end_xy_e,
+                            replacement: "${t.x2} ${t.y2}",
+                        })
+                    }
+                } else {
+                    let rep = format_track_sexpr(t, layer_mask_to_name(t.layer_mask))
+                    edits.push(SpanEdit {
+                        start: s,
+                        end: e,
+                        replacement: rep,
+                    })
+                }
             }
         }
         i += 1
     }
 
+    if edits.is_empty() {
+        return board.src.clone()
+    }
     apply_span_edits(board.src, edits)
 }
 
@@ -2623,12 +3901,16 @@ test "pcb parse full kicad 10 board, custom stone_rules, rotated pads, courtyard
                 generator: "",
                 rules: default_design_rules(),
                 net_names: Vec.new(),
+                net_classes: Map.new(),
                 fp_refs: Vec.new(),
                 tracks: Vec.new(),
+                arcs: Vec.new(),
                 vias: Vec.new(),
                 pads: Vec.new(),
                 footprints: Vec.new(),
                 zones: Vec.new(),
+                edge_cuts: Vec.new(),
+                copper_layers_mask: LAYER_F_CU | LAYER_B_CU,
                 board_thickness: 1.6,
                 has_edge_cuts: false,
                 edge_min_x: 0.0,
@@ -2721,12 +4003,16 @@ test "pcb smart selective incremental save patches only dirty tracks verbatim" {
                 generator: "",
                 rules: default_design_rules(),
                 net_names: Vec.new(),
+                net_classes: Map.new(),
                 fp_refs: Vec.new(),
                 tracks: Vec.new(),
+                arcs: Vec.new(),
                 vias: Vec.new(),
                 pads: Vec.new(),
                 footprints: Vec.new(),
                 zones: Vec.new(),
+                edge_cuts: Vec.new(),
+                copper_layers_mask: LAYER_F_CU | LAYER_B_CU,
                 board_thickness: 1.6,
                 has_edge_cuts: false,
                 edge_min_x: 0.0,
@@ -2750,7 +4036,7 @@ test "pcb smart selective incremental save patches only dirty tracks verbatim" {
     // Comment, indentation, version, and untouched track 1 + UUID remain 100% byte-for-byte intact.
     assert saved.contains("; preserve this comment verbatim")
     assert saved.contains("(segment (start 5 6) (end 7 8) (width 0.25) (layer \"B.Cu\") (net 2) (uuid \"keep-me-123\"))")
-    assert saved.contains("(segment (start 1.0 2.0) (end 9.5 12.25) (width 0.2) (layer \"F.Cu\") (net 1))")
+    assert saved.contains("(segment (start 1 2) (end 9.5 12.25) (width 0.2) (layer \"F.Cu\") (net 1))")
 
     // Re-parse the incrementally saved PCB to confirm roundtrip validity.
     let mut reparsed_ok = true
@@ -2764,12 +4050,16 @@ test "pcb smart selective incremental save patches only dirty tracks verbatim" {
                 generator: "",
                 rules: default_design_rules(),
                 net_names: Vec.new(),
+                net_classes: Map.new(),
                 fp_refs: Vec.new(),
                 tracks: Vec.new(),
+                arcs: Vec.new(),
                 vias: Vec.new(),
                 pads: Vec.new(),
                 footprints: Vec.new(),
                 zones: Vec.new(),
+                edge_cuts: Vec.new(),
+                copper_layers_mask: LAYER_F_CU | LAYER_B_CU,
                 board_thickness: 1.6,
                 has_edge_cuts: false,
                 edge_min_x: 0.0,
@@ -2804,5 +4094,110 @@ test "pcb rejects malformed and non-kicad_pcb inputs safely" {
         Result.Ok(_) => { all_rejected = false }
         Result.Err(_) => {}
     }
+    // Nested malformed layer list must return error immediately (no infinite loop!)
+    match parse_kicad_pcb("(kicad_pcb (via (layers (x))))") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    // Segment with non-numeric or missing coordinates must be rejected
+    match parse_kicad_pcb("(kicad_pcb (segment (start BAD 12) (end 10 10) (width 0.2) (layer \"F.Cu\") (net 1)))") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
+    match parse_kicad_pcb("(kicad_pcb (segment (start 10) (end 20 10) (width 0.2) (layer \"F.Cu\") (net 1)))") {
+        Result.Ok(_) => { all_rejected = false }
+        Result.Err(_) => {}
+    }
     assert all_rejected
+}
+
+test "pcb parses kicad 10 named nets, keepout, copper arc, oval drill, 8-layer stack, pro rules, and byte-identical save-edit" {
+    let mut src = "(kicad_pcb (version 20260101)\n"
+    src.push_str("  (layers\n")
+    src.push_str("    (0 \"F.Cu\" signal)\n")
+    src.push_str("    (1 \"In1.Cu\" signal)\n")
+    src.push_str("    (2 \"In2.Cu\" signal)\n")
+    src.push_str("    (3 \"In3.Cu\" signal)\n")
+    src.push_str("    (4 \"In4.Cu\" signal)\n")
+    src.push_str("    (5 \"In5.Cu\" signal)\n")
+    src.push_str("    (6 \"In6.Cu\" signal)\n")
+    src.push_str("    (31 \"B.Cu\" signal)\n")
+    src.push_str("  )\n")
+    src.push_str("  (segment (start 10 10) (end 20 10) (width 0.25) (layer \"In5.Cu\") (net \"+12V\") (locked yes) (uuid \"u-seg-1\"))\n")
+    src.push_str("  (arc (start 10 10) (mid 15 5) (end 20 10) (width 0.25) (layer \"F.Cu\") (net \"+12V\"))\n")
+    src.push_str("  (footprint \"Test:Slot\"\n")
+    src.push_str("    (at 30 30 0)\n")
+    src.push_str("    (property \"Reference\" \"J1\")\n")
+    src.push_str("    (pad \"1\" thru_hole oval (at 0 0) (size 2.0 3.0) (drill oval 0.8 1.6 (offset 0.1 0.2)) (layers \"*.Cu\" \"*.Mask\") (net \"+12V\"))\n")
+    src.push_str("  )\n")
+    src.push_str("  (zone (net 0) (net_name \"\") (layer \"F.Cu\")\n")
+    src.push_str("    (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))\n")
+    src.push_str("    (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))\n")
+    src.push_str("  )\n")
+    src.push_str("  (gr_rect (start 0 0) (end 50 40) (layer \"Edge.Cuts\"))\n")
+    src.push_str(")\n")
+
+    let res = parse_kicad_pcb(src.clone())
+    assert res.is_ok()
+    let mut board = res.unwrap()
+
+    // 8 copper layers parsed
+    assert copper_layer_count(board.copper_layers_mask) == 8
+    assert (board.copper_layers_mask & layer_name_to_mask("In5.Cu")) != 0u64
+
+    // Named net "+12V" interned to stable non-zero ID shared across track, arc, and pad
+    assert board.tracks.len().to_i64() == 1
+    assert board.tracks[0].net > 0
+    assert board.net_names[board.tracks[0].net] == "+12V"
+    assert board.tracks[0].layer_mask == layer_name_to_mask("In5.Cu")
+    assert board.arcs.len().to_i64() == 1
+    assert board.arcs[0].net == board.tracks[0].net
+    assert (board.arcs[0].cx - 15.0).abs() < 1.0e-6
+    assert (board.arcs[0].cy - 10.0).abs() < 1.0e-6
+    assert (board.arcs[0].radius - 5.0).abs() < 1.0e-6
+
+    // Oval drill slot parsed
+    assert board.pads.len().to_i64() == 1
+    assert board.pads[0].net == board.tracks[0].net
+    assert board.pads[0].pad_shape == PAD_SHAPE_OVAL
+    assert board.pads[0].drill_is_oval
+    assert (board.pads[0].drill - 0.8).abs() < 1.0e-9
+    assert (board.pads[0].drill_y - 1.6).abs() < 1.0e-9
+    assert (board.pads[0].drill_off_x - 0.1).abs() < 1.0e-9
+    assert (board.pads[0].drill_off_y - 0.2).abs() < 1.0e-9
+
+    // Keepout zone classified properly
+    assert board.zones.len().to_i64() == 1
+    assert board.zones[0].is_keepout
+    assert board.zones[0].keepout_copperpour
+    assert !board.zones[0].keepout_tracks
+
+    // Edge.Cuts primitive preserved
+    assert board.edge_cuts.len().to_i64() == 1
+    assert board.edge_cuts[0].kind == 1
+
+    // Zero-delta save-edit is 100% byte-identical
+    let mut dirty: Vec<i64> = Vec.new()
+    dirty.push(0)
+    let saved_zero = save_pcb_incremental(board, dirty)
+    assert saved_zero == src
+
+    // Non-zero edit preserves named net, (locked yes), and (uuid "u-seg-1")
+    let mut t0 = board.tracks[0]
+    t0.x1 = t0.x1 + 1.0
+    t0.x2 = t0.x2 + 1.0
+    board.tracks.set(0, t0)
+    let saved_moved = save_pcb_incremental(board, dirty)
+    assert saved_moved.contains("(net \"+12V\")")
+    assert saved_moved.contains("(locked yes)")
+    assert saved_moved.contains("(uuid \"u-seg-1\")")
+    assert saved_moved.contains("(start 11.0 10.0)")
+
+    // .kicad_pro design settings loader
+    let pro_json = "{\"board\":{\"design_settings\":{\"rules\":{\"min_clearance\":0.35,\"min_track_width\":0.18,\"min_hole_clearance\":0.4}}},\"net_settings\":{\"netclass_assignments\":{\"+12V\":[\"Power\"]}}}"
+    apply_kicad_pro(pro_json, mut board)
+    assert (board.rules.min_clearance - 0.35).abs() < 1.0e-9
+    assert (board.rules.min_track_width - 0.18).abs() < 1.0e-9
+    assert (board.rules.min_hole_clearance - 0.4).abs() < 1.0e-9
+    assert board.net_classes.contains_key("+12V")
 }

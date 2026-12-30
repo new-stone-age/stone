@@ -37,6 +37,16 @@ const OF_CLOCK_MONOTONIC: i32    = 1
 const OF_FIXED_CLOCK_MAX_DEPTH: i64 = 32
 const OF_MEMFS_MAX_DEPTH: i64       = 32
 const OF_MEMFS_ROOT_CAP: i64        = 512
+const OF_LB_MAX_DEPTH: i64          = 32
+const OF_LB_FRAME_SIZE: i64         = 24   // { routes: ptr(0), len: i64(8), cap: i64(16) }
+const OF_LB_ENT_SIZE: i64           = 32   // { path: ptr(0), plen: i64(8), body: ptr(16), blen: i64(24) }
+
+const OF_STEWARD_SLOTS: i64         = 64   // slot 0 = Crypto, slot 1 = Tls, slots 2..63 = user offices
+const OF_STEWARD_MAX_DEPTH: i64     = 32
+const OF_STEWARD_INH_MAX_DEPTH: i64 = 16
+const OF_STEWARD_SNAP_SIZE: i64     = 528  // active[64]*8 (512) + mock_active(8) + mock_state(8)
+const OF_MOCK_CRYPTO_MAX_DEPTH: i64 = 32
+const OF_MOCK_CRYPTO_MIX: u64       = 0x6a09e667f3bcc908u64
 
 const OF_I64_MAX: i64            = 9223372036854775807
 const OF_I64_MIN: i64            = -9223372036854775807 - 1
@@ -47,29 +57,129 @@ const OF_SPLITMIX_M2: u64        = 0x94d049bb133111ebu64
 
 // --- TLS Slot Accessors (centralized so name & byte size are unique) ---
 
-fn of_fixed_clock_ms_slot() -> ptr {
+fn of_fixed_clock_ms_slot() -> ptr needs { Unsafe } {
     Ptr.tls_slot("of_fixed_clock_ms", 256)
 }
 
-fn of_fixed_clock_depth_slot() -> ptr {
+fn of_fixed_clock_depth_slot() -> ptr needs { Unsafe } {
     Ptr.tls_slot("of_fixed_clock_depth", 8)
 }
 
-fn of_memfs_roots_slot() -> ptr {
+fn of_memfs_roots_slot() -> ptr needs { Unsafe } {
     Ptr.tls_slot("of_memfs_roots", 16384)
 }
 
-fn of_memfs_depth_slot() -> ptr {
+fn of_memfs_owned_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_memfs_owned", 256)
+}
+
+fn of_memfs_depth_slot() -> ptr needs { Unsafe } {
     Ptr.tls_slot("of_memfs_depth", 8)
 }
 
-fn of_rng_slot() -> ptr {
+fn of_lb_frames_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_lb_frames", 768) // 32 * 24 bytes
+}
+
+fn of_lb_depth_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_lb_depth", 8)
+}
+
+fn of_rng_slot() -> ptr needs { Unsafe } {
     Ptr.tls_slot("of_rng_state", 16)
+}
+
+fn of_steward_active_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_steward_active", 512) // 64 * 8 bytes
+}
+
+fn of_steward_stacks_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_steward_stacks", 16384) // 64 * 32 * 8 bytes
+}
+
+fn of_steward_depths_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_steward_depths", 512) // 64 * 8 bytes
+}
+
+fn of_steward_inh_frames_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_steward_inh_frames", 8448) // 16 * 528 bytes
+}
+
+fn of_steward_inh_depth_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_steward_inh_depth", 8)
+}
+
+fn of_mock_crypto_state_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_mock_crypto_state", 256) // 32 * 8 bytes
+}
+
+fn of_mock_crypto_depth_slot() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("of_mock_crypto_depth", 8)
+}
+
+fn of_memfs_is_active() -> bool needs { Unsafe } {
+    Ptr.read_i64(of_memfs_depth_slot(), 0) > 0
+}
+
+fn of_hex_lower(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+fn of_temp_dir_cstr(buf: ptr, cap: i64) -> i64 needs { Unsafe } {
+    if Ptr.is_null(buf) || cap <= 0 { return 0 }
+    let mut len = os_getenv_copy(Ptr.cstr("TMPDIR"), buf, cap)
+    if len <= 0 {
+        len = os_getenv_copy(Ptr.cstr("TEMP"), buf, cap)
+    }
+    if len <= 0 {
+        len = os_getenv_copy(Ptr.cstr("TMP"), buf, cap)
+    }
+    if len <= 0 {
+        let def = if Ptr.target_os() == OS_WINDOWS { Ptr.cstr(".") } else { Ptr.cstr("/tmp") }
+        len = rt_cstrlen(def)
+        if len >= cap { len = cap - 1 }
+        if len > 0 { Ptr.memcpy(buf, def, len) }
+        Ptr.write_u8(buf, len, 0)
+    }
+    while len > 1 && of_is_sep(Ptr.read_u8(buf, len - 1)) {
+        if Ptr.target_os() == OS_WINDOWS && len == 3 && Ptr.read_u8(buf, 1) == 58 { break }
+        len -= 1
+    }
+    Ptr.write_u8(buf, len, 0)
+    len
+}
+
+fn of_open_ro_ctx(path: ptr) -> i32 needs { Unsafe } {
+    if of_memfs_is_active() { return os_open_ro_nofollow(path) }
+    os_open_ro(path)
+}
+
+fn of_open_wtrunc_ctx(path: ptr) -> i32 needs { Unsafe } {
+    if of_memfs_is_active() { return os_open_wtrunc_nofollow(path) }
+    os_open_wtrunc(path)
+}
+
+@export fn stone_ll_fs_open_wtrunc_ctx(path: ptr) -> i32 {
+    entrust { Unsafe } {
+        of_open_wtrunc_ctx(path)
+    }
+}
+
+@export fn stone_ll_fs_canonical_cstr(path_cstr: ptr, out_buf: ptr, out_cap: i64) -> i64 {
+    entrust { Unsafe } {
+        os_fs_canonical_cstr(path_cstr, out_buf, out_cap)
+    }
+}
+
+fn of_open_wapp_ctx(path: ptr) -> i32 needs { Unsafe } {
+    if of_memfs_is_active() { return os_open_wapp_nofollow(path) }
+    os_open_wapp(path)
 }
 
 // --- Shared Low-Level Office Helpers ---
 
-fn of_throw_cstr(msg: ptr) {
+fn of_throw_cstr(msg: ptr) needs { Unsafe } {
     let fnames = Ptr.stack_buf(8)
     let fvals = Ptr.stack_buf(16)
     let err = Ptr.stack_buf(16)
@@ -80,30 +190,48 @@ fn of_throw_cstr(msg: ptr) {
 }
 
 @export fn stone_ll_temp_dir(out: ptr) {
-    if Ptr.is_null(out) { return }
-    let t1 = getenv(Ptr.cstr("TMPDIR"))
-    if !Ptr.is_null(t1) && Ptr.read_u8(t1, 0) != 0 {
-        stone_ll_str_new(out, t1, rt_cstrlen(t1))
-        return
-    }
-    let t2 = getenv(Ptr.cstr("TEMP"))
-    if !Ptr.is_null(t2) && Ptr.read_u8(t2, 0) != 0 {
-        stone_ll_str_new(out, t2, rt_cstrlen(t2))
-        return
-    }
-    let t3 = getenv(Ptr.cstr("TMP"))
-    if !Ptr.is_null(t3) && Ptr.read_u8(t3, 0) != 0 {
-        stone_ll_str_new(out, t3, rt_cstrlen(t3))
-        return
-    }
-    if Ptr.target_os() == OS_WINDOWS {
-        stone_ll_str_new(out, Ptr.cstr("."), 1)
-    } else {
-        stone_ll_str_new(out, Ptr.cstr("/tmp"), 4)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let len_slot = Ptr.stack_buf(8)
+        let t1 = os_getenv_alloc(Ptr.cstr("TMPDIR"), len_slot)
+        if !Ptr.is_null(t1) {
+            let l1 = Ptr.read_i64(len_slot, 0)
+            if l1 > 0 {
+                stone_ll_str_new(out, t1, l1)
+                free(t1)
+                return
+            }
+            free(t1)
+        }
+        let t2 = os_getenv_alloc(Ptr.cstr("TEMP"), len_slot)
+        if !Ptr.is_null(t2) {
+            let l2 = Ptr.read_i64(len_slot, 0)
+            if l2 > 0 {
+                stone_ll_str_new(out, t2, l2)
+                free(t2)
+                return
+            }
+            free(t2)
+        }
+        let t3 = os_getenv_alloc(Ptr.cstr("TMP"), len_slot)
+        if !Ptr.is_null(t3) {
+            let l3 = Ptr.read_i64(len_slot, 0)
+            if l3 > 0 {
+                stone_ll_str_new(out, t3, l3)
+                free(t3)
+                return
+            }
+            free(t3)
+        }
+        if Ptr.target_os() == OS_WINDOWS {
+            stone_ll_str_new(out, Ptr.cstr("."), 1)
+        } else {
+            stone_ll_str_new(out, Ptr.cstr("/tmp"), 4)
+        }
     }
 }
 
-fn of_val_as_str(v: ptr, tmp_slot: ptr) -> ptr {
+fn of_val_as_str(v: ptr, tmp_slot: ptr) -> ptr needs { Unsafe } {
     if Ptr.is_null(v) {
         rt_val_set_i64(tmp_slot, SV_UNIT, 0)
         stone_ll_to_str(tmp_slot, tmp_slot)
@@ -117,7 +245,18 @@ fn of_val_as_str(v: ptr, tmp_slot: ptr) -> ptr {
     tmp_slot
 }
 
-fn of_val_to_cstr(v: ptr, tmp_slot: ptr) -> ptr {
+fn of_str_has_nul(sv: ptr) -> bool needs { Unsafe } {
+    let d = rt_str_data(sv)
+    let n = rt_str_len(sv)
+    let mut i: i64 = 0
+    while i < n {
+        if Ptr.read_u8(d, i) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+fn of_val_to_cstr(v: ptr, tmp_slot: ptr) -> ptr needs { Unsafe } {
     if Ptr.is_null(v) {
         return Ptr.cstr("")
     }
@@ -125,7 +264,27 @@ fn of_val_to_cstr(v: ptr, tmp_slot: ptr) -> ptr {
     rt_str_data(sv)
 }
 
-fn of_val_as_u64(v: ptr) -> u64 {
+fn of_val_to_fs_cstr(v: ptr, tmp_slot: ptr, throw_on_nul: bool) -> ptr needs { Unsafe } {
+    if Ptr.is_null(v) {
+        return Ptr.null()
+    }
+    let sv = of_val_as_str(v, tmp_slot)
+    if of_str_has_nul(sv) {
+        if throw_on_nul {
+            of_throw_cstr(Ptr.cstr("Fs: path contains embedded NUL byte"))
+        }
+        return Ptr.null()
+    }
+    rt_str_data(sv)
+}
+
+fn of_is_memfs_root(rp: ptr) -> bool needs { Unsafe } {
+    let root = stone_ll_memfs_top_root()
+    if Ptr.is_null(root) || Ptr.is_null(rp) { return false }
+    rt_cstreq(rp, root)
+}
+
+fn of_val_as_u64(v: ptr) -> u64 needs { Unsafe } {
     if Ptr.is_null(v) { return 0u64 }
     let tag = rt_val_tag(v)
     if tag == SV_UINT || tag == SV_INT || tag == SV_CHAR {
@@ -147,7 +306,7 @@ fn of_splitmix_mix(s: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
-fn of_fmt_i64(buf: ptr, x: i64) -> i64 {
+fn of_fmt_i64(buf: ptr, x: i64) -> i64 needs { Unsafe } {
     let tmp = Ptr.stack_buf(32)
     let mut pos: i64 = 32
     let neg = x < 0
@@ -179,14 +338,14 @@ fn of_is_sep(ch: i64) -> bool {
     false
 }
 
-fn of_is_dir_cstr(path: ptr) -> bool {
+fn of_is_dir_cstr(path: ptr) -> bool needs { Unsafe } {
     if Ptr.is_null(path) { return false }
     let info = Ptr.stack_buf(24)
     if !os_stat_info(path, info) { return false }
     (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR
 }
 
-fn of_mkdir_all_cstr(path: ptr) -> bool {
+fn of_mkdir_all_cstr_mode(path: ptr, private_0700: bool) -> bool needs { Unsafe } {
     if Ptr.is_null(path) || Ptr.read_u8(path, 0) == 0 {
         return true
     }
@@ -200,19 +359,24 @@ fn of_mkdir_all_cstr(path: ptr) -> bool {
             if !(Ptr.target_os() == OS_WINDOWS && i == 2 && Ptr.read_u8(tmp, 1) == 58) {
                 Ptr.write_u8(tmp, i, 0)
                 if Ptr.read_u8(tmp, 0) != 0 {
-                    let _ = os_mkdir(tmp)
+                    let _ = if private_0700 { os_mkdir_0700(tmp) } else { os_mkdir(tmp) }
                 }
                 Ptr.write_u8(tmp, i, ch)
             }
         }
         i += 1
     }
-    let ok = (os_mkdir(tmp) == 0) || of_is_dir_cstr(tmp)
+    let mk_rc = if private_0700 { os_mkdir_0700(tmp) } else { os_mkdir(tmp) }
+    let ok = (mk_rc == 0) || of_is_dir_cstr(tmp)
     free(tmp)
     ok
 }
 
-fn of_ensure_parent(path: ptr) {
+fn of_mkdir_all_cstr(path: ptr) -> bool needs { Unsafe } {
+    of_mkdir_all_cstr_mode(path, of_memfs_is_active())
+}
+
+fn of_ensure_parent(path: ptr) needs { Unsafe } {
     if Ptr.is_null(path) { return }
     let len = rt_cstrlen(path)
     let mut last: i64 = -1
@@ -233,7 +397,7 @@ fn of_ensure_parent(path: ptr) {
     }
 }
 
-fn of_read_fd_exact(fd: i32, dst: ptr, want: i64) -> i64 {
+fn of_read_fd_exact(fd: i32, dst: ptr, want: i64) -> i64 needs { Unsafe } {
     let mut got: i64 = 0
     let mut retries: i64 = 0
     while got < want {
@@ -251,7 +415,7 @@ fn of_read_fd_exact(fd: i32, dst: ptr, want: i64) -> i64 {
     got
 }
 
-fn of_write_val(fd: i32, v: ptr, nl: bool) {
+fn of_write_val(fd: i32, v: ptr, nl: bool) needs { Unsafe } {
     let tmp_slot = Ptr.stack_buf(16)
     let wbuf = Ptr.stack_buf(4096)
     let sv = of_val_as_str(v, tmp_slot)
@@ -276,7 +440,7 @@ fn of_write_val(fd: i32, v: ptr, nl: bool) {
     }
 }
 
-fn of_is_dot_or_dotdot(name: ptr) -> bool {
+fn of_is_dot_or_dotdot(name: ptr) -> bool needs { Unsafe } {
     let c0 = Ptr.read_u8(name, 0)
     if c0 != 46 { return false }
     let c1 = Ptr.read_u8(name, 1)
@@ -285,7 +449,7 @@ fn of_is_dot_or_dotdot(name: ptr) -> bool {
     false
 }
 
-fn of_posix_readdir(d: ptr) -> ptr {
+fn of_posix_readdir(d: ptr) -> ptr needs { Unsafe } {
     if Ptr.target_os() == OS_WINDOWS {
         return Ptr.null()
     }
@@ -300,7 +464,7 @@ fn of_posix_dname_off() -> i64 {
     OF_DIRENT_NAME_OFF
 }
 
-fn of_rm_rf_cstr(path: ptr) -> bool {
+fn of_rm_rf_cstr_impl(path: ptr, keep_root: bool) -> bool needs { Unsafe } {
     if Ptr.is_null(path) || Ptr.read_u8(path, 0) == 0 {
         return false
     }
@@ -322,6 +486,10 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
     if Ptr.target_os() == OS_WINDOWS {
         let attrs = GetFileAttributesA(use_path)
         if attrs != -1 && (attrs & 0x400) != 0 {
+            if keep_root {
+                if !Ptr.is_null(trimmed) { free(trimmed) }
+                return false
+            }
             // FILE_ATTRIBUTE_REPARSE_POINT (symlink/junction): remove link itself, never traverse!
             res = if (attrs & 0x10) != 0 { os_rmdir(use_path) == 0 } else { os_unlink(use_path) == 0 }
             if !Ptr.is_null(trimmed) { free(trimmed) }
@@ -330,6 +498,10 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
     } else {
         let lbuf = Ptr.stack_buf(8)
         if readlink(use_path, lbuf, 1) >= 0 {
+            if keep_root {
+                if !Ptr.is_null(trimmed) { free(trimmed) }
+                return false
+            }
             res = os_unlink(use_path) == 0
             if !Ptr.is_null(trimmed) { free(trimmed) }
             return res
@@ -400,24 +572,33 @@ fn of_rm_rf_cstr(path: ptr) -> bool {
                 let _ = closedir(d)
             }
         }
+        let mut all_ok = true
         let mut si: i64 = 0
         while si < sub_len {
             let sub = Ptr.read_ptr(subs, si * 8)
-            let _ = of_rm_rf_cstr(sub)
+            if !of_rm_rf_cstr_impl(sub, false) { all_ok = false }
             free(sub)
             si += 1
         }
         if !Ptr.is_null(subs) { free(subs) }
-        res = os_rmdir(use_path) == 0
+        res = if keep_root { all_ok } else { os_rmdir(use_path) == 0 }
         if !Ptr.is_null(trimmed) { free(trimmed) }
         return res
+    }
+    if keep_root {
+        if !Ptr.is_null(trimmed) { free(trimmed) }
+        return false
     }
     res = os_unlink(use_path) == 0
     if !Ptr.is_null(trimmed) { free(trimmed) }
     res
 }
 
-fn of_build_argv(cmd_c: ptr, args_vec: ptr, out_argc_ptr: ptr) -> ptr {
+fn of_rm_rf_cstr(path: ptr) -> bool needs { Unsafe } {
+    of_rm_rf_cstr_impl(path, false)
+}
+
+fn of_build_argv(cmd_c: ptr, args_vec: ptr, out_argc_ptr: ptr) -> ptr needs { Unsafe } {
     let mut n: i64 = 0
     let mut vdata = Ptr.null()
     if !Ptr.is_null(args_vec) && rt_val_tag(args_vec) == SV_VEC {
@@ -453,7 +634,7 @@ fn of_build_argv(cmd_c: ptr, args_vec: ptr, out_argc_ptr: ptr) -> ptr {
     argv
 }
 
-fn of_free_argv(argv: ptr, argc: i64) {
+fn of_free_argv(argv: ptr, argc: i64) needs { Unsafe } {
     if Ptr.is_null(argv) { return }
     let mut i: i64 = 0
     while i < argc {
@@ -466,7 +647,7 @@ fn of_free_argv(argv: ptr, argc: i64) {
     free(argv)
 }
 
-fn of_wait_exit_code(pid: i32) -> i64 {
+fn of_wait_exit_code(pid: i32) -> i64 needs { Unsafe } {
     if Ptr.target_os() == OS_WINDOWS {
         return -1
     }
@@ -492,7 +673,7 @@ fn of_wait_exit_code(pid: i32) -> i64 {
     -1
 }
 
-fn of_fixed_clock_current_ms() -> i64 {
+fn of_fixed_clock_current_ms() -> i64 needs { Unsafe } {
     let depth = Ptr.read_i64(of_fixed_clock_depth_slot(), 0)
     let mut idx = depth - 1
     if idx < 0 { return 0 }
@@ -502,7 +683,7 @@ fn of_fixed_clock_current_ms() -> i64 {
     Ptr.read_i64(of_fixed_clock_ms_slot(), idx * 8)
 }
 
-fn of_fixed_clock_advance_ms(delta_ms: i64) {
+fn of_fixed_clock_advance_ms(delta_ms: i64) needs { Unsafe } {
     let depth = Ptr.read_i64(of_fixed_clock_depth_slot(), 0)
     if depth <= 0 { return }
     let mut idx = depth - 1
@@ -526,24 +707,30 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // ============================================================================
 
 @export fn stone_ll_memfs_top_root() -> ptr {
-    let depth = Ptr.read_i64(of_memfs_depth_slot(), 0)
-    if depth <= 0 { return Ptr.null() }
-    let mut top_idx = depth - 1
-    if top_idx >= OF_MEMFS_MAX_DEPTH { top_idx = OF_MEMFS_MAX_DEPTH - 1 }
-    let root = Ptr.add(of_memfs_roots_slot(), top_idx * OF_MEMFS_ROOT_CAP)
-    if Ptr.read_u8(root, 0) == 0 { return Ptr.null() }
-    root
+    entrust { Unsafe } {
+        let depth = Ptr.read_i64(of_memfs_depth_slot(), 0)
+        if depth <= 0 { return Ptr.null() }
+        let mut top_idx = depth - 1
+        if top_idx >= OF_MEMFS_MAX_DEPTH { top_idx = OF_MEMFS_MAX_DEPTH - 1 }
+        let root = Ptr.add(of_memfs_roots_slot(), top_idx * OF_MEMFS_ROOT_CAP)
+        if Ptr.read_u8(root, 0) == 0 { return Ptr.null() }
+        root
+    }
 }
 
 @export fn stone_ll_clock_has_fixed() -> bool {
-    Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0
+    entrust { Unsafe } {
+        Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0
+    }
 }
 
 @export fn stone_ll_clock_get_fixed_ms() -> i64 {
-    of_fixed_clock_current_ms()
+    entrust { Unsafe } {
+        of_fixed_clock_current_ms()
+    }
 }
 
-@export fn stone_ll_memfs_resolve(raw_path: ptr, out_buf: ptr, out_cap: i64) -> ptr {
+fn of_memfs_resolve_checked(raw_path: ptr, out_buf: ptr, out_cap: i64, throw_on_err: bool) -> ptr needs { Unsafe } {
     let depth = Ptr.read_i64(of_memfs_depth_slot(), 0)
     if depth <= 0 || Ptr.is_null(raw_path) || Ptr.is_null(out_buf) || out_cap <= 0 {
         return raw_path
@@ -559,8 +746,23 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 
     let root_len = rt_cstrlen(root)
     if root_len >= out_cap {
-        of_throw_cstr(Ptr.cstr("MemFs: sandbox root exceeds maximum path length"))
-        return out_buf
+        if throw_on_err { of_throw_cstr(Ptr.cstr("MemFs: sandbox root exceeds maximum path length")) }
+        return Ptr.null()
+    }
+
+    // Verify sandbox root itself has not been swapped for a symlink/reparse point
+    let root_probe = Ptr.stack_buf(16)
+    if Ptr.target_os() == OS_WINDOWS {
+        let rattrs = GetFileAttributesA(root)
+        if rattrs != -1 && (rattrs & 1024) != 0 {
+            if throw_on_err { of_throw_cstr(Ptr.cstr("MemFs: symlink escape denied")) }
+            return Ptr.null()
+        }
+    } else {
+        if readlink(root, root_probe, 16) >= 0 {
+            if throw_on_err { of_throw_cstr(Ptr.cstr("MemFs: symlink escape denied")) }
+            return Ptr.null()
+        }
     }
 
     Ptr.memcpy(out_buf, root, root_len)
@@ -588,8 +790,8 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
             let ch = Ptr.read_u8(raw_path, pi)
             if ch == 0 || of_is_sep(ch) { break }
             if Ptr.target_os() == OS_WINDOWS && ch == 58 {
-                of_throw_cstr(Ptr.cstr("MemFs: invalid ':' in sandboxed path"))
-                return out_buf
+                if throw_on_err { of_throw_cstr(Ptr.cstr("MemFs: invalid ':' in sandboxed path")) }
+                return Ptr.null()
             }
             pi += 1
         }
@@ -611,8 +813,8 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
         let need_sep = pos > 0 && !of_is_sep(Ptr.read_u8(out_buf, pos - 1))
         let add_len = slen + (if need_sep { 1 } else { 0 })
         if pos + add_len >= out_cap {
-            of_throw_cstr(Ptr.cstr("MemFs: resolved path exceeds maximum length"))
-            return out_buf
+            if throw_on_err { of_throw_cstr(Ptr.cstr("MemFs: resolved path exceeds maximum length")) }
+            return Ptr.null()
         }
         if need_sep {
             Ptr.write_u8(out_buf, pos, 47)
@@ -648,12 +850,24 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
             }
             Ptr.write_u8(out_buf, scan, saved)
             if is_link {
-                of_throw_cstr(Ptr.cstr("MemFs: symlink escape denied"))
-                return out_buf
+                if throw_on_err { of_throw_cstr(Ptr.cstr("MemFs: symlink escape denied")) }
+                return Ptr.null()
             }
         }
     }
     out_buf
+}
+
+@export fn stone_ll_memfs_resolve(raw_path: ptr, out_buf: ptr, out_cap: i64) -> ptr {
+    entrust { Unsafe } {
+        of_memfs_resolve_checked(raw_path, out_buf, out_cap, true)
+    }
+}
+
+fn of_resolve_fs_path(path: ptr, tmp_p: ptr, rbuf: ptr, throw_on_err: bool) -> ptr needs { Unsafe } {
+    let raw = of_val_to_fs_cstr(path, tmp_p, throw_on_err)
+    if Ptr.is_null(raw) { return Ptr.null() }
+    of_memfs_resolve_checked(raw, rbuf, 4096, throw_on_err)
 }
 
 // ============================================================================
@@ -661,83 +875,97 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // ============================================================================
 
 @export fn stone_ll_println(v: ptr) {
-    of_write_val(1, v, true)
+    entrust { Unsafe } {
+        of_write_val(1, v, true)
+    }
 }
 
 @export fn stone_ll_print(v: ptr) {
-    of_write_val(1, v, false)
+    entrust { Unsafe } {
+        of_write_val(1, v, false)
+    }
 }
 
 @export fn stone_ll_eprintln(v: ptr) {
-    of_write_val(2, v, true)
+    entrust { Unsafe } {
+        of_write_val(2, v, true)
+    }
 }
 
 @export fn stone_ll_eprint(v: ptr) {
-    of_write_val(2, v, false)
+    entrust { Unsafe } {
+        of_write_val(2, v, false)
+    }
 }
 
 @export fn stone_ll_read_line(out: ptr) {
-    if Ptr.is_null(out) { return }
-    let ch = Ptr.stack_buf(8)
-    let mut cap: i64 = 256
-    let mut len: i64 = 0
-    let mut buf = rt_alloc(cap)
-    let mut got_any = false
-    let mut retries: i64 = 0
-    while true {
-        let r = os_read(0, ch, 1)
-        if r == 1 {
-            got_any = true
-            retries = 0
-            let b = Ptr.read_u8(ch, 0)
-            if len + 1 >= cap {
-                cap = cap * 2
-                buf = rt_realloc(buf, cap)
-            }
-            Ptr.write_u8(buf, len, b)
-            len += 1
-            if b == 10 { break }
-        } else if r == 0 {
-            break
-        } else {
-            retries += 1
-            if retries >= 4 { break }
-        }
-    }
-    if got_any {
-        while len > 0 {
-            let last = Ptr.read_u8(buf, len - 1)
-            if last == 10 || last == 13 {
-                len -= 1
-            } else {
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let ch = Ptr.stack_buf(8)
+        let mut cap: i64 = 256
+        let mut len: i64 = 0
+        let mut buf = rt_alloc(cap)
+        let mut got_any = false
+        let mut retries: i64 = 0
+        while true {
+            let r = os_read(0, ch, 1)
+            if r == 1 {
+                got_any = true
+                retries = 0
+                let b = Ptr.read_u8(ch, 0)
+                if len + 1 >= cap {
+                    cap = cap * 2
+                    buf = rt_realloc(buf, cap)
+                }
+                Ptr.write_u8(buf, len, b)
+                len += 1
+                if b == 10 { break }
+            } else if r == 0 {
                 break
+            } else {
+                retries += 1
+                if retries >= 4 { break }
             }
         }
+        if got_any {
+            while len > 0 {
+                let last = Ptr.read_u8(buf, len - 1)
+                if last == 10 || last == 13 {
+                    len -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        Ptr.write_u8(buf, len, 0)
+        stone_ll_str_new(out, buf, len)
+        free(buf)
     }
-    Ptr.write_u8(buf, len, 0)
-    stone_ll_str_new(out, buf, len)
-    free(buf)
 }
 
 @export fn stone_ll_stdio_flush() {
-    let _ = fflush(Ptr.null())
+    entrust { Unsafe } {
+        let _ = fflush(Ptr.null())
+    }
 }
 
 @export fn stone_ll_stdio_read_exact(out: ptr, n: i64) {
-    if Ptr.is_null(out) { return }
-    if n <= 0 {
-        stone_ll_str_new(out, Ptr.cstr(""), 0)
-        return
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if n <= 0 {
+            stone_ll_str_new(out, Ptr.cstr(""), 0)
+            return
+        }
+        if n >= OF_I64_MAX {
+            rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+            exit(1)
+        }
+        let buf = rt_alloc(n + 1)
+        let got = of_read_fd_exact(0, buf, n)
+        Ptr.write_u8(buf, got, 0)
+        stone_ll_str_new(out, buf, got)
+        free(buf)
     }
-    if n >= OF_I64_MAX {
-        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
-        exit(1)
-    }
-    let buf = rt_alloc(n + 1)
-    let got = of_read_fd_exact(0, buf, n)
-    Ptr.write_u8(buf, got, 0)
-    stone_ll_str_new(out, buf, got)
-    free(buf)
 }
 
 // ============================================================================
@@ -745,478 +973,1082 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // ============================================================================
 
 @export fn stone_ll_fs_read_text(out: ptr, path: ptr) {
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let info = Ptr.stack_buf(16)
-    let chunk = Ptr.stack_buf(4096)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    let fd = os_open_ro(rp)
-    if fd < 0 {
-        of_throw_cstr(Ptr.cstr("Fs.read_text: unable to open file"))
-        return
-    }
-    if os_fstat_info(fd, info) {
-        let fmode = Ptr.read_i64(info, 0) & OF_S_IFMT
-        if fmode == OF_S_IFDIR {
-            let _ = os_close(fd)
-            of_throw_cstr(Ptr.cstr("Fs.read_text: path is a directory"))
+    entrust { Unsafe } {
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let info = Ptr.stack_buf(16)
+        let chunk = Ptr.stack_buf(4096)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) {
+            of_throw_cstr(Ptr.cstr("Fs.read_text: invalid path"))
             return
         }
-        if fmode == OF_S_IFREG {
-            let fsize = Ptr.read_i64(info, 8)
-            if fsize > 0 {
-                if fsize >= OF_I64_MAX {
-                    let _ = os_close(fd)
-                    rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
-                    exit(1)
-                }
-                if Ptr.is_null(out) {
-                    let _ = os_close(fd)
-                    return
-                }
-                stone_ll_str_with_cap(out, fsize + 1)
-                let sobj = rt_val_ptr(out)
-                let sdata = if Ptr.is_null(sobj) { Ptr.null() } else { Ptr.read_ptr(sobj, BUF_DATA) }
-                let scap = if Ptr.is_null(sobj) { 0 } else { Ptr.read_i64(sobj, BUF_CAP) }
-                if !Ptr.is_null(sdata) && scap > fsize {
-                    let got = of_read_fd_exact(fd, sdata, fsize)
-                    Ptr.write_i64(sobj, BUF_LEN, got)
-                    Ptr.write_u8(sdata, got, 0)
-                    let _ = os_close(fd)
-                    return
-                }
-                let buf = rt_alloc(fsize + 1)
-                let got = of_read_fd_exact(fd, buf, fsize)
-                Ptr.write_u8(buf, got, 0)
+        let fd = of_open_ro_ctx(rp)
+        if fd < 0 {
+            of_throw_cstr(Ptr.cstr("Fs.read_text: unable to open file"))
+            return
+        }
+        if os_fstat_info(fd, info) {
+            let fmode = Ptr.read_i64(info, 0) & OF_S_IFMT
+            if fmode == OF_S_IFDIR {
                 let _ = os_close(fd)
-                stone_ll_str_new(out, buf, got)
-                free(buf)
+                of_throw_cstr(Ptr.cstr("Fs.read_text: path is a directory"))
                 return
             }
-        }
-    }
-    let mut cap: i64 = 4096
-    let mut len: i64 = 0
-    let mut buf = rt_alloc(cap)
-    let mut retries: i64 = 0
-    while true {
-        let r = os_read(fd, chunk, 4096)
-        if r > 0 {
-            retries = 0
-            if len + r + 1 > cap {
-                let mut nc = cap * 2
-                while nc < len + r + 1 { nc = nc * 2 }
-                buf = rt_realloc(buf, nc)
-                cap = nc
+            if fmode == OF_S_IFREG {
+                let fsize = Ptr.read_i64(info, 8)
+                if fsize > 0 {
+                    if fsize >= OF_I64_MAX {
+                        let _ = os_close(fd)
+                        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+                        exit(1)
+                    }
+                    if Ptr.is_null(out) {
+                        let _ = os_close(fd)
+                        return
+                    }
+                    stone_ll_str_with_cap(out, fsize + 1)
+                    let sobj = rt_val_ptr(out)
+                    let sdata = if Ptr.is_null(sobj) { Ptr.null() } else { Ptr.read_ptr(sobj, BUF_DATA) }
+                    let scap = if Ptr.is_null(sobj) { 0 } else { Ptr.read_i64(sobj, BUF_CAP) }
+                    if !Ptr.is_null(sdata) && scap > fsize {
+                        let got = of_read_fd_exact(fd, sdata, fsize)
+                        Ptr.write_i64(sobj, BUF_LEN, got)
+                        Ptr.write_u8(sdata, got, 0)
+                        if got == fsize {
+                            let mut retries: i64 = 0
+                            while true {
+                                let r = os_read(fd, chunk, 4096)
+                                if r > 0 {
+                                    retries = 0
+                                    stone_ll_str_append_raw(out, chunk, r)
+                                } else if r == 0 {
+                                    break
+                                } else {
+                                    retries += 1
+                                    if retries >= 4 { break }
+                                }
+                            }
+                        }
+                        let _ = os_close(fd)
+                        return
+                    }
+                }
             }
-            Ptr.memcpy(Ptr.add(buf, len), chunk, r)
-            len += r
-        } else if r == 0 {
-            break
-        } else {
-            retries += 1
-            if retries >= 4 { break }
         }
+        let mut cap: i64 = 4096
+        let mut len: i64 = 0
+        let mut buf = rt_alloc(cap)
+        let mut retries: i64 = 0
+        while true {
+            let r = os_read(fd, chunk, 4096)
+            if r > 0 {
+                retries = 0
+                if len + r + 1 > cap {
+                    let mut nc = cap * 2
+                    while nc < len + r + 1 { nc = nc * 2 }
+                    buf = rt_realloc(buf, nc)
+                    cap = nc
+                }
+                Ptr.memcpy(Ptr.add(buf, len), chunk, r)
+                len += r
+            } else if r == 0 {
+                break
+            } else {
+                retries += 1
+                if retries >= 4 { break }
+            }
+        }
+        let _ = os_close(fd)
+        Ptr.write_u8(buf, len, 0)
+        if !Ptr.is_null(out) {
+            stone_ll_str_new(out, buf, len)
+        }
+        free(buf)
     }
-    let _ = os_close(fd)
-    Ptr.write_u8(buf, len, 0)
-    if !Ptr.is_null(out) {
-        stone_ll_str_new(out, buf, len)
-    }
-    free(buf)
 }
 
 @export fn stone_ll_fs_write_text(out: ptr, path: ptr, text: ptr) {
-    let tmp_p = Ptr.stack_buf(16)
-    let tmp_c = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    let csv = if Ptr.is_null(text) {
-        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
-        tmp_c
-    } else {
-        of_val_as_str(text, tmp_c)
-    }
-    let data = rt_str_data(csv)
-    let len = rt_str_len(csv)
-    of_ensure_parent(rp)
-    let fd = os_open_wtrunc(rp)
-    if fd < 0 {
-        if !Ptr.is_null(out) { stone_ll_bool(out, false) }
-        return
-    }
-    let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
-    let c_ok = os_close(fd) == 0
-    if !Ptr.is_null(out) {
-        stone_ll_bool(out, ok && c_ok)
+    entrust { Unsafe } {
+        let tmp_p = Ptr.stack_buf(16)
+        let tmp_c = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) {
+            if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+            return
+        }
+        let csv = if Ptr.is_null(text) {
+            stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+            tmp_c
+        } else {
+            of_val_as_str(text, tmp_c)
+        }
+        let data = rt_str_data(csv)
+        let len = rt_str_len(csv)
+        of_ensure_parent(rp)
+        let fd = of_open_wtrunc_ctx(rp)
+        if fd < 0 {
+            if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+            return
+        }
+        let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
+        let c_ok = os_close(fd) == 0
+        if !Ptr.is_null(out) {
+            stone_ll_bool(out, ok && c_ok)
+        }
     }
 }
 
 @export fn stone_ll_fs_append_text(out: ptr, path: ptr, text: ptr) {
-    let tmp_p = Ptr.stack_buf(16)
-    let tmp_c = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    let csv = if Ptr.is_null(text) {
-        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
-        tmp_c
-    } else {
-        of_val_as_str(text, tmp_c)
-    }
-    let data = rt_str_data(csv)
-    let len = rt_str_len(csv)
-    of_ensure_parent(rp)
-    let fd = os_open_wapp(rp)
-    if fd < 0 {
-        if !Ptr.is_null(out) { stone_ll_bool(out, false) }
-        return
-    }
-    let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
-    let c_ok = os_close(fd) == 0
-    if !Ptr.is_null(out) {
-        stone_ll_bool(out, ok && c_ok)
+    entrust { Unsafe } {
+        let tmp_p = Ptr.stack_buf(16)
+        let tmp_c = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) {
+            if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+            return
+        }
+        let csv = if Ptr.is_null(text) {
+            stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+            tmp_c
+        } else {
+            of_val_as_str(text, tmp_c)
+        }
+        let data = rt_str_data(csv)
+        let len = rt_str_len(csv)
+        of_ensure_parent(rp)
+        let fd = of_open_wapp_ctx(rp)
+        if fd < 0 {
+            if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+            return
+        }
+        let ok = if len > 0 { rt_write_all(fd, data, len) } else { true }
+        let c_ok = os_close(fd) == 0
+        if !Ptr.is_null(out) {
+            stone_ll_bool(out, ok && c_ok)
+        }
     }
 }
 
 @export fn stone_ll_fs_read_bytes(out: ptr, path: ptr) {
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let info = Ptr.stack_buf(16)
-    let chunk = Ptr.stack_buf(4096)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    let fd = os_open_ro(rp)
-    if fd < 0 {
-        of_throw_cstr(Ptr.cstr("Fs.read_bytes: unable to open file"))
-        return
-    }
-    if os_fstat_info(fd, info) {
-        let fmode = Ptr.read_i64(info, 0) & OF_S_IFMT
-        if fmode == OF_S_IFDIR {
-            let _ = os_close(fd)
-            of_throw_cstr(Ptr.cstr("Fs.read_bytes: path is a directory"))
+    entrust { Unsafe } {
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let info = Ptr.stack_buf(16)
+        let chunk = Ptr.stack_buf(4096)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) {
+            of_throw_cstr(Ptr.cstr("Fs.read_bytes: invalid path"))
             return
         }
-        if fmode == OF_S_IFREG {
-            let fsize = Ptr.read_i64(info, 8)
-            if fsize > 0 {
-                if Ptr.target_os() != OS_WINDOWS {
-                    if fsize >= OF_MMAP_THRESHOLD {
-                        // Only map copy-on-write RW pages; never wrap PROT_READ pages in mutable StoneBytes!
-                        let mapped = mmap(Ptr.null(), fsize, OF_PROT_RW, OF_MAP_PRIVATE, fd, 0)
-                        if Ptr.to_i64(mapped) != -1 {
-                            let _ = os_close(fd)
-                            if !Ptr.is_null(out) {
-                                stone_ll_bytes_from_mmap(out, mapped, fsize)
-                            } else {
-                                let _ = munmap(mapped, fsize)
-                            }
-                            return
-                        }
-                    }
-                }
-                if Ptr.is_null(out) {
-                    let _ = os_close(fd)
-                    return
-                }
-                stone_ll_bytes_with_cap(out, fsize)
-                let bobj = rt_val_ptr(out)
-                let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
-                let bcap = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_CAP) }
-                if !Ptr.is_null(bdata) && bcap >= fsize {
-                    let got = of_read_fd_exact(fd, bdata, fsize)
-                    Ptr.write_i64(bobj, BUF_LEN, got)
-                    let _ = os_close(fd)
-                    return
-                }
-                let buf = rt_alloc(fsize)
-                let got = of_read_fd_exact(fd, buf, fsize)
+        let fd = of_open_ro_ctx(rp)
+        if fd < 0 {
+            of_throw_cstr(Ptr.cstr("Fs.read_bytes: unable to open file"))
+            return
+        }
+        if os_fstat_info(fd, info) {
+            let fmode = Ptr.read_i64(info, 0) & OF_S_IFMT
+            if fmode == OF_S_IFDIR {
                 let _ = os_close(fd)
-                stone_ll_bytes_with_cap(out, if got > 0 { got } else { 1 })
-                let bobj2 = rt_val_ptr(out)
-                let bdata2 = Ptr.read_ptr(bobj2, BUF_DATA)
-                if got > 0 && !Ptr.is_null(bdata2) {
-                    Ptr.memcpy(bdata2, buf, got)
-                }
-                Ptr.write_i64(bobj2, BUF_LEN, got)
-                free(buf)
+                of_throw_cstr(Ptr.cstr("Fs.read_bytes: path is a directory"))
                 return
             }
-        }
-    }
-    let mut cap: i64 = 4096
-    let mut len: i64 = 0
-    let mut buf = rt_alloc(cap)
-    let mut retries: i64 = 0
-    while true {
-        let r = os_read(fd, chunk, 4096)
-        if r > 0 {
-            retries = 0
-            if len + r > cap {
-                let mut nc = cap * 2
-                while nc < len + r { nc = nc * 2 }
-                buf = rt_realloc(buf, nc)
-                cap = nc
+            if fmode == OF_S_IFREG {
+                let fsize = Ptr.read_i64(info, 8)
+                if fsize > 0 {
+                    if fsize >= OF_I64_MAX {
+                        let _ = os_close(fd)
+                        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+                        exit(1)
+                    }
+                    if Ptr.is_null(out) {
+                        let _ = os_close(fd)
+                        return
+                    }
+                    stone_ll_bytes_with_cap(out, fsize)
+                    let bobj = rt_val_ptr(out)
+                    let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+                    let bcap = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_CAP) }
+                    if !Ptr.is_null(bdata) && bcap >= fsize {
+                        let got = of_read_fd_exact(fd, bdata, fsize)
+                        Ptr.write_i64(bobj, BUF_LEN, got)
+                        if got == fsize {
+                            let mut cur_data = bdata
+                            let mut cur_cap = bcap
+                            let mut cur_len = got
+                            let mut retries: i64 = 0
+                            while true {
+                                let r = os_read(fd, chunk, 4096)
+                                if r > 0 {
+                                    retries = 0
+                                    if cur_len > OF_I64_MAX - r {
+                                        let _ = os_close(fd)
+                                        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+                                        exit(1)
+                                    }
+                                    let need = cur_len + r
+                                    if need > cur_cap {
+                                        let old_cap = cur_cap
+                                        let mut nc = if cur_cap > 0 { cur_cap } else { 4096 }
+                                        while nc < need {
+                                            nc = if nc > (OF_I64_MAX / 2) { need } else { nc * 2 }
+                                        }
+                                        cur_data = rt_realloc(cur_data, nc)
+                                        cur_cap = nc
+                                        Ptr.write_ptr(bobj, BUF_DATA, cur_data)
+                                        Ptr.write_i64(bobj, BUF_CAP, cur_cap)
+                                        stone_ll_gc_adjust_bytes(bobj, BYTES_SIZE + old_cap, BYTES_SIZE + cur_cap)
+                                    }
+                                    Ptr.memcpy(Ptr.add(cur_data, cur_len), chunk, r)
+                                    cur_len = need
+                                    Ptr.write_i64(bobj, BUF_LEN, cur_len)
+                                } else if r == 0 {
+                                    break
+                                } else {
+                                    retries += 1
+                                    if retries >= 4 { break }
+                                }
+                            }
+                        }
+                        let _ = os_close(fd)
+                        return
+                    }
+                }
             }
-            Ptr.memcpy(Ptr.add(buf, len), chunk, r)
-            len += r
-        } else if r == 0 {
-            break
-        } else {
-            retries += 1
-            if retries >= 4 { break }
         }
-    }
-    let _ = os_close(fd)
-    if !Ptr.is_null(out) {
-        stone_ll_bytes_with_cap(out, if len > 0 { len } else { 1 })
-        let bobj = rt_val_ptr(out)
-        let bdata = Ptr.read_ptr(bobj, BUF_DATA)
-        if len > 0 && !Ptr.is_null(bdata) {
-            Ptr.memcpy(bdata, buf, len)
+        let mut cap: i64 = 4096
+        let mut len: i64 = 0
+        let mut buf = rt_alloc(cap)
+        let mut retries: i64 = 0
+        while true {
+            let r = os_read(fd, chunk, 4096)
+            if r > 0 {
+                retries = 0
+                if len + r > cap {
+                    let mut nc = cap * 2
+                    while nc < len + r { nc = nc * 2 }
+                    buf = rt_realloc(buf, nc)
+                    cap = nc
+                }
+                Ptr.memcpy(Ptr.add(buf, len), chunk, r)
+                len += r
+            } else if r == 0 {
+                break
+            } else {
+                retries += 1
+                if retries >= 4 { break }
+            }
         }
-        Ptr.write_i64(bobj, BUF_LEN, len)
+        let _ = os_close(fd)
+        if !Ptr.is_null(out) {
+            stone_ll_bytes_with_cap(out, if len > 0 { len } else { 1 })
+            let bobj = rt_val_ptr(out)
+            let bdata = Ptr.read_ptr(bobj, BUF_DATA)
+            if len > 0 && !Ptr.is_null(bdata) {
+                Ptr.memcpy(bdata, buf, len)
+            }
+            Ptr.write_i64(bobj, BUF_LEN, len)
+        }
+        free(buf)
     }
-    free(buf)
 }
 
 @export fn stone_ll_fs_write_bytes(out: ptr, path: ptr, bytes: ptr) {
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let pbuf = Ptr.stack_buf(4096)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    of_ensure_parent(rp)
-    let fd = os_open_wtrunc(rp)
-    if fd < 0 {
-        if !Ptr.is_null(out) { stone_ll_bool(out, false) }
-        return
-    }
-    let mut ok = false
-    if Ptr.is_null(bytes) {
-        ok = true
-    } else {
-        let tag = rt_val_tag(bytes)
-        if tag == SV_BYTES {
-            let bobj = rt_val_ptr(bytes)
-            let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
-            let blen = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_LEN) }
-            ok = if blen > 0 && !Ptr.is_null(bdata) { rt_write_all(fd, bdata, blen) } else { true }
-        } else if tag == SV_STR {
-            let sdata = rt_str_data(bytes)
-            let slen = rt_str_len(bytes)
-            ok = if slen > 0 { rt_write_all(fd, sdata, slen) } else { true }
-        } else if tag == SV_I64VEC {
-            let vobj = rt_val_ptr(bytes)
-            let vdata = if Ptr.is_null(vobj) { Ptr.null() } else { Ptr.read_ptr(vobj, BUF_DATA) }
-            let vlen = if Ptr.is_null(vobj) { 0 } else { Ptr.read_i64(vobj, BUF_LEN) }
+    entrust { Unsafe } {
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let pbuf = Ptr.stack_buf(4096)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) {
+            if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+            return
+        }
+        of_ensure_parent(rp)
+        let fd = of_open_wtrunc_ctx(rp)
+        if fd < 0 {
+            if !Ptr.is_null(out) { stone_ll_bool(out, false) }
+            return
+        }
+        let mut ok = false
+        if Ptr.is_null(bytes) {
             ok = true
-            let mut i: i64 = 0
-            while ok && i < vlen {
-                let mut batch: i64 = 0
-                while batch < 4096 && i < vlen {
-                    Ptr.write_u8(pbuf, batch, Ptr.read_i64(vdata, i * 8) & 255)
-                    batch += 1
-                    i += 1
+        } else {
+            let tag = rt_val_tag(bytes)
+            if tag == SV_BYTES {
+                let bobj = rt_val_ptr(bytes)
+                let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+                let blen = if Ptr.is_null(bobj) { 0 } else { Ptr.read_i64(bobj, BUF_LEN) }
+                ok = if blen > 0 && !Ptr.is_null(bdata) { rt_write_all(fd, bdata, blen) } else { true }
+            } else if tag == SV_STR {
+                let sdata = rt_str_data(bytes)
+                let slen = rt_str_len(bytes)
+                ok = if slen > 0 { rt_write_all(fd, sdata, slen) } else { true }
+            } else if tag == SV_I64VEC {
+                let vobj = rt_val_ptr(bytes)
+                let vdata = if Ptr.is_null(vobj) { Ptr.null() } else { Ptr.read_ptr(vobj, BUF_DATA) }
+                let vlen = if Ptr.is_null(vobj) { 0 } else { Ptr.read_i64(vobj, BUF_LEN) }
+                ok = true
+                let mut i: i64 = 0
+                while ok && i < vlen {
+                    let mut batch: i64 = 0
+                    while batch < 4096 && i < vlen {
+                        Ptr.write_u8(pbuf, batch, Ptr.read_i64(vdata, i * 8) & 255)
+                        batch += 1
+                        i += 1
+                    }
+                    if !rt_write_all(fd, pbuf, batch) { ok = false }
                 }
-                if !rt_write_all(fd, pbuf, batch) { ok = false }
-            }
-        } else if tag == SV_VEC {
-            let vobj = rt_val_ptr(bytes)
-            let vdata = if Ptr.is_null(vobj) { Ptr.null() } else { Ptr.read_ptr(vobj, BUF_DATA) }
-            let vlen = if Ptr.is_null(vobj) { 0 } else { Ptr.read_i64(vobj, BUF_LEN) }
-            ok = true
-            let mut i: i64 = 0
-            while ok && i < vlen {
-                let mut batch: i64 = 0
-                while batch < 4096 && i < vlen {
-                    let elem = Ptr.add(vdata, i * VAL_SIZE)
-                    Ptr.write_u8(pbuf, batch, stone_ll_as_i64(elem) & 255)
-                    batch += 1
-                    i += 1
+            } else if tag == SV_VEC {
+                let vobj = rt_val_ptr(bytes)
+                let vdata = if Ptr.is_null(vobj) { Ptr.null() } else { Ptr.read_ptr(vobj, BUF_DATA) }
+                let vlen = if Ptr.is_null(vobj) { 0 } else { Ptr.read_i64(vobj, BUF_LEN) }
+                ok = true
+                let mut i: i64 = 0
+                while ok && i < vlen {
+                    let mut batch: i64 = 0
+                    while batch < 4096 && i < vlen {
+                        let elem = Ptr.add(vdata, i * VAL_SIZE)
+                        Ptr.write_u8(pbuf, batch, stone_ll_as_i64(elem) & 255)
+                        batch += 1
+                        i += 1
+                    }
+                    if !rt_write_all(fd, pbuf, batch) { ok = false }
                 }
-                if !rt_write_all(fd, pbuf, batch) { ok = false }
             }
         }
-    }
-    let c_ok = os_close(fd) == 0
-    if !Ptr.is_null(out) {
-        stone_ll_bool(out, ok && c_ok)
+        let c_ok = os_close(fd) == 0
+        if !Ptr.is_null(out) {
+            stone_ll_bool(out, ok && c_ok)
+        }
     }
 }
 
 @export fn stone_ll_fs_exists(path: ptr) -> bool {
-    if Ptr.is_null(path) { return false }
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let info = Ptr.stack_buf(24)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    os_stat_info(rp, info)
+    entrust { Unsafe } {
+        if Ptr.is_null(path) { return false }
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let info = Ptr.stack_buf(24)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, false)
+        if Ptr.is_null(rp) { return false }
+        os_stat_info(rp, info)
+    }
 }
 
 @export fn stone_ll_fs_is_dir(path: ptr) -> bool {
-    if Ptr.is_null(path) { return false }
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let info = Ptr.stack_buf(24)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    os_stat_info(rp, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR
+    entrust { Unsafe } {
+        if Ptr.is_null(path) { return false }
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let info = Ptr.stack_buf(24)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, false)
+        if Ptr.is_null(rp) { return false }
+        os_stat_info(rp, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFDIR
+    }
 }
 
 @export fn stone_ll_fs_is_file(path: ptr) -> bool {
-    if Ptr.is_null(path) { return false }
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let info = Ptr.stack_buf(24)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    os_stat_info(rp, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG
+    entrust { Unsafe } {
+        if Ptr.is_null(path) { return false }
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let info = Ptr.stack_buf(24)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, false)
+        if Ptr.is_null(rp) { return false }
+        os_stat_info(rp, info) && (Ptr.read_i64(info, 0) & OF_S_IFMT) == OF_S_IFREG
+    }
 }
 
 @export fn stone_ll_fs_mkdir_all(out: ptr, path: ptr) {
-    let mut ok = false
-    if !Ptr.is_null(path) {
-        let tmp_p = Ptr.stack_buf(16)
-        let rbuf = Ptr.stack_buf(4096)
-        let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-        ok = of_mkdir_all_cstr(rp)
-    }
-    if !Ptr.is_null(out) {
-        stone_ll_bool(out, ok)
+    entrust { Unsafe } {
+        let mut ok = false
+        if !Ptr.is_null(path) {
+            let tmp_p = Ptr.stack_buf(16)
+            let rbuf = Ptr.stack_buf(4096)
+            let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+            if !Ptr.is_null(rp) {
+                ok = of_mkdir_all_cstr(rp)
+            }
+        }
+        if !Ptr.is_null(out) {
+            stone_ll_bool(out, ok)
+        }
     }
 }
 
 @export fn stone_ll_fs_remove(out: ptr, path: ptr) {
-    let mut ok = false
-    if !Ptr.is_null(path) {
-        let tmp_p = Ptr.stack_buf(16)
-        let rbuf = Ptr.stack_buf(4096)
-        let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-        ok = (os_unlink(rp) == 0) || (os_rmdir(rp) == 0)
-    }
-    if !Ptr.is_null(out) {
-        stone_ll_bool(out, ok)
+    entrust { Unsafe } {
+        let mut ok = false
+        if !Ptr.is_null(path) {
+            let tmp_p = Ptr.stack_buf(16)
+            let rbuf = Ptr.stack_buf(4096)
+            let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+            if !Ptr.is_null(rp) && !of_is_memfs_root(rp) {
+                ok = (os_unlink(rp) == 0) || (os_rmdir(rp) == 0)
+            }
+        }
+        if !Ptr.is_null(out) {
+            stone_ll_bool(out, ok)
+        }
     }
 }
 
 @export fn stone_ll_fs_remove_all(path: ptr) -> bool {
-    if Ptr.is_null(path) { return false }
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    of_rm_rf_cstr(rp)
+    entrust { Unsafe } {
+        if Ptr.is_null(path) { return false }
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) { return false }
+        if of_is_memfs_root(rp) {
+            return of_rm_rf_cstr_impl(rp, true)
+        }
+        of_rm_rf_cstr(rp)
+    }
 }
 
 @export fn stone_ll_fs_rename(oldp: ptr, newp: ptr) -> bool {
-    if Ptr.is_null(oldp) || Ptr.is_null(newp) { return false }
-    let tmp_o = Ptr.stack_buf(16)
-    let tmp_n = Ptr.stack_buf(16)
-    let obuf = Ptr.stack_buf(4096)
-    let nbuf = Ptr.stack_buf(4096)
-    let rop = stone_ll_memfs_resolve(of_val_to_cstr(oldp, tmp_o), obuf, 4096)
-    let rnp = stone_ll_memfs_resolve(of_val_to_cstr(newp, tmp_n), nbuf, 4096)
-    of_ensure_parent(rnp)
-    os_rename(rop, rnp)
+    entrust { Unsafe } {
+        if Ptr.is_null(oldp) || Ptr.is_null(newp) { return false }
+        let tmp_o = Ptr.stack_buf(16)
+        let tmp_n = Ptr.stack_buf(16)
+        let obuf = Ptr.stack_buf(4096)
+        let nbuf = Ptr.stack_buf(4096)
+        let rop = of_resolve_fs_path(oldp, tmp_o, obuf, true)
+        let rnp = of_resolve_fs_path(newp, tmp_n, nbuf, true)
+        if Ptr.is_null(rop) || Ptr.is_null(rnp) { return false }
+        if of_is_memfs_root(rop) || of_is_memfs_root(rnp) { return false }
+        of_ensure_parent(rnp)
+        os_rename(rop, rnp)
+    }
 }
 
 @export fn stone_ll_fs_list_dir(out: ptr, path: ptr) {
-    if Ptr.is_null(out) { return }
-    stone_ll_vec_new(out)
-    if Ptr.is_null(path) { return }
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let elem = Ptr.stack_buf(16)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    if Ptr.target_os() == OS_WINDOWS {
-        let pl = rt_cstrlen(rp)
-        if pl <= 0 { return }
-        let pat = rt_alloc(pl + 4)
-        Ptr.memcpy(pat, rp, pl)
-        Ptr.write_u8(pat, pl, 92)
-        Ptr.write_u8(pat, pl + 1, 42)
-        Ptr.write_u8(pat, pl + 2, 0)
-        let fdata = Ptr.stack_buf(336)
-        let h = FindFirstFileA(pat, fdata)
-        free(pat)
-        if Ptr.to_i64(h) != -1 {
-            let mut more = true
-            while more {
-                let dname = Ptr.add(fdata, 44)
-                if !of_is_dot_or_dotdot(dname) {
-                    stone_ll_str_new(elem, dname, rt_cstrlen(dname))
-                    stone_ll_push(out, elem)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        stone_ll_vec_new(out)
+        if Ptr.is_null(path) { return }
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let elem = Ptr.stack_buf(16)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, true)
+        if Ptr.is_null(rp) { return }
+        if Ptr.target_os() == OS_WINDOWS {
+            let pl = rt_cstrlen(rp)
+            if pl <= 0 { return }
+            let pat = rt_alloc(pl + 4)
+            Ptr.memcpy(pat, rp, pl)
+            Ptr.write_u8(pat, pl, 92)
+            Ptr.write_u8(pat, pl + 1, 42)
+            Ptr.write_u8(pat, pl + 2, 0)
+            let fdata = Ptr.stack_buf(336)
+            let h = FindFirstFileA(pat, fdata)
+            free(pat)
+            if Ptr.to_i64(h) != -1 {
+                let mut more = true
+                while more {
+                    let dname = Ptr.add(fdata, 44)
+                    if !of_is_dot_or_dotdot(dname) {
+                        stone_ll_str_new(elem, dname, rt_cstrlen(dname))
+                        stone_ll_push(out, elem)
+                    }
+                    more = FindNextFileA(h, fdata) != 0
                 }
-                more = FindNextFileA(h, fdata) != 0
+                let _ = FindClose(h)
             }
-            let _ = FindClose(h)
+            stone_ll_vec_sort(out)
+            return
         }
+        let d = opendir(rp)
+        if Ptr.is_null(d) { return }
+        let d_off = of_posix_dname_off()
+        while true {
+            let ent = of_posix_readdir(d)
+            if Ptr.is_null(ent) { break }
+            let dname = Ptr.add(ent, d_off)
+            if of_is_dot_or_dotdot(dname) { continue }
+            stone_ll_str_new(elem, dname, rt_cstrlen(dname))
+            stone_ll_push(out, elem)
+        }
+        let _ = closedir(d)
         stone_ll_vec_sort(out)
-        return
     }
-    let d = opendir(rp)
-    if Ptr.is_null(d) { return }
-    let d_off = of_posix_dname_off()
-    while true {
-        let ent = of_posix_readdir(d)
-        if Ptr.is_null(ent) { break }
-        let dname = Ptr.add(ent, d_off)
-        if of_is_dot_or_dotdot(dname) { continue }
-        stone_ll_str_new(elem, dname, rt_cstrlen(dname))
-        stone_ll_push(out, elem)
-    }
-    let _ = closedir(d)
-    stone_ll_vec_sort(out)
 }
 
 @export fn stone_ll_fs_mtime_ns(path: ptr) -> i64 {
-    if Ptr.is_null(path) { return -1 }
-    let tmp_p = Ptr.stack_buf(16)
-    let rbuf = Ptr.stack_buf(4096)
-    let info = Ptr.stack_buf(24)
-    let rp = stone_ll_memfs_resolve(of_val_to_cstr(path, tmp_p), rbuf, 4096)
-    if !os_stat_info(rp, info) { return -1 }
-    Ptr.read_i64(info, 16)
+    entrust { Unsafe } {
+        if Ptr.is_null(path) { return -1 }
+        let tmp_p = Ptr.stack_buf(16)
+        let rbuf = Ptr.stack_buf(4096)
+        let info = Ptr.stack_buf(24)
+        let rp = of_resolve_fs_path(path, tmp_p, rbuf, false)
+        if Ptr.is_null(rp) { return -1 }
+        if !os_stat_info(rp, info) { return -1 }
+        Ptr.read_i64(info, 16)
+    }
+}
+
+@export fn stone_ll_memfs_enter(sandbox_out: ptr) {
+    entrust { Unsafe } {
+        let depth_slot = of_memfs_depth_slot()
+        let roots_slot = of_memfs_roots_slot()
+        let owned_slot = of_memfs_owned_slot()
+        let slot = Ptr.read_i64(depth_slot, 0)
+        if slot < 0 || slot >= OF_MEMFS_MAX_DEPTH {
+            of_throw_cstr(Ptr.cstr("MemFs: maximum nesting depth (32) exceeded"))
+            return
+        }
+        let tmp_base = Ptr.stack_buf(384)
+        let base_len = of_temp_dir_cstr(tmp_base, 384)
+        let pid_buf = Ptr.stack_buf(32)
+        let pid_len = of_fmt_i64(pid_buf, os_getpid() as i64)
+        let rbytes = Ptr.stack_buf(16)
+        let cand = Ptr.stack_buf(512)
+        let sep: i64 = if Ptr.target_os() == OS_WINDOWS { 92 } else { 47 }
+
+        let mut created = false
+        let mut cand_len: i64 = 0
+        let mut attempt: i64 = 0
+        while attempt < 16 {
+            if !rt_random_bytes(rbytes, 16) {
+                of_throw_cstr(Ptr.cstr("MemFs: OS CSPRNG failed"))
+                return
+            }
+            let mut pos: i64 = 0
+            if base_len > 0 {
+                Ptr.memcpy(cand, tmp_base, base_len)
+                pos = base_len
+            }
+            let need_len = pos + 1 + 12 + pid_len + 1 + 32
+            if need_len >= OF_MEMFS_ROOT_CAP {
+                of_throw_cstr(Ptr.cstr("MemFs: sandbox root path exceeds 511 bytes"))
+                return
+            }
+            if pos == 0 || !of_is_sep(Ptr.read_u8(cand, pos - 1)) {
+                Ptr.write_u8(cand, pos, sep)
+                pos += 1
+            }
+            Ptr.memcpy(Ptr.add(cand, pos), Ptr.cstr("stone_memfs_"), 12)
+            pos += 12
+            Ptr.memcpy(Ptr.add(cand, pos), pid_buf, pid_len)
+            pos += pid_len
+            Ptr.write_u8(cand, pos, 95) // '_'
+            pos += 1
+            let mut bi: i64 = 0
+            while bi < 16 {
+                let b = Ptr.read_u8(rbytes, bi)
+                Ptr.write_u8(cand, pos, of_hex_lower(b >> 4))
+                Ptr.write_u8(cand, pos + 1, of_hex_lower(b & 15))
+                pos += 2
+                bi += 1
+            }
+            Ptr.write_u8(cand, pos, 0)
+            cand_len = pos
+
+            let mk_rc = os_mkdir_0700(cand)
+            if mk_rc == 0 {
+                if !os_verify_owned_dir(cand) {
+                    of_throw_cstr(Ptr.cstr("MemFs: sandbox directory ownership verification failed"))
+                    return
+                }
+                created = true
+                break
+            }
+            if !os_is_eexist() {
+                of_throw_cstr(Ptr.cstr("MemFs: failed to create sandbox directory"))
+                return
+            }
+            attempt += 1
+        }
+        if !created {
+            of_throw_cstr(Ptr.cstr("MemFs: unable to allocate unique sandbox directory"))
+            return
+        }
+        let dst = Ptr.add(roots_slot, slot * OF_MEMFS_ROOT_CAP)
+        Ptr.memcpy(dst, cand, cand_len + 1)
+        Ptr.write_i64(owned_slot, slot * 8, 1)
+        Ptr.write_i64(depth_slot, 0, slot + 1)
+        if !Ptr.is_null(sandbox_out) {
+            rt_val_set_i64(sandbox_out, SV_UNIT, 0)
+        }
+    }
+}
+
+@export fn stone_ll_memfs_exit(sandbox: ptr) {
+    entrust { Unsafe } {
+        let depth_slot = of_memfs_depth_slot()
+        let roots_slot = of_memfs_roots_slot()
+        let owned_slot = of_memfs_owned_slot()
+        let depth = Ptr.read_i64(depth_slot, 0)
+        if depth > 0 {
+            let nd = depth - 1
+            let del_path = Ptr.stack_buf(512)
+            Ptr.write_u8(del_path, 0, 0)
+            let mut is_owned: i64 = 0
+            if nd < OF_MEMFS_MAX_DEPTH {
+                let src = Ptr.add(roots_slot, nd * OF_MEMFS_ROOT_CAP)
+                let slen = rt_cstrlen(src)
+                if slen > 0 && slen < OF_MEMFS_ROOT_CAP {
+                    Ptr.memcpy(del_path, src, slen + 1)
+                }
+                is_owned = Ptr.read_i64(owned_slot, nd * 8)
+                Ptr.write_u8(src, 0, 0)
+                Ptr.write_i64(owned_slot, nd * 8, 0)
+            }
+            Ptr.write_i64(depth_slot, 0, nd)
+            if is_owned != 0 && Ptr.read_u8(del_path, 0) != 0 && os_verify_owned_dir(del_path) {
+                let _ = of_rm_rf_cstr(del_path)
+            }
+        }
+        if !Ptr.is_null(sandbox) {
+            stone_ll_release(sandbox)
+            rt_val_set_i64(sandbox, SV_UNIT, 0)
+        }
+    }
 }
 
 @export fn stone_ll_memfs_push(root_cstr: ptr) {
-    let depth_slot = of_memfs_depth_slot()
-    let roots_slot = of_memfs_roots_slot()
-    let slot = Ptr.read_i64(depth_slot, 0)
-    if slot < 0 || slot >= OF_MEMFS_MAX_DEPTH {
-        of_throw_cstr(Ptr.cstr("MemFs: maximum nesting depth (32) exceeded"))
-        return
-    }
-    let dst = Ptr.add(roots_slot, slot * OF_MEMFS_ROOT_CAP)
-    if Ptr.is_null(root_cstr) || Ptr.read_u8(root_cstr, 0) == 0 {
-        if slot > 0 {
-            Ptr.memcpy(dst, Ptr.add(roots_slot, (slot - 1) * OF_MEMFS_ROOT_CAP), OF_MEMFS_ROOT_CAP)
-        } else {
-            Ptr.write_u8(dst, 0, 0)
+    entrust { Unsafe } {
+        let depth_slot = of_memfs_depth_slot()
+        let roots_slot = of_memfs_roots_slot()
+        let owned_slot = of_memfs_owned_slot()
+        let slot = Ptr.read_i64(depth_slot, 0)
+        if slot < 0 || slot >= OF_MEMFS_MAX_DEPTH {
+            of_throw_cstr(Ptr.cstr("MemFs: maximum nesting depth (32) exceeded"))
+            return
         }
+        let dst = Ptr.add(roots_slot, slot * OF_MEMFS_ROOT_CAP)
+        if Ptr.is_null(root_cstr) || Ptr.read_u8(root_cstr, 0) == 0 {
+            if slot > 0 {
+                Ptr.memcpy(dst, Ptr.add(roots_slot, (slot - 1) * OF_MEMFS_ROOT_CAP), OF_MEMFS_ROOT_CAP)
+            } else {
+                Ptr.write_u8(dst, 0, 0)
+            }
+            Ptr.write_i64(owned_slot, slot * 8, 0)
+            Ptr.write_i64(depth_slot, 0, slot + 1)
+            return
+        }
+        let mut len = rt_cstrlen(root_cstr)
+        while len > 1 && of_is_sep(Ptr.read_u8(root_cstr, len - 1)) {
+            if Ptr.target_os() == OS_WINDOWS && len == 3 && Ptr.read_u8(root_cstr, 1) == 58 { break }
+            len -= 1
+        }
+        if len >= OF_MEMFS_ROOT_CAP {
+            of_throw_cstr(Ptr.cstr("MemFs: sandbox root path exceeds 511 bytes"))
+            return
+        }
+        let cand = Ptr.stack_buf(512)
+        Ptr.memcpy(cand, root_cstr, len)
+        Ptr.write_u8(cand, len, 0)
+        if !os_verify_owned_dir(cand) {
+            let mk_rc = os_mkdir_0700(cand)
+            if mk_rc != 0 && !of_mkdir_all_cstr_mode(cand, true) {
+                of_throw_cstr(Ptr.cstr("MemFs: failed to create sandbox root"))
+                return
+            }
+            if !os_verify_owned_dir(cand) {
+                of_throw_cstr(Ptr.cstr("MemFs: sandbox root is not an owned directory"))
+                return
+            }
+        }
+        Ptr.memcpy(dst, cand, len + 1)
+        Ptr.write_i64(owned_slot, slot * 8, 0)
         Ptr.write_i64(depth_slot, 0, slot + 1)
-        return
     }
-    let mut len = rt_cstrlen(root_cstr)
-    while len > 1 && of_is_sep(Ptr.read_u8(root_cstr, len - 1)) {
-        if Ptr.target_os() == OS_WINDOWS && len == 3 && Ptr.read_u8(root_cstr, 1) == 58 { break }
-        len -= 1
-    }
-    if len >= OF_MEMFS_ROOT_CAP {
-        of_throw_cstr(Ptr.cstr("MemFs: sandbox root path exceeds 511 bytes"))
-        return
-    }
-    Ptr.memcpy(dst, root_cstr, len)
-    Ptr.write_u8(dst, len, 0)
-    Ptr.write_i64(depth_slot, 0, slot + 1)
-    let _ = of_mkdir_all_cstr(dst)
 }
 
 @export fn stone_ll_memfs_pop() {
-    let depth_slot = of_memfs_depth_slot()
-    let depth = Ptr.read_i64(depth_slot, 0)
-    if depth > 0 {
-        let nd = depth - 1
-        Ptr.write_i64(depth_slot, 0, nd)
-        if nd < OF_MEMFS_MAX_DEPTH {
-            Ptr.write_u8(Ptr.add(of_memfs_roots_slot(), nd * OF_MEMFS_ROOT_CAP), 0, 0)
+    entrust { Unsafe } {
+        let depth_slot = of_memfs_depth_slot()
+        let owned_slot = of_memfs_owned_slot()
+        let depth = Ptr.read_i64(depth_slot, 0)
+        if depth > 0 {
+            let nd = depth - 1
+            Ptr.write_i64(depth_slot, 0, nd)
+            if nd < OF_MEMFS_MAX_DEPTH {
+                Ptr.write_u8(Ptr.add(of_memfs_roots_slot(), nd * OF_MEMFS_ROOT_CAP), 0, 0)
+                Ptr.write_i64(owned_slot, nd * 8, 0)
+            }
         }
+    }
+}
+
+// ============================================================================
+// 2b. Thread-Local LoopbackNet Route Frame Stack (GC-Safe, Nestable, MT-Safe)
+// ============================================================================
+
+fn of_lb_free_frame(frame: ptr) needs { Unsafe } {
+    let routes = Ptr.read_ptr(frame, 0)
+    let len = Ptr.read_i64(frame, 8)
+    if !Ptr.is_null(routes) {
+        let mut i: i64 = 0
+        while i < len {
+            let ent = Ptr.add(routes, i * OF_LB_ENT_SIZE)
+            let pp = Ptr.read_ptr(ent, 0)
+            let bp = Ptr.read_ptr(ent, 16)
+            if !Ptr.is_null(pp) { free(pp) }
+            if !Ptr.is_null(bp) { free(bp) }
+            i += 1
+        }
+        free(routes)
+    }
+    Ptr.write_ptr(frame, 0, Ptr.null())
+    Ptr.write_i64(frame, 8, 0)
+    Ptr.write_i64(frame, 16, 0)
+}
+
+fn of_lb_append_raw(frame: ptr, pdata: ptr, plen: i64, bdata: ptr, blen: i64) needs { Unsafe } {
+    let len = Ptr.read_i64(frame, 8)
+    let mut cap = Ptr.read_i64(frame, 16)
+    let mut routes = Ptr.read_ptr(frame, 0)
+    if len >= cap {
+        let ncap = if cap > 0 { cap * 2 } else { 16 }
+        routes = if Ptr.is_null(routes) {
+            rt_alloc(ncap * OF_LB_ENT_SIZE)
+        } else {
+            rt_realloc(routes, ncap * OF_LB_ENT_SIZE)
+        }
+        Ptr.write_ptr(frame, 0, routes)
+        Ptr.write_i64(frame, 16, ncap)
+    }
+    let pc = rt_alloc(plen + 1)
+    if plen > 0 && !Ptr.is_null(pdata) { Ptr.memcpy(pc, pdata, plen) }
+    Ptr.write_u8(pc, plen, 0)
+    let bc = rt_alloc(blen + 1)
+    if blen > 0 && !Ptr.is_null(bdata) { Ptr.memcpy(bc, bdata, blen) }
+    Ptr.write_u8(bc, blen, 0)
+    let ent = Ptr.add(routes, len * OF_LB_ENT_SIZE)
+    Ptr.write_ptr(ent, 0, pc)
+    Ptr.write_i64(ent, 8, plen)
+    Ptr.write_ptr(ent, 16, bc)
+    Ptr.write_i64(ent, 24, blen)
+    Ptr.write_i64(frame, 8, len + 1)
+}
+
+@export fn stone_ll_lb_push() {
+    entrust { Unsafe } {
+        let dslot = of_lb_depth_slot()
+        let depth = Ptr.read_i64(dslot, 0)
+        if depth < 0 || depth >= OF_LB_MAX_DEPTH {
+            of_throw_cstr(Ptr.cstr("LoopbackNet: maximum nesting depth (32) exceeded"))
+            return
+        }
+        let frame = Ptr.add(of_lb_frames_slot(), depth * OF_LB_FRAME_SIZE)
+        Ptr.write_ptr(frame, 0, Ptr.null())
+        Ptr.write_i64(frame, 8, 0)
+        Ptr.write_i64(frame, 16, 0)
+        Ptr.write_i64(dslot, 0, depth + 1)
+    }
+}
+
+@export fn stone_ll_lb_pop() {
+    entrust { Unsafe } {
+        let dslot = of_lb_depth_slot()
+        let depth = Ptr.read_i64(dslot, 0)
+        if depth > 0 {
+            let nd = depth - 1
+            Ptr.write_i64(dslot, 0, nd)
+            if nd < OF_LB_MAX_DEPTH {
+                of_lb_free_frame(Ptr.add(of_lb_frames_slot(), nd * OF_LB_FRAME_SIZE))
+            }
+        }
+    }
+}
+
+@export fn stone_ll_lb_is_active() -> bool {
+    entrust { Unsafe } {
+        Ptr.read_i64(of_lb_depth_slot(), 0) > 0
+    }
+}
+
+@export fn stone_ll_lb_top_frame() -> ptr {
+    entrust { Unsafe } {
+        let depth = Ptr.read_i64(of_lb_depth_slot(), 0)
+        if depth <= 0 { return Ptr.null() }
+        let idx = if depth - 1 < OF_LB_MAX_DEPTH { depth - 1 } else { OF_LB_MAX_DEPTH - 1 }
+        Ptr.add(of_lb_frames_slot(), idx * OF_LB_FRAME_SIZE)
+    }
+}
+
+@export fn stone_ll_lb_push_inherited(parent_frame: ptr) {
+    entrust { Unsafe } {
+        stone_ll_lb_push()
+        if Ptr.is_null(parent_frame) { return }
+        let cur = stone_ll_lb_top_frame()
+        if Ptr.is_null(cur) { return }
+        let proutes = Ptr.read_ptr(parent_frame, 0)
+        let plen_cnt = Ptr.read_i64(parent_frame, 8)
+        if Ptr.is_null(proutes) || plen_cnt <= 0 { return }
+        let mut i: i64 = 0
+        while i < plen_cnt {
+            let ent = Ptr.add(proutes, i * OF_LB_ENT_SIZE)
+            of_lb_append_raw(cur, Ptr.read_ptr(ent, 0), Ptr.read_i64(ent, 8), Ptr.read_ptr(ent, 16), Ptr.read_i64(ent, 24))
+            i += 1
+        }
+    }
+}
+
+@export fn stone_ll_lb_register(path: ptr, body: ptr) {
+    entrust { Unsafe } {
+        let frame = stone_ll_lb_top_frame()
+        if Ptr.is_null(frame) { return }
+        let tmp_p = Ptr.stack_buf(16)
+        let tmp_b = Ptr.stack_buf(16)
+        let tp = stone_ll_tmp_top()
+        let pv = of_val_as_str(path, tmp_p)
+        let bv = of_val_as_str(body, tmp_b)
+        of_lb_append_raw(frame, rt_str_data(pv), rt_str_len(pv), rt_str_data(bv), rt_str_len(bv))
+        stone_ll_tmp_flush(tp)
+    }
+}
+
+@export fn stone_ll_lb_http_get(out: ptr, url: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let tmp_u = Ptr.stack_buf(16)
+        let fnames = Ptr.stack_buf(16)
+        let fvals = Ptr.stack_buf(32)
+        Ptr.write_ptr(fnames, 0, Ptr.cstr("status"))
+        Ptr.write_ptr(fnames, 8, Ptr.cstr("body"))
+
+        let frame = stone_ll_lb_top_frame()
+        let mut status: i64 = 404
+        let mut found_body = Ptr.cstr("")
+        let mut found_len: i64 = 0
+
+        let tp = stone_ll_tmp_top()
+        let uv = of_val_as_str(url, tmp_u)
+        let udata = rt_str_data(uv)
+        let ulen = rt_str_len(uv)
+
+        if !Ptr.is_null(frame) {
+            let routes = Ptr.read_ptr(frame, 0)
+            let rlen = Ptr.read_i64(frame, 8)
+            let mut i = rlen - 1
+            while i >= 0 {
+                let ent = Ptr.add(routes, i * OF_LB_ENT_SIZE)
+                let plen = Ptr.read_i64(ent, 8)
+                if plen == ulen && (plen == 0 || rt_memcmp(Ptr.read_ptr(ent, 0), udata, plen) == 0) {
+                    status = 200
+                    found_body = Ptr.read_ptr(ent, 16)
+                    found_len = Ptr.read_i64(ent, 24)
+                    break
+                }
+                i -= 1
+            }
+        }
+        stone_ll_tmp_flush(tp)
+
+        rt_val_set_i64(fvals, SV_INT, status)
+        stone_ll_str_new(Ptr.add(fvals, VAL_SIZE), found_body, found_len)
+        stone_ll_struct_new(out, Ptr.cstr("HttpResponse"), fnames, fvals, 2)
+    }
+}
+
+@export fn stone_ll_lb_cleanup_tls() {
+    entrust { Unsafe } {
+        while Ptr.read_i64(of_lb_depth_slot(), 0) > 0 {
+            stone_ll_lb_pop()
+        }
+    }
+}
+
+// ============================================================================
+// 2b. Thread-Local Steward Registry & MockCrypto Deterministic PRNG
+// ============================================================================
+
+@export fn stone_ll_steward_get(slot: i64) -> i64 {
+    entrust { Unsafe } {
+        if slot < 0 || slot >= OF_STEWARD_SLOTS { return 0 }
+        Ptr.read_i64(of_steward_active_slot(), slot * 8)
+    }
+}
+
+@export fn stone_ll_steward_push(slot: i64, steward_id: i64) {
+    entrust { Unsafe } {
+        if slot < 0 || slot >= OF_STEWARD_SLOTS { return }
+        let dslot = of_steward_depths_slot()
+        let depth = Ptr.read_i64(dslot, slot * 8)
+        if depth < 0 || depth >= OF_STEWARD_MAX_DEPTH {
+            of_throw_cstr(Ptr.cstr("Steward: maximum nesting depth (32) exceeded"))
+            return
+        }
+        let active = of_steward_active_slot()
+        let prev = Ptr.read_i64(active, slot * 8)
+        Ptr.write_i64(of_steward_stacks_slot(), (slot * OF_STEWARD_MAX_DEPTH + depth) * 8, prev)
+        Ptr.write_i64(dslot, slot * 8, depth + 1)
+        Ptr.write_i64(active, slot * 8, steward_id)
+    }
+}
+
+@export fn stone_ll_steward_pop(slot: i64) {
+    entrust { Unsafe } {
+        if slot < 0 || slot >= OF_STEWARD_SLOTS { return }
+        let dslot = of_steward_depths_slot()
+        let depth = Ptr.read_i64(dslot, slot * 8)
+        if depth <= 0 { return }
+        let nd = depth - 1
+        Ptr.write_i64(dslot, slot * 8, nd)
+        if nd < OF_STEWARD_MAX_DEPTH {
+            let prev = Ptr.read_i64(of_steward_stacks_slot(), (slot * OF_STEWARD_MAX_DEPTH + nd) * 8)
+            Ptr.write_i64(of_steward_active_slot(), slot * 8, prev)
+        }
+    }
+}
+
+@export fn stone_ll_mock_crypto_push(seed: i64) {
+    entrust { Unsafe } {
+        let dslot = of_mock_crypto_depth_slot()
+        let depth = Ptr.read_i64(dslot, 0)
+        if depth < 0 || depth >= OF_MOCK_CRYPTO_MAX_DEPTH {
+            of_throw_cstr(Ptr.cstr("MockCrypto: maximum nesting depth (32) exceeded"))
+            return
+        }
+        let st = of_splitmix_mix((seed as u64) ^ OF_MOCK_CRYPTO_MIX)
+        Ptr.write_u64(of_mock_crypto_state_slot(), depth * 8, st)
+        Ptr.write_i64(dslot, 0, depth + 1)
+    }
+}
+
+@export fn stone_ll_mock_crypto_pop() {
+    entrust { Unsafe } {
+        let dslot = of_mock_crypto_depth_slot()
+        let depth = Ptr.read_i64(dslot, 0)
+        if depth > 0 {
+            Ptr.write_i64(dslot, 0, depth - 1)
+        }
+    }
+}
+
+@export fn stone_ll_mock_crypto_is_active() -> bool {
+    entrust { Unsafe } {
+        Ptr.read_i64(of_mock_crypto_depth_slot(), 0) > 0
+    }
+}
+
+@export fn stone_ll_mock_crypto_next_bytes(buf: ptr, len: i64) {
+    entrust { Unsafe } {
+        if Ptr.is_null(buf) || len <= 0 { return }
+        let depth = Ptr.read_i64(of_mock_crypto_depth_slot(), 0)
+        let mut idx = depth - 1
+        if idx < 0 { idx = 0 }
+        if idx >= OF_MOCK_CRYPTO_MAX_DEPTH { idx = OF_MOCK_CRYPTO_MAX_DEPTH - 1 }
+        let st_slot = of_mock_crypto_state_slot()
+        let mut s: u64 = Ptr.read_u64(st_slot, idx * 8)
+        let mut off: i64 = 0
+        while off < len {
+            s = s + OF_SPLITMIX_GAMMA
+            let mut w: u64 = of_splitmix_mix(s)
+            let mut j: i64 = 0
+            while j < 8 && off < len {
+                Ptr.write_u8(buf, off, (w & 255u64) as i64)
+                w = w >> 8u64
+                off += 1
+                j += 1
+            }
+        }
+        Ptr.write_u64(st_slot, idx * 8, s)
+    }
+}
+
+@export fn stone_ll_steward_snapshot(out_buf: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(out_buf) { return }
+        Ptr.memcpy(out_buf, of_steward_active_slot(), 512)
+        let mdepth = Ptr.read_i64(of_mock_crypto_depth_slot(), 0)
+        if mdepth > 0 {
+            let mut midx = mdepth - 1
+            if midx >= OF_MOCK_CRYPTO_MAX_DEPTH { midx = OF_MOCK_CRYPTO_MAX_DEPTH - 1 }
+            Ptr.write_i64(out_buf, 512, 1)
+            Ptr.write_u64(out_buf, 520, Ptr.read_u64(of_mock_crypto_state_slot(), midx * 8))
+        } else {
+            Ptr.write_i64(out_buf, 512, 0)
+            Ptr.write_u64(out_buf, 520, 0u64)
+        }
+    }
+}
+
+fn of_steward_enter_inherited_impl(snap_buf: ptr, worker_idx: i64, mix_worker: bool) needs { Unsafe } {
+    if Ptr.is_null(snap_buf) { return }
+    let idslot = of_steward_inh_depth_slot()
+    let idepth = Ptr.read_i64(idslot, 0)
+    if idepth < 0 || idepth >= OF_STEWARD_INH_MAX_DEPTH {
+        of_throw_cstr(Ptr.cstr("Steward: maximum inherited nesting depth (16) exceeded"))
+        return
+    }
+    let has_mock = Ptr.read_i64(snap_buf, 512) != 0
+    let prev_md = Ptr.read_i64(of_mock_crypto_depth_slot(), 0)
+    if has_mock && (prev_md < 0 || prev_md >= OF_MOCK_CRYPTO_MAX_DEPTH) {
+        of_throw_cstr(Ptr.cstr("MockCrypto: maximum nesting depth (32) exceeded"))
+        return
+    }
+    let frame = Ptr.add(of_steward_inh_frames_slot(), idepth * OF_STEWARD_SNAP_SIZE)
+    // Save current active table and MockCrypto depth/top state
+    Ptr.memcpy(frame, of_steward_active_slot(), 512)
+    Ptr.write_i64(frame, 512, prev_md)
+    if prev_md > 0 {
+        let mut pmi = prev_md - 1
+        if pmi >= OF_MOCK_CRYPTO_MAX_DEPTH { pmi = OF_MOCK_CRYPTO_MAX_DEPTH - 1 }
+        Ptr.write_u64(frame, 520, Ptr.read_u64(of_mock_crypto_state_slot(), pmi * 8))
+    } else {
+        Ptr.write_u64(frame, 520, 0u64)
+    }
+    Ptr.write_i64(idslot, 0, idepth + 1)
+
+    // Install inherited active stewards + MockCrypto state
+    Ptr.memcpy(of_steward_active_slot(), snap_buf, 512)
+    if has_mock {
+        let mut mstate: u64 = Ptr.read_u64(snap_buf, 520)
+        if mix_worker {
+            mstate = of_splitmix_mix(mstate ^ (((worker_idx as u64) + 1u64) * OF_SPLITMIX_GAMMA))
+        }
+        Ptr.write_u64(of_mock_crypto_state_slot(), prev_md * 8, mstate)
+        Ptr.write_i64(of_mock_crypto_depth_slot(), 0, prev_md + 1)
+    }
+}
+
+@export fn stone_ll_steward_enter_inherited(snap_buf: ptr) {
+    entrust { Unsafe } {
+        of_steward_enter_inherited_impl(snap_buf, 0, false)
+    }
+}
+
+@export fn stone_ll_steward_enter_inherited_worker(snap_buf: ptr, worker_idx: i64) {
+    entrust { Unsafe } {
+        of_steward_enter_inherited_impl(snap_buf, worker_idx, true)
+    }
+}
+
+@export fn stone_ll_steward_exit_inherited() {
+    entrust { Unsafe } {
+        let idslot = of_steward_inh_depth_slot()
+        let idepth = Ptr.read_i64(idslot, 0)
+        if idepth <= 0 { return }
+        let nd = idepth - 1
+        Ptr.write_i64(idslot, 0, nd)
+        if nd < OF_STEWARD_INH_MAX_DEPTH {
+            let frame = Ptr.add(of_steward_inh_frames_slot(), nd * OF_STEWARD_SNAP_SIZE)
+            Ptr.memcpy(of_steward_active_slot(), frame, 512)
+            let prev_md = Ptr.read_i64(frame, 512)
+            Ptr.write_i64(of_mock_crypto_depth_slot(), 0, prev_md)
+            if prev_md > 0 {
+                let mut pmi = prev_md - 1
+                if pmi >= OF_MOCK_CRYPTO_MAX_DEPTH { pmi = OF_MOCK_CRYPTO_MAX_DEPTH - 1 }
+                Ptr.write_u64(of_mock_crypto_state_slot(), pmi * 8, Ptr.read_u64(frame, 520))
+            }
+        }
+    }
+}
+
+@export fn stone_ll_steward_cleanup_tls() {
+    entrust { Unsafe } {
+        Ptr.memset(of_steward_active_slot(), 0, 512)
+        Ptr.memset(of_steward_depths_slot(), 0, 512)
+        Ptr.write_i64(of_steward_inh_depth_slot(), 0, 0)
+        Ptr.write_i64(of_mock_crypto_depth_slot(), 0, 0)
+        Ptr.memset(of_mock_crypto_state_slot(), 0, 256)
     }
 }
 
@@ -1225,130 +2057,112 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // ============================================================================
 
 @export fn stone_ll_env_args(out: ptr) {
-    if Ptr.is_null(out) { return }
-    let argc = stone_ll_get_argc()
-    let argv = stone_ll_get_argv()
-    let cap = if argc > 0 { argc } else { 1 }
-    stone_ll_vec_with_cap(out, cap)
-    let elem = Ptr.stack_buf(16)
-    if argc > 0 && !Ptr.is_null(argv) {
-        let mut i: i64 = 0
-        while i < argc {
-            let argp = Ptr.read_ptr(argv, i * 8)
-            if !Ptr.is_null(argp) {
-                stone_ll_str_new(elem, argp, rt_cstrlen(argp))
-            } else {
-                stone_ll_str_new(elem, Ptr.cstr(""), 0)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let argc = stone_ll_get_argc()
+        let argv = stone_ll_get_argv()
+        let cap = if argc > 0 { argc } else { 1 }
+        stone_ll_vec_with_cap(out, cap)
+        let elem = Ptr.stack_buf(16)
+        if argc > 0 && !Ptr.is_null(argv) {
+            let mut i: i64 = 0
+            while i < argc {
+                let argp = Ptr.read_ptr(argv, i * 8)
+                if !Ptr.is_null(argp) {
+                    stone_ll_str_new(elem, argp, rt_cstrlen(argp))
+                } else {
+                    stone_ll_str_new(elem, Ptr.cstr(""), 0)
+                }
+                stone_ll_push(out, elem)
+                i += 1
             }
-            stone_ll_push(out, elem)
-            i += 1
         }
     }
 }
 
 @export fn stone_ll_env_var(out: ptr, name: ptr) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(name) {
-        stone_ll_none(out)
-        return
-    }
-    let tmp_k = Ptr.stack_buf(16)
-    let sval = Ptr.stack_buf(16)
-    let k = of_val_to_cstr(name, tmp_k)
-    if Ptr.target_os() == OS_WINDOWS {
-        let sbuf = Ptr.stack_buf(512)
-        let n = GetEnvironmentVariableA(k, sbuf, 512) as i64
-        if n == 0 {
-            if GetLastError() == 203 {
-                stone_ll_none(out)
-            } else {
-                stone_ll_str_new(sval, Ptr.cstr(""), 0)
-                stone_ll_some(out, sval)
-            }
-            return
-        }
-        if n < 512 {
-            stone_ll_str_new(sval, sbuf, n)
-            stone_ll_some(out, sval)
-            return
-        }
-        let dbuf = rt_alloc(n + 1)
-        let got = GetEnvironmentVariableA(k, dbuf, (n + 1) as i32) as i64
-        if got == 0 && GetLastError() == 203 {
-            free(dbuf)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(name) {
             stone_ll_none(out)
             return
         }
-        let rlen = if got > n { n } else { got }
-        stone_ll_str_new(sval, dbuf, rlen)
-        free(dbuf)
-        stone_ll_some(out, sval)
-        return
-    }
-    let v = getenv(k)
-    if Ptr.is_null(v) {
-        stone_ll_none(out)
-    } else {
-        stone_ll_str_new(sval, v, rt_cstrlen(v))
-        stone_ll_some(out, sval)
+        let tmp_k = Ptr.stack_buf(16)
+        let sval = Ptr.stack_buf(16)
+        let len_slot = Ptr.stack_buf(8)
+        let k = of_val_to_cstr(name, tmp_k)
+        let v = os_getenv_alloc(k, len_slot)
+        if Ptr.is_null(v) {
+            stone_ll_none(out)
+        } else {
+            stone_ll_str_new(sval, v, Ptr.read_i64(len_slot, 0))
+            free(v)
+            stone_ll_some(out, sval)
+        }
     }
 }
 
 @export fn stone_ll_env_set(name: ptr, val: ptr) {
-    if Ptr.is_null(name) || Ptr.is_null(val) { return }
-    let tmp_k = Ptr.stack_buf(16)
-    let tmp_v = Ptr.stack_buf(16)
-    let k = of_val_to_cstr(name, tmp_k)
-    let v = of_val_to_cstr(val, tmp_v)
-    os_setenv(k, v)
+    entrust { Unsafe } {
+        if Ptr.is_null(name) || Ptr.is_null(val) { return }
+        let tmp_k = Ptr.stack_buf(16)
+        let tmp_v = Ptr.stack_buf(16)
+        let k = of_val_to_cstr(name, tmp_k)
+        let v = of_val_to_cstr(val, tmp_v)
+        os_setenv(k, v)
+    }
 }
 
 @export fn stone_ll_env_cwd(out: ptr) {
-    if Ptr.is_null(out) { return }
-    let buf = Ptr.stack_buf(4096)
-    let p = os_getcwd(buf, 4096)
-    if !Ptr.is_null(p) {
-        stone_ll_str_new(out, buf, rt_cstrlen(buf))
-    } else {
-        stone_ll_str_new(out, Ptr.cstr(""), 0)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let buf = Ptr.stack_buf(4096)
+        let p = os_getcwd(buf, 4096)
+        if !Ptr.is_null(p) {
+            stone_ll_str_new(out, buf, rt_cstrlen(buf))
+        } else {
+            stone_ll_str_new(out, Ptr.cstr(""), 0)
+        }
     }
 }
 
 @export fn stone_ll_env_exe_path(out: ptr) {
-    if Ptr.is_null(out) { return }
-    let buf = Ptr.stack_buf(4096)
-    if Ptr.target_os() == OS_WINDOWS {
-        let n = GetModuleFileNameA(Ptr.null(), buf, 4095) as i64
-        if n > 0 {
-            Ptr.write_u8(buf, n, 0)
-            stone_ll_str_new(out, buf, n)
-            return
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let buf = Ptr.stack_buf(4096)
+        if Ptr.target_os() == OS_WINDOWS {
+            let n = GetModuleFileNameA(Ptr.null(), buf, 4095) as i64
+            if n > 0 {
+                Ptr.write_u8(buf, n, 0)
+                stone_ll_str_new(out, buf, n)
+                return
+            }
+        } else if Ptr.target_os() == OS_MACOS {
+            let sz_slot = Ptr.stack_buf(4)
+            Ptr.write_i32(sz_slot, 0, 4095)
+            if _NSGetExecutablePath(buf, sz_slot) == 0 {
+                stone_ll_str_new(out, buf, rt_cstrlen(buf))
+                return
+            }
+        } else {
+            let n = readlink(Ptr.cstr("/proc/self/exe"), buf, 4095)
+            if n > 0 {
+                Ptr.write_u8(buf, n, 0)
+                stone_ll_str_new(out, buf, n)
+                return
+            }
         }
-    } else if Ptr.target_os() == OS_MACOS {
-        let sz_slot = Ptr.stack_buf(4)
-        Ptr.write_i32(sz_slot, 0, 4095)
-        if _NSGetExecutablePath(buf, sz_slot) == 0 {
-            stone_ll_str_new(out, buf, rt_cstrlen(buf))
-            return
+        let argc = stone_ll_get_argc()
+        let argv = stone_ll_get_argv()
+        if argc > 0 && !Ptr.is_null(argv) {
+            let a0 = Ptr.read_ptr(argv, 0)
+            if !Ptr.is_null(a0) {
+                stone_ll_str_new(out, a0, rt_cstrlen(a0))
+                return
+            }
         }
-    } else {
-        let n = readlink(Ptr.cstr("/proc/self/exe"), buf, 4095)
-        if n > 0 {
-            Ptr.write_u8(buf, n, 0)
-            stone_ll_str_new(out, buf, n)
-            return
-        }
+        stone_ll_str_new(out, Ptr.cstr(""), 0)
     }
-    let argc = stone_ll_get_argc()
-    let argv = stone_ll_get_argv()
-    if argc > 0 && !Ptr.is_null(argv) {
-        let a0 = Ptr.read_ptr(argv, 0)
-        if !Ptr.is_null(a0) {
-            stone_ll_str_new(out, a0, rt_cstrlen(a0))
-            return
-        }
-    }
-    stone_ll_str_new(out, Ptr.cstr(""), 0)
 }
 
 // ============================================================================
@@ -1356,48 +2170,58 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // ============================================================================
 
 @export fn stone_ll_clock_monotonic_ns() -> i64 {
-    if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
-        let ms = of_fixed_clock_current_ms()
-        if ms > (OF_I64_MAX / 1000000) { return OF_I64_MAX }
-        if ms < (OF_I64_MIN / 1000000) { return OF_I64_MIN }
-        return ms * 1000000
+    entrust { Unsafe } {
+        if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
+            let ms = of_fixed_clock_current_ms()
+            if ms > (OF_I64_MAX / 1000000) { return OF_I64_MAX }
+            if ms < (OF_I64_MIN / 1000000) { return OF_I64_MIN }
+            return ms * 1000000
+        }
+        os_clock_mono_ns()
     }
-    os_clock_mono_ns()
 }
 
 @export fn stone_ll_clock_unix_ms() -> i64 {
-    if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
-        return of_fixed_clock_current_ms()
+    entrust { Unsafe } {
+        if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
+            return of_fixed_clock_current_ms()
+        }
+        os_clock_unix_ms()
     }
-    os_clock_unix_ms()
 }
 
 @export fn stone_ll_clock_sleep_ms(ms: i64) {
-    if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
-        if ms > 0 {
-            of_fixed_clock_advance_ms(ms)
+    entrust { Unsafe } {
+        if Ptr.read_i64(of_fixed_clock_depth_slot(), 0) > 0 {
+            if ms > 0 {
+                of_fixed_clock_advance_ms(ms)
+            }
+            return
         }
-        return
+        os_sleep_ms(ms)
     }
-    os_sleep_ms(ms)
 }
 
 @export fn stone_ll_clock_push_fixed(ms: i64) {
-    let depth_slot = of_fixed_clock_depth_slot()
-    let slot = Ptr.read_i64(depth_slot, 0)
-    if slot < 0 || slot >= OF_FIXED_CLOCK_MAX_DEPTH {
-        of_throw_cstr(Ptr.cstr("FixedClock: maximum nesting depth (32) exceeded"))
-        return
+    entrust { Unsafe } {
+        let depth_slot = of_fixed_clock_depth_slot()
+        let slot = Ptr.read_i64(depth_slot, 0)
+        if slot < 0 || slot >= OF_FIXED_CLOCK_MAX_DEPTH {
+            of_throw_cstr(Ptr.cstr("FixedClock: maximum nesting depth (32) exceeded"))
+            return
+        }
+        Ptr.write_i64(of_fixed_clock_ms_slot(), slot * 8, ms)
+        Ptr.write_i64(depth_slot, 0, slot + 1)
     }
-    Ptr.write_i64(of_fixed_clock_ms_slot(), slot * 8, ms)
-    Ptr.write_i64(depth_slot, 0, slot + 1)
 }
 
 @export fn stone_ll_clock_pop_fixed() {
-    let depth_slot = of_fixed_clock_depth_slot()
-    let depth = Ptr.read_i64(depth_slot, 0)
-    if depth > 0 {
-        Ptr.write_i64(depth_slot, 0, depth - 1)
+    entrust { Unsafe } {
+        let depth_slot = of_fixed_clock_depth_slot()
+        let depth = Ptr.read_i64(depth_slot, 0)
+        if depth > 0 {
+            Ptr.write_i64(depth_slot, 0, depth - 1)
+        }
     }
 }
 
@@ -1406,10 +2230,12 @@ fn of_fixed_clock_advance_ms(delta_ms: i64) {
 // ============================================================================
 
 @export fn stone_ll_process_exit(code: i64) {
-    exit(code as i32)
+    entrust { Unsafe } {
+        exit(code as i32)
+    }
 }
 
-fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
+fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr needs { Unsafe } {
     let mut cap: i64 = 256
     let mut len: i64 = 0
     let mut buf = rt_alloc(cap)
@@ -1490,132 +2316,38 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
 }
 
 @export fn stone_ll_process_run(cmd: ptr, args_vec: ptr) -> i64 {
-    let tmp_c = Ptr.stack_buf(16)
-    let argc_slot = Ptr.stack_buf(8)
-    let csv = if Ptr.is_null(cmd) {
-        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
-        tmp_c
-    } else {
-        of_val_as_str(cmd, tmp_c)
-    }
-    let cdata = rt_str_data(csv)
-    let clen = rt_str_len(csv)
-    let cmd_c = rt_alloc(clen + 1)
-    if clen > 0 {
-        Ptr.memcpy(cmd_c, cdata, clen)
-    }
-    Ptr.write_u8(cmd_c, clen, 0)
-
-    let argv = of_build_argv(cmd_c, args_vec, argc_slot)
-    let argc = Ptr.read_i64(argc_slot, 0)
-    let mut rc: i64 = -1
-
-    let _ = fflush(Ptr.null())
-    if Ptr.target_os() == OS_WINDOWS {
-        let cmdline = of_win_build_cmdline(argv, argc)
-        let si = Ptr.stack_buf(112)
-        let pi = Ptr.stack_buf(32)
-        Ptr.memset(si, 0, 112)
-        Ptr.memset(pi, 0, 32)
-        Ptr.write_i32(si, 0, 104)
-        if CreateProcessA(Ptr.null(), cmdline, Ptr.null(), Ptr.null(), 0, 0, Ptr.null(), Ptr.null(), si, pi) != 0 {
-            let hproc = Ptr.read_ptr(pi, 0)
-            let hthr = Ptr.read_ptr(pi, 8)
-            let _ = WaitForSingleObject(hproc, -1)
-            let ec_slot = Ptr.stack_buf(4)
-            Ptr.write_i32(ec_slot, 0, -1)
-            if GetExitCodeProcess(hproc, ec_slot) != 0 {
-                rc = Ptr.read_u32(ec_slot, 0)
-            }
-            let _ = CloseHandle(hthr)
-            let _ = CloseHandle(hproc)
+    entrust { Unsafe } {
+        let tmp_c = Ptr.stack_buf(16)
+        let argc_slot = Ptr.stack_buf(8)
+        let csv = if Ptr.is_null(cmd) {
+            stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+            tmp_c
+        } else {
+            of_val_as_str(cmd, tmp_c)
         }
-        free(cmdline)
-    } else {
-        let pid = fork()
-        if pid == 0 {
-            let _ = execvp(cmd_c, argv)
-            _exit(127)
-        } else if pid > 0 {
-            rc = of_wait_exit_code(pid)
+        let cdata = rt_str_data(csv)
+        let clen = rt_str_len(csv)
+        let cmd_c = rt_alloc(clen + 1)
+        if clen > 0 {
+            Ptr.memcpy(cmd_c, cdata, clen)
         }
-    }
+        Ptr.write_u8(cmd_c, clen, 0)
 
-    of_free_argv(argv, argc)
-    free(cmd_c)
-    rc
-}
+        let argv = of_build_argv(cmd_c, args_vec, argc_slot)
+        let argc = Ptr.read_i64(argc_slot, 0)
+        let mut rc: i64 = -1
 
-@export fn stone_ll_process_capture(out: ptr, cmd: ptr, args_vec: ptr) {
-    if Ptr.is_null(out) { return }
-    let tmp_c = Ptr.stack_buf(16)
-    let argc_slot = Ptr.stack_buf(8)
-    let pipefd = Ptr.stack_buf(8)
-    let hdr = Ptr.stack_buf(64)
-
-    let csv = if Ptr.is_null(cmd) {
-        stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
-        tmp_c
-    } else {
-        of_val_as_str(cmd, tmp_c)
-    }
-    let cdata = rt_str_data(csv)
-    let clen = rt_str_len(csv)
-    let cmd_c = rt_alloc(clen + 1)
-    if clen > 0 {
-        Ptr.memcpy(cmd_c, cdata, clen)
-    }
-    Ptr.write_u8(cmd_c, clen, 0)
-
-    let argv = of_build_argv(cmd_c, args_vec, argc_slot)
-    let argc = Ptr.read_i64(argc_slot, 0)
-
-    let mut cap: i64 = 4096
-    let mut len: i64 = 0
-    let mut buf = rt_alloc(cap)
-    let mut rc: i64 = -1
-
-    if Ptr.target_os() == OS_WINDOWS {
-        let sa = Ptr.stack_buf(24)
-        Ptr.memset(sa, 0, 24)
-        Ptr.write_i32(sa, 0, 24)
-        Ptr.write_i32(sa, 16, 1)
-        let hr_slot = Ptr.stack_buf(8)
-        let hw_slot = Ptr.stack_buf(8)
-        if CreatePipe(hr_slot, hw_slot, sa, 0) != 0 {
-            let hread = Ptr.read_ptr(hr_slot, 0)
-            let hwrite = Ptr.read_ptr(hw_slot, 0)
-            let _ = SetHandleInformation(hread, 1, 0)
+        let _ = fflush(Ptr.null())
+        if Ptr.target_os() == OS_WINDOWS {
+            let cmdline = of_win_build_cmdline(argv, argc)
             let si = Ptr.stack_buf(112)
             let pi = Ptr.stack_buf(32)
             Ptr.memset(si, 0, 112)
             Ptr.memset(pi, 0, 32)
             Ptr.write_i32(si, 0, 104)
-            Ptr.write_i32(si, 60, 256)
-            Ptr.write_ptr(si, 80, GetStdHandle(-10))
-            Ptr.write_ptr(si, 88, hwrite)
-            Ptr.write_ptr(si, 96, hwrite)
-            let cmdline = of_win_build_cmdline(argv, argc)
-            let _ = fflush(Ptr.null())
-            let ok_cp = CreateProcessA(Ptr.null(), cmdline, Ptr.null(), Ptr.null(), 1, 0, Ptr.null(), Ptr.null(), si, pi) != 0
-            let _ = CloseHandle(hwrite)
-            if ok_cp {
+            if CreateProcessA(Ptr.null(), cmdline, Ptr.null(), Ptr.null(), 0, 0, Ptr.null(), Ptr.null(), si, pi) != 0 {
                 let hproc = Ptr.read_ptr(pi, 0)
                 let hthr = Ptr.read_ptr(pi, 8)
-                let got_slot = Ptr.stack_buf(4)
-                while true {
-                    if len + 4096 > cap {
-                        cap = cap * 2
-                        buf = rt_realloc(buf, cap)
-                    }
-                    Ptr.write_i32(got_slot, 0, 0)
-                    let rem_w = cap - len - 1
-                    let rchunk = if rem_w > 1048576 { 1048576 } else { rem_w }
-                    let ok_r = ReadFile(hread, Ptr.add(buf, len), rchunk as i32, got_slot, Ptr.null())
-                    let n = Ptr.read_u32(got_slot, 0)
-                    if ok_r == 0 || n == 0 { break }
-                    len += n
-                }
                 let _ = WaitForSingleObject(hproc, -1)
                 let ec_slot = Ptr.stack_buf(4)
                 Ptr.write_i32(ec_slot, 0, -1)
@@ -1626,99 +2358,228 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
                 let _ = CloseHandle(hproc)
             }
             free(cmdline)
-            let _ = CloseHandle(hread)
-        }
-    } else {
-        if pipe(pipefd) == 0 {
-            let rfd = Ptr.read_i32(pipefd, 0) as i32
-            let wfd = Ptr.read_i32(pipefd, 4) as i32
-            os_set_cloexec(rfd)
-            os_set_cloexec(wfd)
-            let _ = fflush(Ptr.null())
+        } else {
             let pid = fork()
             if pid == 0 {
-                let _ = close(rfd)
-                if wfd == 1 || wfd == 2 {
-                    let _ = fcntl(wfd, 2, 0)
-                }
-                let _ = dup2(wfd, 1)
-                let _ = dup2(wfd, 2)
-                if wfd != 1 && wfd != 2 {
-                    let _ = close(wfd)
-                }
                 let _ = execvp(cmd_c, argv)
                 _exit(127)
             } else if pid > 0 {
-                let _ = close(wfd)
-                while true {
-                    if len + 4096 > cap {
-                        cap = cap * 2
-                        buf = rt_realloc(buf, cap)
-                    }
-                    let mut want = cap - len - 1
-                    if want > 1073741824 { want = 1073741824 }
-                    let n = read(rfd, Ptr.add(buf, len), want)
-                    if n > 0 {
-                        len += n
-                    } else if n == 0 {
-                        break
-                    } else {
-                        if os_posix_is_eintr() { continue }
-                        break
-                    }
-                }
-                let _ = close(rfd)
                 rc = of_wait_exit_code(pid)
-            } else {
-                let _ = close(rfd)
-                let _ = close(wfd)
             }
         }
-    }
 
-    let mut hlen = of_fmt_i64(hdr, rc)
-    Ptr.write_u8(hdr, hlen, 10)
-    hlen += 1
-    let total = hlen + len
-    let res = rt_alloc(total + 1)
-    Ptr.memcpy(res, hdr, hlen)
-    if len > 0 {
-        Ptr.memcpy(Ptr.add(res, hlen), buf, len)
+        of_free_argv(argv, argc)
+        free(cmd_c)
+        rc
     }
-    Ptr.write_u8(res, total, 0)
-    stone_ll_str_new(out, res, total)
+}
 
-    free(res)
-    free(buf)
-    of_free_argv(argv, argc)
-    free(cmd_c)
+@export fn stone_ll_process_capture(out: ptr, cmd: ptr, args_vec: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let tmp_c = Ptr.stack_buf(16)
+        let argc_slot = Ptr.stack_buf(8)
+        let pipefd = Ptr.stack_buf(8)
+        let hdr = Ptr.stack_buf(64)
+
+        let csv = if Ptr.is_null(cmd) {
+            stone_ll_str_new(tmp_c, Ptr.cstr(""), 0)
+            tmp_c
+        } else {
+            of_val_as_str(cmd, tmp_c)
+        }
+        let cdata = rt_str_data(csv)
+        let clen = rt_str_len(csv)
+        let cmd_c = rt_alloc(clen + 1)
+        if clen > 0 {
+            Ptr.memcpy(cmd_c, cdata, clen)
+        }
+        Ptr.write_u8(cmd_c, clen, 0)
+
+        let argv = of_build_argv(cmd_c, args_vec, argc_slot)
+        let argc = Ptr.read_i64(argc_slot, 0)
+
+        let mut cap: i64 = 4096
+        let mut len: i64 = 0
+        let mut buf = rt_alloc(cap)
+        let mut rc: i64 = -1
+
+        if Ptr.target_os() == OS_WINDOWS {
+            let sa = Ptr.stack_buf(24)
+            Ptr.memset(sa, 0, 24)
+            Ptr.write_i32(sa, 0, 24)
+            Ptr.write_i32(sa, 16, 1)
+            let hr_slot = Ptr.stack_buf(8)
+            let hw_slot = Ptr.stack_buf(8)
+            if CreatePipe(hr_slot, hw_slot, sa, 0) != 0 {
+                let hread = Ptr.read_ptr(hr_slot, 0)
+                let hwrite = Ptr.read_ptr(hw_slot, 0)
+                let _ = SetHandleInformation(hread, 1, 0)
+                let si = Ptr.stack_buf(112)
+                let pi = Ptr.stack_buf(32)
+                Ptr.memset(si, 0, 112)
+                Ptr.memset(pi, 0, 32)
+                Ptr.write_i32(si, 0, 104)
+                Ptr.write_i32(si, 60, 256)
+                Ptr.write_ptr(si, 80, GetStdHandle(-10))
+                Ptr.write_ptr(si, 88, hwrite)
+                Ptr.write_ptr(si, 96, hwrite)
+                let cmdline = of_win_build_cmdline(argv, argc)
+                let _ = fflush(Ptr.null())
+                let ok_cp = CreateProcessA(Ptr.null(), cmdline, Ptr.null(), Ptr.null(), 1, 0, Ptr.null(), Ptr.null(), si, pi) != 0
+                let _ = CloseHandle(hwrite)
+                if ok_cp {
+                    let hproc = Ptr.read_ptr(pi, 0)
+                    let hthr = Ptr.read_ptr(pi, 8)
+                    let got_slot = Ptr.stack_buf(4)
+                    while true {
+                        if len + 4096 > cap {
+                            cap = cap * 2
+                            buf = rt_realloc(buf, cap)
+                        }
+                        Ptr.write_i32(got_slot, 0, 0)
+                        let rem_w = cap - len - 1
+                        let rchunk = if rem_w > 1048576 { 1048576 } else { rem_w }
+                        let ok_r = ReadFile(hread, Ptr.add(buf, len), rchunk as i32, got_slot, Ptr.null())
+                        let n = Ptr.read_u32(got_slot, 0)
+                        if ok_r == 0 || n == 0 { break }
+                        len += n
+                    }
+                    let _ = WaitForSingleObject(hproc, -1)
+                    let ec_slot = Ptr.stack_buf(4)
+                    Ptr.write_i32(ec_slot, 0, -1)
+                    if GetExitCodeProcess(hproc, ec_slot) != 0 {
+                        rc = Ptr.read_u32(ec_slot, 0)
+                    }
+                    let _ = CloseHandle(hthr)
+                    let _ = CloseHandle(hproc)
+                }
+                free(cmdline)
+                let _ = CloseHandle(hread)
+            }
+        } else {
+            if pipe(pipefd) == 0 {
+                let rfd = Ptr.read_i32(pipefd, 0) as i32
+                let wfd = Ptr.read_i32(pipefd, 4) as i32
+                os_set_cloexec(rfd)
+                os_set_cloexec(wfd)
+                let _ = fflush(Ptr.null())
+                let pid = fork()
+                if pid == 0 {
+                    let _ = close(rfd)
+                    if wfd == 1 || wfd == 2 {
+                        let _ = fcntl(wfd, 2, 0)
+                    }
+                    let _ = dup2(wfd, 1)
+                    let _ = dup2(wfd, 2)
+                    if wfd != 1 && wfd != 2 {
+                        let _ = close(wfd)
+                    }
+                    let _ = execvp(cmd_c, argv)
+                    _exit(127)
+                } else if pid > 0 {
+                    let _ = close(wfd)
+                    while true {
+                        if len + 4096 > cap {
+                            cap = cap * 2
+                            buf = rt_realloc(buf, cap)
+                        }
+                        let mut want = cap - len - 1
+                        if want > 1073741824 { want = 1073741824 }
+                        let n = read(rfd, Ptr.add(buf, len), want)
+                        if n > 0 {
+                            len += n
+                        } else if n == 0 {
+                            break
+                        } else {
+                            if os_posix_is_eintr() { continue }
+                            break
+                        }
+                    }
+                    let _ = close(rfd)
+                    rc = of_wait_exit_code(pid)
+                } else {
+                    let _ = close(rfd)
+                    let _ = close(wfd)
+                }
+            }
+        }
+
+        let mut hlen = of_fmt_i64(hdr, rc)
+        Ptr.write_u8(hdr, hlen, 10)
+        hlen += 1
+        let total = hlen + len
+        let res = rt_alloc(total + 1)
+        Ptr.memcpy(res, hdr, hlen)
+        if len > 0 {
+            Ptr.memcpy(Ptr.add(res, hlen), buf, len)
+        }
+        Ptr.write_u8(res, total, 0)
+        stone_ll_str_new(out, res, total)
+
+        free(res)
+        free(buf)
+        of_free_argv(argv, argc)
+        free(cmd_c)
+    }
 }
 
 @export fn stone_ll_getpid() -> i64 {
-    os_getpid() as i64
+    entrust { Unsafe } {
+        os_getpid() as i64
+    }
 }
 
 // ============================================================================
 // 6. Random Office (2 functions)
 // ============================================================================
 
+@export fn stone_ll_rand_init_worker(worker_idx: i64) {
+    entrust { Unsafe } {
+        let slot = of_rng_slot()
+        let rbuf = Ptr.stack_buf(8)
+        Ptr.write_u64(rbuf, 0, 0u64)
+        let _ = rt_random_bytes(rbuf, 8)
+        let mut mix: u64 = OF_RNG_DEFAULT_SEED
+        mix = of_splitmix_mix(mix ^ ((worker_idx as u64) + 1u64) * OF_SPLITMIX_GAMMA)
+        mix = of_splitmix_mix(mix ^ os_thread_id())
+        mix = of_splitmix_mix(mix ^ (os_clock_mono_ns() as u64))
+        mix = of_splitmix_mix(mix ^ Ptr.read_u64(rbuf, 0))
+        if mix == 0u64 { mix = OF_RNG_DEFAULT_SEED ^ ((worker_idx as u64) + 1u64) }
+        Ptr.write_u64(slot, 0, mix)
+        Ptr.write_i64(slot, 8, 1)
+    }
+}
+
+@export fn stone_ll_rand_reset_tls() {
+    entrust { Unsafe } {
+        let slot = of_rng_slot()
+        Ptr.write_u64(slot, 0, 0u64)
+        Ptr.write_i64(slot, 8, 0)
+    }
+}
+
 @export fn stone_ll_rand_seed_new(seed: i64) -> i64 {
-    let slot = of_rng_slot()
-    let s: u64 = if seed != 0 { seed as u64 } else { OF_RNG_DEFAULT_SEED }
-    Ptr.write_u64(slot, 0, s)
-    Ptr.write_i64(slot, 8, 1)
-    seed
+    entrust { Unsafe } {
+        let slot = of_rng_slot()
+        let s: u64 = if seed != 0 { seed as u64 } else { OF_RNG_DEFAULT_SEED }
+        Ptr.write_u64(slot, 0, s)
+        Ptr.write_i64(slot, 8, 1)
+        seed
+    }
 }
 
 @export fn stone_ll_rand_next_u64() -> i64 {
-    let slot = of_rng_slot()
-    if Ptr.read_i64(slot, 8) == 0 {
-        Ptr.write_u64(slot, 0, OF_RNG_DEFAULT_SEED)
-        Ptr.write_i64(slot, 8, 1)
+    entrust { Unsafe } {
+        let slot = of_rng_slot()
+        if Ptr.read_i64(slot, 8) == 0 {
+            Ptr.write_u64(slot, 0, OF_RNG_DEFAULT_SEED)
+            Ptr.write_i64(slot, 8, 1)
+        }
+        let s: u64 = Ptr.read_u64(slot, 0) + OF_SPLITMIX_GAMMA
+        Ptr.write_u64(slot, 0, s)
+        of_splitmix_mix(s) as i64
     }
-    let s: u64 = Ptr.read_u64(slot, 0) + OF_SPLITMIX_GAMMA
-    Ptr.write_u64(slot, 0, s)
-    of_splitmix_mix(s) as i64
 }
 
 // ============================================================================
@@ -1726,31 +2587,35 @@ fn of_win_build_cmdline(argv: ptr, argc: i64) -> ptr {
 // ============================================================================
 
 @export fn stone_ll_tape_new(out: ptr, seed: i64) {
-    if Ptr.is_null(out) { return }
-    let fnames = Ptr.stack_buf(16)
-    let fvals = Ptr.stack_buf(32)
-    Ptr.write_ptr(fnames, 0, Ptr.cstr("state"))
-    Ptr.write_ptr(fnames, 8, Ptr.cstr("seed"))
-    let init_state: u64 = if seed != 0 { seed as u64 } else { OF_RNG_DEFAULT_SEED }
-    rt_val_set_i64(fvals, SV_UINT, init_state as i64)
-    rt_val_set_i64(Ptr.add(fvals, VAL_SIZE), SV_UINT, seed)
-    stone_ll_struct_new(out, Ptr.cstr("Tape"), fnames, fvals, 2)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        let fnames = Ptr.stack_buf(16)
+        let fvals = Ptr.stack_buf(32)
+        Ptr.write_ptr(fnames, 0, Ptr.cstr("state"))
+        Ptr.write_ptr(fnames, 8, Ptr.cstr("seed"))
+        let init_state: u64 = if seed != 0 { seed as u64 } else { OF_RNG_DEFAULT_SEED }
+        rt_val_set_i64(fvals, SV_UINT, init_state as i64)
+        rt_val_set_i64(Ptr.add(fvals, VAL_SIZE), SV_UINT, seed)
+        stone_ll_struct_new(out, Ptr.cstr("Tape"), fnames, fvals, 2)
+    }
 }
 
 @export fn stone_ll_tape_next_u64(t: ptr) -> i64 {
-    if Ptr.is_null(t) { return 0 }
-    if rt_val_tag(t) == SV_STRUCT {
-        let st = rt_val_ptr(t)
-        if !Ptr.is_null(st) && Ptr.read_i64(st, STRUCT_FCOUNT) >= 1 {
-            let fields = Ptr.read_ptr(st, STRUCT_FIELDS)
-            if !Ptr.is_null(fields) {
-                let s: u64 = of_val_as_u64(fields) + OF_SPLITMIX_GAMMA
-                rt_val_set_i64(fields, SV_UINT, s as i64)
-                return of_splitmix_mix(s) as i64
+    entrust { Unsafe } {
+        if Ptr.is_null(t) { return 0 }
+        if rt_val_tag(t) == SV_STRUCT {
+            let st = rt_val_ptr(t)
+            if !Ptr.is_null(st) && Ptr.read_i64(st, STRUCT_FCOUNT) >= 1 {
+                let fields = Ptr.read_ptr(st, STRUCT_FIELDS)
+                if !Ptr.is_null(fields) {
+                    let s: u64 = of_val_as_u64(fields) + OF_SPLITMIX_GAMMA
+                    rt_val_set_i64(fields, SV_UINT, s as i64)
+                    return of_splitmix_mix(s) as i64
+                }
             }
         }
+        stone_ll_rand_next_u64()
     }
-    stone_ll_rand_next_u64()
 }
 
 @export fn stone_ll_tape_next_f64(t: ptr) -> f64 {
@@ -1800,96 +2665,104 @@ fn of_tape_bounded_u64(t: ptr, span: u64) -> u64 {
 }
 
 @export fn stone_ll_tape_choose(out: ptr, t: ptr, vec: ptr) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(t) || Ptr.is_null(vec) {
-        stone_ll_unit(out)
-        return
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(t) || Ptr.is_null(vec) {
+            stone_ll_unit(out)
+            return
+        }
+        let tag = rt_val_tag(vec)
+        let obj = rt_val_ptr(vec)
+        let is_vec = tag == SV_VEC || tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC
+        if !is_vec || Ptr.is_null(obj) {
+            rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on non-array\n"))
+            exit(1)
+        }
+        let len = if tag == SV_PODVEC {
+            Ptr.read_i64(obj, POD_LEN)
+        } else {
+            Ptr.read_i64(obj, BUF_LEN)
+        }
+        if len <= 0 {
+            rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on empty array\n"))
+            exit(1)
+        }
+        let idx: i64 = of_tape_bounded_u64(t, len as u64) as i64
+        stone_ll_vec_get_checked(out, vec, idx)
     }
-    let tag = rt_val_tag(vec)
-    let obj = rt_val_ptr(vec)
-    let is_vec = tag == SV_VEC || tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC
-    if !is_vec || Ptr.is_null(obj) {
-        rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on non-array\n"))
-        exit(1)
-    }
-    let len = if tag == SV_PODVEC {
-        Ptr.read_i64(obj, POD_LEN)
-    } else {
-        Ptr.read_i64(obj, BUF_LEN)
-    }
-    if len <= 0 {
-        rt_eprint_cstr(Ptr.cstr("Stone runtime error: bounds_check: Tape.choose on empty array\n"))
-        exit(1)
-    }
-    let idx: i64 = of_tape_bounded_u64(t, len as u64) as i64
-    stone_ll_vec_get_checked(out, vec, idx)
 }
 
 @export fn stone_ll_tape_seed(t: ptr) -> i64 {
-    if !Ptr.is_null(t) && rt_val_tag(t) == SV_STRUCT {
-        let st = rt_val_ptr(t)
-        if !Ptr.is_null(st) && Ptr.read_i64(st, STRUCT_FCOUNT) >= 2 {
-            let fields = Ptr.read_ptr(st, STRUCT_FIELDS)
-            if !Ptr.is_null(fields) {
-                return of_val_as_u64(Ptr.add(fields, VAL_SIZE)) as i64
+    entrust { Unsafe } {
+        if !Ptr.is_null(t) && rt_val_tag(t) == SV_STRUCT {
+            let st = rt_val_ptr(t)
+            if !Ptr.is_null(st) && Ptr.read_i64(st, STRUCT_FCOUNT) >= 2 {
+                let fields = Ptr.read_ptr(st, STRUCT_FIELDS)
+                if !Ptr.is_null(fields) {
+                    return of_val_as_u64(Ptr.add(fields, VAL_SIZE)) as i64
+                }
             }
         }
+        0
     }
-    0
 }
 
 @export fn stone_ll_tape_bytes(out: ptr, t: ptr, n: i64) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(t) {
-        stone_ll_bytes_zeros(out, 0)
-        return
-    }
-    let len = if n > 0 { n } else { 0 }
-    stone_ll_bytes_with_cap(out, if len > 0 { len } else { 16 })
-    let bobj = rt_val_ptr(out)
-    let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
-    let mut i: i64 = 0
-    while i < len {
-        let r = stone_ll_tape_next_u64(t)
-        Ptr.write_u8(bdata, i, r & 255)
-        i += 1
-    }
-    if !Ptr.is_null(bobj) {
-        Ptr.write_i64(bobj, BUF_LEN, len)
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(t) {
+            stone_ll_bytes_zeros(out, 0)
+            return
+        }
+        let len = if n > 0 { n } else { 0 }
+        stone_ll_bytes_with_cap(out, if len > 0 { len } else { 16 })
+        let bobj = rt_val_ptr(out)
+        let bdata = if Ptr.is_null(bobj) { Ptr.null() } else { Ptr.read_ptr(bobj, BUF_DATA) }
+        let mut i: i64 = 0
+        while i < len {
+            let r = stone_ll_tape_next_u64(t)
+            Ptr.write_u8(bdata, i, r & 255)
+            i += 1
+        }
+        if !Ptr.is_null(bobj) {
+            Ptr.write_i64(bobj, BUF_LEN, len)
+        }
     }
 }
 
 @export fn stone_ll_tape_str(out: ptr, t: ptr, n: i64) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(t) {
-        stone_ll_str_new(out, Ptr.cstr(""), 0)
-        return
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(t) {
+            stone_ll_str_new(out, Ptr.cstr(""), 0)
+            return
+        }
+        let cap = if n > 0 { n } else { 0 }
+        let len: i64 = if cap > 0 {
+            let cap_u: u64 = (cap as u64) + 1u64
+            of_tape_bounded_u64(t, cap_u) as i64
+        } else {
+            0
+        }
+        if len <= 0 {
+            stone_ll_str_new(out, Ptr.cstr(""), 0)
+            return
+        }
+        if len >= OF_I64_MAX {
+            rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
+            exit(1)
+        }
+        let alpha = Ptr.cstr("abcdefghijklmnopqrstuvwxyz0123456789_-")
+        let alen: u64 = 38u64
+        let buf = rt_alloc(len + 1)
+        let mut i: i64 = 0
+        while i < len {
+            let idx = of_tape_bounded_u64(t, alen) as i64
+            Ptr.write_u8(buf, i, Ptr.read_u8(alpha, idx))
+            i += 1
+        }
+        Ptr.write_u8(buf, len, 0)
+        stone_ll_str_new(out, buf, len)
+        free(buf)
     }
-    let cap = if n > 0 { n } else { 0 }
-    let len: i64 = if cap > 0 {
-        let cap_u: u64 = (cap as u64) + 1u64
-        of_tape_bounded_u64(t, cap_u) as i64
-    } else {
-        0
-    }
-    if len <= 0 {
-        stone_ll_str_new(out, Ptr.cstr(""), 0)
-        return
-    }
-    if len >= OF_I64_MAX {
-        rt_eprint_cstr(Ptr.cstr("Stone fatal: out of memory\n"))
-        exit(1)
-    }
-    let alpha = Ptr.cstr("abcdefghijklmnopqrstuvwxyz0123456789_-")
-    let alen: u64 = 38u64
-    let buf = rt_alloc(len + 1)
-    let mut i: i64 = 0
-    while i < len {
-        let idx = of_tape_bounded_u64(t, alen) as i64
-        Ptr.write_u8(buf, i, Ptr.read_u8(alpha, idx))
-        i += 1
-    }
-    Ptr.write_u8(buf, len, 0)
-    stone_ll_str_new(out, buf, len)
-    free(buf)
 }

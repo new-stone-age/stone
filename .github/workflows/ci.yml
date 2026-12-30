@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -19,9 +22,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Enforce zero .rs/.c/.h in compiler, runtime, and bootstrap
+      - name: Enforce zero host code/binaries in compiler, runtime, and bootstrap
         run: |
-          BAD="$(find compiler-stone runtime bootstrap -type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' \))"
+          BAD="$(find compiler-stone runtime bootstrap -type f \( \
+            -iname 'Cargo.toml' -o -iname 'Cargo.lock' \
+            -o -iname '*.rs' -o -iname '*.c' -o -iname '*.h' \
+            -o -iname '*.cc' -o -iname '*.cpp' -o -iname '*.hpp' \
+            -o -iname '*.m' -o -iname '*.mm' \
+            -o -iname '*.s' -o -iname '*.o' -o -iname '*.a' \
+          \))"
           if [ -n "$BAD" ]; then
             echo "Forbidden host files found:" >&2
             echo "$BAD" >&2
@@ -55,12 +64,14 @@ jobs:
             triple="$(echo "$spec" | cut -d: -f2)"
             gz="$(echo "$spec" | cut -d: -f3)"
             gzip -dc "$gz" > "/tmp/ci_${name}.ll"
+            ./bootstrap/bin/stone emit-llvm --no-runtime --target "$triple" runtime/rt.stone "/tmp/ci_${name}_fresh.ll"
+            diff -u "/tmp/ci_${name}.ll" "/tmp/ci_${name}_fresh.ll"
             llvm-as "/tmp/ci_${name}.ll" -o "/tmp/ci_${name}.bc"
-            opt -O3 "/tmp/ci_${name}.bc" -o "/tmp/ci_${name}_opt.bc"
+            opt -O3 -mtriple="$triple" "/tmp/ci_${name}.bc" -o "/tmp/ci_${name}_opt.bc"
             llc -O3 -mtriple="$triple" -filetype=obj "/tmp/ci_${name}_opt.bc" -o "/tmp/ci_${name}.o"
             llvm-nm -u "/tmp/ci_${name}.o" > "/tmp/ci_${name}_undef.txt"
           done
-          ! grep -E 'fcntl|__errno_location|__error|readlink|lstat|pthread_|opendir|readdir|closedir|fork|execvp|waitpid|pipe|dup2|kill|setenv|unsetenv|usleep|clock_gettime|getrandom|posix_' /tmp/ci_windows_x64_undef.txt
+          ! grep -E '(^|[[:space:]])(fcntl|__errno_location|__error|readlink|lstat|pthread_[^[:space:]]*|opendir|readdir|closedir|fork|execvp|waitpid|pipe|dup2|kill|setenv|unsetenv|usleep|clock_gettime|getrandom|posix_[^[:space:]]*|mmap|munmap|nanosleep|getuid|sysconf|poll|open|stat|fstat)$' /tmp/ci_windows_x64_undef.txt
           ! grep -E 'WSA|CreateProcess|GetFileAttributes|FindFirstFile|BCrypt|__error$|_wgetenv|_putenv|SetEnvironmentVariable|GetEnvironmentVariable|Sleep|CryptGenRandom' /tmp/ci_linux_x64_undef.txt /tmp/ci_linux_arm64_undef.txt
           ! grep -E 'WSA|CreateProcess|GetFileAttributes|FindFirstFile|BCrypt|__errno_location|_wgetenv|_putenv|SetEnvironmentVariable|GetEnvironmentVariable|Sleep|CryptGenRandom' /tmp/ci_macos_arm64_undef.txt /tmp/ci_macos_x64_undef.txt
 
@@ -70,8 +81,11 @@ jobs:
           for t in tests/stone/*.stone; do
             bootstrap/bin/stone test "$t"
           done
+          bash tests/stone/baremetal_verify.sh
           bootstrap/bin/stone verify tests/stone/verify_models.stone
-          bootstrap/bin/stone test compiler-stone/main.stone
+          for m in compiler-stone/*.stone; do
+            bootstrap/bin/stone test "$m"
+          done
           for c in canon/*.stone; do
             bootstrap/bin/stone test "$c"
           done
@@ -82,22 +96,69 @@ jobs:
               if [ -f "$p/src/lib.stone" ]; then f="$p/src/lib.stone"
               elif [ -f "$p/lib.stone" ]; then f="$p/lib.stone"
               elif [ -f "$p/main.stone" ]; then f="$p/main.stone"
-              else f="$(ls "$p"/*.stone 2>/dev/null | head -n 1)"; fi
+              else
+                for cand in "$p"/*.stone; do
+                  if [ -f "$cand" ]; then
+                    f="$cand"
+                    break
+                  fi
+                done
+              fi
               if [ -n "$f" ]; then
                 bootstrap/bin/stone test "$f"
               fi
             fi
           done
 
+      - name: Smoke-test tools/stone-mcp.py security and protocol handling
+        run: |
+          export PATH="$CLEAN_PATH"
+          python3 - <<'PY'
+          import json, subprocess, sys
+
+          payloads = [
+              b"{malformed json\n",
+              (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}) + "\n").encode(),
+              (json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "stone_check", "arguments": {"path": "/etc/passwd"}}}) + "\n").encode(),
+              (json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "stone_check", "arguments": {"path": "../../etc/passwd"}}}) + "\n").encode(),
+              (json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "stone_check", "arguments": {"code": "pub fn ok() -> i64 { 42 }\n"}}}) + "\n").encode(),
+          ]
+          proc = subprocess.run(
+              [sys.executable, "tools/stone-mcp.py"],
+              input=b"".join(payloads),
+              capture_output=True,
+              timeout=60,
+              check=True,
+          )
+          resps = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+          assert len(resps) == 5, resps
+          assert resps[0]["error"]["code"] == -32700, resps[0]
+          assert resps[1]["result"]["serverInfo"]["name"] == "stone-mcp", resps[1]
+          assert resps[2]["result"]["isError"] is True, resps[2]
+          assert resps[3]["result"]["isError"] is True, resps[3]
+          assert resps[4]["result"]["isError"] is False, resps[4]
+          print("MCP smoke test passed (5/5)")
+          PY
+
       - name: Run live ASan+LSan, TSan, and UBSan suites
         run: |
           export PATH="$CLEAN_PATH"
+          bootstrap/bin/stone build --asan compiler-stone/examples/hello_cathedral.stone -o /tmp/ci_asan_bin
+          llvm-nm /tmp/ci_asan_bin | grep -q '__asan_init'
+          ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" /tmp/ci_asan_bin
+          rm -f /tmp/ci_asan_bin
           ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" bootstrap/bin/stone test --asan tests/stone/audit_regressions.stone
           ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" bootstrap/bin/stone test --asan tests/stone/algebraic_effects.stone
           ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" bootstrap/bin/stone test --asan tests/stone/crypto_tls_zstd.stone
           TSAN_OPTIONS="halt_on_error=1" bootstrap/bin/stone test --tsan tests/stone/audit_regressions.stone
           bootstrap/bin/stone test --ubsan tests/stone/audit_regressions.stone
           bootstrap/bin/stone test --ubsan tests/stone/core_language.stone
+
+      - name: Run continuous pure-Stone mutation fuzzing under ASan+LSan and UBSan
+        run: |
+          export PATH="$CLEAN_PATH"
+          STONE_FUZZ_ITERS=1500 ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" bootstrap/bin/stone test --asan tests/stone/fuzz_suite.stone
+          STONE_FUZZ_ITERS=1500 bootstrap/bin/stone test --ubsan tests/stone/fuzz_suite.stone
 
       - name: Verify standout showcases, hillclimb scorecard, and GTM release checks
         run: |

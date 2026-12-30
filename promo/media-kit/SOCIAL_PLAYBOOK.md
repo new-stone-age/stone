@@ -8,7 +8,7 @@ Sequenced launch checklist and ready-to-post copy for Show HN, X/Twitter, Lobste
 |---|---|---|
 | `T - 24h` | Repo & Web | On a clean clone with zero Rust and zero C/H runtime source, run `sh bootstrap/build-standalone.sh`, `bash compiler-stone/bootstrap.sh`, and `python3 bench/hillclimb.py`. Confirm `promo/stone_commercial.mp4` and `promo/astra-gtm/index.html`. |
 | `T - 1h` | YouTube | Upload `promo/stone_commercial.mp4` (1080p HD, 45s) with `promo/stone_commercial_poster.png` so social posts can link directly. |
-| `08:30 ET` (`13:30 UTC`) | Hacker News | Submit Show HN linking to `github.com/ModularDevLabs/stone` and post the author comment personally within 60 seconds. Stay online for technical Q&A using [FOUNDER_FAQ.md](FOUNDER_FAQ.md). |
+| `08:30 ET` (`13:30 UTC`) | Hacker News | Submit Show HN linking to `github.com/new-stone-age/stone` and post the author comment personally within 60 seconds. Stay online for technical Q&A using [FOUNDER_FAQ.md](FOUNDER_FAQ.md). |
 | `09:00 ET` (`14:00 UTC`) | X / Twitter | Publish the 7-post thread attaching `promo/stone_commercial.mp4` to Post 1, `promo/stone_kicad_benchmark_card.png` to Post 4, and the three Petra renders to Post 6. |
 | `Day 1` | Lobsters & `r/ProgrammingLanguages` | Post the compiler architecture note (double 3-way pure LLVM 23 fixed point + 14-module freestanding runtime, resumable multi-shot algebraic effects, `Demonstratio` check splitting, 5 zero-LLVM native targets). Space communities out so every thread gets direct engineering replies. |
 | `Day 2` | `r/systems` & LinkedIn | Share the #1 overall 1BRC (`1.01 s`), KiCad 10 CLI/FFI + Native OpenGL 3.3 Desktop GUI (`325.5 ms` vs `pcbnew` `4.20 s`), 5 zero-LLVM x86-64/ARM64 executables, and pure-Stone AES-NI (`2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec) + PQ-TLS 1.3 / Zstd stack with honest audit boundaries. |
@@ -23,7 +23,7 @@ Note: Hacker News expects maintainers to write submissions and top comments in t
 `Show HN: Stone 0.2.0 – 100% pure-Stone compiler & runtime (0 C/Rust), 1.01s 1BRC, OpenGL KiCad`
 
 **Author Comment:**
-We just released **Stone 0.2.0** (`github.com/ModularDevLabs/stone`, MIT license). Both the compiler (`compiler-stone/`, 6 modules) and freestanding runtime (`runtime/`, 14 modules) are now 100% pure Stone — `0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap.
+We just released **Stone 0.2.0** (`github.com/new-stone-age/stone`, MIT license). Both the compiler (`compiler-stone/`, 6 modules) and freestanding runtime (`runtime/`, 14 modules) are now 100% pure Stone — `0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap.
 
 Here is what is live and reproducible from a clean clone:
 
@@ -66,7 +66,7 @@ Here is what is live and reproducible from a clean clone:
 Reproduce locally with zero Rust and zero C/H runtime source:
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone && cd stone
+git clone https://github.com/new-stone-age/stone && cd stone
 sh bootstrap/build-standalone.sh
 bash compiler-stone/bootstrap.sh
 python3 bench/hillclimb.py
@@ -122,13 +122,13 @@ Stone 0.2.0 ships:
 Clone and verify Stone 0.2.0 locally with zero Rust and zero C/H runtime source:
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone && cd stone
+git clone https://github.com/new-stone-age/stone && cd stone
 sh bootstrap/build-standalone.sh
 bash compiler-stone/bootstrap.sh
 python3 bench/hillclimb.py
 ```
 
-MIT License · https://github.com/ModularDevLabs/stone
+MIT License · https://github.com/new-stone-age/stone
 
 ---
 
@@ -138,7 +138,7 @@ MIT License · https://github.com/ModularDevLabs/stone
 `Stone 0.2.0: 100% pure-Stone compiler & freestanding runtime (0 C/Rust), double LLVM 23 fixed point, multi-shot effects`
 
 **Body:**
-We just cut **Stone 0.2.0** (`github.com/ModularDevLabs/stone`, MIT). Both the Rust bootstrap host and the C runtime have been deleted completely (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Stone's compiler (`compiler-stone/`, 6 modules) strips to `5.7 MB` (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`), and its 14-module freestanding runtime (`runtime/*.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
+We just cut **Stone 0.2.0** (`github.com/new-stone-age/stone`, MIT). Both the Rust bootstrap host and the C runtime have been deleted completely (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Stone's compiler (`compiler-stone/`, 6 modules) strips to `5.7 MB` (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`), and its 14-module freestanding runtime (`runtime/*.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
 
 Compiler and language details:
 
@@ -172,7 +172,7 @@ What is verified in 0.2.0:
 5. Pure-Stone hardware AES-NI + PQ crypto & Zstd (0 OpenSSL, 0 `libzstd`): `2,695.44 MiB/s` AES-256-GCM encrypt / `3,246.39 MiB/s` decrypt (`2.7×` faster than retired C runtime), FIPS 203 ML-KEM-768, WOTS+/XMSS, live HTTPS PQ-TLS 1.3 (`example.com` 200, `cloudflare.com` 301), `55/55` bidirectional `zstd` interop, ASan+LSan+UBSan clean. Independent third-party human cryptographic audit pending (`SECURITY.md`).
 6. Verification gates: `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `66/66` `canon/`+`pkg/` modules passing `stone test`, `100.00 / 100.00` `bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check).
 
-Source, bootstrap scripts, and benchmark reports: https://github.com/ModularDevLabs/stone
+Source, bootstrap scripts, and benchmark reports: https://github.com/new-stone-age/stone
 
 ---
 
@@ -194,7 +194,7 @@ Source, bootstrap scripts, and benchmark reports: https://github.com/ModularDevL
 - **Description:**
   ```text
   Stone 0.2.0 (MIT License) — Systems software built to last. Carved in Stone.
-  Repository: https://github.com/ModularDevLabs/stone
+  Repository: https://github.com/new-stone-age/stone
 
   100% pure self-hosted compiler (6 modules) + 100% pure-Stone freestanding runtime (14 modules): 0 .rs, 0 .c, 0 .h in compiler, runtime, and bootstrap; 5.7 MB stripped binary (7.9x smaller than blood 0.0.20). Double 3-way LLVM 23 IR fixed point (compiler SHA-256 cb40d7b4..., runtime SHA-256 3b5393ef...) + 3-OS runtime seeds. 1BRC #1 overall (1.01s median / 1.00s min, 13.66 GB/s). 2,695.44 MiB/s enc / 3,246.39 MiB/s dec pure-Stone AES-NI. 8/8 tests/stone/*.stone suites, 66/66 canon/+pkg/ modules, 100.00/100.00 hillclimb (201 B wasm32, 1.9 ms check).
 
@@ -212,7 +212,7 @@ Source, bootstrap scripts, and benchmark reports: https://github.com/ModularDevL
   - Pure-Stone cryptography and PQ-TLS 1.3 pass NIST FIPS 202/203 & SP 800-38D KATs, live example.com/cloudflare.com interop, and ASan+LSan+UBSan; no independent third-party human cryptographic audit has been performed (SECURITY.md).
 
   Reproduce locally:
-  git clone https://github.com/ModularDevLabs/stone && cd stone
+  git clone https://github.com/new-stone-age/stone && cd stone
   sh bootstrap/build-standalone.sh
   ```
 - **Tags:** `stone programming language, self hosting compiler, freestanding runtime, LLVM 23, 1BRC, systems programming, ARM64, Mach-O, PE32+, ELF64, algebraic effects, KiCad DRC, OpenGL 3.3, post quantum cryptography, ML-KEM-768, TLS 1.3, AES-NI, zstd, ModularDevLabs`

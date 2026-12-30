@@ -7,7 +7,25 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SEED_GZ="$ROOT_DIR/bootstrap/stonec_seed.ll.gz"
-RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed.ll.gz"
+OS_NAME="$(uname -s)"
+ARCH_NAME="$(uname -m)"
+if [[ "$OS_NAME" == "Darwin" ]]; then
+    if [[ "$ARCH_NAME" == "arm64" || "$ARCH_NAME" == "aarch64" ]]; then
+        TARGET_TRIPLE="aarch64-apple-darwin"
+        RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed_macos_arm64.ll.gz"
+    else
+        TARGET_TRIPLE="x86_64-apple-darwin"
+        RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed_macos_x64.ll.gz"
+    fi
+else
+    if [[ "$ARCH_NAME" == "aarch64" || "$ARCH_NAME" == "arm64" ]]; then
+        TARGET_TRIPLE="aarch64-unknown-linux-gnu"
+        RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed_linux_arm64.ll.gz"
+    else
+        TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+        RT_SEED_GZ="$ROOT_DIR/bootstrap/stone_rt_seed.ll.gz"
+    fi
+fi
 RT_SRC="$ROOT_DIR/runtime/rt.stone"
 SRC="$ROOT_DIR/compiler-stone/main.stone"
 EXAMPLE="$ROOT_DIR/compiler-stone/examples/hello_cathedral.stone"
@@ -31,8 +49,8 @@ link_llvm_exe() {
     "$LLVM_AS" "$ll_file" -o "${base}.bc"
     "$LLVM_AS" "$rt_ll" -o "${base}.rt.bc"
     "$LLVM_LINK" "${base}.bc" "${base}.rt.bc" -o "${base}.linked.bc"
-    "$OPT" -O3 "${base}.linked.bc" -o "${base}.opt.bc"
-    "$LLC" -O3 -filetype=obj -relocation-model=pic "${base}.opt.bc" -o "${base}.o"
+    "$OPT" -O3 -mtriple="$TARGET_TRIPLE" "${base}.linked.bc" -o "${base}.opt.bc"
+    "$LLC" -O3 -mtriple="$TARGET_TRIPLE" -filetype=obj -relocation-model=pic "${base}.opt.bc" -o "${base}.o"
     "$CC" -O3 "${base}.o" -lm -pthread -o "$out_bin"
     rm -f "${base}.bc" "${base}.rt.bc" "${base}.linked.bc" "${base}.opt.bc" "${base}.o"
 }
@@ -47,8 +65,8 @@ link_llvm_exe "$TMP_DIR/seed.ll" "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stone-stage1"
 echo ""
 echo "=== [2/8] Stage 1 -> Stage 2 (Pure Self-Hosted Compiler + Runtime LLVM 23 IR) ==="
 "$TMP_DIR/stone-stage1" check --no-cache "$SRC"
-"$TMP_DIR/stone-stage1" emit-llvm --no-runtime "$RT_SRC" "$TMP_DIR/stage2_rt.ll"
-"$TMP_DIR/stone-stage1" emit-llvm "$SRC" "$TMP_DIR/stage2.ll"
+"$TMP_DIR/stone-stage1" emit-llvm --no-runtime --target "$TARGET_TRIPLE" "$RT_SRC" "$TMP_DIR/stage2_rt.ll"
+"$TMP_DIR/stone-stage1" emit-llvm --target "$TARGET_TRIPLE" "$SRC" "$TMP_DIR/stage2.ll"
 link_llvm_exe "$TMP_DIR/stage2.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stone-stage2"
 "$TMP_DIR/stone-stage2" version
 "$TMP_DIR/stone-stage2"
@@ -56,34 +74,31 @@ link_llvm_exe "$TMP_DIR/stage2.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stone-stage
 echo ""
 echo "=== [3/8] Stage 2 -> Stage 3 DOUBLE 3-Way Bit-for-Bit LLVM 23 IR Fixed-Point Proof ==="
 "$TMP_DIR/stone-stage2" check --no-cache "$SRC"
-"$TMP_DIR/stone-stage2" emit-llvm --no-runtime "$RT_SRC" "$TMP_DIR/stage3_rt.ll"
-"$TMP_DIR/stone-stage2" emit-llvm "$SRC" "$TMP_DIR/stage3.ll"
+"$TMP_DIR/stone-stage2" emit-llvm --no-runtime --target "$TARGET_TRIPLE" "$RT_SRC" "$TMP_DIR/stage3_rt.ll"
+"$TMP_DIR/stone-stage2" emit-llvm --target "$TARGET_TRIPLE" "$SRC" "$TMP_DIR/stage3.ll"
 diff -u "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll"
-diff -u "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll"
+if [[ "$TARGET_TRIPLE" == "x86_64-unknown-linux-gnu" ]]; then
+    diff -u "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll"
+fi
 diff -u "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll"
 diff -u "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stage2_rt.ll"
-sha256sum "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll" "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll"
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll" "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll"
+elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$TMP_DIR/seed.ll" "$TMP_DIR/stage2.ll" "$TMP_DIR/stage3.ll" "$TMP_DIR/rt_seed.ll" "$TMP_DIR/stage2_rt.ll" "$TMP_DIR/stage3_rt.ll"
+fi
 echo "DOUBLE 3-WAY PURE LLVM 23 FIXED-POINT VERIFIED (0 bytes diff)!"
 
 echo ""
 echo "=== [4/8] Stage 2 Pure-Stone Compiler & Core Regression Tests ==="
-for t in \
-    "$ROOT_DIR/compiler-stone/fmt.stone" \
-    "$ROOT_DIR/compiler-stone/lint.stone" \
-    "$ROOT_DIR/compiler-stone/lsp.stone" \
-    "$ROOT_DIR/compiler-stone/driver.stone" \
-    "$ROOT_DIR/compiler-stone/arm64.stone" \
-    "$ROOT_DIR/compiler-stone/main.stone" \
-    "$ROOT_DIR/tests/stone/core_language.stone" \
-    "$ROOT_DIR/tests/stone/algebraic_effects.stone" \
-    "$ROOT_DIR/tests/stone/crypto_tls_zstd.stone" \
-    "$ROOT_DIR/tests/stone/extern_c_ffi.stone" \
-    "$ROOT_DIR/tests/stone/freestanding_ptr.stone" \
-    "$ROOT_DIR/tests/stone/memory_and_perf.stone" \
-    "$ROOT_DIR/tests/stone/simd_bitops_inline.stone" \
-    "$ROOT_DIR/tests/stone/verify_models.stone"; do
+for t in "$ROOT_DIR"/compiler-stone/*.stone; do
+    [[ "$(basename "$t")" == "package.stone" ]] && continue
     "$TMP_DIR/stone-stage2" test "$t"
 done
+for t in "$ROOT_DIR"/tests/stone/*.stone; do
+    "$TMP_DIR/stone-stage2" test "$t"
+done
+STONE="$TMP_DIR/stone-stage2" bash "$ROOT_DIR/tests/stone/baremetal_verify.sh"
 "$TMP_DIR/stone-stage2" verify "$ROOT_DIR/tests/stone/verify_models.stone"
 
 echo ""

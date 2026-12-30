@@ -10,11 +10,11 @@
 use ffi
 
 // --- Internal Constants (`MM_`) ---
-const MM_GC_MIN_THRESH: i64 = 67108864 // 64 MiB
+const MM_GC_MIN_THRESH: i64 = 16777216 // 16 MiB
 const MM_STACK_INIT_CAP: i64 = 4096
 const MM_DROP_MAX_DEPTH: i64 = 128
 
-// Offsets into `mm_gc_state` (80 bytes)
+// Offsets into `mm_gc_state` (96 bytes)
 const MM_GC_HEAD: i64       = 0
 const MM_GC_BYTES: i64      = 8
 const MM_GC_OBJS: i64       = 16
@@ -25,6 +25,8 @@ const MM_GC_RDATA: i64      = 48
 const MM_GC_RLEN: i64       = 56
 const MM_GC_RCAP: i64       = 64
 const MM_GC_INITED: i64     = 72
+const MM_GC_MAIN_TID: i64   = 80
+const MM_GC_LEAF_BYTES: i64 = 88
 
 // Offsets into TLS stack headers (`mm_scope_tls`, `mm_tmp_tls`, `mm_gc_wl`: 24 bytes)
 const MM_STK_DATA: i64      = 0
@@ -61,57 +63,90 @@ const MM_CT_KVLEN: i64      = 56
 
 // --- Global / TLS Accessors & Spinlock ---
 
-fn mm_gc_lock_ptr() -> ptr {
+fn mm_gc_lock_ptr() -> ptr needs { Unsafe } {
     Ptr.global_slot("mm_gc_lock", 8)
 }
 
-fn mm_gc_lock() {
+fn mm_gc_lock() needs { Unsafe } {
     let lk = mm_gc_lock_ptr()
     while !Ptr.atomic_cas_i64(lk, 0, 1) {
     }
 }
 
-fn mm_gc_unlock() {
+fn mm_gc_unlock() needs { Unsafe } {
     Ptr.atomic_store_i64(mm_gc_lock_ptr(), 0)
 }
 
-fn mm_gc_state() -> ptr {
-    Ptr.global_slot("mm_gc_state", 80)
+fn mm_gc_state() -> ptr needs { Unsafe } {
+    Ptr.global_slot("mm_gc_state", 96)
 }
 
-fn mm_gc_par_active_ptr() -> ptr {
+fn mm_gc_par_active_ptr() -> ptr needs { Unsafe } {
     Ptr.global_slot("mm_gc_par_active", 8)
 }
 
-fn mm_worker_tls() -> ptr {
+fn mm_worker_tls() -> ptr needs { Unsafe } {
     Ptr.tls_slot("mm_worker_tls", 8)
 }
 
-fn mm_gc_wl() -> ptr {
+fn mm_tid_role_tls() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("mm_tid_role_tls", 8)
+}
+
+fn mm_gc_suppress_tls() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("mm_gc_suppress_tls", 8)
+}
+
+fn mm_alloc_poll_tls() -> ptr needs { Unsafe } {
+    Ptr.tls_slot("mm_alloc_poll_tls", 8)
+}
+
+fn mm_is_leaf_kind(kind: i64) -> bool {
+    kind == GC_STR || kind == GC_BYTES || kind == GC_F64VEC || kind == GC_I64VEC || kind == GC_PODVEC || kind == GC_RANGE
+}
+
+fn mm_is_main_thread() -> bool needs { Unsafe } {
+    let role_slot = mm_tid_role_tls()
+    let role = Ptr.read_i64(role_slot, 0)
+    if role == 1 { return true }
+    if role == 2 { return false }
+    let tid = os_thread_id() as i64
+    let main_p = Ptr.add(mm_gc_state(), MM_GC_MAIN_TID)
+    let mut main_tid = Ptr.atomic_load_i64(main_p)
+    if main_tid == 0 {
+        let _ = Ptr.atomic_cas_i64(main_p, 0, tid)
+        main_tid = Ptr.atomic_load_i64(main_p)
+    }
+    let is_main = tid == main_tid
+    Ptr.write_i64(role_slot, 0, if is_main { 1 } else { 2 })
+    is_main
+}
+
+fn mm_gc_wl() -> ptr needs { Unsafe } {
     Ptr.global_slot("mm_gc_wl", 24)
 }
 
-fn mm_gc_unlinked() -> ptr {
+fn mm_gc_unlinked() -> ptr needs { Unsafe } {
     Ptr.global_slot("mm_gc_unlinked", 24)
 }
 
-fn mm_cli_args() -> ptr {
+fn mm_cli_args() -> ptr needs { Unsafe } {
     Ptr.global_slot("mm_cli_args", 16)
 }
 
-fn mm_scope_tls() -> ptr {
+fn mm_scope_tls() -> ptr needs { Unsafe } {
     Ptr.tls_slot("mm_scope_tls", 24)
 }
 
-fn mm_tmp_tls() -> ptr {
+fn mm_tmp_tls() -> ptr needs { Unsafe } {
     Ptr.tls_slot("mm_tmp_tls", 24)
 }
 
-fn mm_drop_tls() -> ptr {
+fn mm_drop_tls() -> ptr needs { Unsafe } {
     Ptr.tls_slot("mm_drop_tls", 32)
 }
 
-fn mm_try_tls() -> ptr {
+fn mm_try_tls() -> ptr needs { Unsafe } {
     Ptr.tls_slot("mm_try_tls", 24)
 }
 
@@ -119,7 +154,21 @@ fn mm_is_immortal_rc(rc_raw: i64) -> bool {
     (rc_raw & 0xFFFFFFFF) == RC_IMMORTAL
 }
 
-fn mm_eprint_i64(x: i64) {
+pub fn mm_read_rc(obj: ptr) -> i64 needs { Unsafe } {
+    let rc_ptr = Ptr.add(obj, HDR_RC)
+    if Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 {
+        return Ptr.read_i32(rc_ptr, 0)
+    }
+    Ptr.atomic_load_i32(rc_ptr)
+}
+
+pub fn mm_obj_rc_is_one(obj: ptr) -> bool needs { Unsafe } {
+    if Ptr.is_null(obj) { return false }
+    let rc = mm_read_rc(obj)
+    !mm_is_immortal_rc(rc) && rc == 1
+}
+
+fn mm_eprint_i64(x: i64) needs { Unsafe } {
     let buf = Ptr.stack_buf(32)
     let mut pos: i64 = 32
     let neg = x < 0
@@ -144,9 +193,9 @@ fn mm_eprint_i64(x: i64) {
 
 // --- Internal TLS Tmp Stack Helpers ---
 
-fn mm_tmp_push_obj(obj: ptr) {
+fn mm_tmp_push_obj(obj: ptr) needs { Unsafe } {
     if Ptr.is_null(obj) { return }
-    let rc = Ptr.atomic_load_i32(Ptr.add(obj, HDR_RC))
+    let rc = mm_read_rc(obj)
     if mm_is_immortal_rc(rc) { return }
     let st = mm_tmp_tls()
     let top = Ptr.read_i64(st, MM_STK_TOP)
@@ -166,9 +215,41 @@ fn mm_tmp_push_obj(obj: ptr) {
     Ptr.write_i64(st, MM_STK_TOP, top + 1)
 }
 
+pub fn mm_tmp_contains_top2(obj: ptr) -> bool needs { Unsafe } {
+    if Ptr.is_null(obj) { return false }
+    let st = mm_tmp_tls()
+    let top = Ptr.read_i64(st, MM_STK_TOP)
+    if top <= 0 { return false }
+    let data = Ptr.read_ptr(st, MM_STK_DATA)
+    if Ptr.is_null(data) { return false }
+    if Ptr.read_ptr(data, (top - 1) * 8) == obj { return true }
+    top >= 2 && Ptr.read_ptr(data, (top - 2) * 8) == obj
+}
+
+pub fn mm_tmp_promote_top2(obj: ptr) -> bool needs { Unsafe } {
+    if Ptr.is_null(obj) { return false }
+    let st = mm_tmp_tls()
+    let top = Ptr.read_i64(st, MM_STK_TOP)
+    if top <= 0 { return false }
+    let data = Ptr.read_ptr(st, MM_STK_DATA)
+    if Ptr.is_null(data) { return false }
+    let top1_off = (top - 1) * 8
+    let top1 = Ptr.read_ptr(data, top1_off)
+    if top1 == obj { return true }
+    if top >= 2 {
+        let top2_off = (top - 2) * 8
+        if Ptr.read_ptr(data, top2_off) == obj {
+            Ptr.write_ptr(data, top2_off, top1)
+            Ptr.write_ptr(data, top1_off, obj)
+            return true
+        }
+    }
+    false
+}
+
 // --- GC List Link / Unlink Helpers ---
 
-fn mm_unlink_locked(st: ptr, obj: ptr) {
+fn mm_unlink_locked(st: ptr, obj: ptr) needs { Unsafe } {
     if Ptr.read_u8(obj, HDR_LINKED) == 0 { return }
     Ptr.write_u8(obj, HDR_LINKED, 0)
     let prev = Ptr.read_ptr(obj, HDR_PREV)
@@ -193,7 +274,7 @@ fn mm_unlink_locked(st: ptr, obj: ptr) {
     }
 }
 
-fn mm_obj_unlink(obj: ptr) {
+fn mm_obj_unlink(obj: ptr) needs { Unsafe } {
     if Ptr.is_null(obj) { return }
     if Ptr.read_u8(obj, HDR_LINKED) == 0 { return }
     mm_gc_lock()
@@ -203,7 +284,7 @@ fn mm_obj_unlink(obj: ptr) {
 
 // --- Deterministic Destruction & Iterative Drop Queue ---
 
-fn mm_drop_enqueue(obj: ptr) {
+fn mm_drop_enqueue(obj: ptr) needs { Unsafe } {
     let dt = mm_drop_tls()
     let len = Ptr.read_i64(dt, MM_DROP_LEN)
     let cap = Ptr.read_i64(dt, MM_DROP_CAP)
@@ -222,7 +303,7 @@ fn mm_drop_enqueue(obj: ptr) {
     Ptr.write_i64(dt, MM_DROP_LEN, len + 1)
 }
 
-fn mm_free_bytes_buf(obj: ptr) {
+fn mm_free_bytes_buf(obj: ptr) needs { Unsafe } {
     let data = Ptr.read_ptr(obj, BUF_DATA)
     if Ptr.is_null(data) { return }
     if Ptr.read_u8(obj, BYTES_MMAP) != 0 {
@@ -237,7 +318,7 @@ fn mm_free_bytes_buf(obj: ptr) {
     }
 }
 
-fn mm_free_obj_shallow(obj: ptr) {
+fn mm_free_obj_shallow(obj: ptr) needs { Unsafe } {
     let kind = Ptr.read_u8(obj, HDR_KIND)
     if kind == GC_STR || kind == GC_VEC || kind == GC_F64VEC || kind == GC_I64VEC {
         let data = Ptr.read_ptr(obj, BUF_DATA)
@@ -295,9 +376,15 @@ fn mm_free_obj_shallow(obj: ptr) {
     free(obj)
 }
 
-fn mm_destroy_one(obj: ptr) {
+fn mm_destroy_one(obj: ptr) needs { Unsafe } {
     mm_obj_unlink(obj)
     let kind = Ptr.read_u8(obj, HDR_KIND)
+    if mm_is_leaf_kind(kind) {
+        let b = Ptr.read_i64(obj, HDR_BYTES)
+        if b > 0 {
+            let _ = Ptr.atomic_add_i64(Ptr.add(mm_gc_state(), MM_GC_LEAF_BYTES), 0 - b)
+        }
+    }
     if kind == GC_STR || kind == GC_F64VEC || kind == GC_I64VEC {
         let data = Ptr.read_ptr(obj, BUF_DATA)
         if !Ptr.is_null(data) { free(data) }
@@ -416,7 +503,7 @@ fn mm_destroy_one(obj: ptr) {
     free(obj)
 }
 
-fn mm_free_obj(obj: ptr) {
+fn mm_free_obj(obj: ptr) needs { Unsafe } {
     let kind = Ptr.read_u8(obj, HDR_KIND)
     if kind == GC_STR || kind == GC_BYTES || kind == GC_F64VEC || kind == GC_I64VEC || kind == GC_PODVEC || kind == GC_RANGE {
         mm_destroy_one(obj)
@@ -444,20 +531,41 @@ fn mm_free_obj(obj: ptr) {
     }
 }
 
-fn mm_retain_obj(obj: ptr) {
+fn mm_retain_obj(obj: ptr) needs { Unsafe } {
     if Ptr.is_null(obj) { return }
     let rc_ptr = Ptr.add(obj, HDR_RC)
+    if Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 {
+        let rc = Ptr.read_i32(rc_ptr, 0)
+        if !mm_is_immortal_rc(rc) {
+            Ptr.write_i32(rc_ptr, 0, rc + 1)
+        }
+        return
+    }
     let rc = Ptr.atomic_load_i32(rc_ptr)
     if !mm_is_immortal_rc(rc) {
         let _ = Ptr.atomic_add_i32(rc_ptr, 1)
     }
 }
 
-fn mm_release_obj(obj: ptr) {
+fn mm_release_obj(obj: ptr) needs { Unsafe } {
     if Ptr.is_null(obj) { return }
     let rc_ptr = Ptr.add(obj, HDR_RC)
+    if Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 {
+        let rc = Ptr.read_i32(rc_ptr, 0)
+        if mm_is_immortal_rc(rc) { return }
+        if rc <= 1 {
+            mm_free_obj(obj)
+            return
+        }
+        Ptr.write_i32(rc_ptr, 0, rc - 1)
+        return
+    }
     let rc = Ptr.atomic_load_i32(rc_ptr)
     if mm_is_immortal_rc(rc) { return }
+    if rc == 1 {
+        mm_free_obj(obj)
+        return
+    }
     let prev = Ptr.atomic_add_i32(rc_ptr, -1)
     if prev == 1 {
         mm_free_obj(obj)
@@ -466,7 +574,7 @@ fn mm_release_obj(obj: ptr) {
 
 // --- Emergency Mark-and-Sweep Cycle Collector Helpers ---
 
-fn mm_gc_mark_obj(obj: ptr) {
+fn mm_gc_mark_obj(obj: ptr) needs { Unsafe } {
     if Ptr.is_null(obj) { return }
     if Ptr.read_u8(obj, HDR_MARKED) != 0 { return }
     Ptr.write_u8(obj, HDR_MARKED, 1)
@@ -510,14 +618,14 @@ fn mm_gc_mark_obj(obj: ptr) {
     Ptr.write_i64(wl, MM_STK_TOP, len + 1)
 }
 
-fn mm_gc_mark_val(v: ptr) {
+fn mm_gc_mark_val(v: ptr) needs { Unsafe } {
     if Ptr.is_null(v) { return }
     if rt_val_tag(v) >= SV_STR {
         mm_gc_mark_obj(rt_val_ptr(v))
     }
 }
 
-fn mm_gc_drain_worklist() {
+fn mm_gc_drain_worklist() needs { Unsafe } {
     let wl = mm_gc_wl()
     while Ptr.read_i64(wl, MM_STK_TOP) > 0 {
         let ntop = Ptr.read_i64(wl, MM_STK_TOP) - 1
@@ -592,22 +700,68 @@ fn mm_gc_drain_worklist() {
     }
 }
 
-fn mm_gc_dec_marked_child(v: ptr) {
+fn mm_gc_push_wl(obj: ptr) needs { Unsafe } {
+    let wl = mm_gc_wl()
+    let len = Ptr.read_i64(wl, MM_STK_TOP)
+    let cap = Ptr.read_i64(wl, MM_STK_CAP)
+    let mut data = Ptr.read_ptr(wl, MM_STK_DATA)
+    if len >= cap {
+        let new_cap = if cap > 0 { cap * 2 } else { 1024 }
+        data = if Ptr.is_null(data) {
+            rt_alloc(new_cap * 8)
+        } else {
+            rt_realloc(data, new_cap * 8)
+        }
+        Ptr.write_ptr(wl, MM_STK_DATA, data)
+        Ptr.write_i64(wl, MM_STK_CAP, new_cap)
+    }
+    Ptr.write_ptr(data, len * 8, obj)
+    Ptr.write_i64(wl, MM_STK_TOP, len + 1)
+}
+
+fn mm_gc_dec_marked_child(st: ptr, cur_obj: ptr, v: ptr) needs { Unsafe } {
     if Ptr.is_null(v) { return }
     if rt_val_tag(v) < SV_STR { return }
     let c = rt_val_ptr(v)
     if Ptr.is_null(c) { return }
-    if Ptr.read_u8(c, HDR_MARKED) == 0 { return }
     let rc_ptr = Ptr.add(c, HDR_RC)
     let rc = Ptr.atomic_load_i32(rc_ptr)
-    if !mm_is_immortal_rc(rc) && rc > 1 {
+    if mm_is_immortal_rc(rc) { return }
+    let ckind = Ptr.read_u8(c, HDR_KIND)
+    if mm_is_leaf_kind(ckind) {
+        // Defer deterministic release of leaf objects until after GC lock is released
+        mm_gc_push_wl(c)
+        return
+    }
+    if Ptr.read_u8(c, HDR_MARKED) == 0 {
+        if Ptr.read_u8(c, HDR_LINKED) != 0 { return }
+        // Unmarked unlinked non-leaf container (e.g. allocated under Parallel.*):
+        // splice into the GC sweep list right after `cur_obj` so Step 5 visits its
+        // children and Step 6 sweeps it shallowly (0 leaks and 0 UAF even on mixed
+        // linked/unlinked cycles or unlinked -> unmarked-linked edges).
+        let nxt = Ptr.read_ptr(cur_obj, HDR_NEXT)
+        Ptr.write_u8(c, HDR_LINKED, 1)
+        Ptr.write_ptr(c, HDR_PREV, cur_obj)
+        Ptr.write_ptr(c, HDR_NEXT, nxt)
+        Ptr.write_ptr(cur_obj, HDR_NEXT, c)
+        if !Ptr.is_null(nxt) {
+            Ptr.write_ptr(nxt, HDR_PREV, c)
+        }
+        let cb = Ptr.read_i64(c, HDR_BYTES)
+        if cb > 0 {
+            let _ = Ptr.atomic_add_i64(Ptr.add(st, MM_GC_BYTES), cb)
+        }
+        Ptr.write_i64(st, MM_GC_OBJS, Ptr.read_i64(st, MM_GC_OBJS) + 1)
+        return
+    }
+    if rc > 1 {
         let _ = Ptr.atomic_add_i32(rc_ptr, -1)
     }
 }
 
 // --- Direct Clone Helpers for Flat Heap Objects ---
 
-fn mm_clone_bytes(out: ptr, src_obj: ptr) {
+fn mm_clone_bytes(out: ptr, src_obj: ptr) needs { Unsafe } {
     let len = if Ptr.is_null(src_obj) { 0 } else { Ptr.read_i64(src_obj, BUF_LEN) }
     let cap = if len > 0 { len } else { 16 }
     let nb = stone_ll_alloc_obj(BYTES_SIZE, GC_BYTES)
@@ -626,7 +780,7 @@ fn mm_clone_bytes(out: ptr, src_obj: ptr) {
     rt_val_set_ptr(out, SV_BYTES, nb)
 }
 
-fn mm_clone_i64vec(out: ptr, src_obj: ptr) {
+fn mm_clone_i64vec(out: ptr, src_obj: ptr) needs { Unsafe } {
     let len = if Ptr.is_null(src_obj) { 0 } else { Ptr.read_i64(src_obj, BUF_LEN) }
     let cap = if len > 0 { len } else { 8 }
     let bytes = cap * 8
@@ -645,7 +799,7 @@ fn mm_clone_i64vec(out: ptr, src_obj: ptr) {
     rt_val_set_ptr(out, SV_I64VEC, nv)
 }
 
-fn mm_clone_f64vec(out: ptr, src_obj: ptr) {
+fn mm_clone_f64vec(out: ptr, src_obj: ptr) needs { Unsafe } {
     let len = if Ptr.is_null(src_obj) { 0 } else { Ptr.read_i64(src_obj, BUF_LEN) }
     let cap = if len > 0 { len } else { 8 }
     let bytes = cap * 8
@@ -664,7 +818,7 @@ fn mm_clone_f64vec(out: ptr, src_obj: ptr) {
     rt_val_set_ptr(out, SV_F64VEC, nv)
 }
 
-fn mm_clone_podvec(out: ptr, src_obj: ptr) {
+fn mm_clone_podvec(out: ptr, src_obj: ptr) needs { Unsafe } {
     let len = if Ptr.is_null(src_obj) { 0 } else { Ptr.read_i64(src_obj, POD_LEN) }
     let esize = if Ptr.is_null(src_obj) { 1 } else { Ptr.read_i64(src_obj, POD_ESIZE) }
     let safe_es = if esize > 0 { esize } else { 1 }
@@ -689,7 +843,7 @@ fn mm_clone_podvec(out: ptr, src_obj: ptr) {
     rt_val_set_ptr(out, SV_PODVEC, np)
 }
 
-fn mm_clone_range(out: ptr, src_obj: ptr) {
+fn mm_clone_range(out: ptr, src_obj: ptr) needs { Unsafe } {
     let nr = stone_ll_alloc_obj(RNG_SIZE, GC_RANGE)
     if !Ptr.is_null(src_obj) {
         Ptr.write_i64(nr, RNG_START, Ptr.read_i64(src_obj, RNG_START))
@@ -699,7 +853,7 @@ fn mm_clone_range(out: ptr, src_obj: ptr) {
     rt_val_set_ptr(out, SV_RANGE, nr)
 }
 
-fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
+fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr needs { Unsafe } {
     let cap = if len > 0 { len } else { 8 }
     let bytes = cap * VAL_SIZE
     let nv = stone_ll_alloc_obj(BUF_SIZE, GC_VEC)
@@ -717,118 +871,171 @@ fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
 // ============================================================================
 
 @export fn stone_ll_alloc_obj(size: i64, gc_kind: i64) -> ptr {
-    let sz = if size < HDR_SIZE { HDR_SIZE } else { size }
-    let obj = rt_alloc_zero(sz)
-    Ptr.write_i32(obj, HDR_RC, 1)
-    Ptr.write_u8(obj, HDR_KIND, gc_kind)
-    Ptr.write_u8(obj, HDR_MARKED, 0)
-    Ptr.write_u8(obj, HDR_LINKED, 0)
-    Ptr.write_i64(obj, HDR_BYTES, sz)
-    mm_tmp_push_obj(obj)
-    let st = mm_gc_state()
-    if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) == 0 &&
-       Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 &&
-       Ptr.read_i64(mm_worker_tls(), 0) == 0 {
-        mm_gc_lock()
-        if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) == 0 &&
-           Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 {
-            let head = Ptr.read_ptr(st, MM_GC_HEAD)
-            Ptr.write_u8(obj, HDR_LINKED, 1)
-            Ptr.write_ptr(obj, HDR_NEXT, head)
-            Ptr.write_ptr(obj, HDR_PREV, Ptr.null())
-            if !Ptr.is_null(head) {
-                Ptr.write_ptr(head, HDR_PREV, obj)
+    entrust { Unsafe } {
+        let sz = if size < HDR_SIZE { HDR_SIZE } else { size }
+        let st = mm_gc_state()
+        let is_leaf = mm_is_leaf_kind(gc_kind)
+        let can_gc = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) == 0 &&
+                     Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 &&
+                     Ptr.read_i64(mm_worker_tls(), 0) == 0 &&
+                     mm_is_main_thread()
+        if can_gc && Ptr.read_i64(mm_gc_suppress_tls(), 0) == 0 {
+            let poll_slot = mm_alloc_poll_tls()
+            let pcnt = Ptr.read_i64(poll_slot, 0) + 1
+            if pcnt >= 256 || sz >= 4096 {
+                Ptr.write_i64(poll_slot, 0, 0)
+                let lb = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_LEAF_BYTES))
+                let live = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_BYTES)) + (if lb > 0 { lb } else { 0 })
+                let mut thresh = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_THRESH))
+                if thresh <= 0 { thresh = MM_GC_MIN_THRESH }
+                if live >= thresh && Ptr.read_i64(st, MM_GC_OBJS) > 0 {
+                    stone_ll_gc_maybe()
+                }
+            } else {
+                Ptr.write_i64(poll_slot, 0, pcnt)
             }
-            Ptr.write_ptr(st, MM_GC_HEAD, obj)
-            let _ = Ptr.atomic_add_i64(Ptr.add(st, MM_GC_BYTES), sz)
-            Ptr.write_i64(st, MM_GC_OBJS, Ptr.read_i64(st, MM_GC_OBJS) + 1)
         }
-        mm_gc_unlock()
+        let obj = rt_alloc_zero(sz)
+        Ptr.write_i32(obj, HDR_RC, 1)
+        Ptr.write_u8(obj, HDR_KIND, gc_kind)
+        Ptr.write_u8(obj, HDR_MARKED, 0)
+        Ptr.write_u8(obj, HDR_LINKED, 0)
+        Ptr.write_i64(obj, HDR_BYTES, sz)
+        mm_tmp_push_obj(obj)
+        if is_leaf {
+            // Leaf objects (str, Bytes, flat numeric/Pod vecs, Range) cannot form reference
+            // cycles on their own; never link them into the sweep list so foreign threads and
+            // non-GC globals (e.g. LoopbackNet / MemFs) can never be prematurely swept.
+            let _ = Ptr.atomic_add_i64(Ptr.add(st, MM_GC_LEAF_BYTES), sz)
+        } else if can_gc {
+            mm_gc_lock()
+            if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) == 0 &&
+               Ptr.atomic_load_i64(mm_gc_par_active_ptr()) == 0 {
+                let head = Ptr.read_ptr(st, MM_GC_HEAD)
+                Ptr.write_u8(obj, HDR_LINKED, 1)
+                Ptr.write_ptr(obj, HDR_NEXT, head)
+                Ptr.write_ptr(obj, HDR_PREV, Ptr.null())
+                if !Ptr.is_null(head) {
+                    Ptr.write_ptr(head, HDR_PREV, obj)
+                }
+                Ptr.write_ptr(st, MM_GC_HEAD, obj)
+                let _ = Ptr.atomic_add_i64(Ptr.add(st, MM_GC_BYTES), sz)
+                Ptr.write_i64(st, MM_GC_OBJS, Ptr.read_i64(st, MM_GC_OBJS) + 1)
+            }
+            mm_gc_unlock()
+        }
+        obj
     }
-    obj
 }
 
 @export fn stone_ll_gc_track_bytes(delta: i64) {
-    if delta == 0 { return }
-    let st = mm_gc_state()
-    if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) != 0 { return }
-    let _ = Ptr.atomic_add_i64(Ptr.add(st, MM_GC_BYTES), delta)
+    entrust { Unsafe } {
+        if delta == 0 { return }
+        let st = mm_gc_state()
+        if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) != 0 { return }
+        let _ = Ptr.atomic_add_i64(Ptr.add(st, MM_GC_BYTES), delta)
+    }
 }
 
 @export fn stone_ll_gc_adjust_bytes(obj: ptr, old_bytes: i64, new_bytes: i64) {
-    if Ptr.is_null(obj) { return }
-    let prev_bytes = Ptr.read_i64(obj, HDR_BYTES)
-    let nb = if new_bytes < HDR_SIZE { HDR_SIZE } else { new_bytes }
-    Ptr.write_i64(obj, HDR_BYTES, nb)
-    if Ptr.read_u8(obj, HDR_LINKED) != 0 && nb != prev_bytes {
-        stone_ll_gc_track_bytes(nb - prev_bytes)
+    entrust { Unsafe } {
+        if Ptr.is_null(obj) { return }
+        let prev_bytes = Ptr.read_i64(obj, HDR_BYTES)
+        let nb = if new_bytes < HDR_SIZE { HDR_SIZE } else { new_bytes }
+        Ptr.write_i64(obj, HDR_BYTES, nb)
+        if nb == prev_bytes { return }
+        if Ptr.read_u8(obj, HDR_LINKED) != 0 {
+            stone_ll_gc_track_bytes(nb - prev_bytes)
+        } else if mm_is_leaf_kind(Ptr.read_u8(obj, HDR_KIND)) {
+            let _ = Ptr.atomic_add_i64(Ptr.add(mm_gc_state(), MM_GC_LEAF_BYTES), nb - prev_bytes)
+        }
     }
 }
 
 @export fn stone_ll_gc_enter_parallel() {
-    mm_gc_lock()
-    let _ = Ptr.atomic_add_i64(mm_gc_par_active_ptr(), 1)
-    mm_gc_unlock()
+    entrust { Unsafe } {
+        mm_gc_lock()
+        let _ = Ptr.atomic_add_i64(mm_gc_par_active_ptr(), 1)
+        mm_gc_unlock()
+    }
 }
 
 @export fn stone_ll_gc_leave_parallel() {
-    let _ = Ptr.atomic_add_i64(mm_gc_par_active_ptr(), -1)
+    entrust { Unsafe } {
+        let _ = Ptr.atomic_add_i64(mm_gc_par_active_ptr(), -1)
+    }
 }
 
 @export fn stone_ll_tls_set_worker(is_w: bool) {
-    Ptr.write_i64(mm_worker_tls(), 0, if is_w { 1 } else { 0 })
+    entrust { Unsafe } {
+        Ptr.write_i64(mm_worker_tls(), 0, if is_w { 1 } else { 0 })
+    }
 }
 
 @export fn stone_ll_tls_cleanup() {
-    stone_ll_scope_drop(0)
-    stone_ll_tmp_flush(0)
-    let try_s = mm_try_tls()
-    let last_slot = Ptr.add(try_s, MM_TRY_TLS_LAST)
-    stone_ll_release(last_slot)
-    rt_val_set_i64(last_slot, SV_UNIT, 0)
-    Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.null())
+    entrust { Unsafe } {
+        stone_ll_scope_drop(0)
+        stone_ll_tmp_flush(0)
+        let try_s = mm_try_tls()
+        let last_slot = Ptr.add(try_s, MM_TRY_TLS_LAST)
+        stone_ll_release(last_slot)
+        rt_val_set_i64(last_slot, SV_UNIT, 0)
+        Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.null())
 
-    let sc = mm_scope_tls()
-    let sc_data = Ptr.read_ptr(sc, MM_STK_DATA)
-    if !Ptr.is_null(sc_data) {
-        free(sc_data)
-        Ptr.write_ptr(sc, MM_STK_DATA, Ptr.null())
-        Ptr.write_i64(sc, MM_STK_TOP, 0)
-        Ptr.write_i64(sc, MM_STK_CAP, 0)
+        let sc = mm_scope_tls()
+        let sc_data = Ptr.read_ptr(sc, MM_STK_DATA)
+        if !Ptr.is_null(sc_data) {
+            free(sc_data)
+            Ptr.write_ptr(sc, MM_STK_DATA, Ptr.null())
+            Ptr.write_i64(sc, MM_STK_TOP, 0)
+            Ptr.write_i64(sc, MM_STK_CAP, 0)
+        }
+
+        let tp = mm_tmp_tls()
+        let tp_data = Ptr.read_ptr(tp, MM_STK_DATA)
+        if !Ptr.is_null(tp_data) {
+            free(tp_data)
+            Ptr.write_ptr(tp, MM_STK_DATA, Ptr.null())
+            Ptr.write_i64(tp, MM_STK_TOP, 0)
+            Ptr.write_i64(tp, MM_STK_CAP, 0)
+        }
+
+        let dt = mm_drop_tls()
+        let dt_data = Ptr.read_ptr(dt, MM_DROP_DATA)
+        if !Ptr.is_null(dt_data) {
+            free(dt_data)
+            Ptr.write_ptr(dt, MM_DROP_DATA, Ptr.null())
+            Ptr.write_i64(dt, MM_DROP_LEN, 0)
+            Ptr.write_i64(dt, MM_DROP_CAP, 0)
+            Ptr.write_i64(dt, MM_DROP_DEPTH, 0)
+        }
+
+        Ptr.write_i64(mm_worker_tls(), 0, 0)
+        Ptr.write_i64(mm_tid_role_tls(), 0, 0)
+        Ptr.write_i64(mm_gc_suppress_tls(), 0, 0)
+        Ptr.write_i64(mm_alloc_poll_tls(), 0, 0)
+        stone_ll_lb_cleanup_tls()
+        stone_ll_steward_cleanup_tls()
+        stone_ll_rand_reset_tls()
     }
-
-    let tp = mm_tmp_tls()
-    let tp_data = Ptr.read_ptr(tp, MM_STK_DATA)
-    if !Ptr.is_null(tp_data) {
-        free(tp_data)
-        Ptr.write_ptr(tp, MM_STK_DATA, Ptr.null())
-        Ptr.write_i64(tp, MM_STK_TOP, 0)
-        Ptr.write_i64(tp, MM_STK_CAP, 0)
-    }
-
-    let dt = mm_drop_tls()
-    let dt_data = Ptr.read_ptr(dt, MM_DROP_DATA)
-    if !Ptr.is_null(dt_data) {
-        free(dt_data)
-        Ptr.write_ptr(dt, MM_DROP_DATA, Ptr.null())
-        Ptr.write_i64(dt, MM_DROP_LEN, 0)
-        Ptr.write_i64(dt, MM_DROP_CAP, 0)
-        Ptr.write_i64(dt, MM_DROP_DEPTH, 0)
-    }
-
-    Ptr.write_i64(mm_worker_tls(), 0, 0)
 }
 
 @export fn stone_ll_get_argc() -> i64 {
-    Ptr.read_i64(mm_cli_args(), 0)
+    entrust { Unsafe } {
+        Ptr.read_i64(mm_cli_args(), 0)
+    }
 }
 
 @export fn stone_ll_get_argv() -> ptr {
-    Ptr.read_ptr(mm_cli_args(), 8)
+    entrust { Unsafe } {
+        Ptr.read_ptr(mm_cli_args(), 8)
+    }
 }
 
 @export fn stone_ll_set_no_cycle_gc(disabled: bool) {
-    Ptr.atomic_store_i64(Ptr.add(mm_gc_state(), MM_GC_DISABLED), if disabled { 1 } else { 0 })
+    entrust { Unsafe } {
+        Ptr.atomic_store_i64(Ptr.add(mm_gc_state(), MM_GC_DISABLED), if disabled { 1 } else { 0 })
+    }
 }
 
 // ============================================================================
@@ -836,174 +1043,428 @@ fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
 // ============================================================================
 
 @export fn stone_ll_init(argc: i32, argv: ptr) {
-    let cli = mm_cli_args()
-    Ptr.write_i64(cli, 0, argc as i64)
-    Ptr.write_ptr(cli, 8, argv)
-    let st = mm_gc_state()
-    if Ptr.read_i64(st, MM_GC_INITED) != 0 { return }
-    Ptr.write_i64(st, MM_GC_INITED, 1)
-    if Ptr.read_i64(st, MM_GC_THRESH) == 0 {
-        Ptr.write_i64(st, MM_GC_THRESH, MM_GC_MIN_THRESH)
-    }
-    let ngc = getenv(Ptr.cstr("STONE_NO_CYCLE_GC"))
-    if !Ptr.is_null(ngc) && Ptr.read_u8(ngc, 0) == 49 {
-        Ptr.write_i64(st, MM_GC_DISABLED, 1)
+    entrust { Unsafe } {
+        let cli = mm_cli_args()
+        Ptr.write_i64(cli, 0, argc as i64)
+        Ptr.write_ptr(cli, 8, argv)
+        let st = mm_gc_state()
+        let _ = mm_is_main_thread()
+        if Ptr.read_i64(st, MM_GC_INITED) != 0 { return }
+        Ptr.write_i64(st, MM_GC_INITED, 1)
+        os_ignore_sigpipe()
+        if Ptr.read_i64(st, MM_GC_THRESH) == 0 {
+            Ptr.write_i64(st, MM_GC_THRESH, MM_GC_MIN_THRESH)
+        }
+        let ngc_buf = Ptr.stack_buf(16)
+        let ngc_len = os_getenv_copy(Ptr.cstr("STONE_NO_CYCLE_GC"), ngc_buf, 16)
+        if ngc_len > 0 && Ptr.read_u8(ngc_buf, 0) == 49 {
+            Ptr.write_i64(st, MM_GC_DISABLED, 1)
+        }
     }
 }
 
 @export fn stone_ll_scope_top() -> i64 {
-    Ptr.read_i64(mm_scope_tls(), MM_STK_TOP)
+    entrust { Unsafe } {
+        Ptr.read_i64(mm_scope_tls(), MM_STK_TOP)
+    }
 }
 
 @export fn stone_ll_scope_push(v: ptr) {
-    if Ptr.is_null(v) { return }
-    let st = mm_scope_tls()
-    let top = Ptr.read_i64(st, MM_STK_TOP)
-    let cap = Ptr.read_i64(st, MM_STK_CAP)
-    let mut data = Ptr.read_ptr(st, MM_STK_DATA)
-    if top >= cap {
-        let new_cap = if cap > 0 { cap * 2 } else { MM_STACK_INIT_CAP }
-        data = if Ptr.is_null(data) {
-            rt_alloc(new_cap * 8)
-        } else {
-            rt_realloc(data, new_cap * 8)
+    entrust { Unsafe } {
+        if Ptr.is_null(v) { return }
+        let st = mm_scope_tls()
+        let top = Ptr.read_i64(st, MM_STK_TOP)
+        let cap = Ptr.read_i64(st, MM_STK_CAP)
+        let mut data = Ptr.read_ptr(st, MM_STK_DATA)
+        if top >= cap {
+            let new_cap = if cap > 0 { cap * 2 } else { MM_STACK_INIT_CAP }
+            data = if Ptr.is_null(data) {
+                rt_alloc(new_cap * 8)
+            } else {
+                rt_realloc(data, new_cap * 8)
+            }
+            Ptr.write_ptr(st, MM_STK_DATA, data)
+            Ptr.write_i64(st, MM_STK_CAP, new_cap)
         }
-        Ptr.write_ptr(st, MM_STK_DATA, data)
-        Ptr.write_i64(st, MM_STK_CAP, new_cap)
+        Ptr.write_ptr(data, top * 8, v)
+        Ptr.write_i64(st, MM_STK_TOP, top + 1)
     }
-    Ptr.write_ptr(data, top * 8, v)
-    Ptr.write_i64(st, MM_STK_TOP, top + 1)
 }
 
 @export fn stone_ll_scope_drop(mark: i64) {
-    let m = if mark > 0 { mark } else { 0 }
-    let st = mm_scope_tls()
-    let saved = Ptr.stack_buf(16)
-    while Ptr.read_i64(st, MM_STK_TOP) > m {
-        let ntop = Ptr.read_i64(st, MM_STK_TOP) - 1
-        Ptr.write_i64(st, MM_STK_TOP, ntop)
-        let data = Ptr.read_ptr(st, MM_STK_DATA)
-        let slot = Ptr.read_ptr(data, ntop * 8)
-        if !Ptr.is_null(slot) {
-            rt_val_copy(saved, slot)
-            Ptr.write_i64(slot, 0, 0)
-            Ptr.write_i64(slot, 8, 0)
-            stone_ll_release(saved)
+    entrust { Unsafe } {
+        let m = if mark > 0 { mark } else { 0 }
+        let st = mm_scope_tls()
+        let saved = Ptr.stack_buf(16)
+        while Ptr.read_i64(st, MM_STK_TOP) > m {
+            let ntop = Ptr.read_i64(st, MM_STK_TOP) - 1
+            Ptr.write_i64(st, MM_STK_TOP, ntop)
+            let data = Ptr.read_ptr(st, MM_STK_DATA)
+            let slot = Ptr.read_ptr(data, ntop * 8)
+            if !Ptr.is_null(slot) {
+                rt_val_copy(saved, slot)
+                Ptr.write_i64(slot, 0, 0)
+                Ptr.write_i64(slot, 8, 0)
+                stone_ll_release(saved)
+            }
         }
     }
 }
 
 @export fn stone_ll_tmp_top() -> i64 {
-    Ptr.read_i64(mm_tmp_tls(), MM_STK_TOP)
+    entrust { Unsafe } {
+        Ptr.read_i64(mm_tmp_tls(), MM_STK_TOP)
+    }
 }
 
 @export fn stone_ll_tmp_push(v: ptr) {
-    if Ptr.is_null(v) { return }
-    if rt_val_tag(v) >= SV_STR {
-        mm_tmp_push_obj(rt_val_ptr(v))
+    entrust { Unsafe } {
+        if Ptr.is_null(v) { return }
+        if rt_val_tag(v) >= SV_STR {
+            mm_tmp_push_obj(rt_val_ptr(v))
+        }
     }
 }
 
 @export fn stone_ll_tmp_flush(mark: i64) {
-    let m = if mark > 0 { mark } else { 0 }
-    let st = mm_tmp_tls()
-    while Ptr.read_i64(st, MM_STK_TOP) > m {
-        let ntop = Ptr.read_i64(st, MM_STK_TOP) - 1
-        Ptr.write_i64(st, MM_STK_TOP, ntop)
-        let data = Ptr.read_ptr(st, MM_STK_DATA)
-        let obj = Ptr.read_ptr(data, ntop * 8)
-        mm_release_obj(obj)
+    entrust { Unsafe } {
+        let m = if mark > 0 { mark } else { 0 }
+        let st = mm_tmp_tls()
+        while Ptr.read_i64(st, MM_STK_TOP) > m {
+            let ntop = Ptr.read_i64(st, MM_STK_TOP) - 1
+            Ptr.write_i64(st, MM_STK_TOP, ntop)
+            let data = Ptr.read_ptr(st, MM_STK_DATA)
+            let obj = Ptr.read_ptr(data, ntop * 8)
+            mm_release_obj(obj)
+        }
     }
 }
 
 @export fn stone_ll_gc_maybe() {
-    let st = mm_gc_state()
-    if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) != 0 { return }
-    if Ptr.atomic_load_i64(mm_gc_par_active_ptr()) != 0 { return }
-    if Ptr.read_i64(mm_worker_tls(), 0) != 0 { return }
-    let live = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_BYTES))
-    let mut thresh = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_THRESH))
-    if thresh <= 0 { thresh = MM_GC_MIN_THRESH }
-    if live < thresh { return }
+    entrust { Unsafe } {
+        let st = mm_gc_state()
+        if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) != 0 { return }
+        if Ptr.atomic_load_i64(mm_gc_par_active_ptr()) != 0 { return }
+        if Ptr.read_i64(mm_worker_tls(), 0) != 0 { return }
+        if !mm_is_main_thread() { return }
+        if Ptr.read_i64(mm_gc_suppress_tls(), 0) != 0 { return }
+        let lb0 = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_LEAF_BYTES))
+        let live = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_BYTES)) + (if lb0 > 0 { lb0 } else { 0 })
+        let mut thresh = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_THRESH))
+        if thresh <= 0 { thresh = MM_GC_MIN_THRESH }
+        if live < thresh { return }
 
-    mm_gc_lock()
-    let mut locked_thresh = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_THRESH))
-    if locked_thresh <= 0 { locked_thresh = MM_GC_MIN_THRESH }
-    if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) != 0 ||
-       Ptr.atomic_load_i64(mm_gc_par_active_ptr()) != 0 ||
-       Ptr.read_i64(st, MM_GC_INPROG) != 0 ||
-       Ptr.atomic_load_i64(Ptr.add(st, MM_GC_BYTES)) < locked_thresh {
+        mm_gc_lock()
+        let mut locked_thresh = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_THRESH))
+        if locked_thresh <= 0 { locked_thresh = MM_GC_MIN_THRESH }
+        let lb1 = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_LEAF_BYTES))
+        let locked_live = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_BYTES)) + (if lb1 > 0 { lb1 } else { 0 })
+        if Ptr.atomic_load_i64(Ptr.add(st, MM_GC_DISABLED)) != 0 ||
+           Ptr.atomic_load_i64(mm_gc_par_active_ptr()) != 0 ||
+           Ptr.read_i64(st, MM_GC_INPROG) != 0 ||
+           Ptr.read_i64(st, MM_GC_OBJS) <= 0 ||
+           locked_live < locked_thresh {
+            mm_gc_unlock()
+            return
+        }
+        Ptr.write_i64(st, MM_GC_INPROG, 1)
+
+        // 1. Mark from global roots
+        let rdata = Ptr.read_ptr(st, MM_GC_RDATA)
+        let rlen = Ptr.read_i64(st, MM_GC_RLEN)
+        let mut ri: i64 = 0
+        while ri < rlen {
+            mm_gc_mark_val(Ptr.read_ptr(rdata, ri * 8))
+            ri += 1
+        }
+
+        // 2. Mark from current thread's scope stack
+        let sc = mm_scope_tls()
+        let sc_data = Ptr.read_ptr(sc, MM_STK_DATA)
+        let sc_top = Ptr.read_i64(sc, MM_STK_TOP)
+        let mut si: i64 = 0
+        while si < sc_top {
+            mm_gc_mark_val(Ptr.read_ptr(sc_data, si * 8))
+            si += 1
+        }
+
+        // 3. Mark from current thread's tmp stack
+        let tp = mm_tmp_tls()
+        let tp_data = Ptr.read_ptr(tp, MM_STK_DATA)
+        let tp_top = Ptr.read_i64(tp, MM_STK_TOP)
+        let mut ti: i64 = 0
+        while ti < tp_top {
+            mm_gc_mark_obj(Ptr.read_ptr(tp_data, ti * 8))
+            ti += 1
+        }
+
+        // 4. Mark from active try frames and last_err
+        let try_s = mm_try_tls()
+        mm_gc_mark_val(Ptr.add(try_s, MM_TRY_TLS_LAST))
+        let mut tf = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
+        while !Ptr.is_null(tf) {
+            mm_gc_mark_val(Ptr.add(tf, MM_TRY_ERR))
+            tf = Ptr.read_ptr(tf, MM_TRY_PREV)
+        }
+
+        mm_gc_drain_worklist()
+
+        // 5. Decrement RC on marked children referenced by unmarked cyclic objects
+        let mut obj = Ptr.read_ptr(st, MM_GC_HEAD)
+        while !Ptr.is_null(obj) {
+            let rc = Ptr.atomic_load_i32(Ptr.add(obj, HDR_RC))
+            if Ptr.read_u8(obj, HDR_MARKED) == 0 && !mm_is_immortal_rc(rc) {
+                let kind = Ptr.read_u8(obj, HDR_KIND)
+                if kind == GC_VEC {
+                    let data = Ptr.read_ptr(obj, BUF_DATA)
+                    let len = Ptr.read_i64(obj, BUF_LEN)
+                    if !Ptr.is_null(data) {
+                        let mut i: i64 = 0
+                        while i < len {
+                            mm_gc_dec_marked_child(st, obj, Ptr.add(data, i * VAL_SIZE))
+                            i += 1
+                        }
+                    }
+                } else if kind == GC_MAP {
+                    let items = Ptr.read_ptr(obj, MAP_ITEMS)
+                    let ilen = Ptr.read_i64(obj, MAP_ILEN)
+                    if !Ptr.is_null(items) {
+                        let mut i: i64 = 0
+                        while i < ilen {
+                            let it = Ptr.add(items, i * MITEM_SIZE)
+                            if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                                mm_gc_dec_marked_child(st, obj, Ptr.add(it, MITEM_KEY))
+                                mm_gc_dec_marked_child(st, obj, Ptr.add(it, MITEM_VAL))
+                            }
+                            i += 1
+                        }
+                    }
+                } else if kind == GC_STRUCT {
+                    let fcount = Ptr.read_i64(obj, STRUCT_FCOUNT)
+                    let fields = Ptr.read_ptr(obj, STRUCT_FIELDS)
+                    if !Ptr.is_null(fields) {
+                        let mut i: i64 = 0
+                        while i < fcount {
+                            mm_gc_dec_marked_child(st, obj, Ptr.add(fields, i * VAL_SIZE))
+                            i += 1
+                        }
+                    }
+                } else if kind == GC_ENUM {
+                    let acount = Ptr.read_i64(obj, ENUM_ACOUNT)
+                    let args = Ptr.read_ptr(obj, ENUM_ARGS)
+                    if !Ptr.is_null(args) {
+                        let mut i: i64 = 0
+                        while i < acount {
+                            mm_gc_dec_marked_child(st, obj, Ptr.add(args, i * VAL_SIZE))
+                            i += 1
+                        }
+                    }
+                } else if kind == GC_CLOSURE {
+                    let elen = Ptr.read_i64(obj, CL_ENV_LEN)
+                    let env = Ptr.read_ptr(obj, CL_ENV)
+                    if !Ptr.is_null(env) {
+                        let mut i: i64 = 0
+                        while i < elen {
+                            mm_gc_dec_marked_child(st, obj, Ptr.add(env, i * VAL_SIZE))
+                            i += 1
+                        }
+                    }
+                } else if kind == GC_TUPLE {
+                    let len = Ptr.read_i64(obj, TUP_LEN)
+                    let items = Ptr.read_ptr(obj, TUP_ITEMS)
+                    if !Ptr.is_null(items) {
+                        let mut i: i64 = 0
+                        while i < len {
+                            mm_gc_dec_marked_child(st, obj, Ptr.add(items, i * VAL_SIZE))
+                            i += 1
+                        }
+                    }
+                }
+            }
+            obj = Ptr.read_ptr(obj, HDR_NEXT)
+        }
+
+        // 6. Sweep unmarked linked objects
+        let mut surviving_bytes: i64 = 0
+        let mut surviving_objs: i64 = 0
+        let mut cur = Ptr.read_ptr(st, MM_GC_HEAD)
+        while !Ptr.is_null(cur) {
+            let next = Ptr.read_ptr(cur, HDR_NEXT)
+            let rc = Ptr.atomic_load_i32(Ptr.add(cur, HDR_RC))
+            if Ptr.read_u8(cur, HDR_MARKED) != 0 || mm_is_immortal_rc(rc) {
+                Ptr.write_u8(cur, HDR_MARKED, 0)
+                surviving_bytes += Ptr.read_i64(cur, HDR_BYTES)
+                surviving_objs += 1
+            } else {
+                mm_unlink_locked(st, cur)
+                mm_free_obj_shallow(cur)
+            }
+            cur = next
+        }
+        // Clear HDR_MARKED on all marked unlinked objects so subsequent GC cycles traverse them!
+        let ul = mm_gc_unlinked()
+        let ulen = Ptr.read_i64(ul, MM_STK_TOP)
+        let udata = Ptr.read_ptr(ul, MM_STK_DATA)
+        if !Ptr.is_null(udata) {
+            let mut ui: i64 = 0
+            while ui < ulen {
+                let uobj = Ptr.read_ptr(udata, ui * 8)
+                if !Ptr.is_null(uobj) {
+                    Ptr.write_u8(uobj, HDR_MARKED, 0)
+                }
+                ui += 1
+            }
+        }
+        Ptr.write_i64(ul, MM_STK_TOP, 0)
+        Ptr.atomic_store_i64(Ptr.add(st, MM_GC_BYTES), surviving_bytes)
+        Ptr.write_i64(st, MM_GC_OBJS, surviving_objs)
+
+        // Detach deferred leaf-release list (populated during step 5) before releasing GC lock
+        let wl = mm_gc_wl()
+        let def_len = Ptr.read_i64(wl, MM_STK_TOP)
+        let mut def_data = Ptr.null()
+        if def_len > 0 {
+            def_data = Ptr.read_ptr(wl, MM_STK_DATA)
+            Ptr.write_ptr(wl, MM_STK_DATA, Ptr.null())
+            Ptr.write_i64(wl, MM_STK_TOP, 0)
+            Ptr.write_i64(wl, MM_STK_CAP, 0)
+        }
+
+        Ptr.write_i64(st, MM_GC_INPROG, 0)
         mm_gc_unlock()
-        return
+
+        // Deterministically release leaf children owned by swept cyclic containers
+        if def_len > 0 && !Ptr.is_null(def_data) {
+            let mut di: i64 = 0
+            while di < def_len {
+                mm_release_obj(Ptr.read_ptr(def_data, di * 8))
+                di += 1
+            }
+            free(def_data)
+        }
+
+        let rem_leaf = Ptr.atomic_load_i64(Ptr.add(st, MM_GC_LEAF_BYTES))
+        let total_surv = surviving_bytes + (if rem_leaf > 0 { rem_leaf } else { 0 })
+        let doubled = if total_surv > 4611686018427387903 { 9223372036854775807 } else { total_surv * 2 }
+        let next_thresh = if doubled > MM_GC_MIN_THRESH { doubled } else { MM_GC_MIN_THRESH }
+        Ptr.atomic_store_i64(Ptr.add(st, MM_GC_THRESH), next_thresh)
     }
-    Ptr.write_i64(st, MM_GC_INPROG, 1)
+}
 
-    // 1. Mark from global roots
-    let rdata = Ptr.read_ptr(st, MM_GC_RDATA)
-    let rlen = Ptr.read_i64(st, MM_GC_RLEN)
-    let mut ri: i64 = 0
-    while ri < rlen {
-        mm_gc_mark_val(Ptr.read_ptr(rdata, ri * 8))
-        ri += 1
+@export fn stone_ll_gc_add_global_root(slot: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(slot) { return }
+        mm_gc_lock()
+        let st = mm_gc_state()
+        let len = Ptr.read_i64(st, MM_GC_RLEN)
+        let cap = Ptr.read_i64(st, MM_GC_RCAP)
+        let mut data = Ptr.read_ptr(st, MM_GC_RDATA)
+        if len >= cap {
+            let new_cap = if cap > 0 { cap * 2 } else { 64 }
+            data = if Ptr.is_null(data) {
+                rt_alloc(new_cap * 8)
+            } else {
+                rt_realloc(data, new_cap * 8)
+            }
+            Ptr.write_ptr(st, MM_GC_RDATA, data)
+            Ptr.write_i64(st, MM_GC_RCAP, new_cap)
+        }
+        Ptr.write_ptr(data, len * 8, slot)
+        Ptr.write_i64(st, MM_GC_RLEN, len + 1)
+        mm_gc_unlock()
     }
+}
 
-    // 2. Mark from current thread's scope stack
-    let sc = mm_scope_tls()
-    let sc_data = Ptr.read_ptr(sc, MM_STK_DATA)
-    let sc_top = Ptr.read_i64(sc, MM_STK_TOP)
-    let mut si: i64 = 0
-    while si < sc_top {
-        mm_gc_mark_val(Ptr.read_ptr(sc_data, si * 8))
-        si += 1
-    }
+@export fn stone_ll_make_immortal(v: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(v) { return }
+        if rt_val_tag(v) < SV_STR { return }
+        let root = rt_val_ptr(v)
+        if Ptr.is_null(root) { return }
 
-    // 3. Mark from current thread's tmp stack
-    let tp = mm_tmp_tls()
-    let tp_data = Ptr.read_ptr(tp, MM_STK_DATA)
-    let tp_top = Ptr.read_i64(tp, MM_STK_TOP)
-    let mut ti: i64 = 0
-    while ti < tp_top {
-        mm_gc_mark_obj(Ptr.read_ptr(tp_data, ti * 8))
-        ti += 1
-    }
+        let sbuf = Ptr.stack_buf(512) // 64 pointers on stack
+        let mut stk = sbuf
+        let mut cap: i64 = 64
+        let mut sp: i64 = 0
+        Ptr.write_ptr(stk, 0, root)
+        sp = 1
 
-    // 4. Mark from active try frames and last_err
-    let try_s = mm_try_tls()
-    mm_gc_mark_val(Ptr.add(try_s, MM_TRY_TLS_LAST))
-    let mut tf = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
-    while !Ptr.is_null(tf) {
-        mm_gc_mark_val(Ptr.add(tf, MM_TRY_ERR))
-        tf = Ptr.read_ptr(tf, MM_TRY_PREV)
-    }
-
-    mm_gc_drain_worklist()
-
-    // 5. Decrement RC on marked children referenced by unmarked cyclic objects
-    let mut obj = Ptr.read_ptr(st, MM_GC_HEAD)
-    while !Ptr.is_null(obj) {
-        let rc = Ptr.atomic_load_i32(Ptr.add(obj, HDR_RC))
-        if Ptr.read_u8(obj, HDR_MARKED) == 0 && !mm_is_immortal_rc(rc) {
+        while sp > 0 {
+            sp -= 1
+            let obj = Ptr.read_ptr(stk, sp * 8)
+            if Ptr.is_null(obj) { continue }
+            let rc_ptr = Ptr.add(obj, HDR_RC)
+            let rc = Ptr.atomic_load_i32(rc_ptr)
+            if mm_is_immortal_rc(rc) { continue }
+            Ptr.atomic_store_i32(rc_ptr, -1)
+            mm_obj_unlink(obj)
             let kind = Ptr.read_u8(obj, HDR_KIND)
+            if mm_is_leaf_kind(kind) {
+                let lb = Ptr.read_i64(obj, HDR_BYTES)
+                if lb > 0 {
+                    let _ = Ptr.atomic_add_i64(Ptr.add(mm_gc_state(), MM_GC_LEAF_BYTES), 0 - lb)
+                    Ptr.write_i64(obj, HDR_BYTES, 0)
+                }
+            }
             if kind == GC_VEC {
                 let data = Ptr.read_ptr(obj, BUF_DATA)
                 let len = Ptr.read_i64(obj, BUF_LEN)
-                if !Ptr.is_null(data) {
+                if !Ptr.is_null(data) && len > 0 {
+                    if sp + len > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + len { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * 8)
+                        Ptr.memcpy(nstk, stk, sp * 8)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
                     let mut i: i64 = 0
                     while i < len {
-                        mm_gc_dec_marked_child(Ptr.add(data, i * VAL_SIZE))
+                        let elem = Ptr.add(data, i * VAL_SIZE)
+                        if rt_val_tag(elem) >= SV_STR {
+                            let cp = rt_val_ptr(elem)
+                            if !Ptr.is_null(cp) {
+                                Ptr.write_ptr(stk, sp * 8, cp)
+                                sp += 1
+                            }
+                        }
                         i += 1
                     }
                 }
             } else if kind == GC_MAP {
                 let items = Ptr.read_ptr(obj, MAP_ITEMS)
                 let ilen = Ptr.read_i64(obj, MAP_ILEN)
-                if !Ptr.is_null(items) {
+                if !Ptr.is_null(items) && ilen > 0 {
+                    if sp + ilen * 2 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + ilen * 2 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * 8)
+                        Ptr.memcpy(nstk, stk, sp * 8)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
                     let mut i: i64 = 0
                     while i < ilen {
                         let it = Ptr.add(items, i * MITEM_SIZE)
                         if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
-                            mm_gc_dec_marked_child(Ptr.add(it, MITEM_KEY))
-                            mm_gc_dec_marked_child(Ptr.add(it, MITEM_VAL))
+                            let kp = Ptr.add(it, MITEM_KEY)
+                            if rt_val_tag(kp) >= SV_STR {
+                                let ck = rt_val_ptr(kp)
+                                if !Ptr.is_null(ck) {
+                                    Ptr.write_ptr(stk, sp * 8, ck)
+                                    sp += 1
+                                }
+                            }
+                            let vp = Ptr.add(it, MITEM_VAL)
+                            if rt_val_tag(vp) >= SV_STR {
+                                let cv = rt_val_ptr(vp)
+                                if !Ptr.is_null(cv) {
+                                    Ptr.write_ptr(stk, sp * 8, cv)
+                                    sp += 1
+                                }
+                            }
                         }
                         i += 1
                     }
@@ -1011,919 +1472,925 @@ fn mm_alloc_empty_vec(out: ptr, len: i64) -> ptr {
             } else if kind == GC_STRUCT {
                 let fcount = Ptr.read_i64(obj, STRUCT_FCOUNT)
                 let fields = Ptr.read_ptr(obj, STRUCT_FIELDS)
-                if !Ptr.is_null(fields) {
+                if !Ptr.is_null(fields) && fcount > 0 {
+                    if sp + fcount > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + fcount { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * 8)
+                        Ptr.memcpy(nstk, stk, sp * 8)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
                     let mut i: i64 = 0
                     while i < fcount {
-                        mm_gc_dec_marked_child(Ptr.add(fields, i * VAL_SIZE))
+                        let fp = Ptr.add(fields, i * VAL_SIZE)
+                        if rt_val_tag(fp) >= SV_STR {
+                            let cf = rt_val_ptr(fp)
+                            if !Ptr.is_null(cf) {
+                                Ptr.write_ptr(stk, sp * 8, cf)
+                                sp += 1
+                            }
+                        }
                         i += 1
                     }
                 }
             } else if kind == GC_ENUM {
                 let acount = Ptr.read_i64(obj, ENUM_ACOUNT)
                 let args = Ptr.read_ptr(obj, ENUM_ARGS)
-                if !Ptr.is_null(args) {
+                if !Ptr.is_null(args) && acount > 0 {
+                    if sp + acount > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + acount { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * 8)
+                        Ptr.memcpy(nstk, stk, sp * 8)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
                     let mut i: i64 = 0
                     while i < acount {
-                        mm_gc_dec_marked_child(Ptr.add(args, i * VAL_SIZE))
+                        let ap = Ptr.add(args, i * VAL_SIZE)
+                        if rt_val_tag(ap) >= SV_STR {
+                            let ca = rt_val_ptr(ap)
+                            if !Ptr.is_null(ca) {
+                                Ptr.write_ptr(stk, sp * 8, ca)
+                                sp += 1
+                            }
+                        }
                         i += 1
                     }
                 }
             } else if kind == GC_CLOSURE {
                 let elen = Ptr.read_i64(obj, CL_ENV_LEN)
                 let env = Ptr.read_ptr(obj, CL_ENV)
-                if !Ptr.is_null(env) {
+                if !Ptr.is_null(env) && elen > 0 {
+                    if sp + elen > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + elen { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * 8)
+                        Ptr.memcpy(nstk, stk, sp * 8)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
                     let mut i: i64 = 0
                     while i < elen {
-                        mm_gc_dec_marked_child(Ptr.add(env, i * VAL_SIZE))
+                        let ep = Ptr.add(env, i * VAL_SIZE)
+                        if rt_val_tag(ep) >= SV_STR {
+                            let ce = rt_val_ptr(ep)
+                            if !Ptr.is_null(ce) {
+                                Ptr.write_ptr(stk, sp * 8, ce)
+                                sp += 1
+                            }
+                        }
                         i += 1
                     }
                 }
             } else if kind == GC_TUPLE {
                 let len = Ptr.read_i64(obj, TUP_LEN)
                 let items = Ptr.read_ptr(obj, TUP_ITEMS)
-                if !Ptr.is_null(items) {
+                if !Ptr.is_null(items) && len > 0 {
+                    if sp + len > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + len { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * 8)
+                        Ptr.memcpy(nstk, stk, sp * 8)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
                     let mut i: i64 = 0
                     while i < len {
-                        mm_gc_dec_marked_child(Ptr.add(items, i * VAL_SIZE))
+                        let tp = Ptr.add(items, i * VAL_SIZE)
+                        if rt_val_tag(tp) >= SV_STR {
+                            let ct = rt_val_ptr(tp)
+                            if !Ptr.is_null(ct) {
+                                Ptr.write_ptr(stk, sp * 8, ct)
+                                sp += 1
+                            }
+                        }
                         i += 1
                     }
                 }
             }
         }
-        obj = Ptr.read_ptr(obj, HDR_NEXT)
-    }
 
-    // 6. Sweep unmarked linked objects
-    let mut surviving_bytes: i64 = 0
-    let mut surviving_objs: i64 = 0
-    let mut cur = Ptr.read_ptr(st, MM_GC_HEAD)
-    while !Ptr.is_null(cur) {
-        let next = Ptr.read_ptr(cur, HDR_NEXT)
-        let rc = Ptr.atomic_load_i32(Ptr.add(cur, HDR_RC))
-        if Ptr.read_u8(cur, HDR_MARKED) != 0 || mm_is_immortal_rc(rc) {
-            Ptr.write_u8(cur, HDR_MARKED, 0)
-            surviving_bytes += Ptr.read_i64(cur, HDR_BYTES)
-            surviving_objs += 1
-        } else {
-            mm_unlink_locked(st, cur)
-            mm_free_obj_shallow(cur)
+        if stk != sbuf {
+            free(stk)
         }
-        cur = next
-    }
-    // Clear HDR_MARKED on all marked unlinked objects so subsequent GC cycles traverse them!
-    let ul = mm_gc_unlinked()
-    let ulen = Ptr.read_i64(ul, MM_STK_TOP)
-    let udata = Ptr.read_ptr(ul, MM_STK_DATA)
-    if !Ptr.is_null(udata) {
-        let mut ui: i64 = 0
-        while ui < ulen {
-            let uobj = Ptr.read_ptr(udata, ui * 8)
-            if !Ptr.is_null(uobj) {
-                Ptr.write_u8(uobj, HDR_MARKED, 0)
-            }
-            ui += 1
-        }
-    }
-    Ptr.write_i64(ul, MM_STK_TOP, 0)
-    Ptr.atomic_store_i64(Ptr.add(st, MM_GC_BYTES), surviving_bytes)
-    Ptr.write_i64(st, MM_GC_OBJS, surviving_objs)
-    let doubled = if surviving_bytes > 4611686018427387903 { 9223372036854775807 } else { surviving_bytes * 2 }
-    let next_thresh = if doubled > MM_GC_MIN_THRESH { doubled } else { MM_GC_MIN_THRESH }
-    Ptr.atomic_store_i64(Ptr.add(st, MM_GC_THRESH), next_thresh)
-    Ptr.write_i64(st, MM_GC_INPROG, 0)
-    mm_gc_unlock()
-}
-
-@export fn stone_ll_gc_add_global_root(slot: ptr) {
-    if Ptr.is_null(slot) { return }
-    mm_gc_lock()
-    let st = mm_gc_state()
-    let len = Ptr.read_i64(st, MM_GC_RLEN)
-    let cap = Ptr.read_i64(st, MM_GC_RCAP)
-    let mut data = Ptr.read_ptr(st, MM_GC_RDATA)
-    if len >= cap {
-        let new_cap = if cap > 0 { cap * 2 } else { 64 }
-        data = if Ptr.is_null(data) {
-            rt_alloc(new_cap * 8)
-        } else {
-            rt_realloc(data, new_cap * 8)
-        }
-        Ptr.write_ptr(st, MM_GC_RDATA, data)
-        Ptr.write_i64(st, MM_GC_RCAP, new_cap)
-    }
-    Ptr.write_ptr(data, len * 8, slot)
-    Ptr.write_i64(st, MM_GC_RLEN, len + 1)
-    mm_gc_unlock()
-}
-
-@export fn stone_ll_make_immortal(v: ptr) {
-    if Ptr.is_null(v) { return }
-    if rt_val_tag(v) < SV_STR { return }
-    let root = rt_val_ptr(v)
-    if Ptr.is_null(root) { return }
-
-    let sbuf = Ptr.stack_buf(512) // 64 pointers on stack
-    let mut stk = sbuf
-    let mut cap: i64 = 64
-    let mut sp: i64 = 0
-    Ptr.write_ptr(stk, 0, root)
-    sp = 1
-
-    while sp > 0 {
-        sp -= 1
-        let obj = Ptr.read_ptr(stk, sp * 8)
-        if Ptr.is_null(obj) { continue }
-        let rc_ptr = Ptr.add(obj, HDR_RC)
-        let rc = Ptr.atomic_load_i32(rc_ptr)
-        if mm_is_immortal_rc(rc) { continue }
-        Ptr.atomic_store_i32(rc_ptr, -1)
-        mm_obj_unlink(obj)
-
-        let kind = Ptr.read_u8(obj, HDR_KIND)
-        if kind == GC_VEC {
-            let data = Ptr.read_ptr(obj, BUF_DATA)
-            let len = Ptr.read_i64(obj, BUF_LEN)
-            if !Ptr.is_null(data) && len > 0 {
-                if sp + len > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + len { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * 8)
-                    Ptr.memcpy(nstk, stk, sp * 8)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i: i64 = 0
-                while i < len {
-                    let elem = Ptr.add(data, i * VAL_SIZE)
-                    if rt_val_tag(elem) >= SV_STR {
-                        let cp = rt_val_ptr(elem)
-                        if !Ptr.is_null(cp) {
-                            Ptr.write_ptr(stk, sp * 8, cp)
-                            sp += 1
-                        }
-                    }
-                    i += 1
-                }
-            }
-        } else if kind == GC_MAP {
-            let items = Ptr.read_ptr(obj, MAP_ITEMS)
-            let ilen = Ptr.read_i64(obj, MAP_ILEN)
-            if !Ptr.is_null(items) && ilen > 0 {
-                if sp + ilen * 2 > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + ilen * 2 { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * 8)
-                    Ptr.memcpy(nstk, stk, sp * 8)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i: i64 = 0
-                while i < ilen {
-                    let it = Ptr.add(items, i * MITEM_SIZE)
-                    if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
-                        let kp = Ptr.add(it, MITEM_KEY)
-                        if rt_val_tag(kp) >= SV_STR {
-                            let ck = rt_val_ptr(kp)
-                            if !Ptr.is_null(ck) {
-                                Ptr.write_ptr(stk, sp * 8, ck)
-                                sp += 1
-                            }
-                        }
-                        let vp = Ptr.add(it, MITEM_VAL)
-                        if rt_val_tag(vp) >= SV_STR {
-                            let cv = rt_val_ptr(vp)
-                            if !Ptr.is_null(cv) {
-                                Ptr.write_ptr(stk, sp * 8, cv)
-                                sp += 1
-                            }
-                        }
-                    }
-                    i += 1
-                }
-            }
-        } else if kind == GC_STRUCT {
-            let fcount = Ptr.read_i64(obj, STRUCT_FCOUNT)
-            let fields = Ptr.read_ptr(obj, STRUCT_FIELDS)
-            if !Ptr.is_null(fields) && fcount > 0 {
-                if sp + fcount > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + fcount { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * 8)
-                    Ptr.memcpy(nstk, stk, sp * 8)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i: i64 = 0
-                while i < fcount {
-                    let fp = Ptr.add(fields, i * VAL_SIZE)
-                    if rt_val_tag(fp) >= SV_STR {
-                        let cf = rt_val_ptr(fp)
-                        if !Ptr.is_null(cf) {
-                            Ptr.write_ptr(stk, sp * 8, cf)
-                            sp += 1
-                        }
-                    }
-                    i += 1
-                }
-            }
-        } else if kind == GC_ENUM {
-            let acount = Ptr.read_i64(obj, ENUM_ACOUNT)
-            let args = Ptr.read_ptr(obj, ENUM_ARGS)
-            if !Ptr.is_null(args) && acount > 0 {
-                if sp + acount > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + acount { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * 8)
-                    Ptr.memcpy(nstk, stk, sp * 8)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i: i64 = 0
-                while i < acount {
-                    let ap = Ptr.add(args, i * VAL_SIZE)
-                    if rt_val_tag(ap) >= SV_STR {
-                        let ca = rt_val_ptr(ap)
-                        if !Ptr.is_null(ca) {
-                            Ptr.write_ptr(stk, sp * 8, ca)
-                            sp += 1
-                        }
-                    }
-                    i += 1
-                }
-            }
-        } else if kind == GC_CLOSURE {
-            let elen = Ptr.read_i64(obj, CL_ENV_LEN)
-            let env = Ptr.read_ptr(obj, CL_ENV)
-            if !Ptr.is_null(env) && elen > 0 {
-                if sp + elen > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + elen { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * 8)
-                    Ptr.memcpy(nstk, stk, sp * 8)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i: i64 = 0
-                while i < elen {
-                    let ep = Ptr.add(env, i * VAL_SIZE)
-                    if rt_val_tag(ep) >= SV_STR {
-                        let ce = rt_val_ptr(ep)
-                        if !Ptr.is_null(ce) {
-                            Ptr.write_ptr(stk, sp * 8, ce)
-                            sp += 1
-                        }
-                    }
-                    i += 1
-                }
-            }
-        } else if kind == GC_TUPLE {
-            let len = Ptr.read_i64(obj, TUP_LEN)
-            let items = Ptr.read_ptr(obj, TUP_ITEMS)
-            if !Ptr.is_null(items) && len > 0 {
-                if sp + len > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + len { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * 8)
-                    Ptr.memcpy(nstk, stk, sp * 8)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i: i64 = 0
-                while i < len {
-                    let tp = Ptr.add(items, i * VAL_SIZE)
-                    if rt_val_tag(tp) >= SV_STR {
-                        let ct = rt_val_ptr(tp)
-                        if !Ptr.is_null(ct) {
-                            Ptr.write_ptr(stk, sp * 8, ct)
-                            sp += 1
-                        }
-                    }
-                    i += 1
-                }
-            }
-        }
-    }
-
-    if stk != sbuf {
-        free(stk)
     }
 }
 
 @export fn stone_ll_retain(v: ptr) {
-    if Ptr.is_null(v) { return }
-    if rt_val_tag(v) >= SV_STR {
-        mm_retain_obj(rt_val_ptr(v))
+    entrust { Unsafe } {
+        if Ptr.is_null(v) { return }
+        if rt_val_tag(v) >= SV_STR {
+            mm_retain_obj(rt_val_ptr(v))
+        }
     }
 }
 
 @export fn stone_ll_release(v: ptr) {
-    if Ptr.is_null(v) { return }
-    if rt_val_tag(v) >= SV_STR {
-        mm_release_obj(rt_val_ptr(v))
+    entrust { Unsafe } {
+        if Ptr.is_null(v) { return }
+        if rt_val_tag(v) >= SV_STR {
+            mm_release_obj(rt_val_ptr(v))
+        }
     }
 }
 
 @export fn stone_ll_assign(dst: ptr, src: ptr) {
-    if Ptr.is_null(dst) || Ptr.is_null(src) { return }
-    let old = Ptr.stack_buf(16)
-    stone_ll_retain(src)
-    rt_val_copy(old, dst)
-    rt_val_copy(dst, src)
-    stone_ll_release(old)
+    entrust { Unsafe } {
+        if Ptr.is_null(dst) || Ptr.is_null(src) { return }
+        let old = Ptr.stack_buf(16)
+        stone_ll_retain(src)
+        rt_val_copy(old, dst)
+        rt_val_copy(dst, src)
+        stone_ll_release(old)
+    }
+}
+
+@export fn stone_ll_assign_move(dst: ptr, src: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(dst) || Ptr.is_null(src) || dst == src { return }
+        let tag = rt_val_tag(src)
+        if tag >= SV_STR {
+            let obj = rt_val_ptr(src)
+            if !Ptr.is_null(obj) {
+                let st = mm_tmp_tls()
+                let top = Ptr.read_i64(st, MM_STK_TOP)
+                if top > 0 {
+                    let data = Ptr.read_ptr(st, MM_STK_DATA)
+                    if !Ptr.is_null(data) && Ptr.read_ptr(data, (top - 1) * 8) == obj {
+                        // Perceus O(1) ownership steal from TLS tmp stack
+                        Ptr.write_i64(st, MM_STK_TOP, top - 1)
+                        let old_tag = rt_val_tag(dst)
+                        let old_obj = if old_tag >= SV_STR { rt_val_ptr(dst) } else { Ptr.null() }
+                        rt_val_copy(dst, src)
+                        if old_tag >= SV_STR {
+                            mm_release_obj(old_obj)
+                        }
+                        return
+                    }
+                }
+            }
+            stone_ll_assign(dst, src)
+            return
+        }
+        let old_tag = rt_val_tag(dst)
+        let old_obj = if old_tag >= SV_STR { rt_val_ptr(dst) } else { Ptr.null() }
+        rt_val_copy(dst, src)
+        if old_tag >= SV_STR {
+            mm_release_obj(old_obj)
+        }
+    }
+}
+
+@export fn stone_ll_bind_move(dst: ptr, src: ptr) {
+    stone_ll_assign_move(dst, src)
+    stone_ll_scope_push(dst)
 }
 
 @export fn stone_ll_clone(out: ptr, v: ptr) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(v) {
-        rt_val_set_i64(out, SV_UNIT, 0)
-        return
-    }
-    let rtag = rt_val_tag(v)
-    if rtag < SV_STR {
-        rt_val_copy(out, v)
-        return
-    }
-    if rtag == SV_CLOSURE {
-        rt_val_copy(out, v)
-        stone_ll_retain(out)
-        stone_ll_tmp_push(out)
-        return
-    }
-    if rtag == SV_RANGE {
-        mm_clone_range(out, rt_val_ptr(v))
-        return
-    }
-    if rtag == SV_STR {
-        let s = rt_val_ptr(v)
-        if Ptr.is_null(s) {
-            stone_ll_str_new(out, Ptr.cstr(""), 0)
-        } else {
-            stone_ll_str_new(out, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(v) {
+            rt_val_set_i64(out, SV_UNIT, 0)
+            return
         }
-        return
-    }
-    if rtag == SV_BYTES {
-        mm_clone_bytes(out, rt_val_ptr(v))
-        return
-    }
-    if rtag == SV_I64VEC {
-        mm_clone_i64vec(out, rt_val_ptr(v))
-        return
-    }
-    if rtag == SV_F64VEC {
-        mm_clone_f64vec(out, rt_val_ptr(v))
-        return
-    }
-    if rtag == SV_PODVEC {
-        mm_clone_podvec(out, rt_val_ptr(v))
-        return
-    }
-
-    // Iterative worklist deep-clone for recursive containers (Vec, Tuple, Struct, Enum, Map, Set)
-    let sbuf = Ptr.stack_buf(4096) // 64 tasks * 64 bytes
-    let root_out = Ptr.stack_buf(16)
-    let cloned = Ptr.stack_buf(16)
-    let task_cur = Ptr.stack_buf(64)
-    let prev_tmp = Ptr.stack_buf(16)
-    rt_val_set_i64(root_out, SV_UNIT, 0)
-
-    let mut stk = sbuf
-    let mut cap: i64 = 64
-    let mut sp: i64 = 1
-
-    Ptr.write_i64(stk, MM_CT_KIND, 0)
-    rt_val_copy(Ptr.add(stk, MM_CT_SRC), v)
-    Ptr.write_ptr(stk, MM_CT_DST, root_out)
-    rt_val_set_i64(Ptr.add(stk, MM_CT_TARGET), SV_UNIT, 0)
-    Ptr.write_ptr(stk, MM_CT_KVBUF, Ptr.null())
-    Ptr.write_i64(stk, MM_CT_KVLEN, 0)
-
-    while sp > 0 {
-        sp -= 1
-        Ptr.memcpy(task_cur, Ptr.add(stk, sp * MM_CT_SIZE), MM_CT_SIZE)
-        let kind = Ptr.read_i64(task_cur, MM_CT_KIND)
-        if kind == 1 {
-            let kv_buf = Ptr.read_ptr(task_cur, MM_CT_KVBUF)
-            let kv_len = Ptr.read_i64(task_cur, MM_CT_KVLEN)
-            let tgt = Ptr.add(task_cur, MM_CT_TARGET)
-            let ttag = rt_val_tag(tgt)
-            let tp = stone_ll_tmp_top()
-            if ttag == SV_MAP {
-                let mut i: i64 = 0
-                while i + 1 < kv_len {
-                    rt_val_set_i64(prev_tmp, SV_UNIT, 0)
-                    stone_ll_map_insert(prev_tmp, tgt, Ptr.add(kv_buf, i * VAL_SIZE), Ptr.add(kv_buf, (i + 1) * VAL_SIZE))
-                    i += 2
-                }
-            } else if ttag == SV_SET {
-                let mut i: i64 = 0
-                while i < kv_len {
-                    let _ = stone_ll_set_insert(tgt, Ptr.add(kv_buf, i * VAL_SIZE))
-                    i += 1
-                }
-            }
-            stone_ll_tmp_flush(tp)
-            if !Ptr.is_null(kv_buf) {
-                let mut i: i64 = 0
-                while i < kv_len {
-                    stone_ll_release(Ptr.add(kv_buf, i * VAL_SIZE))
-                    i += 1
-                }
-                free(kv_buf)
-            }
-            continue
+        let rtag = rt_val_tag(v)
+        if rtag < SV_STR {
+            rt_val_copy(out, v)
+            return
         }
-
-        let src_ptr = Ptr.add(task_cur, MM_CT_SRC)
-        let dst_slot = Ptr.read_ptr(task_cur, MM_CT_DST)
-        let is_root = dst_slot == root_out
-        let tp = stone_ll_tmp_top()
-        let tag = rt_val_tag(src_ptr)
-        rt_val_copy(cloned, src_ptr)
-
-        if tag == SV_STR {
-            let s = rt_val_ptr(src_ptr)
+        if rtag == SV_CLOSURE {
+            rt_val_copy(out, v)
+            stone_ll_retain(out)
+            stone_ll_tmp_push(out)
+            return
+        }
+        if rtag == SV_RANGE {
+            mm_clone_range(out, rt_val_ptr(v))
+            return
+        }
+        if rtag == SV_STR {
+            let s = rt_val_ptr(v)
             if Ptr.is_null(s) {
-                stone_ll_str_new(cloned, Ptr.cstr(""), 0)
+                stone_ll_str_new(out, Ptr.cstr(""), 0)
             } else {
-                stone_ll_str_new(cloned, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
+                stone_ll_str_new(out, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
             }
-        } else if tag == SV_BYTES {
-            mm_clone_bytes(cloned, rt_val_ptr(src_ptr))
-        } else if tag == SV_I64VEC {
-            mm_clone_i64vec(cloned, rt_val_ptr(src_ptr))
-        } else if tag == SV_F64VEC {
-            mm_clone_f64vec(cloned, rt_val_ptr(src_ptr))
-        } else if tag == SV_PODVEC {
-            mm_clone_podvec(cloned, rt_val_ptr(src_ptr))
-        } else if tag == SV_RANGE {
-            mm_clone_range(cloned, rt_val_ptr(src_ptr))
-        } else if tag == SV_CLOSURE {
-            stone_ll_retain(cloned)
-            stone_ll_tmp_push(cloned)
-        } else if tag == SV_VEC {
-            let sv = rt_val_ptr(src_ptr)
-            let slen = if Ptr.is_null(sv) { 0 } else { Ptr.read_i64(sv, BUF_LEN) }
-            let ddata = mm_alloc_empty_vec(cloned, slen)
-            if slen > 0 && !Ptr.is_null(sv) {
-                let sdata = Ptr.read_ptr(sv, BUF_DATA)
-                if sp + slen > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + slen { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * MM_CT_SIZE)
-                    Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i = slen
-                while i > 0 {
-                    let idx = i - 1
-                    let slot = Ptr.add(stk, sp * MM_CT_SIZE)
-                    Ptr.write_i64(slot, MM_CT_KIND, 0)
-                    rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sdata, idx * VAL_SIZE))
-                    Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(ddata, idx * VAL_SIZE))
-                    rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
-                    Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
-                    Ptr.write_i64(slot, MM_CT_KVLEN, 0)
-                    sp += 1
-                    i -= 1
-                }
-            }
-        } else if tag == SV_TUPLE {
-            let stp = rt_val_ptr(src_ptr)
-            let slen = if Ptr.is_null(stp) { 0 } else { Ptr.read_i64(stp, TUP_LEN) }
-            stone_ll_tuple_new(cloned, Ptr.null(), slen)
-            let dtp = rt_val_ptr(cloned)
-            if slen > 0 && !Ptr.is_null(stp) {
-                let sitems = Ptr.read_ptr(stp, TUP_ITEMS)
-                let ditems = Ptr.read_ptr(dtp, TUP_ITEMS)
-                if sp + slen > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + slen { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * MM_CT_SIZE)
-                    Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i = slen
-                while i > 0 {
-                    let idx = i - 1
-                    let slot = Ptr.add(stk, sp * MM_CT_SIZE)
-                    Ptr.write_i64(slot, MM_CT_KIND, 0)
-                    rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sitems, idx * VAL_SIZE))
-                    Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(ditems, idx * VAL_SIZE))
-                    rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
-                    Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
-                    Ptr.write_i64(slot, MM_CT_KVLEN, 0)
-                    sp += 1
-                    i -= 1
-                }
-            }
-        } else if tag == SV_STRUCT {
-            let sst = rt_val_ptr(src_ptr)
-            let fcount = if Ptr.is_null(sst) { 0 } else { Ptr.read_i64(sst, STRUCT_FCOUNT) }
-            let tname = if Ptr.is_null(sst) { Ptr.cstr("Struct") } else { Ptr.read_ptr(sst, STRUCT_TNAME) }
-            let fnames = if Ptr.is_null(sst) { Ptr.null() } else { Ptr.read_ptr(sst, STRUCT_FNAMES) }
-            stone_ll_struct_new(cloned, tname, fnames, Ptr.null(), fcount)
-            let dst_obj = rt_val_ptr(cloned)
-            if fcount > 0 && !Ptr.is_null(sst) {
-                let sfields = Ptr.read_ptr(sst, STRUCT_FIELDS)
-                let dfields = Ptr.read_ptr(dst_obj, STRUCT_FIELDS)
-                if sp + fcount > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + fcount { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * MM_CT_SIZE)
-                    Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i = fcount
-                while i > 0 {
-                    let idx = i - 1
-                    let slot = Ptr.add(stk, sp * MM_CT_SIZE)
-                    Ptr.write_i64(slot, MM_CT_KIND, 0)
-                    rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sfields, idx * VAL_SIZE))
-                    Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(dfields, idx * VAL_SIZE))
-                    rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
-                    Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
-                    Ptr.write_i64(slot, MM_CT_KVLEN, 0)
-                    sp += 1
-                    i -= 1
-                }
-            }
-        } else if tag == SV_ENUM {
-            let sen = rt_val_ptr(src_ptr)
-            let acount = if Ptr.is_null(sen) { 0 } else { Ptr.read_i64(sen, ENUM_ACOUNT) }
-            let ename = if Ptr.is_null(sen) { Ptr.cstr("Enum") } else { Ptr.read_ptr(sen, ENUM_ENAME) }
-            let vname = if Ptr.is_null(sen) { Ptr.cstr("") } else { Ptr.read_ptr(sen, ENUM_VNAME) }
-            let fnames = if Ptr.is_null(sen) { Ptr.null() } else { Ptr.read_ptr(sen, ENUM_FNAMES) }
-            stone_ll_enum_new(cloned, ename, vname, fnames, Ptr.null(), acount)
-            let den = rt_val_ptr(cloned)
-            if acount > 0 && !Ptr.is_null(sen) {
-                let sargs = Ptr.read_ptr(sen, ENUM_ARGS)
-                let dargs = Ptr.read_ptr(den, ENUM_ARGS)
-                if sp + acount > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + acount { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * MM_CT_SIZE)
-                    Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let mut i = acount
-                while i > 0 {
-                    let idx = i - 1
-                    let slot = Ptr.add(stk, sp * MM_CT_SIZE)
-                    Ptr.write_i64(slot, MM_CT_KIND, 0)
-                    rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sargs, idx * VAL_SIZE))
-                    Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(dargs, idx * VAL_SIZE))
-                    rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
-                    Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
-                    Ptr.write_i64(slot, MM_CT_KVLEN, 0)
-                    sp += 1
-                    i -= 1
-                }
-            }
-        } else if tag == SV_MAP {
-            let sm = rt_val_ptr(src_ptr)
-            let mlen = if Ptr.is_null(sm) { 0 } else { Ptr.read_i64(sm, MAP_LEN) }
-            stone_ll_map_new(cloned)
-            if mlen > 0 && !Ptr.is_null(sm) {
-                let slots = mlen * 2
-                let kv_buf = rt_alloc_zero(slots * VAL_SIZE)
-                if sp + slots + 1 > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + slots + 1 { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * MM_CT_SIZE)
-                    Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let fin_slot = Ptr.add(stk, sp * MM_CT_SIZE)
-                Ptr.write_i64(fin_slot, MM_CT_KIND, 1)
-                rt_val_set_i64(Ptr.add(fin_slot, MM_CT_SRC), SV_UNIT, 0)
-                Ptr.write_ptr(fin_slot, MM_CT_DST, Ptr.null())
-                rt_val_copy(Ptr.add(fin_slot, MM_CT_TARGET), cloned)
-                Ptr.write_ptr(fin_slot, MM_CT_KVBUF, kv_buf)
-                Ptr.write_i64(fin_slot, MM_CT_KVLEN, slots)
-                sp += 1
+            return
+        }
+        if rtag == SV_BYTES {
+            mm_clone_bytes(out, rt_val_ptr(v))
+            return
+        }
+        if rtag == SV_I64VEC {
+            mm_clone_i64vec(out, rt_val_ptr(v))
+            return
+        }
+        if rtag == SV_F64VEC {
+            mm_clone_f64vec(out, rt_val_ptr(v))
+            return
+        }
+        if rtag == SV_PODVEC {
+            mm_clone_podvec(out, rt_val_ptr(v))
+            return
+        }
 
-                let sitems = Ptr.read_ptr(sm, MAP_ITEMS)
-                let silen = Ptr.read_i64(sm, MAP_ILEN)
-                let mut wi: i64 = 0
-                let mut i: i64 = 0
-                while i < silen && wi + 1 < slots {
-                    let it = Ptr.add(sitems, i * MITEM_SIZE)
-                    if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
-                        let kslot = Ptr.add(stk, sp * MM_CT_SIZE)
-                        Ptr.write_i64(kslot, MM_CT_KIND, 0)
-                        rt_val_copy(Ptr.add(kslot, MM_CT_SRC), Ptr.add(it, MITEM_KEY))
-                        Ptr.write_ptr(kslot, MM_CT_DST, Ptr.add(kv_buf, wi * VAL_SIZE))
-                        rt_val_set_i64(Ptr.add(kslot, MM_CT_TARGET), SV_UNIT, 0)
-                        Ptr.write_ptr(kslot, MM_CT_KVBUF, Ptr.null())
-                        Ptr.write_i64(kslot, MM_CT_KVLEN, 0)
-                        sp += 1
-                        wi += 1
+        // Iterative worklist deep-clone for recursive containers (Vec, Tuple, Struct, Enum, Map, Set)
+        // Tracks active ancestors `(src_obj -> dst_obj)` so cyclic containers terminate cleanly while
+        // preserving independent deep-copy semantics for non-cyclic DAGs.
+        let sup_slot = mm_gc_suppress_tls()
+        Ptr.write_i64(sup_slot, 0, Ptr.read_i64(sup_slot, 0) + 1)
 
-                        let vslot = Ptr.add(stk, sp * MM_CT_SIZE)
-                        Ptr.write_i64(vslot, MM_CT_KIND, 0)
-                        rt_val_copy(Ptr.add(vslot, MM_CT_SRC), Ptr.add(it, MITEM_VAL))
-                        Ptr.write_ptr(vslot, MM_CT_DST, Ptr.add(kv_buf, wi * VAL_SIZE))
-                        rt_val_set_i64(Ptr.add(vslot, MM_CT_TARGET), SV_UNIT, 0)
-                        Ptr.write_ptr(vslot, MM_CT_KVBUF, Ptr.null())
-                        Ptr.write_i64(vslot, MM_CT_KVLEN, 0)
-                        sp += 1
-                        wi += 1
+        let sbuf = Ptr.stack_buf(4096) // 64 tasks * 64 bytes
+        let anc_sbuf = Ptr.stack_buf(1024) // 64 pairs * 16 bytes (src_ptr@0, dst_ptr@8)
+        let root_out = Ptr.stack_buf(16)
+        let cloned = Ptr.stack_buf(16)
+        let task_cur = Ptr.stack_buf(64)
+        let prev_tmp = Ptr.stack_buf(16)
+        rt_val_set_i64(root_out, SV_UNIT, 0)
+
+        let mut stk = sbuf
+        let mut cap: i64 = 64
+        let mut sp: i64 = 1
+
+        let mut anc = anc_sbuf
+        let mut anc_cap: i64 = 64
+        let mut anc_len: i64 = 0
+
+        Ptr.write_i64(stk, MM_CT_KIND, 0)
+        rt_val_copy(Ptr.add(stk, MM_CT_SRC), v)
+        Ptr.write_ptr(stk, MM_CT_DST, root_out)
+        rt_val_set_i64(Ptr.add(stk, MM_CT_TARGET), SV_UNIT, 0)
+        Ptr.write_ptr(stk, MM_CT_KVBUF, Ptr.null())
+        Ptr.write_i64(stk, MM_CT_KVLEN, 0)
+
+        while sp > 0 {
+            sp -= 1
+            Ptr.memcpy(task_cur, Ptr.add(stk, sp * MM_CT_SIZE), MM_CT_SIZE)
+            let kind = Ptr.read_i64(task_cur, MM_CT_KIND)
+            if kind == 2 {
+                if anc_len > 0 { anc_len -= 1 }
+                continue
+            }
+            if kind == 1 {
+                let kv_buf = Ptr.read_ptr(task_cur, MM_CT_KVBUF)
+                let kv_len = Ptr.read_i64(task_cur, MM_CT_KVLEN)
+                let tgt = Ptr.add(task_cur, MM_CT_TARGET)
+                let ttag = rt_val_tag(tgt)
+                let tp = stone_ll_tmp_top()
+                if ttag == SV_MAP {
+                    let mut i: i64 = 0
+                    while i + 1 < kv_len {
+                        rt_val_set_i64(prev_tmp, SV_UNIT, 0)
+                        stone_ll_map_insert(prev_tmp, tgt, Ptr.add(kv_buf, i * VAL_SIZE), Ptr.add(kv_buf, (i + 1) * VAL_SIZE))
+                        i += 2
                     }
-                    i += 1
-                }
-                // Update kv_len in case actual alive items < mlen
-                Ptr.write_i64(fin_slot, MM_CT_KVLEN, wi)
-            }
-        } else if tag == SV_SET {
-            let sm = rt_val_ptr(src_ptr)
-            let mlen = if Ptr.is_null(sm) { 0 } else { Ptr.read_i64(sm, MAP_LEN) }
-            stone_ll_set_new(cloned)
-            if mlen > 0 && !Ptr.is_null(sm) {
-                let slots = mlen
-                let kv_buf = rt_alloc_zero(slots * VAL_SIZE)
-                if sp + slots + 1 > cap {
-                    let mut ncap = cap * 2
-                    while ncap < sp + slots + 1 { ncap *= 2 }
-                    let nstk = rt_alloc(ncap * MM_CT_SIZE)
-                    Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
-                    if stk != sbuf { free(stk) }
-                    stk = nstk
-                    cap = ncap
-                }
-                let fin_slot = Ptr.add(stk, sp * MM_CT_SIZE)
-                Ptr.write_i64(fin_slot, MM_CT_KIND, 1)
-                rt_val_set_i64(Ptr.add(fin_slot, MM_CT_SRC), SV_UNIT, 0)
-                Ptr.write_ptr(fin_slot, MM_CT_DST, Ptr.null())
-                rt_val_copy(Ptr.add(fin_slot, MM_CT_TARGET), cloned)
-                Ptr.write_ptr(fin_slot, MM_CT_KVBUF, kv_buf)
-                Ptr.write_i64(fin_slot, MM_CT_KVLEN, slots)
-                sp += 1
-
-                let sitems = Ptr.read_ptr(sm, MAP_ITEMS)
-                let silen = Ptr.read_i64(sm, MAP_ILEN)
-                let mut wi: i64 = 0
-                let mut i: i64 = 0
-                while i < silen && wi < slots {
-                    let it = Ptr.add(sitems, i * MITEM_SIZE)
-                    if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
-                        let kslot = Ptr.add(stk, sp * MM_CT_SIZE)
-                        Ptr.write_i64(kslot, MM_CT_KIND, 0)
-                        rt_val_copy(Ptr.add(kslot, MM_CT_SRC), Ptr.add(it, MITEM_KEY))
-                        Ptr.write_ptr(kslot, MM_CT_DST, Ptr.add(kv_buf, wi * VAL_SIZE))
-                        rt_val_set_i64(Ptr.add(kslot, MM_CT_TARGET), SV_UNIT, 0)
-                        Ptr.write_ptr(kslot, MM_CT_KVBUF, Ptr.null())
-                        Ptr.write_i64(kslot, MM_CT_KVLEN, 0)
-                        sp += 1
-                        wi += 1
+                } else if ttag == SV_SET {
+                    let mut i: i64 = 0
+                    while i < kv_len {
+                        let _ = stone_ll_set_insert(tgt, Ptr.add(kv_buf, i * VAL_SIZE))
+                        i += 1
                     }
-                    i += 1
                 }
-                Ptr.write_i64(fin_slot, MM_CT_KVLEN, wi)
+                stone_ll_tmp_flush(tp)
+                if !Ptr.is_null(kv_buf) {
+                    let mut i: i64 = 0
+                    while i < kv_len {
+                        stone_ll_release(Ptr.add(kv_buf, i * VAL_SIZE))
+                        i += 1
+                    }
+                    free(kv_buf)
+                }
+                continue
+            }
+
+            let src_ptr = Ptr.add(task_cur, MM_CT_SRC)
+            let dst_slot = Ptr.read_ptr(task_cur, MM_CT_DST)
+            let is_root = dst_slot == root_out
+            let tp = stone_ll_tmp_top()
+            let tag = rt_val_tag(src_ptr)
+            rt_val_copy(cloned, src_ptr)
+
+            let is_rec_ctr = tag == SV_VEC || tag == SV_TUPLE || tag == SV_STRUCT || tag == SV_ENUM || tag == SV_MAP || tag == SV_SET
+            let mut cyc_hit = false
+            if is_rec_ctr {
+                let sobj = rt_val_ptr(src_ptr)
+                if !Ptr.is_null(sobj) {
+                    let mut ai = anc_len - 1
+                    while ai >= 0 {
+                        if Ptr.read_ptr(anc, ai * 16) == sobj {
+                            rt_val_set_ptr(cloned, tag, Ptr.read_ptr(anc, ai * 16 + 8))
+                            cyc_hit = true
+                            break
+                        }
+                        ai -= 1
+                    }
+                }
+            }
+
+            if cyc_hit {
+                // Reuses already-cloned ancestor container, terminating cycle cleanly
+            } else if tag == SV_STR {
+                let s = rt_val_ptr(src_ptr)
+                if Ptr.is_null(s) {
+                    stone_ll_str_new(cloned, Ptr.cstr(""), 0)
+                } else {
+                    stone_ll_str_new(cloned, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
+                }
+            } else if tag == SV_BYTES {
+                mm_clone_bytes(cloned, rt_val_ptr(src_ptr))
+            } else if tag == SV_I64VEC {
+                mm_clone_i64vec(cloned, rt_val_ptr(src_ptr))
+            } else if tag == SV_F64VEC {
+                mm_clone_f64vec(cloned, rt_val_ptr(src_ptr))
+            } else if tag == SV_PODVEC {
+                mm_clone_podvec(cloned, rt_val_ptr(src_ptr))
+            } else if tag == SV_RANGE {
+                mm_clone_range(cloned, rt_val_ptr(src_ptr))
+            } else if tag == SV_CLOSURE {
+                stone_ll_retain(cloned)
+                stone_ll_tmp_push(cloned)
+            } else if tag == SV_VEC {
+                let sv = rt_val_ptr(src_ptr)
+                let slen = if Ptr.is_null(sv) { 0 } else { Ptr.read_i64(sv, BUF_LEN) }
+                let ddata = mm_alloc_empty_vec(cloned, slen)
+                if slen > 0 && !Ptr.is_null(sv) {
+                    if anc_len >= anc_cap {
+                        let nac = anc_cap * 2
+                        let na = rt_alloc(nac * 16)
+                        Ptr.memcpy(na, anc, anc_len * 16)
+                        if anc != anc_sbuf { free(anc) }
+                        anc = na
+                        anc_cap = nac
+                    }
+                    Ptr.write_ptr(anc, anc_len * 16, sv)
+                    Ptr.write_ptr(anc, anc_len * 16 + 8, rt_val_ptr(cloned))
+                    anc_len += 1
+
+                    let sdata = Ptr.read_ptr(sv, BUF_DATA)
+                    if sp + slen + 1 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + slen + 1 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * MM_CT_SIZE)
+                        Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
+                    let pslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(pslot, MM_CT_KIND, 2)
+                    sp += 1
+                    let mut i = slen
+                    while i > 0 {
+                        let idx = i - 1
+                        let slot = Ptr.add(stk, sp * MM_CT_SIZE)
+                        Ptr.write_i64(slot, MM_CT_KIND, 0)
+                        rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sdata, idx * VAL_SIZE))
+                        Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(ddata, idx * VAL_SIZE))
+                        rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
+                        Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
+                        Ptr.write_i64(slot, MM_CT_KVLEN, 0)
+                        sp += 1
+                        i -= 1
+                    }
+                }
+            } else if tag == SV_TUPLE {
+                let stp = rt_val_ptr(src_ptr)
+                let slen = if Ptr.is_null(stp) { 0 } else { Ptr.read_i64(stp, TUP_LEN) }
+                stone_ll_tuple_new(cloned, Ptr.null(), slen)
+                let dtp = rt_val_ptr(cloned)
+                if slen > 0 && !Ptr.is_null(stp) {
+                    if anc_len >= anc_cap {
+                        let nac = anc_cap * 2
+                        let na = rt_alloc(nac * 16)
+                        Ptr.memcpy(na, anc, anc_len * 16)
+                        if anc != anc_sbuf { free(anc) }
+                        anc = na
+                        anc_cap = nac
+                    }
+                    Ptr.write_ptr(anc, anc_len * 16, stp)
+                    Ptr.write_ptr(anc, anc_len * 16 + 8, dtp)
+                    anc_len += 1
+
+                    let sitems = Ptr.read_ptr(stp, TUP_ITEMS)
+                    let ditems = Ptr.read_ptr(dtp, TUP_ITEMS)
+                    if sp + slen + 1 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + slen + 1 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * MM_CT_SIZE)
+                        Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
+                    let pslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(pslot, MM_CT_KIND, 2)
+                    sp += 1
+                    let mut i = slen
+                    while i > 0 {
+                        let idx = i - 1
+                        let slot = Ptr.add(stk, sp * MM_CT_SIZE)
+                        Ptr.write_i64(slot, MM_CT_KIND, 0)
+                        rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sitems, idx * VAL_SIZE))
+                        Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(ditems, idx * VAL_SIZE))
+                        rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
+                        Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
+                        Ptr.write_i64(slot, MM_CT_KVLEN, 0)
+                        sp += 1
+                        i -= 1
+                    }
+                }
+            } else if tag == SV_STRUCT {
+                let sst = rt_val_ptr(src_ptr)
+                let fcount = if Ptr.is_null(sst) { 0 } else { Ptr.read_i64(sst, STRUCT_FCOUNT) }
+                let tname = if Ptr.is_null(sst) { Ptr.cstr("Struct") } else { Ptr.read_ptr(sst, STRUCT_TNAME) }
+                let fnames = if Ptr.is_null(sst) { Ptr.null() } else { Ptr.read_ptr(sst, STRUCT_FNAMES) }
+                stone_ll_struct_new(cloned, tname, fnames, Ptr.null(), fcount)
+                let dst_obj = rt_val_ptr(cloned)
+                if fcount > 0 && !Ptr.is_null(sst) {
+                    if anc_len >= anc_cap {
+                        let nac = anc_cap * 2
+                        let na = rt_alloc(nac * 16)
+                        Ptr.memcpy(na, anc, anc_len * 16)
+                        if anc != anc_sbuf { free(anc) }
+                        anc = na
+                        anc_cap = nac
+                    }
+                    Ptr.write_ptr(anc, anc_len * 16, sst)
+                    Ptr.write_ptr(anc, anc_len * 16 + 8, dst_obj)
+                    anc_len += 1
+
+                    let sfields = Ptr.read_ptr(sst, STRUCT_FIELDS)
+                    let dfields = Ptr.read_ptr(dst_obj, STRUCT_FIELDS)
+                    if sp + fcount + 1 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + fcount + 1 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * MM_CT_SIZE)
+                        Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
+                    let pslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(pslot, MM_CT_KIND, 2)
+                    sp += 1
+                    let mut i = fcount
+                    while i > 0 {
+                        let idx = i - 1
+                        let slot = Ptr.add(stk, sp * MM_CT_SIZE)
+                        Ptr.write_i64(slot, MM_CT_KIND, 0)
+                        rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sfields, idx * VAL_SIZE))
+                        Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(dfields, idx * VAL_SIZE))
+                        rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
+                        Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
+                        Ptr.write_i64(slot, MM_CT_KVLEN, 0)
+                        sp += 1
+                        i -= 1
+                    }
+                }
+            } else if tag == SV_ENUM {
+                let sen = rt_val_ptr(src_ptr)
+                let acount = if Ptr.is_null(sen) { 0 } else { Ptr.read_i64(sen, ENUM_ACOUNT) }
+                let ename = if Ptr.is_null(sen) { Ptr.cstr("Enum") } else { Ptr.read_ptr(sen, ENUM_ENAME) }
+                let vname = if Ptr.is_null(sen) { Ptr.cstr("") } else { Ptr.read_ptr(sen, ENUM_VNAME) }
+                let fnames = if Ptr.is_null(sen) { Ptr.null() } else { Ptr.read_ptr(sen, ENUM_FNAMES) }
+                stone_ll_enum_new(cloned, ename, vname, fnames, Ptr.null(), acount)
+                let den = rt_val_ptr(cloned)
+                if acount > 0 && !Ptr.is_null(sen) {
+                    if anc_len >= anc_cap {
+                        let nac = anc_cap * 2
+                        let na = rt_alloc(nac * 16)
+                        Ptr.memcpy(na, anc, anc_len * 16)
+                        if anc != anc_sbuf { free(anc) }
+                        anc = na
+                        anc_cap = nac
+                    }
+                    Ptr.write_ptr(anc, anc_len * 16, sen)
+                    Ptr.write_ptr(anc, anc_len * 16 + 8, den)
+                    anc_len += 1
+
+                    let sargs = Ptr.read_ptr(sen, ENUM_ARGS)
+                    let dargs = Ptr.read_ptr(den, ENUM_ARGS)
+                    if sp + acount + 1 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + acount + 1 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * MM_CT_SIZE)
+                        Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
+                    let pslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(pslot, MM_CT_KIND, 2)
+                    sp += 1
+                    let mut i = acount
+                    while i > 0 {
+                        let idx = i - 1
+                        let slot = Ptr.add(stk, sp * MM_CT_SIZE)
+                        Ptr.write_i64(slot, MM_CT_KIND, 0)
+                        rt_val_copy(Ptr.add(slot, MM_CT_SRC), Ptr.add(sargs, idx * VAL_SIZE))
+                        Ptr.write_ptr(slot, MM_CT_DST, Ptr.add(dargs, idx * VAL_SIZE))
+                        rt_val_set_i64(Ptr.add(slot, MM_CT_TARGET), SV_UNIT, 0)
+                        Ptr.write_ptr(slot, MM_CT_KVBUF, Ptr.null())
+                        Ptr.write_i64(slot, MM_CT_KVLEN, 0)
+                        sp += 1
+                        i -= 1
+                    }
+                }
+            } else if tag == SV_MAP {
+                let sm = rt_val_ptr(src_ptr)
+                let mlen = if Ptr.is_null(sm) { 0 } else { Ptr.read_i64(sm, MAP_LEN) }
+                stone_ll_map_new(cloned)
+                if mlen > 0 && !Ptr.is_null(sm) {
+                    if anc_len >= anc_cap {
+                        let nac = anc_cap * 2
+                        let na = rt_alloc(nac * 16)
+                        Ptr.memcpy(na, anc, anc_len * 16)
+                        if anc != anc_sbuf { free(anc) }
+                        anc = na
+                        anc_cap = nac
+                    }
+                    Ptr.write_ptr(anc, anc_len * 16, sm)
+                    Ptr.write_ptr(anc, anc_len * 16 + 8, rt_val_ptr(cloned))
+                    anc_len += 1
+
+                    let slots = mlen * 2
+                    let kv_buf = rt_alloc_zero(slots * VAL_SIZE)
+                    if sp + slots + 2 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + slots + 2 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * MM_CT_SIZE)
+                        Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
+                    let pslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(pslot, MM_CT_KIND, 2)
+                    sp += 1
+
+                    let fin_slot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(fin_slot, MM_CT_KIND, 1)
+                    rt_val_set_i64(Ptr.add(fin_slot, MM_CT_SRC), SV_UNIT, 0)
+                    Ptr.write_ptr(fin_slot, MM_CT_DST, Ptr.null())
+                    rt_val_copy(Ptr.add(fin_slot, MM_CT_TARGET), cloned)
+                    Ptr.write_ptr(fin_slot, MM_CT_KVBUF, kv_buf)
+                    Ptr.write_i64(fin_slot, MM_CT_KVLEN, slots)
+                    sp += 1
+
+                    let sitems = Ptr.read_ptr(sm, MAP_ITEMS)
+                    let silen = Ptr.read_i64(sm, MAP_ILEN)
+                    let mut wi: i64 = 0
+                    let mut i: i64 = 0
+                    while i < silen && wi + 1 < slots {
+                        let it = Ptr.add(sitems, i * MITEM_SIZE)
+                        if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                            let kslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                            Ptr.write_i64(kslot, MM_CT_KIND, 0)
+                            rt_val_copy(Ptr.add(kslot, MM_CT_SRC), Ptr.add(it, MITEM_KEY))
+                            Ptr.write_ptr(kslot, MM_CT_DST, Ptr.add(kv_buf, wi * VAL_SIZE))
+                            rt_val_set_i64(Ptr.add(kslot, MM_CT_TARGET), SV_UNIT, 0)
+                            Ptr.write_ptr(kslot, MM_CT_KVBUF, Ptr.null())
+                            Ptr.write_i64(kslot, MM_CT_KVLEN, 0)
+                            sp += 1
+                            wi += 1
+
+                            let vslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                            Ptr.write_i64(vslot, MM_CT_KIND, 0)
+                            rt_val_copy(Ptr.add(vslot, MM_CT_SRC), Ptr.add(it, MITEM_VAL))
+                            Ptr.write_ptr(vslot, MM_CT_DST, Ptr.add(kv_buf, wi * VAL_SIZE))
+                            rt_val_set_i64(Ptr.add(vslot, MM_CT_TARGET), SV_UNIT, 0)
+                            Ptr.write_ptr(vslot, MM_CT_KVBUF, Ptr.null())
+                            Ptr.write_i64(vslot, MM_CT_KVLEN, 0)
+                            sp += 1
+                            wi += 1
+                        }
+                        i += 1
+                    }
+                    // Update kv_len in case actual alive items < mlen
+                    Ptr.write_i64(fin_slot, MM_CT_KVLEN, wi)
+                }
+            } else if tag == SV_SET {
+                let sm = rt_val_ptr(src_ptr)
+                let mlen = if Ptr.is_null(sm) { 0 } else { Ptr.read_i64(sm, MAP_LEN) }
+                stone_ll_set_new(cloned)
+                if mlen > 0 && !Ptr.is_null(sm) {
+                    if anc_len >= anc_cap {
+                        let nac = anc_cap * 2
+                        let na = rt_alloc(nac * 16)
+                        Ptr.memcpy(na, anc, anc_len * 16)
+                        if anc != anc_sbuf { free(anc) }
+                        anc = na
+                        anc_cap = nac
+                    }
+                    Ptr.write_ptr(anc, anc_len * 16, sm)
+                    Ptr.write_ptr(anc, anc_len * 16 + 8, rt_val_ptr(cloned))
+                    anc_len += 1
+
+                    let slots = mlen
+                    let kv_buf = rt_alloc_zero(slots * VAL_SIZE)
+                    if sp + slots + 2 > cap {
+                        let mut ncap = cap * 2
+                        while ncap < sp + slots + 2 { ncap *= 2 }
+                        let nstk = rt_alloc(ncap * MM_CT_SIZE)
+                        Ptr.memcpy(nstk, stk, sp * MM_CT_SIZE)
+                        if stk != sbuf { free(stk) }
+                        stk = nstk
+                        cap = ncap
+                    }
+                    let pslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(pslot, MM_CT_KIND, 2)
+                    sp += 1
+
+                    let fin_slot = Ptr.add(stk, sp * MM_CT_SIZE)
+                    Ptr.write_i64(fin_slot, MM_CT_KIND, 1)
+                    rt_val_set_i64(Ptr.add(fin_slot, MM_CT_SRC), SV_UNIT, 0)
+                    Ptr.write_ptr(fin_slot, MM_CT_DST, Ptr.null())
+                    rt_val_copy(Ptr.add(fin_slot, MM_CT_TARGET), cloned)
+                    Ptr.write_ptr(fin_slot, MM_CT_KVBUF, kv_buf)
+                    Ptr.write_i64(fin_slot, MM_CT_KVLEN, slots)
+                    sp += 1
+
+                    let sitems = Ptr.read_ptr(sm, MAP_ITEMS)
+                    let silen = Ptr.read_i64(sm, MAP_ILEN)
+                    let mut wi: i64 = 0
+                    let mut i: i64 = 0
+                    while i < silen && wi < slots {
+                        let it = Ptr.add(sitems, i * MITEM_SIZE)
+                        if Ptr.read_u8(it, MITEM_ALIVE) != 0 {
+                            let kslot = Ptr.add(stk, sp * MM_CT_SIZE)
+                            Ptr.write_i64(kslot, MM_CT_KIND, 0)
+                            rt_val_copy(Ptr.add(kslot, MM_CT_SRC), Ptr.add(it, MITEM_KEY))
+                            Ptr.write_ptr(kslot, MM_CT_DST, Ptr.add(kv_buf, wi * VAL_SIZE))
+                            rt_val_set_i64(Ptr.add(kslot, MM_CT_TARGET), SV_UNIT, 0)
+                            Ptr.write_ptr(kslot, MM_CT_KVBUF, Ptr.null())
+                            Ptr.write_i64(kslot, MM_CT_KVLEN, 0)
+                            sp += 1
+                            wi += 1
+                        }
+                        i += 1
+                    }
+                    Ptr.write_i64(fin_slot, MM_CT_KVLEN, wi)
+                }
+            }
+
+            if is_root {
+                rt_val_copy(root_out, cloned)
+            } else {
+                rt_val_copy(dst_slot, cloned)
+                stone_ll_retain(dst_slot)
+                stone_ll_tmp_flush(tp)
             }
         }
 
-        if is_root {
-            rt_val_copy(root_out, cloned)
-        } else {
-            rt_val_copy(dst_slot, cloned)
-            stone_ll_retain(dst_slot)
-            stone_ll_tmp_flush(tp)
+        if stk != sbuf {
+            free(stk)
         }
+        if anc != anc_sbuf {
+            free(anc)
+        }
+        Ptr.write_i64(sup_slot, 0, Ptr.read_i64(sup_slot, 0) - 1)
+        rt_val_copy(out, root_out)
     }
-
-    if stk != sbuf {
-        free(stk)
-    }
-    rt_val_copy(out, root_out)
 }
 
 @export fn stone_ll_copy_place(out: ptr, v: ptr) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(v) {
-        rt_val_set_i64(out, SV_UNIT, 0)
-        return
-    }
-    let tag = rt_val_tag(v)
-    if tag == SV_STR {
-        let s = rt_val_ptr(v)
-        if !Ptr.is_null(s) && Ptr.read_i64(s, BUF_CAP) != 0 {
-            stone_ll_str_new(out, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(v) {
+            rt_val_set_i64(out, SV_UNIT, 0)
             return
         }
-        rt_val_copy(out, v)
-        return
-    }
-    if tag == SV_STRUCT || tag == SV_TUPLE || tag == SV_VEC ||
-       tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC ||
-       tag == SV_BYTES || tag == SV_MAP || tag == SV_SET || tag == SV_ENUM {
-        stone_ll_clone(out, v)
-        return
-    }
-    rt_val_copy(out, v)
-}
-
-@export fn stone_ll_unshare_str(out: ptr, v: ptr) {
-    if Ptr.is_null(out) { return }
-    if Ptr.is_null(v) {
-        rt_val_set_i64(out, SV_UNIT, 0)
-        return
-    }
-    if rt_val_tag(v) == SV_STR {
-        let s = rt_val_ptr(v)
-        if !Ptr.is_null(s) {
-            let cap = Ptr.read_i64(s, BUF_CAP)
-            let rc = Ptr.atomic_load_i32(Ptr.add(s, HDR_RC))
-            if cap == 0 || mm_is_immortal_rc(rc) || rc > 1 {
+        let tag = rt_val_tag(v)
+        if tag == SV_STR {
+            let s = rt_val_ptr(v)
+            if !Ptr.is_null(s) && Ptr.read_i64(s, BUF_CAP) != 0 {
                 stone_ll_str_new(out, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
                 return
             }
+            rt_val_copy(out, v)
+            return
         }
+        if tag == SV_STRUCT || tag == SV_TUPLE || tag == SV_VEC ||
+           tag == SV_F64VEC || tag == SV_I64VEC || tag == SV_PODVEC ||
+           tag == SV_BYTES || tag == SV_MAP || tag == SV_SET || tag == SV_ENUM {
+            stone_ll_clone(out, v)
+            return
+        }
+        rt_val_copy(out, v)
     }
-    rt_val_copy(out, v)
+}
+
+@export fn stone_ll_unshare_str(out: ptr, v: ptr) {
+    entrust { Unsafe } {
+        if Ptr.is_null(out) { return }
+        if Ptr.is_null(v) {
+            rt_val_set_i64(out, SV_UNIT, 0)
+            return
+        }
+        if rt_val_tag(v) == SV_STR {
+            let s = rt_val_ptr(v)
+            if !Ptr.is_null(s) {
+                let cap = Ptr.read_i64(s, BUF_CAP)
+                let rc = mm_read_rc(s)
+                if cap == 0 || mm_is_immortal_rc(rc) || rc > 1 {
+                    stone_ll_str_new(out, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
+                    return
+                }
+            }
+        }
+        rt_val_copy(out, v)
+    }
 }
 
 @export fn stone_ll_ensure_mut_str_slot(slot: ptr) {
-    if Ptr.is_null(slot) { return }
-    if rt_val_tag(slot) != SV_STR { return }
-    let s = rt_val_ptr(slot)
-    if Ptr.is_null(s) { return }
-    let cap = Ptr.read_i64(s, BUF_CAP)
-    let rc = Ptr.atomic_load_i32(Ptr.add(s, HDR_RC))
-    if cap == 0 || mm_is_immortal_rc(rc) || rc > 1 {
-        let tp = stone_ll_tmp_top()
-        let tmp = Ptr.stack_buf(16)
-        rt_val_set_i64(tmp, SV_UNIT, 0)
-        stone_ll_str_new(tmp, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
-        stone_ll_assign(slot, tmp)
-        stone_ll_tmp_flush(tp)
+    entrust { Unsafe } {
+        if Ptr.is_null(slot) { return }
+        if rt_val_tag(slot) != SV_STR { return }
+        let s = rt_val_ptr(slot)
+        if Ptr.is_null(s) { return }
+        let cap = Ptr.read_i64(s, BUF_CAP)
+        let rc = mm_read_rc(s)
+        if cap == 0 || mm_is_immortal_rc(rc) || rc > 1 {
+            let tp = stone_ll_tmp_top()
+            let tmp = Ptr.stack_buf(16)
+            rt_val_set_i64(tmp, SV_UNIT, 0)
+            stone_ll_str_new(tmp, Ptr.read_ptr(s, BUF_DATA), Ptr.read_i64(s, BUF_LEN))
+            stone_ll_assign_move(slot, tmp)
+            stone_ll_tmp_flush(tp)
+        }
     }
 }
 
 @export fn stone_ll_bounds_fail(kind: ptr, idx: i64, len: i64) {
-    rt_eprint_cstr(Ptr.cstr("Stone bounds error: "))
-    rt_eprint_cstr(if !Ptr.is_null(kind) { kind } else { Ptr.cstr("index") })
-    rt_eprint_cstr(Ptr.cstr(" index "))
-    mm_eprint_i64(idx)
-    rt_eprint_cstr(Ptr.cstr(" out of bounds for len "))
-    mm_eprint_i64(if len > 0 { len } else { 0 })
-    rt_eprint_cstr(Ptr.cstr("\n"))
-    exit(1)
+    entrust { Unsafe } {
+        rt_eprint_cstr(Ptr.cstr("Stone bounds error: "))
+        rt_eprint_cstr(if !Ptr.is_null(kind) { kind } else { Ptr.cstr("index") })
+        rt_eprint_cstr(Ptr.cstr(" index "))
+        mm_eprint_i64(idx)
+        rt_eprint_cstr(Ptr.cstr(" out of bounds for len "))
+        mm_eprint_i64(if len > 0 { len } else { 0 })
+        rt_eprint_cstr(Ptr.cstr("\n"))
+        exit(1)
+    }
 }
 
 @export fn stone_ll_panic(msg: ptr) {
-    rt_eprint_cstr(Ptr.cstr("Stone panic: "))
-    if !Ptr.is_null(msg) {
-        rt_eprint_cstr(msg)
+    entrust { Unsafe } {
+        rt_eprint_cstr(Ptr.cstr("Stone panic: "))
+        if !Ptr.is_null(msg) {
+            rt_eprint_cstr(msg)
+        }
+        rt_eprint_cstr(Ptr.cstr("\n"))
+        exit(1)
     }
-    rt_eprint_cstr(Ptr.cstr("\n"))
-    exit(1)
 }
 
 @export fn stone_ll_panic_val(v: ptr) {
-    let s = Ptr.stack_buf(16)
-    rt_val_set_i64(s, SV_UNIT, 0)
-    if !Ptr.is_null(v) {
-        stone_ll_to_str(s, v)
-    } else {
-        stone_ll_str_new(s, Ptr.cstr("()"), 2)
+    entrust { Unsafe } {
+        let s = Ptr.stack_buf(16)
+        rt_val_set_i64(s, SV_UNIT, 0)
+        if !Ptr.is_null(v) {
+            stone_ll_to_str(s, v)
+        } else {
+            stone_ll_str_new(s, Ptr.cstr("()"), 2)
+        }
+        rt_eprint_cstr(Ptr.cstr("Stone panic: "))
+        let slen = rt_str_len(s)
+        if slen > 0 {
+            let _ = rt_write_all(2, rt_str_data(s), slen)
+        }
+        rt_eprint_cstr(Ptr.cstr("\n"))
+        exit(1)
     }
-    rt_eprint_cstr(Ptr.cstr("Stone panic: "))
-    let slen = rt_str_len(s)
-    if slen > 0 {
-        let _ = rt_write_all(2, rt_str_data(s), slen)
-    }
-    rt_eprint_cstr(Ptr.cstr("\n"))
-    exit(1)
 }
 
 @export fn stone_ll_try_invoke(fn_ptr: ptr, ctx: ptr, res_out: ptr, err_out: ptr) -> bool {
-    let frame = Ptr.stack_buf(320)
-    let dummy = Ptr.stack_buf(16)
-    rt_val_set_i64(dummy, SV_UNIT, 0)
+    entrust { Unsafe } {
+        let frame = Ptr.stack_buf(320)
+        let dummy = Ptr.stack_buf(16)
+        rt_val_set_i64(dummy, SV_UNIT, 0)
 
-    let try_s = mm_try_tls()
-    rt_val_set_i64(Ptr.add(frame, MM_TRY_ERR), SV_UNIT, 0)
-    Ptr.write_i64(frame, MM_TRY_SCOPE, stone_ll_scope_top())
-    Ptr.write_i64(frame, MM_TRY_TMP, stone_ll_tmp_top())
-    Ptr.write_ptr(frame, MM_TRY_PREV, Ptr.read_ptr(try_s, MM_TRY_TLS_TOP))
-    Ptr.write_ptr(frame, MM_TRY_ERROUT, err_out)
-    Ptr.write_ptr(frame, MM_TRY_RESOUT, if Ptr.is_null(res_out) { dummy } else { res_out })
-    Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, frame)
+        let try_s = mm_try_tls()
+        rt_val_set_i64(Ptr.add(frame, MM_TRY_ERR), SV_UNIT, 0)
+        Ptr.write_i64(frame, MM_TRY_SCOPE, stone_ll_scope_top())
+        Ptr.write_i64(frame, MM_TRY_TMP, stone_ll_tmp_top())
+        Ptr.write_ptr(frame, MM_TRY_PREV, Ptr.read_ptr(try_s, MM_TRY_TLS_TOP))
+        Ptr.write_ptr(frame, MM_TRY_ERROUT, err_out)
+        Ptr.write_ptr(frame, MM_TRY_RESOUT, if Ptr.is_null(res_out) { dummy } else { res_out })
+        Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, frame)
 
-    let rc = Ptr.setjmp(frame)
-    if rc == 0 {
-        Ptr.call_v_pp(fn_ptr, ctx, Ptr.read_ptr(frame, MM_TRY_RESOUT))
+        let rc = Ptr.setjmp(frame)
+        if rc == 0 {
+            Ptr.call_v_pp(fn_ptr, ctx, Ptr.read_ptr(frame, MM_TRY_RESOUT))
+            Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.read_ptr(frame, MM_TRY_PREV))
+            stone_ll_release(Ptr.add(frame, MM_TRY_ERR))
+            return true
+        }
+
+        // Caught thrown failure via `_longjmp`
         Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.read_ptr(frame, MM_TRY_PREV))
-        stone_ll_release(Ptr.add(frame, MM_TRY_ERR))
-        return true
-    }
+        stone_ll_scope_drop(Ptr.read_i64(frame, MM_TRY_SCOPE))
+        stone_ll_tmp_flush(Ptr.read_i64(frame, MM_TRY_TMP))
 
-    // Caught thrown failure via `_longjmp`
-    Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.read_ptr(frame, MM_TRY_PREV))
-    stone_ll_scope_drop(Ptr.read_i64(frame, MM_TRY_SCOPE))
-    stone_ll_tmp_flush(Ptr.read_i64(frame, MM_TRY_TMP))
-
-    let dst_err = Ptr.read_ptr(frame, MM_TRY_ERROUT)
-    let err_slot = Ptr.add(frame, MM_TRY_ERR)
-    if !Ptr.is_null(dst_err) {
-        rt_val_copy(dst_err, err_slot)
-        stone_ll_tmp_push(dst_err)
-    } else {
-        let last_slot = Ptr.add(try_s, MM_TRY_TLS_LAST)
-        stone_ll_release(last_slot)
-        rt_val_copy(last_slot, err_slot)
+        let dst_err = Ptr.read_ptr(frame, MM_TRY_ERROUT)
+        let err_slot = Ptr.add(frame, MM_TRY_ERR)
+        if !Ptr.is_null(dst_err) {
+            rt_val_copy(dst_err, err_slot)
+            stone_ll_tmp_push(dst_err)
+        } else {
+            let last_slot = Ptr.add(try_s, MM_TRY_TLS_LAST)
+            stone_ll_release(last_slot)
+            rt_val_copy(last_slot, err_slot)
+        }
+        false
     }
-    false
 }
 
 @export fn stone_ll_try_push(frame: ptr) {
-    if Ptr.is_null(frame) { return }
-    let try_s = mm_try_tls()
-    rt_val_set_i64(Ptr.add(frame, MM_TRY_ERR), SV_UNIT, 0)
-    Ptr.write_i64(frame, MM_TRY_SCOPE, stone_ll_scope_top())
-    Ptr.write_i64(frame, MM_TRY_TMP, stone_ll_tmp_top())
-    Ptr.write_ptr(frame, MM_TRY_PREV, Ptr.read_ptr(try_s, MM_TRY_TLS_TOP))
-    Ptr.write_ptr(frame, MM_TRY_ERROUT, Ptr.null())
-    Ptr.write_ptr(frame, MM_TRY_RESOUT, Ptr.null())
-    Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, frame)
+    entrust { Unsafe } {
+        if Ptr.is_null(frame) { return }
+        let try_s = mm_try_tls()
+        rt_val_set_i64(Ptr.add(frame, MM_TRY_ERR), SV_UNIT, 0)
+        Ptr.write_i64(frame, MM_TRY_SCOPE, stone_ll_scope_top())
+        Ptr.write_i64(frame, MM_TRY_TMP, stone_ll_tmp_top())
+        Ptr.write_ptr(frame, MM_TRY_PREV, Ptr.read_ptr(try_s, MM_TRY_TLS_TOP))
+        Ptr.write_ptr(frame, MM_TRY_ERROUT, Ptr.null())
+        Ptr.write_ptr(frame, MM_TRY_RESOUT, Ptr.null())
+        Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, frame)
+    }
 }
 
 @export fn stone_ll_try_pop() {
-    let try_s = mm_try_tls()
-    let frame = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
-    if Ptr.is_null(frame) { return }
-    Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.read_ptr(frame, MM_TRY_PREV))
-    let err_slot = Ptr.add(frame, MM_TRY_ERR)
-    stone_ll_release(err_slot)
-    rt_val_set_i64(err_slot, SV_UNIT, 0)
+    entrust { Unsafe } {
+        let try_s = mm_try_tls()
+        let frame = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
+        if Ptr.is_null(frame) { return }
+        Ptr.write_ptr(try_s, MM_TRY_TLS_TOP, Ptr.read_ptr(frame, MM_TRY_PREV))
+        let err_slot = Ptr.add(frame, MM_TRY_ERR)
+        stone_ll_release(err_slot)
+        rt_val_set_i64(err_slot, SV_UNIT, 0)
+    }
 }
 
 @export fn stone_ll_throw(err: ptr) {
-    let try_s = mm_try_tls()
-    let top = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
-    if !Ptr.is_null(top) {
-        let err_dst = Ptr.add(top, MM_TRY_ERR)
-        if !Ptr.is_null(err) {
-            stone_ll_assign(err_dst, err)
-        } else {
-            stone_ll_release(err_dst)
-            rt_val_set_i64(err_dst, SV_UNIT, 0)
+    entrust { Unsafe } {
+        let try_s = mm_try_tls()
+        let top = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
+        if !Ptr.is_null(top) {
+            let err_dst = Ptr.add(top, MM_TRY_ERR)
+            if !Ptr.is_null(err) {
+                stone_ll_assign(err_dst, err)
+            } else {
+                stone_ll_release(err_dst)
+                rt_val_set_i64(err_dst, SV_UNIT, 0)
+            }
+            stone_ll_scope_drop(Ptr.read_i64(top, MM_TRY_SCOPE))
+            stone_ll_tmp_flush(Ptr.read_i64(top, MM_TRY_TMP))
+            Ptr.longjmp(top, 1)
         }
-        stone_ll_scope_drop(Ptr.read_i64(top, MM_TRY_SCOPE))
-        stone_ll_tmp_flush(Ptr.read_i64(top, MM_TRY_TMP))
-        Ptr.longjmp(top, 1)
+        let s = Ptr.stack_buf(16)
+        rt_val_set_i64(s, SV_UNIT, 0)
+        if !Ptr.is_null(err) {
+            stone_ll_to_str(s, err)
+        } else {
+            stone_ll_str_new(s, Ptr.cstr("()"), 2)
+        }
+        rt_eprint_cstr(Ptr.cstr("Unhandled Stone failure: "))
+        let slen = rt_str_len(s)
+        if slen > 0 {
+            let _ = rt_write_all(2, rt_str_data(s), slen)
+        }
+        rt_eprint_cstr(Ptr.cstr("\n"))
+        exit(1)
     }
-    let s = Ptr.stack_buf(16)
-    rt_val_set_i64(s, SV_UNIT, 0)
-    if !Ptr.is_null(err) {
-        stone_ll_to_str(s, err)
-    } else {
-        stone_ll_str_new(s, Ptr.cstr("()"), 2)
-    }
-    rt_eprint_cstr(Ptr.cstr("Unhandled Stone failure: "))
-    let slen = rt_str_len(s)
-    if slen > 0 {
-        let _ = rt_write_all(2, rt_str_data(s), slen)
-    }
-    rt_eprint_cstr(Ptr.cstr("\n"))
-    exit(1)
 }
 
 @export fn stone_ll_take_err(out: ptr) {
-    let try_s = mm_try_tls()
-    let top = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
-    let saved = Ptr.stack_buf(16)
-    rt_val_set_i64(saved, SV_UNIT, 0)
-    if !Ptr.is_null(top) && rt_val_tag(Ptr.add(top, MM_TRY_ERR)) != SV_UNIT {
-        let err_slot = Ptr.add(top, MM_TRY_ERR)
-        rt_val_copy(saved, err_slot)
-        rt_val_set_i64(err_slot, SV_UNIT, 0)
-    } else {
-        let last_slot = Ptr.add(try_s, MM_TRY_TLS_LAST)
-        rt_val_copy(saved, last_slot)
-        rt_val_set_i64(last_slot, SV_UNIT, 0)
-    }
-    if !Ptr.is_null(out) {
-        rt_val_copy(out, saved)
-        stone_ll_tmp_push(out)
-    } else {
-        stone_ll_release(saved)
+    entrust { Unsafe } {
+        let try_s = mm_try_tls()
+        let top = Ptr.read_ptr(try_s, MM_TRY_TLS_TOP)
+        let saved = Ptr.stack_buf(16)
+        rt_val_set_i64(saved, SV_UNIT, 0)
+        if !Ptr.is_null(top) && rt_val_tag(Ptr.add(top, MM_TRY_ERR)) != SV_UNIT {
+            let err_slot = Ptr.add(top, MM_TRY_ERR)
+            rt_val_copy(saved, err_slot)
+            rt_val_set_i64(err_slot, SV_UNIT, 0)
+        } else {
+            let last_slot = Ptr.add(try_s, MM_TRY_TLS_LAST)
+            rt_val_copy(saved, last_slot)
+            rt_val_set_i64(last_slot, SV_UNIT, 0)
+        }
+        if !Ptr.is_null(out) {
+            rt_val_copy(out, saved)
+            stone_ll_tmp_push(out)
+        } else {
+            stone_ll_release(saved)
+        }
     }
 }

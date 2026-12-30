@@ -1,14 +1,20 @@
 # Stone-KiCad 10 — 100% Pure Self-Hosted Zero-Rust, Zero-C Clean-Sweep Benchmark Report
 
-**Date:** 2026-12-28  
+**Date:** 2026-12-30  
 **Host:** AMD Ryzen 7 2700X (16 logical CPUs, 62 GiB RAM), Linux `x86_64`, `Homebrew clang/LLVM 23.1.8`  
-**Stone Compiler & Runtime:** **100% Pure Self-Hosted Stone `0.2.0`** ([compiler-stone/](file:///home/bazzite/.t3/projects/stone/compiler-stone/main.stone) 6 modules + [runtime/](file:///home/bazzite/.t3/projects/stone/runtime/rt.stone) 14 freestanding modules, **`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` Rust on disk or `PATH`**, `5.7 MB` stripped compiler binary, DOUBLE 3-way bit-for-bit LLVM 23 IR fixed point `seed.ll == stage2.ll == stage3.ll` at SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1` AND `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` at SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`, plus verified macOS ARM64, macOS x86-64, and Windows 11 runtime seeds)  
-**Corpus:** Deterministic KiCad 10 generator ([generate_corpus.py](file:///home/bazzite/.t3/projects/stone/ports/stone-kicad/bench/generate_corpus.py))  
-- **T1 (`t1_small.kicad_pcb`):** 83.6 KB, 500 tracks, 7 planted core DRC violations  
-- **T2 (`t2_medium.kicad_pcb`):** 2.08 MB, 15,000 tracks, 16 planted core DRC violations  
-- **T3 (`t3_large.kicad_pcb`):** 13.36 MB, 100,000 tracks, 10,000 vias, 12,000 pads, 2,000 footprints, 25 planted core DRC violations  
+**Stone Compiler & Runtime:** **100% Pure Self-Hosted Stone `0.2.0`** ([`compiler-stone/`](../compiler-stone/README.md) `16` pure-Stone modules + [`runtime/`](../runtime/rt.stone) `14` freestanding modules, `1,072` Stone fns, **`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` Rust on disk or `PATH`**, **`6.58 MiB`** / `6,904,744 B` stripped compiler binary, DOUBLE 3-way bit-for-bit LLVM 23 IR fixed point `seed.ll == stage2.ll == stage3.ll` at SHA-256 `bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e` AND `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` at SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`, plus verified Linux ARM64, macOS ARM64, macOS x86-64, and Windows 11 runtime seeds).  
+**Stone-KiCad Implementation:** **`16` pure-Stone modules** under [`ports/stone-kicad/src/`](../ports/stone-kicad/src/main.stone) (14 headless CLI/FFI engine modules + 2 Native OpenGL 3.3 Desktop GUI modules `gl.stone` and `gui.stone`).  
+**Corpus:** Deterministic KiCad 10 generator ([`generate_corpus.py`](../ports/stone-kicad/bench/generate_corpus.py))  
+- **T1 (`t1_small.kicad_pcb`):** 83.6 KB, 500 tracks, 24 vias, 48 pads, 12 footprints, 2 zones, 7 planted core DRC violations  
+- **T2 (`t2_medium.kicad_pcb`):** 2.08 MB, 15,000 tracks, 600 vias, 480 pads, 120 footprints, 8 zones, 16 planted core DRC violations  
+- **T3 (`t3_large.kicad_pcb`):** 13.36 MB, 100,000 tracks, **4,000 vias, 1,600 pads, 400 footprints**, 16 zones, 25 planted core DRC violations  
 - **T4 (`t4_hierarchical.kicad_sch`):** 518.3 KB, 20 sheets, 334 symbols, 1,316 pins, 8 planted core ERC violations  
 - **Fuzz Suite (`fuzz_malformed/`):** 100 adversarial malformed `.kicad_pcb` inputs
+
+> **Methodology & Parity Transparency Notes:**
+> 1. **DRC vs. ERC Parity:** Under `--all-rules`, T1/T2/T3 PCB DRC violation counts match upstream `kicad-cli 10.0.9` (`65 / 351 / 451` capped violation counts across `12` rules). On T4 schematic ERC under `--all-rules`, `stone-kicad` reports **`595` violations** matching `blood-kicad-cli` (`595/595`), whereas upstream `kicad-cli 10.0.9` reports **`633`** (difference: `40` `label_dangling` + annotation diffs).
+> 2. **Rival Baseline Scope:** `cpp-kicad-ref` runs default DRC/ERC rules (not `--all-rules`). Upstream `kicad-cli 10.0.9` is packaged via Flatpak on this Linux host, which adds **`~263 ms`** of Flatpak container startup overhead to each cold CLI invocation.
+> 3. **Stripped Binary Footprint Evolution:** Current live `--release` stripped binaries built with Stone `0.2.0` are **`2.03 MiB`** (`2,123,656 B`) for `stone-kicad` CLI, **`765.3 KiB`** (`783,696 B`) for `libstone_kicad.so`, and **`1.90 MiB`** (`1,991,752 B`) for `stone-kicad-gui` (reflecting subsequent pure-Stone runtime security hardening, X.509/TLS 1.3 checks, and lexical crypto DI infrastructure; the earlier benchmark-session builds were `965 KB` CLI / `378 KB` `.so` / `973 KB` GUI).
 
 ---
 
@@ -16,12 +22,12 @@
 
 ### Cold CLI Wall-Clock (ms, median of 7 runs after 2 warmups; 5 runs for T2 exports)
 
-| Workload | **`stone-kicad` (Pure-Stone, default)** | **`stone-kicad` (`--all-rules` / 3-layer)** | `cpp-kicad-ref` (`-O3 -march=native`) | `blood-kicad-cli` (`10.99.0-bp.17.4`) | `kicad-cli` (`10.0.9`) | Pure-Stone vs. Field |
+| Workload | **`stone-kicad` (Pure-Stone, default)** | **`stone-kicad` (`--all-rules` / 3-layer)** | `cpp-kicad-ref` (`-O3 -march=native`, default rules) | `blood-kicad-cli` (`10.99.0-bp.17.4`) | `kicad-cli` (`10.0.9`, Flatpak `~263 ms` startup) | Pure-Stone vs. Field |
 |---|---:|---:|---:|---:|---:|---|
 | **T1 DRC 16T (500 segs)** | **3.47 ms** *(2.18 min)* | — | 5.24 ms | 12.87 ms | 860.03 ms | **1.51× vs C++20 · 3.71× vs Blood · 248× vs KiCad** |
 | **T2 DRC 16T (15k segs)** | **18.70 ms** | — | 29.62 ms | 92.72 ms | 1,660.54 ms | **1.58× vs C++20 · 4.96× vs Blood · 88.8× vs KiCad** |
-| **T3 DRC 16T (100k segs)** | **76.94 ms** | **81.97 ms** *(451/451 exact)* | 160.59 ms | 503.63 ms | 6,194.36 ms | **2.09× vs C++20 · 6.55× vs Blood (`6.14×` `--all-rules`!)** |
-| **T4 ERC (20 sheets)** | **10.29 ms** | **11.10 ms** *(595/595 exact)* | 20.01 ms | 58.76 ms | 1,089.13 ms | **1.94× vs C++20 · 5.71× vs Blood (`5.29×` `--all-rules`!)** |
+| **T3 DRC 16T (100k segs)** | **76.94 ms** | **81.97 ms** *(451/451 across 12 rules)* | 160.59 ms | 503.63 ms | 6,194.36 ms | **2.09× vs C++20 · 6.55× vs Blood (`6.14×` `--all-rules`)** |
+| **T4 ERC (20 sheets)** | **10.29 ms** | **11.10 ms** *(595 vs Blood; 633 upstream KiCad)* | 20.01 ms | 58.76 ms | 1,089.13 ms | **1.94× vs C++20 · 5.71× vs Blood (`5.29×` `--all-rules`)** |
 | **T2 RS-274X Gerbers (+ zones)** | **20.50 ms** | — | 27.37 ms | 163.07 ms | 972.04 ms | **1.34× vs C++20 · 7.95× vs Blood · 47.4× vs KiCad** |
 | **T2 Excellon Drill** | **16.77 ms** | — | 29.94 ms | 53.00 ms | 758.55 ms | **1.79× vs C++20 · 3.16× vs Blood · 45.2× vs KiCad** |
 | **T2 SVG 1.1 Export (+ zones)** | **17.33 ms** *(full)* | **14.98 ms** *(3-layer)* | 41.03 ms | 40.14 ms *(3-layer)* | 874.13 ms | **2.37× vs C++20 · 2.68× vs Blood · 58.4× vs KiCad** |
@@ -35,8 +41,8 @@
 | **T3 Warm Parse Throughput (16T)** | **322.2 MB/s (41.46 ms)** | 122.0 MB/s (109.49 ms) | — | — |
 | **T3 Warm Combined (Parse + 16T DRC)** | **62.99 ms** (`21.53 ms` DRC) | 131.85 ms | — | — |
 | **T3 Peak Memory RSS (16T)** | **46.68 MB** (`46.92 MB` `--all-rules`) | 141.99 MB (`3.04×`) | 286.26 MB (`6.13×`) | 784.64 MB (`16.8×`) |
-| **Stripped CLI / FFI `.so`** | **965.3 KB CLI / 378.3 KB `.so`** | 263.3 KB CLI (`5` `ldd` libs) | 30.05 MB CLI / 44.88 MB `.so` | Flatpak bundle |
-| **Stripped Compiler Binary** | **5.7 MB** (`0` `.rs`, `0` `.c`, `0` `.h` files) | Clang/LLVM | 45.0 MB (`7.9×` larger) | — |
+| **Live Stripped CLI / FFI `.so`** | **2.03 MiB CLI (`2,123,656 B`) / 765.3 KiB `.so` (`783,696 B`)** | 263.3 KiB CLI (`5` `ldd` libs) | 28.66 MiB CLI (`30.05 MB`) / 42.80 MiB `.so` | Flatpak bundle |
+| **Live Stripped Compiler Binary** | **6.58 MiB (`6,904,744 B`)** (`0` `.rs`, `0` `.c`, `0` `.h`) | Clang/LLVM | 42.9 MiB (`45.0 MB`, `6.5×` larger) | — |
 
 ---
 
@@ -44,24 +50,24 @@
 
 | Dimension | **Stone `0.2.0` (100% Pure Self-Hosted)** | `blood 0.0.20` |
 |---|---|---|
-| **Compiler & Runtime Independence** | **100% Stone (`compiler-stone/` 6 modules + `runtime/` 14 freestanding modules; `0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`; DOUBLE 3-way fixed point `seed.ll == stage2.ll == stage3.ll` + `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` + 3-OS runtime seeds)** | 100% Blood |
-| **Primary Native Backend** | **Direct Stone AST → LLVM 23 IR** (zero `.c`/`.h` files; exe, `.so`, `.a`, auto C11/C++20 `.h`, `201 B` Wasm32; direct OS `extern "C"` calls with `Ptr.target_os()`/`Ptr.target_arch()` pruning) | Direct Blood → LLVM IR |
-| **Zero-LLVM Direct Machine-Code Backends** | **Both x86-64 (Linux ELF64, Win11 PE32+ w/ `VirtualAlloc`, macOS Mach-O) AND ARM64 (`aarch64` Linux ELF64 live-verified via `qemu-aarch64-static`, Apple Silicon Mach-O SHA-256 signed)** — IEEE-754 `f64` (SSE2 / ARMv8 FP), structs, dynamic `Vec<i64>` (`mmap`/`VirtualAlloc`, OOB exit `101`), `const`, `if`-expr, `match`, `mut`, `>6`/`>8` args, Demonstratio proof-elided div | Native x64 & ARM64 dev backends |
-| **Algebraic Effects & C FFI** | **Both capability effects (`office`/`steward`/`entrust`/`@sanctuary` incl. virtual-root `MemFs` & `FixedClock`) AND resumable 0-shot, single-shot & true multi-shot `resume(...)` algebraic effect handlers (`effect`/`perform`/`handle ... with`) + first-class `extern "C" { fn ... }` FFI** | Algebraic effect handlers & C FFI |
-| **Static Proofs & Formal Model Checking** | **Built-in Demonstratio prover (div-by-zero rejection + LLVM/x64/ARM64 check elision) + built-in exhaustive BFS `verify` model checker (`4/4` `stone-kicad` models = 872 states)** | External tools only |
-| **Built-In Post-Quantum Crypto & Zstd** | **100% pure-Stone `runtime/crypto.stone` + `runtime/zstd.stone`: ML-KEM-768, WOTS+/XMSS, inline LLVM 23 x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ AES-256-GCM (`2,695.44 MiB/s` raw encrypt / `3,246.39 MiB/s` raw decrypt across 256 MiB; `307.58 MiB/s` hex API), live PQ-TLS 1.3 (`example.com` 200 / `cloudflare.com` 301), RFC 8878 Zstd (`55/55` bidirectional `zstd` CLI interop)** (`0` OpenSSL, `0` `libzstd`) | Stdlib / external bindings |
-| **Full Native Toolchain** | `build` (incl. `--no-cycle-gc` wired natively into `@main` via `stone_ll_set_no_cycle_gc(true)`), `run`, `test` (unit + `Tape` property tests), `check` (`1.9 ms` cache), `verify`, `fmt`, `lint`, `lsp` | `build`, `run`, `test`, `check`, `fmt`, `lint`, `lsp` |
-| **Oracle Parity & Scorecard** | **16/16 default Oracle Parity + 12/12 exact `--all-rules` parity (`451/451` T3 DRC, `595/595` T4 ERC) + `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models) + `65/65` `canon/`+`pkg/` + `100.00 / 100.00` hillclimb + ASan/LSan/UBSan clean** | Production compiler |
+| **Compiler & Runtime Independence** | **100% Stone (`compiler-stone/` `16` modules + `runtime/` `14` freestanding modules, `1,072` Stone fns; `0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`; DOUBLE 3-way fixed point `seed.ll == stage2.ll == stage3.ll` + `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` + 5 OS runtime seeds; Perceus-style RC elision & in-place reuse)** | 100% Blood |
+| **Primary Native Backend** | **Direct Stone AST → LLVM 23 IR** (requires LLVM 23 + OS libc for full language; zero `.c`/`.h` files; exe, `.so`, `.a`, auto C11/C++20 `.h`, `466 B` `wasm_math.wasm` / `83 B` minimal `wasm32`; direct OS `extern "C"` calls with `Ptr.target_os()`/`Ptr.target_arch()` pruning) | Direct Blood → LLVM IR |
+| **Zero-LLVM Direct Machine-Code Backends** | **5 standalone targets (0 clang/ld/libc for standalone native subset):** x86-64 (Linux ELF64 `2,010 B`, Win11 PE32+ `3,072 B` w/ `VirtualAlloc`, macOS Mach-O `4,244 B`) AND ARM64 (`aarch64` Linux ELF64 `2,624 B` live-verified via `qemu-aarch64-static`, Apple Silicon Mach-O `16,628 B` SHA-256 signed) — IEEE-754 `f64`, structs, dynamic `Vec<i64>` (OOB exit `101`), `const`, `if`-expr, `match`, `mut`, `>6`/`>8` args, Demonstratio proof-elided div | Native x64 & ARM64 dev backends |
+| **Algebraic Effects, Offices & C FFI** | **Both capability offices (`office`/`steward`/`entrust`/`@sanctuary` incl. first-class `Unsafe` office gating `Ptr.*` & FFI, virtual-root `MemFs`, `FixedClock`, `MockCrypto`, and zero-C `pkg/openssl` & `pkg/awslc` lexical crypto/TLS DI) AND resumable 0-shot, single-shot & true multi-shot `resume(...)` algebraic effect handlers (`effect`/`perform`/`handle ... with`) + first-class `extern "C" { fn ... }` FFI** | Algebraic effect handlers & C FFI |
+| **Static Proofs & Formal Model Checking** | **Built-in Demonstratio prover (div-by-zero & `requires`/`ensures` check elision + deterministic runtime `ensures` traps + debug checked signed overflow + `must_use` on `Result`/`Option`) + built-in exhaustive BFS `verify` model checker (`4/4` `stone-kicad` models = 872 states)** | External tools only |
+| **Built-In Post-Quantum Crypto, Swappable DI & Zstd** | **100% pure-Stone `runtime/crypto.stone` + `runtime/zstd.stone` (ML-KEM-768, WOTS+/XMSS, inline LLVM 23 x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ at `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec, live PQ-TLS 1.3, `55/55` RFC 8878 Zstd interop — unaudited, see `SECURITY.md`) PLUS zero-C lexical DI swap to audited `pkg/openssl` (OpenSSL 3.5+) or `pkg/awslc` (AWS-LC)** | Stdlib / external bindings |
+| **Full Native Toolchain** | `build` (incl. `--no-cycle-gc` wired natively into `@main` via `stone_ll_set_no_cycle_gc(true)`), `run`, `test` (unit + `Tape` property tests + `--asan`/`--ubsan`/`--tsan`), `check` (`~2.2 ms` cached), `verify`, `fmt`, `lint`, `lsp` | `build`, `run`, `test`, `check`, `fmt`, `lint`, `lsp` |
+| **Oracle Parity & Scorecard** | **16/16 default Oracle Parity + T1/T2/T3 DRC `--all-rules` match upstream KiCad 10.0.9 (`65/351/451` across 12 rules) + T4 ERC `595` vs Blood (`633` upstream KiCad) + `12/12` `tests/stone/*.stone` regression & fuzz suites (`79/79` tests incl. `17`-suite fuzzer + `3/3` BFS `verify` models) + `16/16` compiler unit suites (`75/75`) + `68/68` `canon/`+`pkg/` + `8/8` bare-metal gate + `100.00 / 100.00` hillclimb + ASan/LSan/UBSan clean** | Production compiler |
 
 ---
 
 ## 3. Native OpenGL 3.3 Desktop GUI (`stone-kicad-gui`) vs. KiCad 10.0.9 `pcbnew`
 
-Built 100% in pure Stone ([gl.stone](file:///home/bazzite/.t3/projects/stone/ports/stone-kicad/src/gl.stone) + [gui.stone](file:///home/bazzite/.t3/projects/stone/ports/stone-kicad/src/gui.stone), **`973.4 KB` stripped binary**, `0` C wrappers, `0` wxWidgets) calling `/usr/lib64/libglfw.so.3` and `/usr/lib64/libGL.so.1` via Stone `extern "C"` FFI with OpenGL 3.3 Core Vertex Pulling (`GL_RGBA32F` data textures + analytic capsule/pad SDF fragment shaders + 3D Phong PCB/IC renderer + 20-sheet schematic/ERC viewer):
+Built 100% in pure Stone ([`gl.stone`](../ports/stone-kicad/src/gl.stone) + [`gui.stone`](../ports/stone-kicad/src/gui.stone), **`1.90 MiB` / `1,991,752 B` live stripped binary**, `0` C wrappers, `0` wxWidgets) calling `/usr/lib64/libglfw.so.3` and `/usr/lib64/libGL.so.1` via Stone `extern "C"` FFI with OpenGL 3.3 Core Vertex Pulling (`GL_RGBA32F` data textures + analytic capsule/pad SDF fragment shaders + 3D Phong PCB/IC renderer + 20-sheet schematic/ERC viewer):
 
-| Desktop Metric (`t3_large.kicad_pcb`, 100,000 tracks, Mesa 26.3.1 OpenGL) | **`stone-kicad-gui` (Pure-Stone, `973 KB`)** | **`KiCad 10.0.9 pcbnew` (Flatpak)** | Ratio |
+| Desktop Metric (`t3_large.kicad_pcb`, 100,000 tracks, Mesa 26.3.1 OpenGL `llvmpipe`) | **`stone-kicad-gui` (Pure-Stone, `1.90 MiB` live stripped)** | **`KiCad 10.0.9 pcbnew` (Flatpak)** | Ratio |
 |---|---:|---:|---:|
-| **Cold Open-to-First-Frame / Settle** | **325.5 ms** *(incl. parse `46 ms` + 16T 451-rule DRC `31 ms` + GPU pack `4.6 ms` + upload `4 ms` + first 1280×720 render)* | **4,200 ms** *(open only, no DRC run)* | **12.9× faster** |
+| **Cold Open-to-First-Frame / Settle** | **325.5 ms** *(incl. parse `46 ms` + 16T 451-violation DRC across 12 rules `31 ms` + GPU pack `4.6 ms` + upload `4 ms` + first 1280×720 render)* | **4,200 ms** *(open only, no DRC run)* | **12.9× faster** |
 | **Peak Memory RSS** | **256.9 MB** *(incl. Mesa OpenGL context)* | **451.0 MB** *(784.6 MB w/ DRC)* | **1.76× lower** |
 
-*(Note: Live native NVIDIA `GL_RENDERER=NVIDIA GeForce RTX 3080 Ti/PCIe/SSE2` rendering was also verified pixel-perfect on `t1_small`, though this host's NVIDIA kernel GSP has been in `NV_ERR_RESET_REQUIRED` since Dec 23, so both `stone-kicad-gui` and `KiCad 10.0.9 pcbnew` were benchmarked apples-to-apples on Mesa 26.3.1 `llvmpipe`.)*
+*(Note: Hardware OpenGL 3.3 rendering was verified pixel-perfect on `NVIDIA GeForce RTX 3080 Ti/PCIe/SSE2`; the apples-to-apples cold-start benchmark and headless `--screenshot` captures were recorded on Mesa 26.3.1 `llvmpipe` on the same Linux host for both `stone-kicad-gui` and `KiCad 10.0.9 pcbnew`.)*

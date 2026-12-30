@@ -7,7 +7,7 @@
 
 Stone is a memory-safe, statically verified, 100% self-hosted systems programming language (`0` Rust files, `0` C11 emitted for Stone code). Its compiler lowers Stone directly to LLVM 23 IR for native executables, shared/static libraries, auto-generated C11/C++20 headers, and `201–282 B` WebAssembly (`wasm32`), and ships five zero-LLVM direct machine-code backends for `x86_64` and `ARM64` (Linux ELF64, Windows 11 PE32+, and macOS Mach-O). Static analysis, content-hashed incremental checking (`1.5 ms`), native unit and property-based testing (`stone test`), and exhaustive finite-state BFS model checking (`stone verify`) live in the same binary.
 
-| Dimension | Stone `0.2.0` (`ModularDevLabs/stone`) |
+| Dimension | Stone `0.2.0` (`new-stone-age/stone`) |
 |---|---|
 | Identity & Ethos | **"Written in Stone"** — classical architectural craftsmanship (*Lapis Angularis*) |
 | Module Imports | Explicit `use` imports with grouping and aliases (`use canon.math.{Vec3, Mat4}`) |

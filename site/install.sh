@@ -1,13 +1,13 @@
 #!/bin/sh
 # One-line Stone 0.2.0 installer (Linux x86_64 & macOS ARM64).
-# Downloads the prebuilt release archive with SHA-256 verification when available,
+# Downloads the prebuilt release archive with mandatory SHA-256 verification,
 # or falls back to cloning and bootstrapping from pure LLVM 23 IR seeds.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ModularDevLabs/stone/main/site/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/new-stone-age/stone/main/site/install.sh | sh
 set -eu
 
-REPO="ModularDevLabs/stone"
+REPO="new-stone-age/stone"
 VERSION="${STONE_VERSION:-latest}"
 BIN_DIR="${STONE_BIN_DIR:-$HOME/.local/bin}"
 
@@ -32,21 +32,28 @@ if [ -n "$ASSET" ]; then
 
     echo "Downloading Stone ($ASSET) from $BASE_URL ..."
     if curl -fsSL "$BASE_URL/$ASSET" -o "$TMP_DIR/$ASSET" 2>/dev/null; then
-        if curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
-            EXPECTED="$(grep " $ASSET\$" "$TMP_DIR/SHA256SUMS.txt" | awk '{print $1}' | head -n 1)"
-            if [ -n "$EXPECTED" ]; then
-                if command -v sha256sum >/dev/null 2>&1; then
-                    ACTUAL="$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')"
-                else
-                    ACTUAL="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
-                fi
-                if [ "$ACTUAL" != "$EXPECTED" ]; then
-                    echo "error: SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)" >&2
-                    exit 1
-                fi
-                echo "Verified SHA-256: $ACTUAL"
-            fi
+        if ! curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"; then
+            echo "error: failed to download SHA256SUMS.txt from $BASE_URL/SHA256SUMS.txt (refusing unverified install)" >&2
+            exit 1
         fi
+        EXPECTED="$(tr -d '\r' < "$TMP_DIR/SHA256SUMS.txt" | awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1; exit}')"
+        if [ -z "$EXPECTED" ]; then
+            echo "error: no SHA-256 entry found for $ASSET in SHA256SUMS.txt (refusing unverified install)" >&2
+            exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "$TMP_DIR/$ASSET" | awk '{print $1}')"
+        elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL="$(shasum -a 256 "$TMP_DIR/$ASSET" | awk '{print $1}')"
+        else
+            echo "error: neither sha256sum nor shasum is installed (refusing unverified install)" >&2
+            exit 1
+        fi
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "error: SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)" >&2
+            exit 1
+        fi
+        echo "Verified SHA-256: $ACTUAL"
         mkdir -p "$BIN_DIR"
         tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
         install -m 755 "$TMP_DIR/stone" "$BIN_DIR/stone"
@@ -64,9 +71,17 @@ fi
 
 DEST="${STONE_HOME:-$HOME/.stone-src}"
 if [ -d "$DEST/.git" ]; then
-    git -C "$DEST" pull --ff-only
+    if [ "$VERSION" = "latest" ]; then
+        git -C "$DEST" pull --ff-only
+    else
+        git -C "$DEST" fetch --tags --quiet
+        git -C "$DEST" checkout --quiet "$VERSION"
+    fi
 else
     git clone "https://github.com/$REPO.git" "$DEST"
+    if [ "$VERSION" != "latest" ]; then
+        git -C "$DEST" checkout --quiet "$VERSION"
+    fi
 fi
 sh "$DEST/bootstrap/build-standalone.sh"
 sh "$DEST/bootstrap/install.sh"

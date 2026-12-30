@@ -26,15 +26,15 @@
 
 ```sh
 # 1. Prove, test, and compile the standalone 26 KB Stone WASM32 engine
-./target/release/stone check --prove opus/lithophone/wasm_kernel.stone
-./target/release/stone test opus/lithophone/wasm_kernel.stone
-./target/release/stone build --emit wasm opus/lithophone/wasm_kernel.stone -o opus/lithophone/web/lithophone_kernel.wasm
+./bootstrap/bin/stone check --prove opus/lithophone/wasm_kernel.stone
+./bootstrap/bin/stone test opus/lithophone/wasm_kernel.stone
+./bootstrap/bin/stone build --emit wasm opus/lithophone/wasm_kernel.stone -o opus/lithophone/web/lithophone_kernel.wasm
 
 # 2. Prove, BFS-verify, test, and compile the native -O3 studio binary
-./target/release/stone check --prove opus/lithophone/main.stone
-./target/release/stone verify opus/lithophone/main.stone
-./target/release/stone test opus/lithophone/main.stone
-./target/release/stone build --release opus/lithophone/main.stone -o /tmp/lithophone
+./bootstrap/bin/stone check --prove opus/lithophone/main.stone
+./bootstrap/bin/stone verify opus/lithophone/main.stone
+./bootstrap/bin/stone test opus/lithophone/main.stone
+./bootstrap/bin/stone build --release opus/lithophone/main.stone -o /tmp/lithophone
 
 # 3. Execute the native binary (renders heroes, 5-sculpture gallery, 180 frames, 48 kHz WAV, and PQ capsule)
 /tmp/lithophone

@@ -4,11 +4,14 @@
 /// - **Base64URL** (RFC 4648 §5, unpadded URL-safe alphabet)
 /// - **SHA-256 & HMAC-SHA256** (FIPS 180-4 / RFC 4231) + `ct_eq`
 /// - **JWT (HS256)** token issuance, header/algorithm validation (`alg=HS256`
-///   only, rejecting `alg=none` downgrades), signature verification, and
-///   deterministic `exp`/`nbf` expiry checking via the `Clock` office (`FixedClock`).
+///   only, rejecting `alg=none` downgrades), signature verification via Stone's
+///   swappable `Crypto` office (`Crypto.hmac_sha256_bytes` & `Crypto.ct_eq`),
+///   and deterministic `exp`/`nbf` expiry checking via the `Clock` office (`FixedClock`).
 ///
-/// SECURITY NOTICE: Uses unaudited educational/reference pure-Stone SHA-256 and
-/// HMAC-SHA256 primitives (see `pkg/crypto/crypto.stone` and `SECURITY.md`).
+/// SECURITY NOTICE: JWT HS256 signing & verification routes through `office Crypto`
+/// (`entrust { OpenSslCrypto }` / `entrust { AwsLcCrypto }` transparently swaps to
+/// audited host libraries). The standalone pure-Stone reference `sha256`/`hmac_sha256`
+/// helpers below remain unaudited reference code (see `SECURITY.md`).
 
 // ============================================================================
 // Base64URL Codec (RFC 4648 §5, Unpadded) — Pure @sanctuary
@@ -83,15 +86,12 @@ pub fn base64url_encode(data: Bytes) -> str {
     out
 }
 
-/// Decodes unpadded (or `=`-padded) Base64URL string into `Bytes`.
+/// Decodes strict canonical unpadded Base64URL string into `Bytes` (RFC 7515 §2).
+/// Rejects `=` padding and non-zero trailing pad bits to prevent signature malleability.
 @sanctuary
 pub fn base64url_decode(s: str) -> Result<Bytes, str> {
     let chars = s.chars()
-    let mut n = chars.len().to_i64()
-    // Strip optional trailing '=' padding
-    while n > 0 && chars[n - 1] == '=' invariant { n >= 0 } {
-        n -= 1
-    }
+    let n = chars.len().to_i64()
     if n % 4 == 1 {
         return .Err("invalid base64url length")
     }
@@ -118,6 +118,9 @@ pub fn base64url_decode(s: str) -> Result<Bytes, str> {
         if v0 < 0 || v1 < 0 {
             return .Err("invalid base64url character")
         }
+        if (v1 & 0x0F) != 0 {
+            return .Err("non-canonical base64url trailing pad bits")
+        }
         out.push((((v0 << 2) | (v1 >> 4)) & 0xFF).to_u8())
     } else if rem == 3 {
         let v0 = b64url_val(chars[i])
@@ -125,6 +128,9 @@ pub fn base64url_decode(s: str) -> Result<Bytes, str> {
         let v2 = b64url_val(chars[i + 2])
         if v0 < 0 || v1 < 0 || v2 < 0 {
             return .Err("invalid base64url character")
+        }
+        if (v2 & 0x03) != 0 {
+            return .Err("non-canonical base64url trailing pad bits")
         }
         out.push((((v0 << 2) | (v1 >> 4)) & 0xFF).to_u8())
         out.push(((((v1 & 0x0F) << 4) | (v2 >> 2)) & 0xFF).to_u8())
@@ -416,6 +422,8 @@ pub struct JwtClaims {
     pub iat: i64,
     pub exp: i64,
     pub nbf: i64,
+    pub has_exp: bool,
+    pub has_nbf: bool,
     pub jti: str,
     pub role: str,
 }
@@ -430,6 +438,8 @@ impl JwtClaims {
             iat: iat,
             exp: exp,
             nbf: 0,
+            has_exp: true,
+            has_nbf: false,
             jti: jti.clone(),
             role: role.clone(),
         }
@@ -476,14 +486,90 @@ fn json_escape(s: str) -> str {
 
 @sanctuary
 fn encode_claims_json(c: JwtClaims) -> str {
-    "{\"sub\":\"" + json_escape(c.sub)
+    let mut out = "{\"sub\":\"" + json_escape(c.sub)
         + "\",\"iss\":\"" + json_escape(c.iss)
         + "\",\"aud\":\"" + json_escape(c.aud)
         + "\",\"iat\":" + c.iat.to_str()
-        + ",\"exp\":" + c.exp.to_str()
-        + ",\"nbf\":" + c.nbf.to_str()
-        + ",\"jti\":\"" + json_escape(c.jti)
-        + "\",\"role\":\"" + json_escape(c.role) + "\"}"
+    if c.has_exp || c.exp != 0 {
+        out.push_str(",\"exp\":" + c.exp.to_str())
+    }
+    if c.has_nbf || c.nbf != 0 {
+        out.push_str(",\"nbf\":" + c.nbf.to_str())
+    }
+    out.push_str(",\"jti\":\"" + json_escape(c.jti)
+        + "\",\"role\":\"" + json_escape(c.role) + "\"}")
+    out
+}
+
+@derive(Clone, Eq, Show)
+struct JsonVal {
+    is_str: bool,
+    raw: str,
+}
+
+@sanctuary
+fn is_hex_digit_char(ch: char) -> bool {
+    let c = ch.to_i64()
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+@sanctuary
+fn hex_val_char(ch: char) -> i64 {
+    let c = ch.to_i64()
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { -1 }
+}
+
+@sanctuary
+fn is_valid_json_primitive(raw: str) -> bool {
+    if raw == "true" || raw == "false" || raw == "null" {
+        return true
+    }
+    let chars = raw.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return false
+    }
+    let mut i = 0
+    if chars[i] == '-' {
+        i += 1
+        if i >= n { return false }
+    }
+    let first_d = chars[i].to_i64()
+    if first_d < 48 || first_d > 57 {
+        return false
+    }
+    if first_d == 48 {
+        i += 1
+    } else {
+        while i < n invariant { i >= 0 && i <= n } {
+            let c = chars[i].to_i64()
+            if c >= 48 && c <= 57 { i += 1 } else { break }
+        }
+    }
+    if i < n && chars[i] == '.' {
+        i += 1
+        if i >= n { return false }
+        let mut fd = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let c = chars[i].to_i64()
+            if c >= 48 && c <= 57 { i += 1; fd += 1 } else { break }
+        }
+        if fd == 0 { return false }
+    }
+    if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+        i += 1
+        if i < n && (chars[i] == '+' || chars[i] == '-') { i += 1 }
+        let mut ed = 0
+        while i < n invariant { i >= 0 && i <= n } {
+            let c = chars[i].to_i64()
+            if c >= 48 && c <= 57 { i += 1; ed += 1 } else { break }
+        }
+        if ed == 0 { return false }
+    }
+    i == n
 }
 
 @sanctuary
@@ -505,7 +591,7 @@ fn skip_ws(chars: Vec<char>, pos: i64) -> i64
 }
 
 @sanctuary
-fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
+fn parse_flat_json_object(src: str) -> Result<Map<str, JsonVal>, str> {
     let chars = src.chars()
     let n = chars.len().to_i64()
     let mut i = skip_ws(chars.clone(), 0)
@@ -513,12 +599,18 @@ fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
         return .Err("expected JSON object")
     }
     i += 1
-    let mut out: Map<str, str> = Map.new()
+    let mut out: Map<str, JsonVal> = Map.new()
     i = skip_ws(chars.clone(), i)
     if i < n && chars[i] == '}' {
+        i += 1
+        i = skip_ws(chars.clone(), i)
+        if i != n {
+            return .Err("trailing bytes after JSON object")
+        }
         return .Ok(out)
     }
 
+    let mut closed = false
     while i < n invariant { i >= 0 } {
         i = skip_ws(chars.clone(), i)
         if i >= n || chars[i] != '"' {
@@ -529,15 +621,44 @@ fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
         let mut key_closed = false
         while i < n invariant { i >= 0 } {
             let ch = chars[i]
-            if ch == '\\' && i + 1 < n {
+            let code = ch.to_i64()
+            if code < 32 {
+                return .Err("unescaped control char in JSON key")
+            }
+            if ch == '\\' {
+                if i + 1 >= n {
+                    return .Err("unterminated escape in JSON key")
+                }
                 let nxt = chars[i + 1]
-                if nxt == '"' { key.push_str("\"") }
-                else if nxt == '\\' { key.push_str("\\") }
-                else if nxt == 'n' { key.push_str("\n") }
-                else if nxt == 'r' { key.push_str("\r") }
-                else if nxt == 't' { key.push_str("\t") }
-                else { key.push_str(nxt.to_str()) }
-                i += 2
+                if nxt == '"' { key.push_str("\""); i += 2 }
+                else if nxt == '\\' { key.push_str("\\"); i += 2 }
+                else if nxt == '/' { key.push_str("/"); i += 2 }
+                else if nxt == 'b' { key.push_str(8.to_char().to_str()); i += 2 }
+                else if nxt == 'f' { key.push_str(12.to_char().to_str()); i += 2 }
+                else if nxt == 'n' { key.push_str("\n"); i += 2 }
+                else if nxt == 'r' { key.push_str("\r"); i += 2 }
+                else if nxt == 't' { key.push_str("\t"); i += 2 }
+                else if nxt == 'u' {
+                    if i + 5 >= n
+                        || !is_hex_digit_char(chars[i + 2])
+                        || !is_hex_digit_char(chars[i + 3])
+                        || !is_hex_digit_char(chars[i + 4])
+                        || !is_hex_digit_char(chars[i + 5])
+                    {
+                        return .Err("invalid unicode escape in JSON key")
+                    }
+                    let cp = (hex_val_char(chars[i + 2]) << 12)
+                        | (hex_val_char(chars[i + 3]) << 8)
+                        | (hex_val_char(chars[i + 4]) << 4)
+                        | hex_val_char(chars[i + 5])
+                    if cp >= 55296 && cp <= 57343 {
+                        return .Err("surrogate code point in JSON key")
+                    }
+                    key.push_str(cp.to_char().to_str())
+                    i += 6
+                } else {
+                    return .Err("invalid JSON escape sequence in key")
+                }
             } else if ch == '"' {
                 i += 1
                 key_closed = true
@@ -550,6 +671,9 @@ fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
         if !key_closed {
             return .Err("unterminated key string")
         }
+        if out.contains_key(key.clone()) {
+            return .Err("duplicate JSON key")
+        }
         i = skip_ws(chars.clone(), i)
         if i >= n || chars[i] != ':' {
             return .Err("expected colon")
@@ -561,20 +685,51 @@ fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
         }
 
         let mut val = ""
+        let mut is_str = false
         if chars[i] == '"' {
+            is_str = true
             i += 1
             let mut val_closed = false
             while i < n invariant { i >= 0 } {
                 let ch = chars[i]
-                if ch == '\\' && i + 1 < n {
+                let code = ch.to_i64()
+                if code < 32 {
+                    return .Err("unescaped control char in JSON value")
+                }
+                if ch == '\\' {
+                    if i + 1 >= n {
+                        return .Err("unterminated escape in JSON value")
+                    }
                     let nxt = chars[i + 1]
-                    if nxt == '"' { val.push_str("\"") }
-                    else if nxt == '\\' { val.push_str("\\") }
-                    else if nxt == 'n' { val.push_str("\n") }
-                    else if nxt == 'r' { val.push_str("\r") }
-                    else if nxt == 't' { val.push_str("\t") }
-                    else { val.push_str(nxt.to_str()) }
-                    i += 2
+                    if nxt == '"' { val.push_str("\""); i += 2 }
+                    else if nxt == '\\' { val.push_str("\\"); i += 2 }
+                    else if nxt == '/' { val.push_str("/"); i += 2 }
+                    else if nxt == 'b' { val.push_str(8.to_char().to_str()); i += 2 }
+                    else if nxt == 'f' { val.push_str(12.to_char().to_str()); i += 2 }
+                    else if nxt == 'n' { val.push_str("\n"); i += 2 }
+                    else if nxt == 'r' { val.push_str("\r"); i += 2 }
+                    else if nxt == 't' { val.push_str("\t"); i += 2 }
+                    else if nxt == 'u' {
+                        if i + 5 >= n
+                            || !is_hex_digit_char(chars[i + 2])
+                            || !is_hex_digit_char(chars[i + 3])
+                            || !is_hex_digit_char(chars[i + 4])
+                            || !is_hex_digit_char(chars[i + 5])
+                        {
+                            return .Err("invalid unicode escape in JSON value")
+                        }
+                        let cp = (hex_val_char(chars[i + 2]) << 12)
+                            | (hex_val_char(chars[i + 3]) << 8)
+                            | (hex_val_char(chars[i + 4]) << 4)
+                            | hex_val_char(chars[i + 5])
+                        if cp >= 55296 && cp <= 57343 {
+                            return .Err("surrogate code point in JSON value")
+                        }
+                        val.push_str(cp.to_char().to_str())
+                        i += 6
+                    } else {
+                        return .Err("invalid JSON escape sequence in value")
+                    }
                 } else if ch == '"' {
                     i += 1
                     val_closed = true
@@ -588,7 +743,7 @@ fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
                 return .Err("unterminated value string")
             }
         } else {
-            // Number / bool / null token
+            // Strictly validate JSON primitive token (number / bool / null only; unquoted strings rejected)
             while i < n invariant { i >= 0 } {
                 let ch = chars[i]
                 let code = ch.to_i64()
@@ -598,21 +753,29 @@ fn parse_flat_json_object(src: str) -> Result<Map<str, str>, str> {
                 val.push_str(ch.to_str())
                 i += 1
             }
-            if val.is_empty() {
-                return .Err("empty JSON value")
+            if !is_valid_json_primitive(val.clone()) {
+                return .Err("invalid unquoted JSON value")
             }
         }
 
-        let _ = out.insert(key, val)
+        let _ = out.insert(key, JsonVal { is_str: is_str, raw: val })
         i = skip_ws(chars.clone(), i)
         if i < n && chars[i] == ',' {
             i += 1
         } else if i < n && chars[i] == '}' {
             i += 1
+            closed = true
             break
         } else {
             return .Err("expected comma or closing brace")
         }
+    }
+    if !closed {
+        return .Err("unterminated JSON object")
+    }
+    i = skip_ws(chars, i)
+    if i != n {
+        return .Err("trailing bytes after JSON object")
     }
     .Ok(out)
 }
@@ -634,62 +797,99 @@ fn parse_i64_decimal(s: str) -> Result<i64, str> {
         }
     }
     let mut acc: i64 = 0
+    if neg {
+        while i < n invariant { i >= 0 && i <= n } {
+            let code = chars[i].to_i64()
+            if code < 48 || code > 57 {
+                return .Err("non-digit in integer")
+            }
+            let d = code - 48
+            if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
+                return .Err("integer overflow")
+            }
+            acc = acc * 10 - d
+            i += 1
+        }
+        return .Ok(acc)
+    }
     while i < n invariant { i >= 0 && i <= n } {
         let code = chars[i].to_i64()
         if code < 48 || code > 57 {
             return .Err("non-digit in integer")
         }
-        acc = acc * 10 + (code - 48)
+        let d = code - 48
+        if acc > (9223372036854775807 - d) / 10 {
+            return .Err("integer overflow")
+        }
+        acc = acc * 10 + d
         i += 1
     }
-    if neg { .Ok(0 - acc) } else { .Ok(acc) }
+    .Ok(acc)
 }
 
 @sanctuary
-fn map_get_str(m: Map<str, str>, key: str) -> str {
+fn map_get_opt_str(m: Map<str, JsonVal>, key: str) -> Result<str, str> {
     match m.get(key) {
-        .Some(v) => v,
-        .None => "",
+        .Some(jv) => if jv.is_str { .Ok(jv.raw) } else { .Err("expected JSON string") },
+        .None => .Ok(""),
     }
 }
 
 @sanctuary
-fn map_get_i64(m: Map<str, str>, key: str) -> Result<i64, str> {
+fn map_get_opt_i64(m: Map<str, JsonVal>, key: str) -> Result<Option<i64>, str> {
     match m.get(key) {
-        .Some(v) => parse_i64_decimal(v),
-        .None => .Ok(0),
+        .Some(jv) => {
+            if jv.is_str {
+                return .Err("expected JSON integer, got string")
+            }
+            match parse_i64_decimal(jv.raw) {
+                .Ok(v) => .Ok(.Some(v)),
+                .Err(e) => .Err(e),
+            }
+        }
+        .None => .Ok(.None),
     }
 }
 
 // ============================================================================
-// JWT HS256 Signing & Verification (Pure @sanctuary + `Clock` Office)
+// JWT HS256 Signing & Verification (`Crypto` & `Clock` Offices — Swappable DI)
 // ============================================================================
 
-/// Signs arbitrary JSON header & payload strings with HS256 (RFC 7519).
-@sanctuary
-pub fn jwt_sign_raw_hs256(header_json: str, payload_json: str, secret: str) -> str {
+/// Signs arbitrary JSON header & payload strings with HS256 (RFC 7519) using
+/// the active `Crypto` office (`PqCrypto`, `OpenSslCrypto`, `AwsLcCrypto`, etc.).
+/// Returns `""` if `secret` is empty.
+pub fn jwt_sign_raw_hs256(header_json: str, payload_json: str, secret: str) -> str needs { Crypto } {
+    if secret.is_empty() {
+        return ""
+    }
     let h_b64 = base64url_encode(Bytes.from_str(header_json))
     let p_b64 = base64url_encode(Bytes.from_str(payload_json))
     let signing_input = h_b64 + "." + p_b64
-    let sig = hmac_sha256(Bytes.from_str(secret), Bytes.from_str(signing_input))
+    let sig = Crypto.hmac_sha256_bytes(Bytes.from_str(secret), Bytes.from_str(signing_input))
     let s_b64 = base64url_encode(sig)
     signing_input + "." + s_b64
 }
 
-/// Creates a signed HS256 JWT from structured `JwtClaims`.
-@sanctuary
-pub fn jwt_sign_hs256(claims: JwtClaims, secret: str) -> str {
+/// Creates a signed HS256 JWT from structured `JwtClaims` via the active `Crypto` office.
+pub fn jwt_sign_hs256(claims: JwtClaims, secret: str) -> str needs { Crypto } {
+    if secret.is_empty() {
+        return ""
+    }
     let header_json = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
     let payload_json = encode_claims_json(claims)
     jwt_sign_raw_hs256(header_json, payload_json, secret)
 }
 
-/// Verifies an HS256 JWT against `secret` at explicit Unix timestamp `now_unix_sec`.
-/// Rejects malformed tokens, non-HS256 algorithms (e.g. `alg: "none"`),
-/// invalid HMAC signatures (using `ct_eq`), expired tokens (`now >= exp`),
-/// and not-yet-valid tokens (`now < nbf`).
-@sanctuary
-pub fn jwt_verify_hs256_at(token: str, secret: str, now_unix_sec: i64) -> Result<JwtClaims, JwtError> {
+/// Verifies an HS256 JWT against `secret` at explicit Unix timestamp `now_unix_sec`
+/// using the active `Crypto` office (`Crypto.hmac_sha256_bytes` & `Crypto.ct_eq`).
+/// Rejects empty secrets, malformed tokens, padded/non-canonical Base64URL,
+/// non-HS256 algorithms (e.g. `alg: "none"`), invalid HMAC signatures,
+/// expired tokens (`has_exp && now >= exp`, including `exp <= 0`),
+/// and not-yet-valid tokens (`has_nbf && now < nbf`).
+pub fn jwt_verify_hs256_at(token: str, secret: str, now_unix_sec: i64) -> Result<JwtClaims, JwtError> needs { Crypto } {
+    if secret.is_empty() {
+        return .Err(JwtError.InvalidSignature)
+    }
     let parts = token.split(".")
     if parts.len().to_i64() != 3 {
         return .Err(JwtError.MalformedToken)
@@ -701,28 +901,41 @@ pub fn jwt_verify_hs256_at(token: str, secret: str, now_unix_sec: i64) -> Result
         return .Err(JwtError.MalformedToken)
     }
 
-    // 1. Decode and validate header algorithm strictly equals "HS256"
+    // 1. Decode and validate header algorithm strictly equals quoted JSON string "HS256"
     let h_bytes = match base64url_decode(h_b64) {
         .Ok(b) => b,
         .Err(_) => { return .Err(JwtError.InvalidBase64) }
     }
-    let h_obj = match parse_flat_json_object(bytes_to_ascii_str(h_bytes)) {
+    let h_str = match h_bytes.to_utf8() {
+        .Ok(s) => s,
+        .Err(_) => { return .Err(JwtError.InvalidHeader) }
+    }
+    let h_obj = match parse_flat_json_object(h_str) {
         .Ok(m) => m,
         .Err(_) => { return .Err(JwtError.InvalidHeader) }
     }
-    let alg = map_get_str(h_obj, "alg")
+    let alg = match h_obj.get("alg") {
+        .Some(jv) => {
+            if !jv.is_str {
+                return .Err(JwtError.InvalidHeader)
+            }
+            jv.raw
+        }
+        .None => { return .Err(JwtError.InvalidHeader) }
+    }
     if alg != "HS256" {
         return .Err(JwtError.UnsupportedAlgorithm)
     }
 
-    // 2. Verify HMAC-SHA256 signature with constant-time comparison BEFORE decoding claims
-    let provided_sig = match base64url_decode(s_b64) {
-        .Ok(b) => b,
+    // 2. Verify canonical unpadded Base64URL signature directly via Crypto.ct_eq BEFORE decoding claims
+    match base64url_decode(s_b64) {
+        .Ok(_) => {}
         .Err(_) => { return .Err(JwtError.InvalidBase64) }
     }
     let signing_input = h_b64 + "." + p_b64
-    let expected_sig = hmac_sha256(Bytes.from_str(secret), Bytes.from_str(signing_input))
-    if !ct_eq(provided_sig, expected_sig) {
+    let expected_sig = Crypto.hmac_sha256_bytes(Bytes.from_str(secret), Bytes.from_str(signing_input))
+    let expected_b64 = base64url_encode(expected_sig)
+    if !Crypto.ct_eq(s_b64, expected_b64) {
         return .Err(JwtError.InvalidSignature)
     }
 
@@ -731,41 +944,73 @@ pub fn jwt_verify_hs256_at(token: str, secret: str, now_unix_sec: i64) -> Result
         .Ok(b) => b,
         .Err(_) => { return .Err(JwtError.InvalidBase64) }
     }
-    let p_obj = match parse_flat_json_object(bytes_to_ascii_str(p_bytes)) {
+    let p_str = match p_bytes.to_utf8() {
+        .Ok(s) => s,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let p_obj = match parse_flat_json_object(p_str) {
         .Ok(m) => m,
         .Err(_) => { return .Err(JwtError.InvalidClaims) }
     }
 
-    let iat = match map_get_i64(p_obj.clone(), "iat") {
+    let iat_opt = match map_get_opt_i64(p_obj.clone(), "iat") {
         .Ok(v) => v,
         .Err(_) => { return .Err(JwtError.InvalidClaims) }
     }
-    let exp = match map_get_i64(p_obj.clone(), "exp") {
+    let exp_opt = match map_get_opt_i64(p_obj.clone(), "exp") {
         .Ok(v) => v,
         .Err(_) => { return .Err(JwtError.InvalidClaims) }
     }
-    let nbf = match map_get_i64(p_obj.clone(), "nbf") {
+    let nbf_opt = match map_get_opt_i64(p_obj.clone(), "nbf") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let iat = match iat_opt { .Some(v) => v, .None => 0 }
+    let has_exp = exp_opt.is_some()
+    let exp = match exp_opt { .Some(v) => v, .None => 0 }
+    let has_nbf = nbf_opt.is_some()
+    let nbf = match nbf_opt { .Some(v) => v, .None => 0 }
+
+    let sub = match map_get_opt_str(p_obj.clone(), "sub") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let iss = match map_get_opt_str(p_obj.clone(), "iss") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let aud = match map_get_opt_str(p_obj.clone(), "aud") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let jti = match map_get_opt_str(p_obj.clone(), "jti") {
+        .Ok(v) => v,
+        .Err(_) => { return .Err(JwtError.InvalidClaims) }
+    }
+    let role = match map_get_opt_str(p_obj, "role") {
         .Ok(v) => v,
         .Err(_) => { return .Err(JwtError.InvalidClaims) }
     }
 
-    // 4. Temporal validity checks (`nbf` and `exp`)
-    if nbf > 0 && now_unix_sec < nbf {
+    // 4. Temporal validity checks (`nbf` and `exp`, properly rejecting exp <= 0 when present)
+    if has_nbf && now_unix_sec < nbf {
         return .Err(JwtError.TokenNotYetValid)
     }
-    if exp > 0 && now_unix_sec >= exp {
+    if has_exp && now_unix_sec >= exp {
         return .Err(JwtError.TokenExpired)
     }
 
     .Ok(JwtClaims {
-        sub: map_get_str(p_obj.clone(), "sub"),
-        iss: map_get_str(p_obj.clone(), "iss"),
-        aud: map_get_str(p_obj.clone(), "aud"),
+        sub: sub,
+        iss: iss,
+        aud: aud,
         iat: iat,
         exp: exp,
         nbf: nbf,
-        jti: map_get_str(p_obj.clone(), "jti"),
-        role: map_get_str(p_obj, "role"),
+        has_exp: has_exp,
+        has_nbf: has_nbf,
+        jti: jti,
+        role: role,
     })
 }
 
@@ -780,15 +1025,15 @@ pub fn jwt_issue_hs256(
     secret: str,
 ) -> str
     requires { ttl_sec > 0 }
-    needs { Clock }
+    needs { Clock, Crypto }
 {
     let now_sec = Clock.now_ms() / 1000
     let claims = JwtClaims.new(sub, iss, aud, now_sec, now_sec + ttl_sec, jti, role)
     jwt_sign_hs256(claims, secret)
 }
 
-/// Verifies an HS256 JWT using the active `Clock` office (`FixedClock` in tests).
-pub fn jwt_verify_hs256(token: str, secret: str) -> Result<JwtClaims, JwtError> needs { Clock } {
+/// Verifies an HS256 JWT using the active `Clock` and `Crypto` offices.
+pub fn jwt_verify_hs256(token: str, secret: str) -> Result<JwtClaims, JwtError> needs { Clock, Crypto } {
     let now_sec = Clock.now_ms() / 1000
     jwt_verify_hs256_at(token, secret, now_sec)
 }
@@ -826,17 +1071,19 @@ test "base64url RFC 4648 test vectors and URL-safe alphabet" {
 }
 
 test "jwt HS256 matches official jwt.io reference test vector" {
-    let header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
-    let payload = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
-    let secret = "your-256-bit-secret"
-    let token = jwt_sign_raw_hs256(header, payload, secret)
-    assert token == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    entrust { PqCrypto } {
+        let header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+        let payload = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
+        let secret = "your-256-bit-secret"
+        let token = jwt_sign_raw_hs256(header, payload, secret)
+        assert token == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
 
-    let verified = match jwt_verify_hs256_at(token, secret, 1516239100) {
-        .Ok(c) => c.sub == "1234567890" && c.iat == 1516239022,
-        .Err(_) => false,
+        let verified = match jwt_verify_hs256_at(token, secret, 1516239100) {
+            .Ok(c) => c.sub == "1234567890" && c.iat == 1516239022,
+            .Err(_) => false,
+        }
+        assert verified
     }
-    assert verified
 }
 
 test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
@@ -844,7 +1091,7 @@ test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
     let mut token = ""
 
     // Issue token at t = 1_700_000_000 sec (1_700_000_000_000 ms) with 300s TTL
-    entrust { FixedClock(1700000000000) } {
+    entrust { FixedClock(1700000000000), PqCrypto } {
         token = jwt_issue_hs256("user:42", "stone-auth", "basilica-api", "jti-001", "admin", 300, secret)
         let ok_now = match jwt_verify_hs256(token.clone(), secret) {
             .Ok(c) => c.sub == "user:42" && c.iss == "stone-auth" && c.aud == "basilica-api" && c.role == "admin" && c.iat == 1700000000 && c.exp == 1700000300,
@@ -854,12 +1101,12 @@ test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
     }
 
     // At t + 299s: still valid!
-    entrust { FixedClock(1700000299000) } {
+    entrust { FixedClock(1700000299000), PqCrypto } {
         assert jwt_verify_hs256(token.clone(), secret).is_ok()
     }
 
     // At t + 300s (exact exp boundary): TokenExpired!
-    entrust { FixedClock(1700000300000) } {
+    entrust { FixedClock(1700000300000), PqCrypto } {
         let expired = match jwt_verify_hs256(token.clone(), secret) {
             .Err(e) => e == JwtError.TokenExpired,
             .Ok(_) => false,
@@ -868,7 +1115,7 @@ test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
     }
 
     // Wrong secret -> InvalidSignature
-    entrust { FixedClock(1700000100000) } {
+    entrust { FixedClock(1700000100000), PqCrypto } {
         let bad_sig = match jwt_verify_hs256(token.clone(), "wrong-secret") {
             .Err(e) => e == JwtError.InvalidSignature,
             .Ok(_) => false,
@@ -880,7 +1127,7 @@ test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
     let parts = token.split(".")
     let forged_payload = base64url_encode(Bytes.from_str("{\"sub\":\"user:42\",\"role\":\"superadmin\",\"exp\":1700000300}"))
     let forged_tok = parts[0] + "." + forged_payload + "." + parts[2]
-    entrust { FixedClock(1700000100000) } {
+    entrust { FixedClock(1700000100000), PqCrypto } {
         let tampered = match jwt_verify_hs256(forged_tok, secret) {
             .Err(e) => e == JwtError.InvalidSignature,
             .Ok(_) => false,
@@ -889,8 +1136,11 @@ test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
     }
 
     // Algorithm downgrade attack ("alg":"none") -> UnsupportedAlgorithm
-    let none_tok = jwt_sign_raw_hs256("{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"evil\"}", secret)
-    entrust { FixedClock(1700000100000) } {
+    let mut none_tok = ""
+    entrust { PqCrypto } {
+        none_tok = jwt_sign_raw_hs256("{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"sub\":\"evil\"}", secret)
+    }
+    entrust { FixedClock(1700000100000), PqCrypto } {
         let rejected_none = match jwt_verify_hs256(none_tok, secret) {
             .Err(e) => e == JwtError.UnsupportedAlgorithm,
             .Ok(_) => false,
@@ -899,12 +1149,53 @@ test "jwt HS256 issuance, signature verification, and FixedClock expiry" {
     }
 
     // Malformed token -> MalformedToken
-    entrust { FixedClock(1700000100000) } {
+    entrust { FixedClock(1700000100000), PqCrypto } {
         let malformed = match jwt_verify_hs256("only.two", secret) {
             .Err(e) => e == JwtError.MalformedToken,
             .Ok(_) => false,
         }
         assert malformed
+    }
+}
+
+steward JwtSpyCrypto for Crypto {
+    fn hmac_sha256_bytes(key: Bytes, msg: Bytes) -> Bytes {
+        entrust { Unsafe } {
+            let slot = Ptr.global_slot("jwt_spy_hmac_cnt", 8)
+            let _ = Ptr.atomic_add_i64(slot, 1)
+        }
+        hmac_sha256(key, msg)
+    }
+
+    fn ct_eq(a: str, b: str) -> bool {
+        entrust { Unsafe } {
+            let slot = Ptr.global_slot("jwt_spy_cteq_cnt", 8)
+            let _ = Ptr.atomic_add_i64(slot, 1)
+        }
+        ct_eq(Bytes.from_str(a), Bytes.from_str(b))
+    }
+}
+
+test "jwt HS256 routes signing and verification through swappable Crypto steward" {
+    entrust { Unsafe } {
+        let h_slot = Ptr.global_slot("jwt_spy_hmac_cnt", 8)
+        let c_slot = Ptr.global_slot("jwt_spy_cteq_cnt", 8)
+        Ptr.atomic_store_i64(h_slot, 0)
+        Ptr.atomic_store_i64(c_slot, 0)
+
+        entrust { FixedClock(1700000000000), JwtSpyCrypto } {
+            let tok = jwt_issue_hs256("u1", "stone", "api", "j1", "member", 60, "s3cr3t")
+            assert Ptr.atomic_load_i64(h_slot) == 1
+            assert Ptr.atomic_load_i64(c_slot) == 0
+
+            let ok = match jwt_verify_hs256(tok, "s3cr3t") {
+                .Ok(c) => c.sub == "u1" && c.role == "member",
+                .Err(_) => false,
+            }
+            assert ok
+            assert Ptr.atomic_load_i64(h_slot) == 2
+            assert Ptr.atomic_load_i64(c_slot) == 1
+        }
     }
 }
 
@@ -922,4 +1213,71 @@ test "prop: base64url roundtrip on arbitrary byte sequences" (seed: u64, mut rng
         .Err(_) => false,
     }
     assert ok
+}
+
+test "JWT hardening: exp<=0 rejection, i64 overflow, signature malleability, empty secret, strict JSON" {
+    let secret = "hardened-jwt-secret-key-2026"
+    entrust { PqCrypto } {
+        // 1. exp: 0 and exp: -1 MUST be rejected as TokenExpired!
+        let tok_exp0 = jwt_sign_raw_hs256("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"u1\",\"exp\":0}", secret)
+        let exp0_rej = match jwt_verify_hs256_at(tok_exp0, secret, 1700000000) {
+            .Err(e) => e == JwtError.TokenExpired,
+            .Ok(_) => false,
+        }
+        assert exp0_rej
+
+        let tok_exp_neg = jwt_sign_raw_hs256("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", "{\"sub\":\"u1\",\"exp\":-1}", secret)
+        let exp_neg_rej = match jwt_verify_hs256_at(tok_exp_neg, secret, 0) {
+            .Err(e) => e == JwtError.TokenExpired,
+            .Ok(_) => false,
+        }
+        assert exp_neg_rej
+
+        // 2. Empty secret MUST be rejected on both sign and verify
+        assert jwt_sign_raw_hs256("{\"alg\":\"HS256\"}", "{\"sub\":\"u1\"}", "") == ""
+        let valid_tok = jwt_sign_raw_hs256("{\"alg\":\"HS256\"}", "{\"sub\":\"u1\"}", secret)
+        let empty_sec_rej = match jwt_verify_hs256_at(valid_tok.clone(), "", 100) {
+            .Err(e) => e == JwtError.InvalidSignature,
+            .Ok(_) => false,
+        }
+        assert empty_sec_rej
+
+        // 3. Base64URL padding '=' and non-zero trailing pad bits MUST be rejected (no signature malleability!)
+        assert base64url_decode("Zg==").is_err()
+        assert base64url_decode("Zh").is_err() // 'h' has low 4 bits = 0x1 != 0 (canonical for 'f' is "Zg")
+        assert base64url_decode("Zm9").is_err() // '9' has low 2 bits != 0 (canonical for "fo" is "Zm8")
+
+        let parts = valid_tok.split(".")
+        let padded_tok = parts[0] + "." + parts[1] + "." + parts[2] + "="
+        assert jwt_verify_hs256_at(padded_tok, secret, 100).is_err()
+
+        // Mutate last character of 43-char HMAC-SHA256 base64url sig (32 bytes -> rem=3, low 2 bits unused!)
+        let sig_chars = parts[2].chars()
+        let last_v = b64url_val(sig_chars[sig_chars.len().to_i64() - 1])
+        let alt_last = b64url_char(last_v | 1)
+        let malleable_sig = parts[2].slice(0, sig_chars.len().to_i64() - 1) + alt_last
+        let malleable_tok = parts[0] + "." + parts[1] + "." + malleable_sig
+        assert jwt_verify_hs256_at(malleable_tok, secret, 100).is_err()
+
+        // 4. i64 decimal overflow rejected cleanly
+        assert parse_i64_decimal("9223372036854775807") == .Ok(9223372036854775807)
+        assert parse_i64_decimal("-9223372036854775808") == .Ok(-9223372036854775807 - 1)
+        assert parse_i64_decimal("9223372036854775808").is_err()
+        assert parse_i64_decimal("-9223372036854775809").is_err()
+        let tok_ovf = jwt_sign_raw_hs256("{\"alg\":\"HS256\"}", "{\"sub\":\"u1\",\"exp\":99999999999999999999999}", secret)
+        assert jwt_verify_hs256_at(tok_ovf, secret, 100).is_err()
+
+        // 5. Hardened JSON parser: rejects unquoted strings, trailing bytes, and duplicate keys
+        assert parse_flat_json_object("{\"alg\":HS256}").is_err()
+        assert parse_flat_json_object("{\"alg\":\"HS256\"} trailing").is_err()
+        assert parse_flat_json_object("{} trailing").is_err()
+        assert parse_flat_json_object("{\"alg\":\"none\",\"alg\":\"HS256\"}").is_err()
+        assert parse_flat_json_object("{\"sub\":\"a\",\"sub\":\"admin\"}").is_err()
+
+        let tok_dup = jwt_sign_raw_hs256("{\"alg\":\"HS256\"}", "{\"sub\":\"a\",\"sub\":\"admin\"}", secret)
+        assert jwt_verify_hs256_at(tok_dup, secret, 100).is_err()
+
+        let tok_str_exp = jwt_sign_raw_hs256("{\"alg\":\"HS256\"}", "{\"sub\":\"a\",\"exp\":\"9999999999\"}", secret)
+        assert jwt_verify_hs256_at(tok_str_exp, secret, 100).is_err()
+    }
 }

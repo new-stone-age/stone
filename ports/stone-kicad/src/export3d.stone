@@ -117,6 +117,35 @@ fn e3d_push_f3(mut out: str, v: f64, dig3: str, dot3: str) -> () {
     out.push_str(dot3.slice_bytes(foff, foff + 4))
 }
 
+/// Formats a millimeter value scaled by `0.001` into VRML97 metres with 6 decimal places (`1e-6 m` = `1 um`).
+@inline
+@sanctuary
+fn e3d_push_m6(mut out: str, v_mm: f64, dig3: str, dot3: str) -> () {
+    if !v_mm.is_finite() {
+        out.push_str("0.000000")
+        return ()
+    }
+    let clamped: f64 = if v_mm > 1.0e8 { 1.0e8 } else if v_mm < -1.0e8 { -1.0e8 } else { v_mm }
+    // v_mm * 0.001 * 1e6 == v_mm * 1000.0 (nanometers -> micrometers of a metre!)
+    let scaled: i64 = (clamped * 1000.0).round().to_i64()
+    if scaled == 0 {
+        out.push_str("0.000000")
+        return ()
+    }
+    let mut mag: i64 = scaled
+    if scaled < 0 {
+        out.push_str("-")
+        mag = 0 - scaled
+    }
+    let whole: i64 = mag / 1000000
+    let rem: i64 = mag - whole * 1000000
+    let hi3: i64 = rem / 1000
+    let lo3: i64 = rem - hi3 * 1000
+    e3d_push_u64(mut out, whole, dig3)
+    out.push_str(dot3.slice_bytes(hi3 * 4, hi3 * 4 + 4))
+    out.push_str(dig3.slice_bytes(lo3 * 3, lo3 * 3 + 3))
+}
+
 @sanctuary
 fn e3d_atan_unit(z: f64) -> f64 {
     let z2: f64 = z * z
@@ -693,19 +722,19 @@ pub fn export_step_str(board: PcbBoard) -> str {
 
     let mut solid_ids: Vec<i64> = Vec.new()
 
-    // 1. PCB Substrate Solid extruded from Edge.Cuts bbox + board_thickness
+    // 1. PCB Substrate Solid extruded from Edge.Cuts bbox + board_thickness (Y negated to 3D right-handed Y-up)
     let sub_id = step_emit_box_solid(
         mut out,
         mut id_box,
         "PCB_Substrate",
-        bb.min_x, bb.min_y, 0.0,
-        bb.max_x, bb.max_y, thick,
+        bb.min_x, 0.0 - bb.max_y, 0.0,
+        bb.max_x, 0.0 - bb.min_y, thick,
         15, 16, 17, 18, 19, 20,
         dig3, dot3,
     )
     solid_ids.push(sub_id)
 
-    // 2. 3D Component Body Solids for footprints
+    // 2. 3D Component Body Solids for footprints (Y negated to 3D Y-up)
     let fp_boxes: Vec<BBox> = e3d_fp_boxes(board)
     let n_fps: i64 = board.footprints.len().to_i64()
     let n_refs: i64 = board.fp_refs.len().to_i64()
@@ -728,8 +757,8 @@ pub fn export_step_str(board: PcbBoard) -> str {
             mut out,
             mut id_box,
             rname,
-            fb.min_x, fb.min_y, z0,
-            fb.max_x, fb.max_y, z1,
+            fb.min_x, 0.0 - fb.max_y, z0,
+            fb.max_x, 0.0 - fb.min_y, z1,
             15, 16, 17, 18, 19, 20,
             dig3, dot3,
         )
@@ -737,7 +766,7 @@ pub fn export_step_str(board: PcbBoard) -> str {
         fi += 1
     }
 
-    // 3. Drilled Via & Through-Hole Pad Cylinders
+    // 3. Drilled Via & Through-Hole Pad Cylinders (with drill_off_x/y and negated Y)
     let mut hole_faces: Vec<i64> = Vec.new()
     let n_vias: i64 = board.vias.len().to_i64()
     let vias_v: view Vec<BoardVia> = view board.vias
@@ -747,7 +776,7 @@ pub fn export_step_str(board: PcbBoard) -> str {
         if dr > 0.0 {
             let hf = step_emit_drill_hole(
                 mut out, mut id_box,
-                vias_v[vi].x, vias_v[vi].y, 0.5 * dr, thick,
+                vias_v[vi].x, 0.0 - vias_v[vi].y, 0.5 * dr, thick,
                 17, 15, dig3, dot3,
             )
             hole_faces.push(hf)
@@ -760,9 +789,11 @@ pub fn export_step_str(board: PcbBoard) -> str {
     while pi < n_pads {
         let dr: f64 = pads_v[pi].drill
         if dr > 0.0 && pads_v[pi].pad_kind != 0 {
+            let hx: f64 = pads_v[pi].x + pads_v[pi].drill_off_x
+            let hy: f64 = 0.0 - (pads_v[pi].y + pads_v[pi].drill_off_y)
             let hf = step_emit_drill_hole(
                 mut out, mut id_box,
-                pads_v[pi].x, pads_v[pi].y, 0.5 * dr, thick,
+                hx, hy, 0.5 * dr, thick,
                 17, 15, dig3, dot3,
             )
             hole_faces.push(hf)
@@ -770,6 +801,25 @@ pub fn export_step_str(board: PcbBoard) -> str {
         pi += 1
     }
 
+    // Root solid representation contains ONLY MANIFOLD_SOLID_BREP items (valid AP214 topology!)
+    let rep_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, rep_id, dig3)
+    out.push_str("=ADVANCED_BREP_SHAPE_REPRESENTATION('PCB_Assembly',(#21")
+    let ns: i64 = solid_ids.len().to_i64()
+    let mut si: i64 = 0
+    while si < ns {
+        out.push_str(",#"); e3d_push_u64(mut out, solid_ids[si], dig3)
+        si += 1
+    }
+    out.push_str("),#13);\n")
+
+    let sdr_id = step_alloc_id(mut id_box)
+    out.push_str("#"); e3d_push_u64(mut out, sdr_id, dig3)
+    out.push_str("=SHAPE_DEFINITION_REPRESENTATION(#8,#")
+    e3d_push_u64(mut out, rep_id, dig3)
+    out.push_str(");\n")
+
+    // Emit Drilled_Holes SHELL_BASED_SURFACE_MODEL in its own valid SHAPE_REPRESENTATION
     let n_holes: i64 = hole_faces.len().to_i64()
     if n_holes > 0 {
         let os_id = step_alloc_id(mut id_box)
@@ -787,26 +837,19 @@ pub fn export_step_str(board: PcbBoard) -> str {
         out.push_str("=SHELL_BASED_SURFACE_MODEL('Drilled_Holes',(#")
         e3d_push_u64(mut out, os_id, dig3)
         out.push_str("));\n")
-        solid_ids.push(sbsm_id)
-    }
 
-    // Root shape representation tying all solids + placement to product definition
-    let rep_id = step_alloc_id(mut id_box)
-    out.push_str("#"); e3d_push_u64(mut out, rep_id, dig3)
-    out.push_str("=ADVANCED_BREP_SHAPE_REPRESENTATION('PCB_Assembly',(#21")
-    let ns: i64 = solid_ids.len().to_i64()
-    let mut si: i64 = 0
-    while si < ns {
-        out.push_str(",#"); e3d_push_u64(mut out, solid_ids[si], dig3)
-        si += 1
-    }
-    out.push_str("),#13);\n")
+        let hole_rep_id = step_alloc_id(mut id_box)
+        out.push_str("#"); e3d_push_u64(mut out, hole_rep_id, dig3)
+        out.push_str("=SHAPE_REPRESENTATION('Drilled_Holes',(#21,#")
+        e3d_push_u64(mut out, sbsm_id, dig3)
+        out.push_str("),#13);\n")
 
-    let sdr_id = step_alloc_id(mut id_box)
-    out.push_str("#"); e3d_push_u64(mut out, sdr_id, dig3)
-    out.push_str("=SHAPE_DEFINITION_REPRESENTATION(#8,#")
-    e3d_push_u64(mut out, rep_id, dig3)
-    out.push_str(");\n")
+        let hole_sdr_id = step_alloc_id(mut id_box)
+        out.push_str("#"); e3d_push_u64(mut out, hole_sdr_id, dig3)
+        out.push_str("=SHAPE_DEFINITION_REPRESENTATION(#8,#")
+        e3d_push_u64(mut out, hole_rep_id, dig3)
+        out.push_str(");\n")
+    }
 
     out.push_str("ENDSEC;\n")
     out.push_str("END-ISO-10303-21;\n")
@@ -840,26 +883,28 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
     let thick: f64 = if board.board_thickness > 0.0 { board.board_thickness } else { 1.6 }
 
     let mut out = "#VRML V2.0 utf8\n"
-    out.push_str("# Exported by Stone-KiCad 0.2.0 VRML 2.0 3D Engine (millimeters)\n")
+    out.push_str("# Exported by Stone-KiCad 0.2.0 VRML 2.0 3D Engine (metres, VRML97 ISO/IEC 14772-1)\n")
     out.push_str("WorldInfo { title \"Stone-KiCad 3D PCB\" }\n")
     out.push_str("NavigationInfo { type [\"EXAMINE\", \"ANY\"] }\n\n")
 
-    // 1. Green Soldermask PCB Substrate Slab (`IndexedFaceSet`)
+    // 1. Green Soldermask PCB Substrate Slab (`IndexedFaceSet`, scaled mm -> metres * 0.001)
     out.push_str("Shape {\n")
     out.push_str("  appearance Appearance { material Material { diffuseColor 0.05 0.35 0.12 specularColor 0.15 0.25 0.15 shininess 0.3 } }\n")
     out.push_str("  geometry IndexedFaceSet {\n")
     out.push_str("    solid TRUE\n")
     out.push_str("    coord Coordinate {\n")
     out.push_str("      point [\n")
-    // 0..3 bottom (z = 0), 4..7 top (z = thick)
-    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" 0.000,\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" 0.000,\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" 0.000,\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" 0.000,\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str(",\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.min_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str(",\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str(",\n")
-    out.push_str("        "); e3d_push_f3(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, bb.max_y, dig3, dot3); out.push_str(" "); e3d_push_f3(mut out, thick, dig3, dot3); out.push_str("\n")
+    // 0..3 bottom (z = 0), 4..7 top (z = thick * 0.001 m); Y negated for right-handed Y-up 3D
+    let vy0: f64 = 0.0 - bb.max_y
+    let vy1: f64 = 0.0 - bb.min_y
+    out.push_str("        "); e3d_push_m6(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy0, dig3, dot3); out.push_str(" 0.000000,\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy0, dig3, dot3); out.push_str(" 0.000000,\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy1, dig3, dot3); out.push_str(" 0.000000,\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy1, dig3, dot3); out.push_str(" 0.000000,\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy0, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, thick, dig3, dot3); out.push_str(",\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy0, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, thick, dig3, dot3); out.push_str(",\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.max_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy1, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, thick, dig3, dot3); out.push_str(",\n")
+    out.push_str("        "); e3d_push_m6(mut out, bb.min_x, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, vy1, dig3, dot3); out.push_str(" "); e3d_push_m6(mut out, thick, dig3, dot3); out.push_str("\n")
     out.push_str("      ]\n")
     out.push_str("    }\n")
     out.push_str("    coordIndex [\n")
@@ -873,7 +918,7 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
     out.push_str("  }\n")
     out.push_str("}\n\n")
 
-    // 2. Copper Tracks (F.Cu top & B.Cu bottom)
+    // 2. Copper Tracks (F.Cu top & B.Cu bottom, scaled mm -> metres)
     let n_tracks: i64 = board.tracks.len().to_i64()
     let tracks_v: view Vec<TrackSeg> = view board.tracks
     let mut def_copper: bool = false
@@ -882,9 +927,9 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
         let lm: u64 = tracks_v[i].layer_mask
         if (lm & (LAYER_F_CU | LAYER_B_CU)) != 0u64 {
             let x1 = tracks_v[i].x1
-            let y1 = tracks_v[i].y1
+            let y1 = 0.0 - tracks_v[i].y1
             let x2 = tracks_v[i].x2
-            let y2 = tracks_v[i].y2
+            let y2 = 0.0 - tracks_v[i].y2
             let dx = x2 - x1
             let dy = y2 - y1
             let len = (dx * dx + dy * dy).sqrt()
@@ -895,9 +940,9 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
                 let mz: f64 = if (lm & LAYER_F_CU) != 0u64 { thick + 0.02 } else { -0.02 }
                 let ang: f64 = e3d_atan2(dy, dx)
                 out.push_str("Transform { translation ")
-                e3d_push_f3(mut out, mx, dig3, dot3); out.push_str(" ")
-                e3d_push_f3(mut out, my, dig3, dot3); out.push_str(" ")
-                e3d_push_f3(mut out, mz, dig3, dot3)
+                e3d_push_m6(mut out, mx, dig3, dot3); out.push_str(" ")
+                e3d_push_m6(mut out, my, dig3, dot3); out.push_str(" ")
+                e3d_push_m6(mut out, mz, dig3, dot3)
                 out.push_str(" rotation 0 0 1 ")
                 e3d_push_f3(mut out, ang, dig3, dot3)
                 out.push_str(" children [ Shape { appearance ")
@@ -908,15 +953,15 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
                     out.push_str("USE CopperApp")
                 }
                 out.push_str(" geometry Box { size ")
-                e3d_push_f3(mut out, len, dig3, dot3); out.push_str(" ")
-                e3d_push_f3(mut out, w, dig3, dot3)
-                out.push_str(" 0.035 } } ] }\n")
+                e3d_push_m6(mut out, len, dig3, dot3); out.push_str(" ")
+                e3d_push_m6(mut out, w, dig3, dot3)
+                out.push_str(" 0.000035 } } ] }\n")
             }
         }
         i += 1
     }
 
-    // 3. Gold Copper Pads
+    // 3. Gold Copper Pads (scaled mm -> metres, Y negated, Z-axis rotation in radians)
     let n_pads: i64 = board.pads.len().to_i64()
     let pads_v: view Vec<BoardPad> = view board.pads
     let mut def_pad: bool = false
@@ -926,10 +971,13 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
             let sx: f64 = if pads_v[i].sx > 0.0 { pads_v[i].sx } else { 0.5 }
             let sy: f64 = if pads_v[i].sy > 0.0 { pads_v[i].sy } else { 0.5 }
             let pz: f64 = if (pads_v[i].layer_mask & LAYER_F_CU) != 0u64 { thick + 0.025 } else { -0.025 }
+            let rot_rad: f64 = pads_v[i].rot.to_radians()
             out.push_str("Transform { translation ")
-            e3d_push_f3(mut out, pads_v[i].x, dig3, dot3); out.push_str(" ")
-            e3d_push_f3(mut out, pads_v[i].y, dig3, dot3); out.push_str(" ")
-            e3d_push_f3(mut out, pz, dig3, dot3)
+            e3d_push_m6(mut out, pads_v[i].x, dig3, dot3); out.push_str(" ")
+            e3d_push_m6(mut out, 0.0 - pads_v[i].y, dig3, dot3); out.push_str(" ")
+            e3d_push_m6(mut out, pz, dig3, dot3)
+            out.push_str(" rotation 0 0 1 ")
+            e3d_push_f3(mut out, rot_rad, dig3, dot3)
             out.push_str(" children [ Shape { appearance ")
             if !def_pad {
                 out.push_str("DEF PadApp Appearance { material Material { diffuseColor 0.90 0.74 0.22 specularColor 0.5 0.4 0.2 shininess 0.7 } }")
@@ -938,14 +986,14 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
                 out.push_str("USE PadApp")
             }
             out.push_str(" geometry Box { size ")
-            e3d_push_f3(mut out, sx, dig3, dot3); out.push_str(" ")
-            e3d_push_f3(mut out, sy, dig3, dot3)
-            out.push_str(" 0.040 } } ] }\n")
+            e3d_push_m6(mut out, sx, dig3, dot3); out.push_str(" ")
+            e3d_push_m6(mut out, sy, dig3, dot3)
+            out.push_str(" 0.000040 } } ] }\n")
         }
         i += 1
     }
 
-    // 4. Plated Vias & Dark Drill Bores
+    // 4. Plated Vias & Dark Drill Bores (scaled mm -> metres)
     let n_vias: i64 = board.vias.len().to_i64()
     let vias_v: view Vec<BoardVia> = view board.vias
     let mut def_via: bool = false
@@ -956,9 +1004,9 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
         let vr: f64 = if vias_v[i].size > 0.0 { 0.5 * vias_v[i].size } else { 0.3 }
         let dr: f64 = if vias_v[i].drill > 0.0 { 0.5 * vias_v[i].drill } else { 0.15 }
         out.push_str("Transform { translation ")
-        e3d_push_f3(mut out, vias_v[i].x, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, vias_v[i].y, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, z_mid, dig3, dot3)
+        e3d_push_m6(mut out, vias_v[i].x, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, 0.0 - vias_v[i].y, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, z_mid, dig3, dot3)
         out.push_str(" rotation 1 0 0 1.571 children [ Shape { appearance ")
         if !def_via {
             out.push_str("DEF ViaApp Appearance { material Material { diffuseColor 0.85 0.85 0.88 specularColor 0.5 0.5 0.5 shininess 0.6 } }")
@@ -967,9 +1015,9 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
             out.push_str("USE ViaApp")
         }
         out.push_str(" geometry Cylinder { radius ")
-        e3d_push_f3(mut out, vr, dig3, dot3)
+        e3d_push_m6(mut out, vr, dig3, dot3)
         out.push_str(" height ")
-        e3d_push_f3(mut out, thick + 0.06, dig3, dot3)
+        e3d_push_m6(mut out, thick + 0.06, dig3, dot3)
         out.push_str(" } } Shape { appearance ")
         if !def_drill {
             out.push_str("DEF DrillApp Appearance { material Material { diffuseColor 0.06 0.06 0.08 } }")
@@ -978,14 +1026,41 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
             out.push_str("USE DrillApp")
         }
         out.push_str(" geometry Cylinder { radius ")
-        e3d_push_f3(mut out, dr, dig3, dot3)
+        e3d_push_m6(mut out, dr, dig3, dot3)
         out.push_str(" height ")
-        e3d_push_f3(mut out, thick + 0.09, dig3, dot3)
+        e3d_push_m6(mut out, thick + 0.09, dig3, dot3)
         out.push_str(" } } ] }\n")
         i += 1
     }
 
-    // 5. Silkscreen Highlights & 3D Component Package Boxes
+    // 4b. Through-Hole Pad Drill Bores (with drill_off_x/y and negated Y)
+    i = 0
+    while i < n_pads {
+        let dr: f64 = pads_v[i].drill
+        if dr > 0.0 && pads_v[i].pad_kind != 0 {
+            let hx: f64 = pads_v[i].x + pads_v[i].drill_off_x
+            let hy: f64 = 0.0 - (pads_v[i].y + pads_v[i].drill_off_y)
+            out.push_str("Transform { translation ")
+            e3d_push_m6(mut out, hx, dig3, dot3); out.push_str(" ")
+            e3d_push_m6(mut out, hy, dig3, dot3); out.push_str(" ")
+            e3d_push_m6(mut out, z_mid, dig3, dot3)
+            out.push_str(" rotation 1 0 0 1.571 children [ Shape { appearance ")
+            if !def_drill {
+                out.push_str("DEF DrillApp Appearance { material Material { diffuseColor 0.06 0.06 0.08 } }")
+                def_drill = true
+            } else {
+                out.push_str("USE DrillApp")
+            }
+            out.push_str(" geometry Cylinder { radius ")
+            e3d_push_m6(mut out, 0.5 * dr, dig3, dot3)
+            out.push_str(" height ")
+            e3d_push_m6(mut out, thick + 0.09, dig3, dot3)
+            out.push_str(" } } ] }\n")
+        }
+        i += 1
+    }
+
+    // 5. Silkscreen Highlights & 3D Component Package Boxes (scaled mm -> metres, Y negated)
     let fp_boxes: Vec<BBox> = e3d_fp_boxes(board)
     let n_fps: i64 = board.footprints.len().to_i64()
     let mut def_pkg: bool = false
@@ -996,7 +1071,7 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
         let w: f64 = fb.max_x - fb.min_x
         let h: f64 = fb.max_y - fb.min_y
         let cx: f64 = 0.5 * (fb.min_x + fb.max_x)
-        let cy: f64 = 0.5 * (fb.min_y + fb.max_y)
+        let cy: f64 = 0.0 - 0.5 * (fb.min_y + fb.max_y)
         let span: f64 = if w > h { w } else { h }
         let pkg_h: f64 = if span < 2.5 { 1.0 } else if span < 8.0 { 1.75 } else { 3.2 }
         let is_bot: bool = (board.footprints[i].layer_mask & LAYER_B_CU) != 0u64
@@ -1005,9 +1080,9 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
 
         // Silkscreen outline highlight strip
         out.push_str("Transform { translation ")
-        e3d_push_f3(mut out, cx, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, fb.min_y, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, sz, dig3, dot3)
+        e3d_push_m6(mut out, cx, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, 0.0 - fb.min_y, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, sz, dig3, dot3)
         out.push_str(" children [ Shape { appearance ")
         if !def_silk {
             out.push_str("DEF SilkApp Appearance { material Material { diffuseColor 0.95 0.95 0.95 } }")
@@ -1016,14 +1091,14 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
             out.push_str("USE SilkApp")
         }
         out.push_str(" geometry Box { size ")
-        e3d_push_f3(mut out, if w > 0.2 { w } else { 0.2 }, dig3, dot3)
-        out.push_str(" 0.120 0.020 } } ] }\n")
+        e3d_push_m6(mut out, if w > 0.2 { w } else { 0.2 }, dig3, dot3)
+        out.push_str(" 0.000120 0.000020 } } ] }\n")
 
         // 3D component body box
         out.push_str("Transform { translation ")
-        e3d_push_f3(mut out, cx, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, cy, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, cz, dig3, dot3)
+        e3d_push_m6(mut out, cx, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, cy, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, cz, dig3, dot3)
         out.push_str(" children [ Shape { appearance ")
         if !def_pkg {
             out.push_str("DEF PkgApp Appearance { material Material { diffuseColor 0.18 0.19 0.22 specularColor 0.25 0.25 0.28 shininess 0.4 } }")
@@ -1032,9 +1107,9 @@ pub fn export_vrml_str(board: PcbBoard) -> str {
             out.push_str("USE PkgApp")
         }
         out.push_str(" geometry Box { size ")
-        e3d_push_f3(mut out, if w > 0.2 { w * 0.85 } else { 0.2 }, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, if h > 0.2 { h * 0.85 } else { 0.2 }, dig3, dot3); out.push_str(" ")
-        e3d_push_f3(mut out, pkg_h, dig3, dot3)
+        e3d_push_m6(mut out, if w > 0.2 { w * 0.85 } else { 0.2 }, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, if h > 0.2 { h * 0.85 } else { 0.2 }, dig3, dot3); out.push_str(" ")
+        e3d_push_m6(mut out, pkg_h, dig3, dot3)
         out.push_str(" } } ] }\n")
         i += 1
     }
@@ -1091,6 +1166,7 @@ test "export3d emits valid ISO-10303-21 STEP AP214 and VRML 2.0 3D scenes" {
     assert step.contains("ADVANCED_FACE(")
     assert step.contains("CYLINDRICAL_SURFACE(")
     assert step.contains("ADVANCED_BREP_SHAPE_REPRESENTATION(")
+    assert step.contains("SHAPE_REPRESENTATION('Drilled_Holes'")
     assert step.contains("ENDSEC;\nEND-ISO-10303-21;")
 
     let wrl = export_vrml_str(board)
@@ -1104,4 +1180,6 @@ test "export3d emits valid ISO-10303-21 STEP AP214 and VRML 2.0 3D scenes" {
     assert wrl.contains("PkgApp")
     assert wrl.contains("Box { size ")
     assert wrl.contains("Cylinder { radius ")
+    // VRML97 uses metres with right-handed negated Y (80 mm -> 0.080000 m, -50 mm -> -0.050000 m, 1.6 mm -> 0.001600 m)!
+    assert wrl.contains("0.080000 -0.050000 0.001600")
 }

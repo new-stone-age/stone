@@ -25,7 +25,7 @@ Stone bootstraps directly from auditable LLVM 23 IR seeds with **zero Rust** and
 ### Linux & macOS
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone
+git clone https://github.com/new-stone-age/stone
 cd stone
 sh bootstrap/build-standalone.sh
 ```
@@ -35,7 +35,7 @@ This builds `./bootstrap/bin/stone` (`5.7 MB` stripped), proves the double 3-way
 ### Windows 11 (PowerShell)
 
 ```powershell
-git clone https://github.com/ModularDevLabs/stone
+git clone https://github.com/new-stone-age/stone
 cd stone
 powershell -ExecutionPolicy Bypass -File bootstrap\build-standalone.ps1
 ```

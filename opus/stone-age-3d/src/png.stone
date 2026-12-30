@@ -14,46 +14,50 @@ fn be32(buf: Bytes, at: i64) -> i64 {
 }
 
 fn adler(raw: Bytes) -> i64 {
-    let p = Ptr.from_i64(raw.as_ptr())
-    let n = raw.len().to_i64()
-    let mut a = 1
-    let mut b = 0
-    let mut i = 0
-    while i < n {
-        a += Ptr.read_u8(p, i)
-        b += a
-        i += 1
+    entrust { Unsafe } {
+        let p = Ptr.from_i64(raw.as_ptr())
+        let n = raw.len().to_i64()
+        let mut a = 1
+        let mut b = 0
+        let mut i = 0
+        while i < n {
+            a += Ptr.read_u8(p, i)
+            b += a
+            i += 1
+        }
+        ((b % 65521) << 16) | (a % 65521)
     }
-    ((b % 65521) << 16) | (a % 65521)
 }
 
 fn chunk_crc(buf: Bytes, begin: i64, end: i64) -> i64 {
-    let table = Ptr.stack_buf(1024)
-    let mut i = 0
-    while i < 256 {
-        let mut c = i
-        let mut b = 0
-        while b < 8 {
-            c = (c >> 1) ^ (if (c & 1) == 1 { 0xedb88320 } else { 0 })
-            b += 1
+    entrust { Unsafe } {
+        let table = Ptr.stack_buf(1024)
+        let mut i = 0
+        while i < 256 {
+            let mut c = i
+            let mut b = 0
+            while b < 8 {
+                c = (c >> 1) ^ (if (c & 1) == 1 { 0xedb88320 } else { 0 })
+                b += 1
+            }
+            Ptr.write_i32(table, i * 4, c)
+            i += 1
         }
-        Ptr.write_i32(table, i * 4, c)
-        i += 1
+        let data = Ptr.from_i64(buf.as_ptr())
+        let mut crc = 0xffffffff
+        i = begin
+        while i < end {
+            let k = (crc ^ Ptr.read_u8(data, i)) & 255
+            crc = (crc >> 8) ^ Ptr.read_u32(table, k*4)
+            i += 1
+        }
+        crc ^ 0xffffffff
     }
-    let data = Ptr.from_i64(buf.as_ptr())
-    let mut crc = 0xffffffff
-    i = begin
-    while i < end {
-        let k = (crc ^ Ptr.read_u8(data, i)) & 255
-        crc = (crc >> 8) ^ Ptr.read_u32(table, k*4)
-        i += 1
-    }
-    crc ^ 0xffffffff
 }
 
 /// Codes are assigned in canonical order, then reversed for DEFLATE's
 /// least-significant-bit-first packing. Zero is reserved for invalid prefixes.
-fn huffman(table: ptr, lengths: ptr, count: i64) -> bool {
+fn huffman(table: ptr, lengths: ptr, count: i64) -> bool needs { Unsafe } {
     Ptr.memset(table, 0, 65536)
     let mut code = 0
     let mut bits = 1
@@ -85,17 +89,17 @@ fn huffman(table: ptr, lengths: ptr, count: i64) -> bool {
 
 /// Lookahead reads at most three bytes. The four-byte Adler trailer is still
 /// in the allocation and the caller rejects any consumed bit in that trailer.
-fn peek(src: ptr, bit: i64, count: i64) -> i64 {
+fn peek(src: ptr, bit: i64, count: i64) -> i64 needs { Unsafe } {
     let off = bit >> 3
     let word = Ptr.read_u8(src,off) | (Ptr.read_u8(src,off+1) << 8) | (Ptr.read_u8(src,off+2) << 16)
     (word >> (bit & 7)) & ((1 << count) - 1)
 }
 
-fn prefix(table: ptr, data: ptr, bit: i64) -> i64 {
+fn prefix(table: ptr, data: ptr, bit: i64) -> i64 needs { Unsafe } {
     Ptr.read_u16(table, 2*peek(data, bit, 15))
 }
 
-fn trees(data: ptr, start: i64, end: i64, fixed: bool, lit: ptr, dist: ptr) -> i64 {
+fn trees(data: ptr, start: i64, end: i64, fixed: bool, lit: ptr, dist: ptr) -> i64 needs { Unsafe } {
     let lengths = Ptr.stack_buf(320)
     let mut bit = start
     let mut nl = 288
@@ -155,81 +159,83 @@ fn inflate(z: Bytes, expected: i64) -> Result<Bytes, str> {
        (z.byte(1).to_i64() & 32) != 0 || (z.byte(0).to_i64()*256 + z.byte(1).to_i64()) % 31 != 0 {
         return .Err("PNG zlib header")
     }
-    let data = Ptr.from_i64(z.as_ptr())
-    let raw = Bytes.zeros(expected)
-    let dst = Ptr.from_i64(raw.as_ptr())
-    let codes = Bytes.zeros(131072)
-    let lit = Ptr.from_i64(codes.as_ptr())
-    let dist = Ptr.add(lit,65536)
-    let mut bit = 16
-    let end = (n-4)*8
-    let mut out = 0
-    let mut last = false
-    let mut blocks = 0
-    while !last {
-        blocks += 1
-        if bit+3 > end || blocks > 4096 { return .Err("DEFLATE block count or header") }
-        last = peek(data,bit,1) == 1
-        let kind = peek(data,bit+1,2)
-        bit += 3
-        if kind == 3 { return .Err("DEFLATE reserved block") }
-        if kind == 0 {
-            let p = (bit+7) >> 3
-            if p+4 > n-4 { return .Err("DEFLATE stored header") }
-            let len = Ptr.read_u16(data,p)
-            if (len ^ Ptr.read_u16(data,p+2)) != 65535 || p+4+len > n-4 || out+len > expected {
-                return .Err("DEFLATE stored length")
+    entrust { Unsafe } {
+        let data = Ptr.from_i64(z.as_ptr())
+        let raw = Bytes.zeros(expected)
+        let dst = Ptr.from_i64(raw.as_ptr())
+        let codes = Bytes.zeros(131072)
+        let lit = Ptr.from_i64(codes.as_ptr())
+        let dist = Ptr.add(lit,65536)
+        let mut bit = 16
+        let end = (n-4)*8
+        let mut out = 0
+        let mut last = false
+        let mut blocks = 0
+        while !last {
+            blocks += 1
+            if bit+3 > end || blocks > 4096 { return .Err("DEFLATE block count or header") }
+            last = peek(data,bit,1) == 1
+            let kind = peek(data,bit+1,2)
+            bit += 3
+            if kind == 3 { return .Err("DEFLATE reserved block") }
+            if kind == 0 {
+                let p = (bit+7) >> 3
+                if p+4 > n-4 { return .Err("DEFLATE stored header") }
+                let len = Ptr.read_u16(data,p)
+                if (len ^ Ptr.read_u16(data,p+2)) != 65535 || p+4+len > n-4 || out+len > expected {
+                    return .Err("DEFLATE stored length")
+                }
+                Ptr.memcpy(Ptr.add(dst,out),Ptr.add(data,p+4),len)
+                out += len
+                bit = (p+4+len)*8
+                continue
             }
-            Ptr.memcpy(Ptr.add(dst,out),Ptr.add(data,p+4),len)
-            out += len
-            bit = (p+4+len)*8
-            continue
-        }
-        bit = trees(data,bit,end,kind == 1,lit,dist)
-        if bit < 0 { return .Err("DEFLATE invalid Huffman tree") }
-        while true {
-            if bit >= end { return .Err("DEFLATE truncated block") }
-            let entry = prefix(lit,data,bit)
-            bit += entry & 15
-            let sym = entry >> 4
-            if entry == 0 || bit > end || sym > 285 { return .Err("DEFLATE invalid symbol") }
-            if sym == 256 { break }
-            if sym < 256 {
-                if out >= expected { return .Err("DEFLATE excess data") }
-                Ptr.write_u8(dst,out,sym)
-                out += 1
-            } else {
-                let mut length = sym-254
-                if sym == 285 { length = 258 }
-                else if sym >= 265 {
-                    let extra = (sym-261) >> 2
-                    length = 3 + ((4+((sym-265)&3)) << extra) + peek(data,bit,extra)
-                    bit += extra
-                }
-                if bit >= end { return .Err("DEFLATE missing distance") }
-                let pair = prefix(dist,data,bit)
-                let id = pair >> 4
-                bit += pair & 15
-                if pair == 0 || id > 29 || bit > end { return .Err("DEFLATE invalid distance") }
-                let mut back = id+1
-                if id >= 4 {
-                    let extra = (id >> 1)-1
-                    back = 1+((2+(id&1)) << extra)+peek(data,bit,extra)
-                    bit += extra
-                }
-                if back > out || out+length > expected || bit > end { return .Err("DEFLATE match outside window") }
-                // A match can copy its own output when length exceeds distance.
-                let stop = out+length
-                while out < stop {
-                    Ptr.write_u8(dst,out,Ptr.read_u8(dst,out-back))
+            bit = trees(data,bit,end,kind == 1,lit,dist)
+            if bit < 0 { return .Err("DEFLATE invalid Huffman tree") }
+            while true {
+                if bit >= end { return .Err("DEFLATE truncated block") }
+                let entry = prefix(lit,data,bit)
+                bit += entry & 15
+                let sym = entry >> 4
+                if entry == 0 || bit > end || sym > 285 { return .Err("DEFLATE invalid symbol") }
+                if sym == 256 { break }
+                if sym < 256 {
+                    if out >= expected { return .Err("DEFLATE excess data") }
+                    Ptr.write_u8(dst,out,sym)
                     out += 1
+                } else {
+                    let mut length = sym-254
+                    if sym == 285 { length = 258 }
+                    else if sym >= 265 {
+                        let extra = (sym-261) >> 2
+                        length = 3 + ((4+((sym-265)&3)) << extra) + peek(data,bit,extra)
+                        bit += extra
+                    }
+                    if bit >= end { return .Err("DEFLATE missing distance") }
+                    let pair = prefix(dist,data,bit)
+                    let id = pair >> 4
+                    bit += pair & 15
+                    if pair == 0 || id > 29 || bit > end { return .Err("DEFLATE invalid distance") }
+                    let mut back = id+1
+                    if id >= 4 {
+                        let extra = (id >> 1)-1
+                        back = 1+((2+(id&1)) << extra)+peek(data,bit,extra)
+                        bit += extra
+                    }
+                    if back > out || out+length > expected || bit > end { return .Err("DEFLATE match outside window") }
+                    // A match can copy its own output when length exceeds distance.
+                    let stop = out+length
+                    while out < stop {
+                        Ptr.write_u8(dst,out,Ptr.read_u8(dst,out-back))
+                        out += 1
+                    }
                 }
             }
         }
+        if out != expected || (bit+7)/8 != n-4 { return .Err("PNG scanline length") }
+        if adler(raw) != be32(z,n-4) { return .Err("PNG Adler mismatch") }
+        .Ok(raw)
     }
-    if out != expected || (bit+7)/8 != n-4 { return .Err("PNG scanline length") }
-    if adler(raw) != be32(z,n-4) { return .Err("PNG Adler mismatch") }
-    .Ok(raw)
 }
 
 fn paeth(a: i64, b: i64, c: i64) -> i64 {
@@ -242,25 +248,27 @@ fn paeth(a: i64, b: i64, c: i64) -> i64 {
 fn unfilter(raw: Bytes, width: i64, height: i64, channels: i64) -> Result<Pixels, str> {
     let stride = width*channels
     let image = Bytes.zeros(stride*height)
-    let dst = Ptr.from_i64(image.as_ptr())
-    let src = Ptr.from_i64(raw.as_ptr())
-    let mut y = 0
-    while y < height {
-        let row = y*stride
-        let code = Ptr.read_u8(src,row+y)
-        if code > 4 { return .Err("PNG filter type") }
-        let mut x = 0
-        while x < stride {
-            let i = row+x
-            let a = if x >= channels { Ptr.read_u8(dst,i-channels) } else { 0 }
-            let b = if y > 0 { Ptr.read_u8(dst,i-stride) } else { 0 }
-            let c = if y > 0 && x >= channels { Ptr.read_u8(dst,i-stride-channels) } else { 0 }
-            let predictor = if code == 0 { 0 } else if code == 1 { a }
-                else if code == 2 { b } else if code == 3 { (a+b)/2 } else { paeth(a,b,c) }
-            Ptr.write_u8(dst,i,(Ptr.read_u8(src,i+y+1)+predictor) & 255)
-            x += 1
+    entrust { Unsafe } {
+        let dst = Ptr.from_i64(image.as_ptr())
+        let src = Ptr.from_i64(raw.as_ptr())
+        let mut y = 0
+        while y < height {
+            let row = y*stride
+            let code = Ptr.read_u8(src,row+y)
+            if code > 4 { return .Err("PNG filter type") }
+            let mut x = 0
+            while x < stride {
+                let i = row+x
+                let a = if x >= channels { Ptr.read_u8(dst,i-channels) } else { 0 }
+                let b = if y > 0 { Ptr.read_u8(dst,i-stride) } else { 0 }
+                let c = if y > 0 && x >= channels { Ptr.read_u8(dst,i-stride-channels) } else { 0 }
+                let predictor = if code == 0 { 0 } else if code == 1 { a }
+                    else if code == 2 { b } else if code == 3 { (a+b)/2 } else { paeth(a,b,c) }
+                Ptr.write_u8(dst,i,(Ptr.read_u8(src,i+y+1)+predictor) & 255)
+                x += 1
+            }
+            y += 1
         }
-        y += 1
     }
     .Ok(Pixels { width: width, height: height, channels: channels, data: image })
 }
@@ -331,12 +339,14 @@ pub fn png_rgb_flipped(w: i64, h: i64, rgb: Bytes) -> Bytes {
     let stride = w*3
     let n = (stride+1)*h
     let scan = Bytes.zeros(n)
-    let dst = Ptr.from_i64(scan.as_ptr())
-    let src = Ptr.from_i64(rgb.as_ptr())
-    let mut y = 0
-    while y < h {
-        Ptr.memcpy(Ptr.add(dst,(stride+1)*y+1),Ptr.add(src,(h-1-y)*stride),stride)
-        y += 1
+    entrust { Unsafe } {
+        let dst = Ptr.from_i64(scan.as_ptr())
+        let src = Ptr.from_i64(rgb.as_ptr())
+        let mut y = 0
+        while y < h {
+            Ptr.memcpy(Ptr.add(dst,(stride+1)*y+1),Ptr.add(src,(h-1-y)*stride),stride)
+            y += 1
+        }
     }
     let mut z = Bytes.with_capacity(n+n/10000+32)
     z.push(120u8)

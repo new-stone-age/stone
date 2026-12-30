@@ -505,7 +505,7 @@ def render_hero(backdrop: Path) -> None:
         18,
         SUB,
     )
-    p.text(1532, 827, "github.com/ModularDevLabs/stone", "mono", 19, MILK, right=True)
+    p.text(1532, 827, "github.com/new-stone-age/stone", "mono", 19, MILK, right=True)
 
     p.save(
         [PROMO / "stone_launch_hero.png", ASTRA_OUT / "astra_hero_1600x900.png"],
@@ -559,7 +559,7 @@ def render_og(backdrop: Path) -> None:
     p.tracked_text(rx + rw - 20, 501, "0 RUST · 0 C", "mono_bold", 11.5, SUB, tracking=1.4, right=True)
 
     # Bottom metadata anchored under keystone + right
-    p.text(56, 566, "github.com/ModularDevLabs/stone", "mono", 16, SUB)
+    p.text(56, 566, "github.com/new-stone-age/stone", "mono", 16, SUB)
     p.text(1142, 566, "5 targets · 65/65 pkg · 100/100", "mono", 15, OK, right=True)
 
     p.save(
@@ -756,7 +756,7 @@ def render_announcement() -> None:
     p.drafting_bg(grid_step=80, arcs=True)
 
     p.header_bar(
-        "RELEASE 0.2.0   ·   MIT   ·   github.com/ModularDevLabs/stone",
+        "RELEASE 0.2.0   ·   MIT   ·   github.com/new-stone-age/stone",
         tag="VERIFIED RELEASE",
         y=38,
     )
@@ -1207,7 +1207,7 @@ def render_ecosystem() -> None:
         14.5,
         SUB,
     )
-    p.text(1536, 847, "github.com/ModularDevLabs/stone", "mono", 16, MILK, right=True)
+    p.text(1536, 847, "github.com/new-stone-age/stone", "mono", 16, MILK, right=True)
 
     p.save(
         [PROMO / "stone_ecosystem_card.png"],

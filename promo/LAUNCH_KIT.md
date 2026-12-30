@@ -1,6 +1,6 @@
 # Stone 0.2.0 — Launch Kit
 
-Launch index for **Stone 0.2.0** (*Welcome to the New Stone Age. Systems software built to last. Carved in Stone.*), published by ModularDevLabs under the MIT License at `https://github.com/ModularDevLabs/stone`.
+Launch index for **Stone 0.2.0** (*Welcome to the New Stone Age. Systems software built to last. Carved in Stone.*), published by ModularDevLabs under the MIT License at `https://github.com/new-stone-age/stone`.
 
 Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0` `.c`, `0` `.h` across compiler, runtime, and bootstrap) on Linux x86-64, Linux ARM64 (`qemu-aarch64-static`), Windows 11 Home (Build 26300), and macOS 26.7.4 (`25G429`): `sh bootstrap/build-standalone.sh` (double 3-way bit-for-bit LLVM 23 IR fixed point), `bash compiler-stone/bootstrap.sh` (`8/8` stages), `9/9` `tests/stone/*.stone` suites (`47/47` tests + `3/3` BFS `verify` models), `66/66` `canon/` + `pkg/` tests via `./bootstrap/bin/stone test`, `python3 bench/hillclimb.py` (`100.00 / 100.00`), `bench/1brc/stone_1brc.stone` (#1 overall), `opus/stone-age-3d/` (SOLSTICE 3D), and `ports/stone-kicad/` (headless CLI/FFI + Native OpenGL 3.3 Desktop GUI).
 
@@ -94,7 +94,7 @@ Every figure below comes from reproducible zero-Rust, zero-C runs (`0` `.rs`, `0
 ## Quick Verification Commands (Zero Rust, Zero C)
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone && cd stone
+git clone https://github.com/new-stone-age/stone && cd stone
 
 # 1. Zero-Rust, zero-C standalone LLVM 23 bootstrap (double 3-way bit-for-bit fixed point)
 sh bootstrap/build-standalone.sh

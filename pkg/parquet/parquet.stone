@@ -47,7 +47,8 @@ fn push_i64_le(mut out: Bytes, v: i64) {
 fn read_u32_le(data: Bytes, pos: i64) -> Result<i64, str>
     requires { pos >= 0 }
 {
-    if pos + 4 > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if pos > total || total - pos < 4 {
         return Result.Err("unexpected EOF reading u32")
     }
     let b0 = data[pos].to_i64() & 0xFF
@@ -61,7 +62,8 @@ fn read_u32_le(data: Bytes, pos: i64) -> Result<i64, str>
 fn read_i64_le(data: Bytes, pos: i64) -> Result<i64, str>
     requires { pos >= 0 }
 {
-    if pos + 8 > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if pos > total || total - pos < 8 {
         return Result.Err("unexpected EOF reading i64")
     }
     let b0 = data[pos].to_i64() & 0xFF
@@ -197,7 +199,7 @@ fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
     requires { start >= 0, len >= 0 }
 {
     let total = data.len().to_i64()
-    if start + len > total {
+    if len < 0 || start < 0 || start > total || len > total - start {
         return Result.Err("truncated UTF-8 string in parquet")
     }
     let end = start + len
@@ -254,7 +256,7 @@ fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
 fn read_str_lp_bounded(data: Bytes, pos: i64, limit_pos: i64) -> Result<StrStep, str>
     requires { pos >= 0, limit_pos >= 0 }
 {
-    if pos + 4 > limit_pos {
+    if pos > limit_pos || limit_pos - pos < 4 {
         return Result.Err("truncated length-prefixed string header in page bounds")
     }
     let slen = match read_u32_le(data, pos) {
@@ -497,8 +499,12 @@ fn encode_validity_bytes(valid: Vec<bool>) -> Bytes {
 fn decode_validity_bytes(data: Bytes, pos: i64, num_values: i64) -> Result<Vec<bool>, str>
     requires { pos >= 0, num_values >= 0 }
 {
+    if num_values > PARQUET_MAX_VALUES {
+        return Result.Err("validity bitmap num_values exceeds safety cap")
+    }
+    let total = data.len().to_i64()
     let nbytes = if num_values == 0 { 0 } else { (num_values + 7) / 8 }
-    if pos + nbytes > data.len().to_i64() {
+    if pos > total || nbytes > total - pos {
         return Result.Err("truncated validity bitmap in parquet page")
     }
     let mut out: Vec<bool> = Vec.new()
@@ -549,7 +555,7 @@ fn decode_rle_i64_bounded(data: Bytes, pos: i64, end_pos: i64, expected_len: i64
     if expected_len > PARQUET_MAX_VALUES {
         return Result.Err("RLE expected_len exceeds safety cap")
     }
-    if pos + 4 > end_pos {
+    if pos > end_pos || end_pos - pos < 4 {
         return Result.Err("truncated RLE header in page bounds")
     }
     let nruns = match read_u32_le(data, pos) {
@@ -757,7 +763,8 @@ fn push_magic_par1(mut out: Bytes) {
 fn check_magic_par1(data: Bytes, pos: i64) -> bool
     requires { pos >= 0 }
 {
-    if pos + 4 > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if pos > total || total - pos < 4 {
         return false
     }
     (data[pos].to_i64() & 0xFF) == 80
@@ -882,15 +889,19 @@ pub fn read_footer(data: Bytes) -> Result<FileMetadata, str> {
         Result.Err(e) => { return Result.Err(e) }
     }
     let mut pos = fstart + 8
+    let footer_end = total - 8
+    if num_cols < 0 || num_cols > (footer_end - pos) / 26 {
+        return Result.Err("corrupt parquet column count in footer")
+    }
     let mut chunks: Vec<ColumnChunkMeta> = Vec.new()
     let mut c = 0
     while c < num_cols invariant { c >= 0 } {
-        let name_step = match read_str_lp(data, pos) {
+        let name_step = match read_str_lp_bounded(data, pos, footer_end) {
             Result.Ok(s) => s,
             Result.Err(e) => { return Result.Err(e) }
         }
         pos = name_step.next_pos
-        if pos + 22 > total - 8 {
+        if pos < 0 || pos > footer_end || footer_end - pos < 22 {
             return Result.Err("truncated column chunk metadata in footer")
         }
         let dtype = match tag_to_dtype(data[pos].to_i64() & 0xFF) {
@@ -930,7 +941,7 @@ pub fn read_footer(data: Bytes) -> Result<FileMetadata, str> {
 @sanctuary
 fn decode_column_chunk(data: Bytes, meta: ColumnChunkMeta) -> Result<ParquetColumn, str> {
     let total = data.len().to_i64()
-    if meta.offset < 4 || meta.byte_len < 13 || meta.offset + meta.byte_len > total - 8 {
+    if total < 12 || meta.offset < 4 || meta.byte_len < 13 || meta.offset > total - 8 || meta.byte_len > (total - 8) - meta.offset {
         return Result.Err("column chunk offset out of bounds")
     }
     let pos = meta.offset
@@ -950,7 +961,8 @@ fn decode_column_chunk(data: Bytes, meta: ColumnChunkMeta) -> Result<ParquetColu
         Result.Ok(v) => v,
         Result.Err(e) => { return Result.Err(e) }
     }
-    if nvals < 0 || nvals > PARQUET_MAX_VALUES || vlen < 0 || plen < 0 || pos + 13 + vlen + plen > meta.offset + meta.byte_len {
+    let rem_chunk = meta.byte_len - 13
+    if nvals < 0 || nvals > PARQUET_MAX_VALUES || vlen < 0 || plen < 0 || vlen > rem_chunk || plen > rem_chunk - vlen {
         return Result.Err("corrupt column page lengths")
     }
     let need_vbytes = if nvals == 0 { 0 } else { (nvals + 7) / 8 }
@@ -991,7 +1003,7 @@ fn decode_column_chunk(data: Bytes, meta: ColumnChunkMeta) -> Result<ParquetColu
                     Result.Ok(ParquetColumn.int64(meta.name, page_enc, vals, valid))
                 }
                 Encoding.Dictionary => {
-                    if pay_pos + 4 > pay_end {
+                    if pay_pos > pay_end || pay_end - pay_pos < 4 {
                         return Result.Err("truncated int64 dictionary header in page bounds")
                     }
                     let dlen = match read_u32_le(data, pay_pos) {
@@ -1050,7 +1062,7 @@ fn decode_column_chunk(data: Bytes, meta: ColumnChunkMeta) -> Result<ParquetColu
         ParquetType.Utf8 => {
             match page_enc {
                 Encoding.Dictionary => {
-                    if pay_pos + 4 > pay_end {
+                    if pay_pos > pay_end || pay_end - pay_pos < 4 {
                         return Result.Err("truncated string dictionary header in page bounds")
                     }
                     let dlen = match read_u32_le(data, pay_pos) {
@@ -1436,4 +1448,16 @@ test "parquet IEEE-754 -0.0/subnormal/Inf/NaN, RLE bomb cap, and strict UTF-8 va
     surrogate.push(0xA0u8)
     surrogate.push(0x80u8)
     assert decode_utf8_slice(surrogate, 0, 3).is_err()
+
+    // Signed i64 wraparound rejection in decode_utf8_slice and decode_column_chunk
+    assert decode_utf8_slice(Bytes.from_str("hello"), 4, 9223372036854775807).is_err()
+    let wrap_meta = ColumnChunkMeta {
+        name: "x",
+        dtype: ParquetType.Int64,
+        encoding: Encoding.Plain,
+        offset: 4,
+        byte_len: 9223372036854775807,
+        num_values: 1,
+    }
+    assert decode_column_chunk(Bytes.from_str("PAR10123456789abcdefPAR1"), wrap_meta).is_err()
 }

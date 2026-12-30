@@ -330,7 +330,7 @@ def signature(im, u):
     rect(im, x, 640, 6, 86 * k, EDGE)
     text(im, x + 27, 666, "$", 34, ACCENT, "Medium", alpha=k)
     text(im, x + 78, 668, "sh bootstrap/build-standalone.sh", 34, WHITE, "Medium", alpha=k)
-    text(im, x, 785, "github.com/ModularDevLabs/stone · MIT License", 30,
+    text(im, x, 785, "github.com/new-stone-age/stone · MIT License", 30,
          SILVER, "Medium", alpha=arrive(u, 1.02, 1.85), lift=15)
     return im
 

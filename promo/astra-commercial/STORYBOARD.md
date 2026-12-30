@@ -15,7 +15,7 @@ Timecodes use 30 frames per second. The out point of each scene is the first fra
 | 3 · Safety and native code | `00:00:16:00 → 00:00:23:15` | The proof example, algebraic effects and model checker sit above five branches. A stereo tick follows each native target as it lights up. | [21.5 s](keyframes/s3.png) |
 | 4 · SOLSTICE 3D | `00:00:23:15 → 00:00:31:15` | The valley at dusk leads into the sanctuary at 25.5 s, the mammoth at 27.5 s and the aurora at 29.2 s. The last two cuts follow the narrator’s description. | [30.0 s](keyframes/s4.png) |
 | 5 · WebAssembly and libraries | `00:00:31:15 → 00:00:39:15` | Three running kernels share the screen. The package count, raw AES-NI rates, TLS group and Zstandard results follow. The disclosure appears before the narrator reads it and stays through the cut. | [36.5 s](keyframes/s5.png) |
-| 6 · Signature | `00:00:39:15 → 00:00:45:00` | The closing chime brings the monolith back on the left. “STONE 0.2.0 — Welcome to the New Stone Age.” holds beside `sh bootstrap/build-standalone.sh` and `github.com/ModularDevLabs/stone · MIT License`. | [43.0 s](keyframes/s6.png) |
+| 6 · Signature | `00:00:39:15 → 00:00:45:00` | The closing chime brings the monolith back on the left. “STONE 0.2.0 — Welcome to the New Stone Age.” holds beside `sh bootstrap/build-standalone.sh` and `github.com/new-stone-age/stone · MIT License`. | [43.0 s](keyframes/s6.png) |
 
 ## What the numbers measure
 

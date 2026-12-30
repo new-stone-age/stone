@@ -310,7 +310,15 @@ def validate_svg_file(svg_path: Path) -> Tuple[bool, str]:
     return True, f"valid SVG 1.1 ({elem_cnt} elements, {svg_path.stat().st_size} bytes)"
 
 
-def run_fuzz_suite(binary: Path, fuzz_dir: Path, timeout_s: float = 10.0) -> Dict[str, Any]:
+CLEAN_FUZZ_EXIT_CODES = frozenset({0, 1, 5})
+
+
+def run_fuzz_suite(
+    binary: Path,
+    fuzz_dir: Path,
+    expected_count: int = 100,
+    timeout_s: float = 10.0,
+) -> Dict[str, Any]:
     files = sorted(fuzz_dir.glob("*.kicad_pcb"))
     survived = 0
     crashes: List[Dict[str, Any]] = []
@@ -319,14 +327,16 @@ def run_fuzz_suite(binary: Path, fuzz_dir: Path, timeout_s: float = 10.0) -> Dic
     for f in files:
         try:
             r = run_cmd([str(binary), "pcb", "drc", "--format", "json", str(f)], timeout=timeout_s)
-            if r.returncode < 0 or r.returncode >= 128:
+            if r.returncode not in CLEAN_FUZZ_EXIT_CODES:
                 crashes.append({"file": f.name, "rc": r.returncode})
             else:
                 survived += 1
         except subprocess.TimeoutExpired:
             timeouts.append(f.name)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    count_ok = expected_count > 0 and len(files) == expected_count
     return {
+        "expected": expected_count,
         "total": len(files),
         "survived": survived,
         "crashes": len(crashes),
@@ -334,7 +344,7 @@ def run_fuzz_suite(binary: Path, fuzz_dir: Path, timeout_s: float = 10.0) -> Dic
         "crash_details": crashes[:10],
         "timeout_details": timeouts[:10],
         "elapsed_ms": elapsed_ms,
-        "pass": len(crashes) == 0 and len(timeouts) == 0 and survived == len(files),
+        "pass": count_ok and len(crashes) == 0 and len(timeouts) == 0 and survived == len(files),
     }
 
 
@@ -396,7 +406,9 @@ def render_markdown_summary(report: Dict[str, Any]) -> str:
     lines.append("")
 
     # Dimension 1: Cold CLI
-    lines.append("## 1. Cold CLI Wall-Clock (ms, median of 7 runs after 2 warmups)")
+    n_runs = meta.get("runs", 7)
+    n_warmups = meta.get("warmups", 2)
+    lines.append(f"## 1. Cold CLI Wall-Clock (ms, median of {n_runs} runs after {n_warmups} warmups)")
     lines.append("")
     lines.append("| Workload | `stone-kicad` (1T) | `stone-kicad` (16T) | `stone-kicad` (`--no-cycle-gc` 16T) | `cpp-kicad-ref` (1T) | `cpp-kicad-ref` (16T) | `kicad-cli` | `kicad-blood` |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
@@ -710,6 +722,8 @@ def run_benchmark_suite(
             "cpu_cores": os.cpu_count() or 1,
             "clang_version": clang_ver,
             "stone_bin": str(stone_bin),
+            "runs": args.runs,
+            "warmups": args.warmups,
             "t3_mb": round(t3_pcb.stat().st_size / (1024 * 1024), 2),
             "t4_pins": manifest["tiers"]["t4_hierarchical"]["counts"]["pins"],
             "corpus_manifest_sha256": {
@@ -860,6 +874,26 @@ def run_benchmark_suite(
             "error": f"stone ({stone_bin}) or entry ({main_entry}) not found",
         }
 
+    # Fail closed immediately if the Stone binary failed to build or compiler is unavailable
+    if not have_stone_bin:
+        build_err = report["dim6_build_ergonomics"].get("stone_clean_release", {}).get(
+            "error", f"stone compiler unavailable or failed ({stone_bin})"
+        )
+        print(f"ERROR: stone-kicad failed to compile or is unavailable: {build_err}", file=sys.stderr)
+        report["oracle_parity"]["checks"]["stone_build"] = {
+            "pass": False,
+            "detail": f"stone-kicad binary unavailable: {build_err}",
+        }
+        report["oracle_parity"]["all_passed"] = False
+        out_json = Path(args.out).resolve()
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.markdown_out:
+            md_path = Path(args.markdown_out).resolve()
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(render_markdown_summary(report), encoding="utf-8")
+        return 1
+
     # ------------------------------------------------------------------------
     # 2. Oracle Parity Suite (100% Parity Verification)
     # ------------------------------------------------------------------------
@@ -901,15 +935,9 @@ def run_benchmark_suite(
                 detail += f" | stone_rules={s1_rules} cpp_rules={c1_rules} exp={exp_drc}"
             checks[f"drc_{tier_key}"] = {"pass": ok, "detail": detail}
         else:
-            ok = (
-                c1_err is None and c16_err is None
-                and c1_tot == c16_tot == exp_total
-                and c1_rules == c16_rules == exp_drc
-                and rc_c1 == 5 and rc_c16 == 5
-            )
             checks[f"drc_{tier_key}"] = {
-                "pass": ok,
-                "detail": f"cpp(1T/16T)={c1_tot}/{c16_tot} == expected={exp_total} (stone-kicad binary unavailable)",
+                "pass": False,
+                "detail": f"FAIL: stone-kicad binary unavailable (cpp(1T/16T)={c1_tot}/{c16_tot}, expected={exp_total})",
             }
 
     # ERC parity on T4
@@ -933,10 +961,9 @@ def run_benchmark_suite(
             detail += f" | stone_rules={se_rules} cpp_rules={ce_rules} exp={exp_erc}"
         checks["erc_t4_hierarchical"] = {"pass": ok, "detail": detail}
     else:
-        ok = ce_err is None and ce_tot == exp_erc_tot and ce_rules == exp_erc and rc_ce == 5
         checks["erc_t4_hierarchical"] = {
-            "pass": ok,
-            "detail": f"cpp={ce_tot} == expected={exp_erc_tot} (stone-kicad binary unavailable)",
+            "pass": False,
+            "detail": f"FAIL: stone-kicad binary unavailable (cpp={ce_tot}, expected={exp_erc_tot})",
         }
 
     # pcb fmt byte-identical roundtrip & pcb save-edit minimal diff
@@ -1261,23 +1288,38 @@ def run_benchmark_suite(
                 "error": (r_ver.stderr or r_ver.stdout).strip()[:300],
             }
 
-    report["dim7_formal_safety"]["fuzz_cpp"] = run_fuzz_suite(cpp_bin, fuzz_dir)
+    expected_fuzz = int(manifest.get("fuzz_malformed", {}).get("count", 100))
+    report["dim7_formal_safety"]["fuzz_cpp"] = run_fuzz_suite(cpp_bin, fuzz_dir, expected_count=expected_fuzz)
     if have_stone_bin:
-        report["dim7_formal_safety"]["fuzz_stone"] = run_fuzz_suite(stone_kicad_bin, fuzz_dir)
+        report["dim7_formal_safety"]["fuzz_stone"] = run_fuzz_suite(
+            stone_kicad_bin, fuzz_dir, expected_count=expected_fuzz
+        )
     else:
-        report["dim7_formal_safety"]["fuzz_stone"] = {"total": 100, "survived": 0, "crashes": 0, "pass": False}
+        report["dim7_formal_safety"]["fuzz_stone"] = {
+            "expected": expected_fuzz,
+            "total": 0,
+            "survived": 0,
+            "crashes": 0,
+            "timeouts": 0,
+            "pass": False,
+        }
 
     # Add fuzz survival into oracle parity summary too
+    fc = report["dim7_formal_safety"]["fuzz_cpp"]
     checks["fuzz_100_cpp"] = {
-        "pass": report["dim7_formal_safety"]["fuzz_cpp"]["pass"],
-        "detail": f"{report['dim7_formal_safety']['fuzz_cpp']['survived']}/100 survived, {report['dim7_formal_safety']['fuzz_cpp']['crashes']} crashes",
+        "pass": fc["pass"],
+        "detail": f"{fc['survived']}/{fc['total']} (expected {expected_fuzz}) survived, {fc['crashes']} crashes/bad-rc, {fc['timeouts']} timeouts",
     }
-    if have_stone_bin:
-        checks["fuzz_100_stone"] = {
-            "pass": report["dim7_formal_safety"]["fuzz_stone"]["pass"],
-            "detail": f"{report['dim7_formal_safety']['fuzz_stone']['survived']}/100 survived, {report['dim7_formal_safety']['fuzz_stone']['crashes']} crashes",
-        }
-    report["oracle_parity"]["all_passed"] = all(c["pass"] for c in checks.values())
+    fs = report["dim7_formal_safety"]["fuzz_stone"]
+    checks["fuzz_100_stone"] = {
+        "pass": have_stone_bin and fs["pass"],
+        "detail": (
+            f"{fs['survived']}/{fs['total']} (expected {expected_fuzz}) survived, {fs['crashes']} crashes/bad-rc, {fs['timeouts']} timeouts"
+            if have_stone_bin
+            else "FAIL: stone-kicad binary unavailable"
+        ),
+    }
+    report["oracle_parity"]["all_passed"] = bool(have_stone_bin and checks and all(c["pass"] for c in checks.values()))
 
     # ------------------------------------------------------------------------
     # Emit JSON + Markdown Summary

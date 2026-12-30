@@ -271,6 +271,9 @@ fn tokenize_sql(input: str) -> Result<Vec<Token>, str> {
             toks.push(Token { kind: TokKind.Gt, text: ">", int_val: 0 })
             i += 1
         } else if c == '?' {
+            if qmark_idx >= 9223372036854775807 {
+                return Result.Err("SQL positional parameter index overflows i64")
+            }
             toks.push(Token { kind: TokKind.Param, text: "?", int_val: qmark_idx })
             qmark_idx += 1
             i += 1
@@ -279,7 +282,11 @@ fn tokenize_sql(input: str) -> Result<Vec<Token>, str> {
             let mut idx_val: i64 = 0
             let mut digits = 0
             while j < n && is_digit(chars[j]) invariant { j >= i } {
-                idx_val = idx_val * 10 + (chars[j].to_i64() - 48)
+                let d = chars[j].to_i64() - 48
+                if idx_val > (9223372036854775807 - d) / 10 {
+                    return Result.Err("SQL parameter index overflows i64")
+                }
+                idx_val = idx_val * 10 + d
                 digits += 1
                 j += 1
             }
@@ -321,11 +328,21 @@ fn tokenize_sql(input: str) -> Result<Vec<Token>, str> {
             }
             let mut acc: i64 = 0
             while j < n && is_digit(chars[j]) invariant { j >= i } {
-                acc = acc * 10 + (chars[j].to_i64() - 48)
+                let d = chars[j].to_i64() - 48
+                if neg {
+                    if acc < -922337203685477580 || (acc == -922337203685477580 && d > 8) {
+                        return Result.Err("SQL integer literal underflows i64")
+                    }
+                    acc = acc * 10 - d
+                } else {
+                    if acc > (9223372036854775807 - d) / 10 {
+                        return Result.Err("SQL integer literal overflows i64")
+                    }
+                    acc = acc * 10 + d
+                }
                 j += 1
             }
-            let val = if neg { 0 - acc } else { acc }
-            toks.push(Token { kind: TokKind.IntLit, text: "${val}", int_val: val })
+            toks.push(Token { kind: TokKind.IntLit, text: "${acc}", int_val: acc })
             i = j
         } else if is_ident_start(c) {
             let mut j = i
@@ -349,10 +366,13 @@ fn tokenize_sql(input: str) -> Result<Vec<Token>, str> {
 // Recursive-Descent SQL Parser
 // ============================================================================
 
+pub const SQL_MAX_DEPTH: i64 = 64
+
 @derive(Clone, Eq, Show)
 struct SqlParser {
     toks: Vec<Token>,
     pos: i64,
+    depth: i64,
     exprs: Vec<ExprNode>,
 }
 
@@ -361,6 +381,7 @@ impl SqlParser {
         SqlParser {
             toks: toks.clone(),
             pos: 0,
+            depth: 0,
             exprs: Vec.new(),
         }
     }
@@ -474,11 +495,19 @@ impl SqlParser {
                 }))
             }
             TokKind.LParen => {
+                if self.depth >= SQL_MAX_DEPTH {
+                    return Result.Err("SQL expression nesting depth exceeds maximum")
+                }
                 let _ = self.advance()
+                self.depth += 1
                 let inner = match self.parse_or_expr() {
                     Result.Ok(id) => id,
-                    Result.Err(e) => { return Result.Err(e) }
+                    Result.Err(e) => {
+                        self.depth -= 1
+                        return Result.Err(e)
+                    }
                 }
+                self.depth -= 1
                 let _ = match self.expect_kind(TokKind.RParen, ")") {
                     Result.Ok(_) => true,
                     Result.Err(e) => { return Result.Err(e) }
@@ -567,10 +596,18 @@ impl SqlParser {
 
     fn parse_not_expr(mut self) -> Result<i64, str> {
         if self.eat_kw("NOT") {
+            if self.depth >= SQL_MAX_DEPTH {
+                return Result.Err("SQL expression nesting depth exceeds maximum")
+            }
+            self.depth += 1
             let sub = match self.parse_not_expr() {
                 Result.Ok(id) => id,
-                Result.Err(e) => { return Result.Err(e) }
+                Result.Err(e) => {
+                    self.depth -= 1
+                    return Result.Err(e)
+                }
             }
+            self.depth -= 1
             Result.Ok(self.add_expr(ExprNode {
                 kind: ExprKind.Not,
                 int_val: 0,
@@ -998,9 +1035,12 @@ fn eval_const_or_param(exprs: Vec<ExprNode>, eid: i64, params: Vec<SqlVal>) -> R
 }
 
 @sanctuary
-fn validate_expr_refs(exprs: Vec<ExprNode>, eid: i64, tbl: Table, params: Vec<SqlVal>) -> Result<bool, str>
+fn validate_expr_refs(exprs: Vec<ExprNode>, eid: i64, tbl: Table, params: Vec<SqlVal>, depth: i64) -> Result<bool, str>
     requires { eid >= 0 }
 {
+    if depth > SQL_MAX_DEPTH {
+        return Result.Err("SQL expression depth exceeds maximum")
+    }
     let node = exprs[eid]
     match node.kind {
         ExprKind.ColRef => {
@@ -1018,20 +1058,20 @@ fn validate_expr_refs(exprs: Vec<ExprNode>, eid: i64, tbl: Table, params: Vec<Sq
         }
         ExprKind.Not => {
             if node.left >= 0 {
-                validate_expr_refs(exprs, node.left, tbl, params)
+                validate_expr_refs(exprs, node.left, tbl, params, depth + 1)
             } else {
                 Result.Ok(true)
             }
         }
         ExprKind.And | ExprKind.Or | ExprKind.Eq | ExprKind.Neq | ExprKind.Lt | ExprKind.Lte | ExprKind.Gt | ExprKind.Gte => {
             if node.left >= 0 {
-                let _ = match validate_expr_refs(exprs, node.left, tbl, params) {
+                let _ = match validate_expr_refs(exprs, node.left, tbl, params, depth + 1) {
                     Result.Ok(_) => true,
                     Result.Err(e) => { return Result.Err(e) }
                 }
             }
             if node.right >= 0 {
-                validate_expr_refs(exprs, node.right, tbl, params)
+                validate_expr_refs(exprs, node.right, tbl, params, depth + 1)
             } else {
                 Result.Ok(true)
             }
@@ -1049,6 +1089,20 @@ fn plan_stmt(db: Database, stmt: ParsedStmt, params: Vec<SqlVal>) -> Result<Quer
             }
             if stmt.create_cols.is_empty() {
                 return Result.Err("CREATE TABLE requires at least one column")
+            }
+            // Reject duplicate column names in CREATE TABLE (case-insensitive)
+            let cc_len = stmt.create_cols.len().to_i64()
+            let mut ci = 0
+            while ci < cc_len invariant { ci >= 0 && ci <= cc_len } {
+                let name_i = stmt.create_cols[ci].name.to_lower()
+                let mut cj = ci + 1
+                while cj < cc_len invariant { cj >= ci + 1 && cj <= cc_len } {
+                    if stmt.create_cols[cj].name.to_lower() == name_i {
+                        return Result.Err("duplicate column name '${stmt.create_cols[cj].name}' in CREATE TABLE")
+                    }
+                    cj += 1
+                }
+                ci += 1
             }
             Result.Ok(QueryPlan {
                 kind: StmtKind.CreateTable,
@@ -1107,6 +1161,18 @@ fn plan_stmt(db: Database, stmt: ParsedStmt, params: Vec<SqlVal>) -> Result<Quer
                 if ilen != vlen {
                     return Result.Err("INSERT column list length does not match VALUES length")
                 }
+                let mut di = 0
+                while di < ilen invariant { di >= 0 && di <= ilen } {
+                    let dn = stmt.insert_cols[di].to_lower()
+                    let mut dj = di + 1
+                    while dj < ilen invariant { dj >= di + 1 && dj <= ilen } {
+                        if stmt.insert_cols[dj].to_lower() == dn {
+                            return Result.Err("duplicate column name '${stmt.insert_cols[dj]}' in INSERT")
+                        }
+                        dj += 1
+                    }
+                    di += 1
+                }
                 let mut i = 0
                 while i < ilen invariant { i >= 0 } {
                     let cname = stmt.insert_cols[i]
@@ -1154,7 +1220,7 @@ fn plan_stmt(db: Database, stmt: ParsedStmt, params: Vec<SqlVal>) -> Result<Quer
             }
             let tbl = db.tables[tidx]
             if stmt.where_expr >= 0 {
-                let _ = match validate_expr_refs(stmt.exprs, stmt.where_expr, tbl, params) {
+                let _ = match validate_expr_refs(stmt.exprs, stmt.where_expr, tbl, params, 0) {
                     Result.Ok(_) => true,
                     Result.Err(e) => { return Result.Err(e) }
                 }
@@ -1361,9 +1427,12 @@ fn compare_sql_val_typed(a: SqlVal, b: SqlVal) -> Result<Option<i64>, str> {
 
 /// Evaluates an expression under SQL 3-Valued Logic (`TRUE` / `FALSE` / `NULL` UNKNOWN).
 @sanctuary
-fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, params: Vec<SqlVal>) -> Result<SqlVal, str>
+fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, params: Vec<SqlVal>, depth: i64) -> Result<SqlVal, str>
     requires { eid >= 0 }
 {
+    if depth > SQL_MAX_DEPTH {
+        return Result.Err("SQL expression depth exceeds maximum")
+    }
     let node = exprs[eid]
     match node.kind {
         ExprKind.LitNull => Result.Ok(SqlVal.Null),
@@ -1387,7 +1456,7 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Not => {
-            let v = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let v = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1399,11 +1468,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.And => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1422,11 +1491,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Or => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1445,11 +1514,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Eq => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1460,11 +1529,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Neq => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1475,11 +1544,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Lt => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1490,11 +1559,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Lte => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1505,11 +1574,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Gt => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1520,11 +1589,11 @@ fn eval_expr_val(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, p
             }
         }
         ExprKind.Gte => {
-            let lv = match eval_expr_val(exprs, node.left, tbl, row, params) {
+            let lv = match eval_expr_val(exprs, node.left, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
-            let rv = match eval_expr_val(exprs, node.right, tbl, row, params) {
+            let rv = match eval_expr_val(exprs, node.right, tbl, row, params, depth + 1) {
                 Result.Ok(x) => x,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -1542,7 +1611,7 @@ fn eval_expr_bool(exprs: Vec<ExprNode>, eid: i64, tbl: Table, row: Vec<SqlVal>, 
     if eid < 0 {
         return Result.Ok(true)
     }
-    match eval_expr_val(exprs, eid, tbl, row, params) {
+    match eval_expr_val(exprs, eid, tbl, row, params, 0) {
         Result.Ok(SqlVal.Bool(b)) => Result.Ok(b),
         Result.Ok(SqlVal.Int(v)) => Result.Ok(v != 0),
         Result.Ok(_) => Result.Ok(false),
@@ -1698,6 +1767,7 @@ impl Database {
                                 agg_row.push(SqlVal.Int(cnt))
                             }
                             PlanSelectOp.SumColIdx => {
+                                let i64_min = -9223372036854775807 - 1
                                 let mut sum: i64 = 0
                                 let mut saw_int = false
                                 let mut fi = 0
@@ -1705,6 +1775,9 @@ impl Database {
                                     let frow = filtered[fi]
                                     match frow[pc.col_idx] {
                                         SqlVal.Int(v) => {
+                                            if (v > 0 && sum > 9223372036854775807 - v) || (v < 0 && sum < i64_min - v) {
+                                                return Result.Err("SQL SUM aggregate overflows i64")
+                                            }
                                             sum += v
                                             saw_int = true
                                         }
@@ -1725,11 +1798,14 @@ impl Database {
                         ai += 1
                     }
                     let mut out_rows: Vec<Vec<SqlVal>> = Vec.new()
-                    out_rows.push(agg_row)
+                    if plan.limit_val != 0 {
+                        out_rows.push(agg_row)
+                    }
+                    let out_n = out_rows.len().to_i64()
                     return Result.Ok(QueryResult {
                         columns: labels,
                         rows: out_rows,
-                        affected_rows: 1,
+                        affected_rows: out_n,
                     })
                 }
 
@@ -1980,4 +2056,55 @@ test "sql executes verified benchmark queries over KiCad T3, 1BRC, and zero-LLVM
     let q_sum = db.exec("SELECT COUNT(*) AS targets, SUM(size_bytes) AS total_bytes FROM native_targets WHERE llvm_deps = 0").unwrap()
     assert q_sum.rows[0][0] == SqlVal.Int(5)
     assert q_sum.rows[0][1] == SqlVal.Int(27478)
+}
+
+test "sql security: depth caps, $N/LIMIT/SUM overflow checks, duplicate columns, and aggregate LIMIT 0" {
+    let mut db = Database.new()
+
+    // 1. Duplicate columns rejected in CREATE TABLE and INSERT
+    assert db.exec("CREATE TABLE dup (id INT, id TEXT)").is_err()
+    assert db.exec("CREATE TABLE dup2 (id INT, ID TEXT)").is_err()
+    let _ = db.exec("CREATE TABLE items (id INT, v INT)").unwrap()
+    assert db.exec("INSERT INTO items (id, id) VALUES (1, 2)").is_err()
+
+    // 2. Overflow checks on $N, LIMIT, and SUM
+    let mut p: Vec<SqlVal> = Vec.new()
+    p.push(SqlVal.Int(1))
+    assert db.exec_params("SELECT id FROM items WHERE id = $99999999999999999999", p).is_err()
+    assert db.exec("SELECT id FROM items LIMIT 99999999999999999999").is_err()
+    let _ = db.exec("INSERT INTO items VALUES (1, 9000000000000000000)").unwrap()
+    let _ = db.exec("INSERT INTO items VALUES (2, 9000000000000000000)").unwrap()
+    assert db.exec("SELECT SUM(v) FROM items").is_err()
+
+    // 3. Aggregate LIMIT 0 returns 0 rows
+    let lim0 = db.exec("SELECT COUNT(*) FROM items LIMIT 0").unwrap()
+    assert lim0.rows.len().to_i64() == 0
+    assert lim0.affected_rows == 0
+    let lim1 = db.exec("SELECT COUNT(*) FROM items LIMIT 1").unwrap()
+    assert lim1.rows.len().to_i64() == 1
+    assert lim1.rows[0][0] == SqlVal.Int(2)
+
+    // 4. Deeply nested expressions fail closed cleanly
+    let mut deep_parens = "SELECT id FROM items WHERE "
+    let mut i = 0
+    while i < 80 invariant { i >= 0 && i <= 80 } {
+        deep_parens.push_str("(")
+        i += 1
+    }
+    deep_parens.push_str("id = 1")
+    let mut j = 0
+    while j < 80 invariant { j >= 0 && j <= 80 } {
+        deep_parens.push_str(")")
+        j += 1
+    }
+    assert db.exec(deep_parens).is_err()
+
+    let mut deep_not = "SELECT id FROM items WHERE "
+    let mut k = 0
+    while k < 80 invariant { k >= 0 && k <= 80 } {
+        deep_not.push_str("NOT ")
+        k += 1
+    }
+    deep_not.push_str("id = 1")
+    assert db.exec(deep_not).is_err()
 }

@@ -66,7 +66,11 @@ pub fn format_xref_offset(offset: i64) -> str
 /// Formats a floating-point coordinate cleanly to up to 2 decimal places.
 @sanctuary
 pub fn fmt_pdf_num(v: f64) -> str {
-    let scaled = (v * 100.0).round().to_i64()
+    if !v.is_finite() {
+        return "0"
+    }
+    let clamped = if v > 1.0e15 { 1.0e15 } else if v < -1.0e15 { -1.0e15 } else { v }
+    let scaled = (clamped * 100.0).round().to_i64()
     if scaled == 0 {
         return "0"
     }
@@ -312,7 +316,7 @@ fn bytes_starts_with_ascii(data: Bytes, offset: i64, pat: str) -> bool
     let pb = Bytes.from_str(pat)
     let plen = pb.len().to_i64()
     let n = data.len().to_i64()
-    if offset + plen > n {
+    if offset < 0 || offset > n || plen > n - offset {
         return false
     }
     let mut i = 0
@@ -330,16 +334,17 @@ fn bytes_ascii_slice(data: Bytes, start: i64, len: i64) -> str
     requires { start >= 0, len >= 0 }
 {
     let n = data.len().to_i64()
-    if start + len > n {
+    if start < 0 || len < 0 || start > n || len > n - start {
         return ""
     }
     let mut out = ""
     let mut i = 0
     while i < len invariant { i >= 0 && i <= len } {
         let b = data[start + i].to_i64() & 0xFF
-        if b < 128 {
-            out.push_str(b.to_char().to_str())
+        if b >= 128 {
+            return ""
         }
+        out.push_str(b.to_char().to_str())
         i += 1
     }
     out
@@ -354,12 +359,16 @@ fn parse_uint_ascii(s: str) -> Result<i64, str> {
     }
     let mut acc: i64 = 0
     let mut i = 0
-    while i < n invariant { i >= 0 && i <= n } {
+    while i < n invariant { i >= 0 && i <= n && acc >= 0 } {
         let c = chars[i].to_i64()
         if c < 48 || c > 57 {
             return Result.Err("pdf: non-digit in integer field")
         }
-        acc = acc * 10 + (c - 48)
+        let d = c - 48
+        if acc > 922337203685477580 || (acc == 922337203685477580 && d > 7) {
+            return Result.Err("pdf: integer field overflow")
+        }
+        acc = acc * 10 + d
         i += 1
     }
     Result.Ok(acc)
@@ -437,6 +446,9 @@ pub fn verify_pdf_xref(pdf: Bytes) -> Result<PdfXrefReport, str> {
         }
         cnt_end += 1
     }
+    if cnt_end >= n {
+        return Result.Err("pdf: truncated xref header line")
+    }
     let total_entries = match parse_uint_ascii(bytes_ascii_slice(pdf, cnt_start, cnt_end - cnt_start)) {
         Result.Ok(v) => v,
         Result.Err(e) => { return Result.Err(e) }
@@ -447,6 +459,9 @@ pub fn verify_pdf_xref(pdf: Bytes) -> Result<PdfXrefReport, str> {
 
     // Check entry 0 ("0000000000 65535 f \n")
     let table_start = cnt_end + 1
+    if table_start > n || total_entries > (n - table_start) / 20 {
+        return Result.Err("pdf: xref entry count exceeds document bounds")
+    }
     if !bytes_starts_with_ascii(pdf, table_start, "0000000000 65535 f \n") {
         return Result.Err("pdf: invalid xref free entry 0")
     }
@@ -456,7 +471,7 @@ pub fn verify_pdf_xref(pdf: Bytes) -> Result<PdfXrefReport, str> {
     let mut obj_id = 1
     while obj_id <= obj_count invariant { obj_id >= 1 && obj_id <= obj_count + 1 } {
         let row_pos = table_start + obj_id * 20
-        if row_pos + 20 > n {
+        if row_pos > n || n - row_pos < 20 {
             return Result.Err("pdf: truncated xref table row")
         }
         let off_str = bytes_ascii_slice(pdf, row_pos, 10)
@@ -604,4 +619,11 @@ test "pdf xref verifier rejects corrupted byte offset" {
         i += 1
     }
     assert verify_pdf_xref(tampered).is_err()
+
+    // Overflow & signed i64 wraparound attacks rejected cleanly
+    assert !bytes_starts_with_ascii(raw.clone(), 9223372036854775806, "abc")
+    assert bytes_ascii_slice(raw, 4, 9223372036854775807) == ""
+    assert parse_uint_ascii("9223372036854775808").is_err()
+    let craft_overflow = Bytes.from_str("%PDF-1.4\nxref\n0 9223372036854775807\n0000000000 65535 f \nstartxref\n9\n%%EOF\n")
+    assert verify_pdf_xref(craft_overflow).is_err()
 }

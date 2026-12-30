@@ -28,27 +28,88 @@ pub fn clamp_tokens(tokens: i64, capacity: i64) -> i64
     }
 }
 
+/// Saturating addition for non-negative `i64` values.
+@sanctuary
+fn sat_add_nonneg(a: i64, b: i64) -> i64
+    requires { a >= 0, b >= 0 }
+    ensures { r => r >= 0 }
+{
+    if a > 9223372036854775807 - b {
+        9223372036854775807
+    } else {
+        a + b
+    }
+}
+
 /// Computes whole tokens accrued over `elapsed_ms` at `refill_per_sec` tokens/sec.
+/// Overflow-safe: saturates to `I64_MAX` instead of wrapping negative.
 @sanctuary
 pub fn compute_refill_tokens(elapsed_ms: i64, refill_per_sec: i64) -> i64
     requires { elapsed_ms >= 0, refill_per_sec > 0 }
     ensures { r => r >= 0 }
 {
-    (elapsed_ms * refill_per_sec) / 1000
+    let q_ms = elapsed_ms / 1000
+    let r_ms = elapsed_ms % 1000
+    let q_rate = refill_per_sec / 1000
+    let r_rate = refill_per_sec % 1000
+    if q_ms > 0 && q_ms > 9223372036854775807 / refill_per_sec {
+        return 9223372036854775807
+    }
+    let part1 = q_ms * refill_per_sec
+    let part2 = r_ms * q_rate
+    let part3 = (r_ms * r_rate) / 1000
+    sat_add_nonneg(sat_add_nonneg(part1, part2), part3)
 }
 
 /// Computes minimum wait time in milliseconds until `deficit` tokens accrue.
+/// Overflow-safe: saturates to `I64_MAX` instead of wrapping negative.
 @sanctuary
 pub fn compute_retry_after_ms(deficit: i64, refill_per_sec: i64) -> i64
     requires { deficit >= 0, refill_per_sec > 0 }
     ensures { r => r >= 0 }
 {
     if deficit == 0 {
-        0
-    } else {
-        // Ceiling division: ceil(deficit * 1000 / refill_per_sec)
-        (deficit * 1000 + refill_per_sec - 1) / refill_per_sec
+        return 0
     }
+    let q = deficit / refill_per_sec
+    let r = deficit % refill_per_sec
+    if q > 9223372036854775807 / 1000 {
+        return 9223372036854775807
+    }
+    let base_ms = q * 1000
+    if r == 0 {
+        return base_ms
+    }
+    // Ceiling division: ceil(r * 1000 / refill_per_sec) in 1..=1000 without overflow
+    let rem_ms = if r <= (9223372036854775807 - (refill_per_sec - 1)) / 1000 {
+        (r * 1000 + refill_per_sec - 1) / refill_per_sec
+    } else {
+        let q_rate = refill_per_sec / 1000
+        let r_rate = refill_per_sec % 1000
+        let mut lo: i64 = 1
+        let mut hi: i64 = 1000
+        while lo < hi invariant { lo >= 1 && hi <= 1000 && lo <= hi } {
+            let mid = lo + (hi - lo) / 2
+            let prod = mid * q_rate
+            let enough = if prod >= r {
+                true
+            } else {
+                let diff = r - prod
+                if diff > 1000 {
+                    false
+                } else {
+                    diff * 1000 <= mid * r_rate
+                }
+            }
+            if enough {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        lo
+    }
+    sat_add_nonneg(base_ms, rem_ms)
 }
 
 // ============================================================================
@@ -94,20 +155,37 @@ impl TokenBucket {
         if now_ms <= self.last_refill_ms {
             return
         }
-        let elapsed = now_ms - self.last_refill_ms
         if self.refill_per_sec <= 0 || self.capacity <= 0 {
             return
         }
+        let elapsed = if self.last_refill_ms < 0 && now_ms > 9223372036854775807 + self.last_refill_ms {
+            9223372036854775807
+        } else {
+            now_ms - self.last_refill_ms
+        }
         let added = compute_refill_tokens(elapsed, self.refill_per_sec)
         if added > 0 {
-            let next_tokens = self.tokens + added
-            if next_tokens >= self.capacity {
+            let cur_tokens = clamp_tokens(self.tokens, self.capacity)
+            let room = self.capacity - cur_tokens
+            if added >= room {
                 self.tokens = self.capacity
                 self.last_refill_ms = now_ms
             } else {
-                self.tokens = next_tokens
-                // Advance timestamp only by the whole-token interval consumed
-                let consumed_ms = (added * 1000) / self.refill_per_sec
+                self.tokens = cur_tokens + added
+                // Advance timestamp only by the whole-token interval consumed (overflow-safe)
+                let q_add = added / self.refill_per_sec
+                let r_add = added % self.refill_per_sec
+                let consumed_ms = if q_add > 9223372036854775807 / 1000 {
+                    elapsed
+                } else {
+                    let rem_part = if r_add <= 9223372036854775807 / 1000 {
+                        (r_add * 1000) / self.refill_per_sec
+                    } else {
+                        ((r_add / 1000) * 1000) / (self.refill_per_sec / 1000)
+                    }
+                    let total_c = sat_add_nonneg(q_add * 1000, rem_part)
+                    if total_c > elapsed { elapsed } else { total_c }
+                }
                 self.last_refill_ms += consumed_ms
             }
         }
@@ -153,9 +231,18 @@ impl TokenBucket {
         if now_ms <= self.last_refill_ms || self.refill_per_sec <= 0 {
             return clamp_tokens(self.tokens, self.capacity)
         }
-        let elapsed = now_ms - self.last_refill_ms
+        let elapsed = if self.last_refill_ms < 0 && now_ms > 9223372036854775807 + self.last_refill_ms {
+            9223372036854775807
+        } else {
+            now_ms - self.last_refill_ms
+        }
         let added = compute_refill_tokens(elapsed, self.refill_per_sec)
-        clamp_tokens(self.tokens + added, self.capacity)
+        let cur = clamp_tokens(self.tokens, self.capacity)
+        if added >= self.capacity - cur {
+            self.capacity
+        } else {
+            cur + added
+        }
     }
 
     /// Milliseconds to wait before `cost` tokens become available (0 if ready now).
@@ -205,7 +292,12 @@ impl SlidingWindow {
 
     /// Removes entries strictly outside the active `(now_ms - window_ms, now_ms]` window.
     pub fn prune_at(mut self, now_ms: i64) {
-        let cutoff = now_ms - self.window_ms
+        let i64_min = -9223372036854775807 - 1
+        let cutoff = if self.window_ms > 0 && now_ms < i64_min + self.window_ms {
+            i64_min
+        } else {
+            now_ms - self.window_ms
+        }
         let n = self.timestamps.len().to_i64()
         let mut kept: Vec<i64> = Vec.new()
         let mut i = 0
@@ -242,7 +334,12 @@ impl SlidingWindow {
     pub fn remaining_at(self, now_ms: i64) -> i64
         ensures { r => r >= 0 }
     {
-        let cutoff = now_ms - self.window_ms
+        let i64_min = -9223372036854775807 - 1
+        let cutoff = if self.window_ms > 0 && now_ms < i64_min + self.window_ms {
+            i64_min
+        } else {
+            now_ms - self.window_ms
+        }
         let n = self.timestamps.len().to_i64()
         let mut active = 0
         let mut i = 0
@@ -264,7 +361,12 @@ impl SlidingWindow {
     pub fn retry_after_ms(self, now_ms: i64) -> i64
         ensures { r => r >= 0 }
     {
-        let cutoff = now_ms - self.window_ms
+        let i64_min = -9223372036854775807 - 1
+        let cutoff = if self.window_ms > 0 && now_ms < i64_min + self.window_ms {
+            i64_min
+        } else {
+            now_ms - self.window_ms
+        }
         let n = self.timestamps.len().to_i64()
         let mut active = 0
         let mut oldest = now_ms + 0
@@ -281,11 +383,22 @@ impl SlidingWindow {
             }
             i += 1
         }
-        if active < self.max_requests || !has_oldest {
+        if active < self.max_requests || !has_oldest || self.window_ms <= 0 {
             0
+        } else if now_ms >= oldest {
+            let age = if oldest < 0 && now_ms > 9223372036854775807 + oldest {
+                9223372036854775807
+            } else {
+                now_ms - oldest
+            }
+            if age >= self.window_ms { 0 } else { self.window_ms - age }
         } else {
-            let wait = (oldest + self.window_ms) - now_ms
-            if wait < 0 { 0 } else { wait }
+            let ahead = if now_ms < 0 && oldest > 9223372036854775807 + now_ms {
+                9223372036854775807
+            } else {
+                oldest - now_ms
+            }
+            sat_add_nonneg(ahead, self.window_ms)
         }
     }
 }
@@ -450,6 +563,29 @@ test "prop: token bucket invariant [0, capacity] and exact accounting" (seed: u6
         i += 1
     }
     assert tb.allowed_count + tb.rejected_count == steps
+}
+
+test "ratelimit overflow guards never violate ensures { r >= 0 } on extreme i64 inputs" {
+    let i64_max = 9223372036854775807
+    assert compute_refill_tokens(i64_max, 1000000) == i64_max
+    assert compute_refill_tokens(1000000000000, 1000000000) == 1000000000000000000
+    assert compute_refill_tokens(10000000000000, 1000000000) == i64_max
+    assert compute_refill_tokens(5000, 200) == 1000
+    assert compute_retry_after_ms(i64_max, 1) == i64_max
+    assert compute_retry_after_ms(i64_max, i64_max) == 1000
+    assert compute_retry_after_ms(i64_max - 1, i64_max) == 1000
+    assert compute_retry_after_ms(1, i64_max) == 1
+    assert compute_retry_after_ms(5, 2) == 2500
+
+    let mut tb = TokenBucket.new(100, 1000000, 0)
+    assert tb.available_at(i64_max) == 100
+    tb.refill_at(i64_max)
+    assert tb.tokens == 100
+    assert tb.retry_after_ms(i64_max, i64_max) >= 0
+
+    let mut sw = SlidingWindow.new(1, 1000)
+    assert sw.try_acquire_at(i64_max - 10)
+    assert sw.retry_after_ms(i64_max) == 990
 }
 
 // ============================================================================

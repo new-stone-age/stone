@@ -891,3 +891,157 @@ test "Round 2: Algebraic effects TLS parallel safety, exception unwind, nested h
     assert complex == 41
 }
 
+// ============================================================================
+// Wave 2 Regression Helpers & Tests
+// (Unsafe capability office, ensures postconditions, Perceus concat reuse,
+//  explicit wrapping arithmetic & u64 wrapping under debug overflow checks)
+// ============================================================================
+
+fn w2_write_and_read_i64(buf: ptr, val: i64) -> i64 needs { Unsafe } {
+    Ptr.write_i64(buf, 0, val)
+    Ptr.read_i64(buf, 0)
+}
+
+@sanctuary
+fn w2_safe_ptr_meta() -> i64 {
+    let sz = Ptr.size_of<i64>()
+    let os = Ptr.target_os()
+    if Ptr.is_null(Ptr.null()) && os >= 0 { sz } else { -1 }
+}
+
+@sanctuary
+fn w2_ensures_proven_lit() -> i64
+    ensures { r => r >= 0 }
+{
+    42
+}
+
+@sanctuary
+fn w2_ensures_proven_len(xs: Vec<i64>) -> i64
+    ensures { r => r >= 0 }
+{
+    xs.len().to_i64()
+}
+
+fn w2_ensures_runtime_diff(a: i64, b: i64) -> i64
+    ensures { r => r >= 0 }
+{
+    a - b
+}
+
+fn w2_ensures_skip_on_fail(x: i64) -> i64
+    ensures { r => r >= 0 }
+    fails { ErrAlpha }
+{
+    if x < 0 {
+        fail ErrAlpha { code: x }
+    }
+    x
+}
+
+test "Wave 2: Unsafe capability office and safe Ptr metadata without Unsafe" {
+    // Safe Ptr metadata & null predicate work without needs/entrust { Unsafe } (and inside @sanctuary)
+    assert w2_safe_ptr_meta() == 8
+    assert Ptr.size_of<i64>() == 8
+    assert Ptr.target_os() >= 0
+    assert Ptr.is_null(Ptr.null())
+
+    // Raw stack_buf / write_i64 / read_i64 & needs { Unsafe } helper require entrust { Unsafe }
+    entrust { Unsafe } {
+        let buf = Ptr.stack_buf(16)
+        assert !Ptr.is_null(buf)
+        let got = w2_write_and_read_i64(buf, 0x123456789ABCDEF)
+        assert got == 0x123456789ABCDEF
+        assert Ptr.read_i64(buf, 0) == 0x123456789ABCDEF
+        Ptr.write_i64(buf, 8, -987654321)
+        assert Ptr.read_i64(buf, 8) == -987654321
+    }
+}
+
+test "Wave 2: ensures postconditions (proven, runtime-checked, and skipped on fail)" {
+    // 1. Statically proven ensures: literal and .len()
+    assert w2_ensures_proven_lit() == 42
+    let mut xs: Vec<i64> = Vec.new()
+    assert w2_ensures_proven_len(xs) == 0
+    xs.push(10)
+    xs.push(20)
+    assert w2_ensures_proven_len(xs) == 2
+
+    // 2. Runtime-checked dynamic non-negative ensures
+    assert w2_ensures_runtime_diff(100, 37) == 63
+    assert w2_ensures_runtime_diff(5, 5) == 0
+
+    // 3. Normal return satisfies ensures; fail path skips ensures and unwinds cleanly
+    let ok_val = try {
+        w2_ensures_skip_on_fail(19)
+    } catch {
+        ErrAlpha { code } => code,
+    }
+    assert ok_val == 19
+
+    let err_code = try {
+        w2_ensures_skip_on_fail(-7)
+    } catch {
+        ErrAlpha { code } => code,
+    }
+    assert err_code == -7
+}
+
+test "Wave 2: Perceus string concat reuse preserves immutable locals and chains cleanly" {
+    // 1. Static literal local must never be mutated by concat
+    let base = "hi"
+    let t = base + "!"
+    assert base == "hi"
+    assert t == "hi!"
+
+    // 2. Heap-allocated immutable local must never be mutated when reused on LHS of +
+    let dyn_base = "hel" + "lo"
+    let t1 = dyn_base + " world"
+    let t2 = dyn_base + " stone"
+    assert dyn_base == "hello"
+    assert t1 == "hello world"
+    assert t2 == "hello stone"
+
+    // 3. Chained temporary concatenation a + b + c + d + ... reuses unique buffers cleanly
+    let chain4 = "a" + "b" + "c" + "d"
+    assert chain4 == "abcd"
+
+    let p1 = "alpha" + "_1"
+    let p2 = "beta" + "_2"
+    let joined = p1 + "-" + p2 + "-" + "gamma" + "-" + "delta"
+    assert p1 == "alpha_1"
+    assert p2 == "beta_2"
+    assert joined == "alpha_1-beta_2-gamma-delta"
+
+    let mut acc = ""
+    let mut i = 0
+    while i < 40 invariant { i >= 0 && i <= 40 } {
+        let seg = "[" + i.to_str() + ":" + "ok" + "]"
+        acc = acc + seg
+        i += 1
+    }
+    assert acc.starts_with("[0:ok][1:ok][2:ok]")
+    assert acc.ends_with("[38:ok][39:ok]")
+}
+
+test "Wave 2: Explicit wrapping_add/sub/mul and u64 wrapping under debug overflow checks" {
+    // 1. Signed i64 explicit wrapping ops must wrap without trapping even in debug mode
+    let imax: i64 = 9223372036854775807
+    let imin: i64 = -9223372036854775807 - 1
+    assert imax.wrapping_add(1) == imin
+    assert imin.wrapping_sub(1) == imax
+    assert imax.wrapping_mul(2) == -2
+    assert imin.wrapping_mul(-1) == imin
+    assert (0).wrapping_sub(imin) == imin
+
+    // 2. Unsigned u64 native arithmetic and explicit wrapping ops wrap modulo 2^64
+    let umax: u64 = 18446744073709551615u64
+    assert umax + 1u64 == 0u64
+    assert 0u64 - 1u64 == umax
+    assert umax * 2u64 == 18446744073709551614u64
+    assert umax.wrapping_add(5u64) == 4u64
+    assert (2u64).wrapping_sub(5u64) == 18446744073709551613u64
+    assert umax.wrapping_mul(3u64) == 18446744073709551613u64
+}
+
+

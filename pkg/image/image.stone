@@ -316,7 +316,7 @@ pub fn zlib_stored_decode(z: Bytes) -> Result<Bytes, str> {
         if btype != 0 {
             return .Err("zlib: only stored DEFLATE blocks (BTYPE=00) supported")
         }
-        if pos + 4 > end_payload {
+        if pos > end_payload || end_payload - pos < 4 {
             return .Err("zlib: truncated stored block LEN/NLEN")
         }
         let blen = read_u16_le(z.clone(), pos)
@@ -325,7 +325,7 @@ pub fn zlib_stored_decode(z: Bytes) -> Result<Bytes, str> {
         if ((blen ^ 0xFFFF) & 0xFFFF) != nlen {
             return .Err("zlib: stored block NLEN mismatch")
         }
-        if pos + blen > end_payload {
+        if blen < 0 || pos > end_payload || blen > end_payload - pos {
             return .Err("zlib: stored block extends past Adler32 trailer")
         }
         let mut k = 0
@@ -461,9 +461,9 @@ pub fn decode_png(data: Bytes) -> Result<Image, str> {
     let mut seen_iend = false
     let mut idat_all = Bytes.new()
 
-    while pos + 12 <= n && !seen_iend {
+    while pos <= n && n - pos >= 12 && !seen_iend {
         let clen = read_u32_be(data.clone(), pos)
-        if clen < 0 || pos + 12 + clen > n {
+        if clen < 0 || clen > n - pos - 12 {
             return .Err("png: truncated chunk")
         }
         let t0 = data[pos + 4].to_i64() & 0xFF
@@ -522,9 +522,13 @@ pub fn decode_png(data: Bytes) -> Result<Image, str> {
     }
 
     let raw = zlib_stored_decode(idat_all)?
+    let raw_len = raw.len().to_i64()
     let bpp = if color_type == 6 { 4 } else { 3 }
+    if width > raw_len / bpp {
+        return .Err("png: image width exceeds decompressed scanline bytes")
+    }
     let stride = width * bpp
-    if raw.len().to_i64() != height * (1 + stride) {
+    if height > raw_len / (1 + stride) || raw_len != height * (1 + stride) {
         return .Err("png: decompressed scanline length mismatch")
     }
 
@@ -663,7 +667,7 @@ pub fn decode_bmp(data: Bytes) -> Result<Image, str> {
         return .Err("bmp: invalid dimensions")
     }
     let stride = bmp_row_stride(width)
-    if pix_off + stride * raw_h > n {
+    if pix_off < 54 || pix_off > n || stride > (n - pix_off) / raw_h {
         return .Err("bmp: truncated pixel array")
     }
 
@@ -737,7 +741,11 @@ fn ppm_read_int(data: Bytes, start: i64) -> Result<PpmIntRes, str> {
     while pos < n {
         let b = data[pos].to_i64() & 0xFF
         if b >= 48 && b <= 57 {
-            v = v * 10 + (b - 48)
+            let d = b - 48
+            if v > 922337203685477580 || (v == 922337203685477580 && d > 7) {
+                return .Err("ppm: header integer overflow")
+            }
+            v = v * 10 + d
             digits += 1
             pos += 1
         } else {
@@ -767,9 +775,20 @@ pub fn decode_ppm(data: Bytes) -> Result<Image, str> {
         return .Err("ppm: unsupported dimensions or maxval")
     }
     // Exactly one whitespace byte separates maxval from raw RGB payload
+    if r_max.next_pos < 0 || r_max.next_pos >= n {
+        return .Err("ppm: missing separator after maxval")
+    }
+    let sep_b = data[r_max.next_pos].to_i64() & 0xFF
+    if sep_b != 32 && sep_b != 9 && sep_b != 10 && sep_b != 13 {
+        return .Err("ppm: expected whitespace separator after maxval")
+    }
     let pix_start = r_max.next_pos + 1
-    let needed = r_w.val * r_h.val * 3
-    if pix_start + needed > n {
+    let rem = n - pix_start
+    if r_w.val > rem / 3 {
+        return .Err("ppm: width exceeds available RGB payload")
+    }
+    let row_bytes = r_w.val * 3
+    if r_h.val > rem / row_bytes {
         return .Err("ppm: truncated RGB payload")
     }
     let mut img = Image.new(r_w.val, r_h.val)
@@ -1206,4 +1225,12 @@ test "prop: png bmp and ppm codecs roundtrip arbitrary images losslessly" (seed:
 
     let ppm_ok = decode_ppm(encode_ppm(img.clone())).unwrap()
     assert img.equals_rgb(ppm_ok)
+}
+
+test "decode_ppm rejects width*height*3 signed i64 overflow and header overflow" {
+    // 3037000500 * 3037000500 * 3 wraps signed i64 negative if unchecked!
+    assert decode_ppm(Bytes.from_str("P6\n3037000500 3037000500\n255\nABC")).is_err()
+    assert decode_ppm(Bytes.from_str("P6\n4294967296 4294967296\n255\nABC")).is_err()
+    assert decode_ppm(Bytes.from_str("P6\n99999999999999999999 1\n255\nABC")).is_err()
+    assert decode_ppm(Bytes.from_str("P6\n1 1\n255")).is_err()
 }

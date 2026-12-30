@@ -101,7 +101,7 @@ pub fn join_lines(lines: Vec<str>) -> str {
 
 @sanctuary
 pub fn parse_nonneg_int(s: str) -> i64
-    ensures { r => r >= 0 }
+    ensures { r => r >= -1 }
 {
     let chars = s.chars()
     let n = chars.len().to_i64()
@@ -110,7 +110,11 @@ pub fn parse_nonneg_int(s: str) -> i64
     while i < n invariant { i >= 0 && i <= n && acc >= 0 } {
         let code = chars[i].to_i64()
         if code >= 48 && code <= 57 {
-            acc = acc * 10 + (code - 48)
+            let d = code - 48
+            if acc > (9223372036854775807 - d) / 10 {
+                return -1
+            }
+            acc = acc * 10 + d
         } else {
             break
         }
@@ -449,20 +453,19 @@ pub fn revert_ops(ops: Vec<DiffLine>) -> Vec<str> {
     out
 }
 
-/// Parses a `@@ -old_start,old_count +new_start,new_count @@` header and returns `(old_start, old_count)`.
+/// Parses a `@@ -old_start,old_count +new_start,new_count @@` header and returns
+/// `[old_start, old_count, new_start, new_count]`.
 @sanctuary
-pub fn parse_hunk_old_range(header: str) -> Vec<i64> {
+pub fn parse_hunk_ranges(header: str) -> Vec<i64> {
     let chars = header.chars()
     let n = chars.len().to_i64()
     let mut res: Vec<i64> = Vec.new()
-    // Find '-'
     let mut i = 0
     while i < n && chars[i] != '-' invariant { i >= 0 && i <= n } {
         i += 1
     }
     if i >= n {
-        res.push(0)
-        res.push(0)
+        res.push(0); res.push(0); res.push(0); res.push(0)
         return res
     }
     i += 1 // skip '-'
@@ -470,7 +473,7 @@ pub fn parse_hunk_old_range(header: str) -> Vec<i64> {
     while i < n && chars[i] != ',' && chars[i] != ' ' invariant { i >= 0 && i <= n } {
         i += 1
     }
-    let old_start = parse_nonneg_int(substr_chars(chars, start_pos, i))
+    let old_start = parse_nonneg_int(substr_chars(chars.clone(), start_pos, i))
     let mut old_count = 1
     if i < n && chars[i] == ',' {
         i += 1
@@ -478,14 +481,51 @@ pub fn parse_hunk_old_range(header: str) -> Vec<i64> {
         while i < n && chars[i] != ' ' invariant { i >= 0 && i <= n } {
             i += 1
         }
-        old_count = parse_nonneg_int(substr_chars(chars, cnt_pos, i))
+        old_count = parse_nonneg_int(substr_chars(chars.clone(), cnt_pos, i))
+    }
+    // Find '+'
+    while i < n && chars[i] != '+' invariant { i >= 0 && i <= n } {
+        i += 1
+    }
+    let mut new_start = 0
+    let mut new_count = 0
+    if i < n {
+        i += 1 // skip '+'
+        let nstart_pos = i
+        while i < n && chars[i] != ',' && chars[i] != ' ' invariant { i >= 0 && i <= n } {
+            i += 1
+        }
+        new_start = parse_nonneg_int(substr_chars(chars.clone(), nstart_pos, i))
+        new_count = 1
+        if i < n && chars[i] == ',' {
+            i += 1
+            let ncnt_pos = i
+            while i < n && chars[i] != ' ' invariant { i >= 0 && i <= n } {
+                i += 1
+            }
+            new_count = parse_nonneg_int(substr_chars(chars, ncnt_pos, i))
+        }
     }
     res.push(old_start)
     res.push(old_count)
+    res.push(new_start)
+    res.push(new_count)
+    res
+}
+
+/// Parses a `@@ -old_start,old_count +new_start,new_count @@` header and returns `(old_start, old_count)`.
+@sanctuary
+pub fn parse_hunk_old_range(header: str) -> Vec<i64> {
+    let full = parse_hunk_ranges(header)
+    let mut res: Vec<i64> = Vec.new()
+    res.push(full[0])
+    res.push(full[1])
     res
 }
 
 /// Applies a Unified Diff patch string to `old_text`, returning the patched text.
+/// Tracks exact hunk `(old_count, new_count)` budgets so deleted `"-- ..."` lines
+/// (`"--- ..."`) and inserted `"++ ..."` lines (`"+++ ..."`) are applied cleanly.
 @sanctuary
 pub fn apply_unified(old_text: str, patch: str) -> str {
     if patch.is_empty() {
@@ -503,9 +543,15 @@ pub fn apply_unified(old_text: str, patch: str) -> str {
     while pi < p_len invariant { pi >= 0 && pi <= p_len && old_cursor >= 0 } {
         let line = p_lines[pi]
         if line.starts_with("@@ ") {
-            let rng = parse_hunk_old_range(line)
+            let rng = parse_hunk_ranges(line)
             let old_start = rng[0]
             let old_count = rng[1]
+            let new_start = rng[2]
+            let new_count = rng[3]
+            if old_start < 0 || old_count < 0 || new_start < 0 || new_count < 0 {
+                pi += 1
+                continue
+            }
             let target_idx = if old_count == 0 { old_start } else { max_i64(0, old_start - 1) }
 
             // Copy untouched lines before this hunk
@@ -514,12 +560,11 @@ pub fn apply_unified(old_text: str, patch: str) -> str {
                 old_cursor += 1
             }
 
+            let mut rem_old = old_count
+            let mut rem_new = new_count
             pi += 1
-            while pi < p_len invariant { pi >= 0 && pi <= p_len } {
+            while pi < p_len && (rem_old > 0 || rem_new > 0) invariant { pi >= 0 && pi <= p_len } {
                 let hl = p_lines[pi]
-                if hl.starts_with("@@ ") || hl.starts_with("--- ") || hl.starts_with("+++ ") {
-                    break
-                }
                 let hchars = hl.chars()
                 let hlen = hchars.len().to_i64()
                 if hlen > 0 {
@@ -528,11 +573,24 @@ pub fn apply_unified(old_text: str, patch: str) -> str {
                     if prefix == ' ' {
                         out.push(body)
                         old_cursor += 1
+                        rem_old -= 1
+                        rem_new -= 1
                     } else if prefix == '-' {
                         old_cursor += 1
+                        rem_old -= 1
                     } else if prefix == '+' {
                         out.push(body)
+                        rem_new -= 1
+                    } else if prefix == '\\' {
+                        // "\ No newline at end of file" metadata line
+                    } else {
+                        break
                     }
+                } else {
+                    out.push("")
+                    old_cursor += 1
+                    rem_old -= 1
+                    rem_new -= 1
                 }
                 pi += 1
             }
@@ -627,6 +685,14 @@ test "unified diff format and multi-hunk patch roundtrip" {
 
     let reconstructed = apply_unified(a, patch)
     assert reconstructed == b
+
+    // Regression: content lines starting with "-- " / "++ " produce "--- " / "+++ " inside hunks!
+    let sql_old = "SELECT 1;\n-- old comment\nSELECT 2;"
+    let sql_new = "SELECT 1;\n++ new marker\nSELECT 3;"
+    let sql_patch = unified_diff("a/q.sql", "b/q.sql", sql_old, sql_new, 1)
+    assert sql_patch.contains("--- old comment\n")
+    assert sql_patch.contains("+++ new marker\n")
+    assert apply_unified(sql_old, sql_patch) == sql_new
 }
 
 test "pure insertion and pure deletion roundtrips" {

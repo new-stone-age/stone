@@ -4,8 +4,8 @@ Stone Language — Magnum Opus #3: Reproducible Head-to-Head Systems Benchmark S
 
 Pits Stone native `-O3` binaries (with Demonstratio static proof check elision)
 directly against real system tools (`grep`, `rg`, `jq`, `python3`, `node`,
-`gcc -O3 -march=native` C, and `python3 sqlite3`) on the exact same workloads,
-verifying 100% identical outputs across every rival.
+`gcc -O3 -march=native` C, `clang -O3 -march=native` C, and `python3 sqlite3`)
+on the exact same workloads, verifying 100% identical outputs across every rival.
 
 Outputs:
   - bench/head_to_head/results.json
@@ -30,9 +30,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
-STONE_BIN = REPO_ROOT / "target" / "release" / "stone"
+STONE_BIN = Path(os.environ.get("STONE_BIN", str(REPO_ROOT / "bootstrap" / "bin" / "stone")))
 if not STONE_BIN.exists():
-    STONE_BIN = REPO_ROOT / "target" / "debug" / "stone"
+    STONE_BIN = REPO_ROOT / "bootstrap" / "bin" / "stonec"
 
 WARMUP_RUNS = 1
 TIMED_RUNS = 5
@@ -63,6 +63,7 @@ def detect_rivals() -> Dict[str, Dict[str, Any]]:
         "python3": ([sys.executable, "--version"], sys.executable),
         "node": (["node", "--version"], shutil.which("node")),
         "gcc": (["gcc", "--version"], shutil.which("gcc")),
+        "clang": (["clang", "--version"], shutil.which("clang")),
         "sqlite3": (["sqlite3", "--version"], shutil.which("sqlite3")),
     }
     found: Dict[str, Dict[str, Any]] = {}
@@ -168,13 +169,13 @@ def measure_rss_and_mem(
     return proc.returncode or 0, out_b.decode("utf-8", "replace").strip(), err_b.decode("utf-8", "replace").strip(), 0.0
 
 
-def parse_stone_mem_stats(stderr: str) -> Dict[str, int]:
+def parse_stone_mem_stats(stderr: str) -> Optional[Dict[str, int]]:
     m = re.search(
         r"stone_mem:\s+det_drops=(\d+)\s+gc_sweeps=(\d+)\s+peak_live_bytes=(\d+)",
         stderr,
     )
     if not m:
-        return {"det_drops": -1, "gc_sweeps": -1, "peak_live_bytes": -1}
+        return None
     return {
         "det_drops": int(m.group(1)),
         "gc_sweeps": int(m.group(2)),
@@ -221,15 +222,33 @@ def compile_stone_program(stone_file: Path, out_bin: Path) -> Dict[str, Any]:
     bld_json = json.loads(bld_p.stdout)
 
     proof_info = chk_json.get("proof", chk_json.get("proofs", {}))
+    bin_bytes = int(bld_json.get("bytes", out_bin.stat().st_size))
+    stripped_bytes = bin_bytes
+    strip_tool = shutil.which("strip")
+    if strip_tool:
+        stripped_copy = out_bin.with_name(out_bin.name + ".stripped")
+        try:
+            shutil.copy2(out_bin, stripped_copy)
+            sp = subprocess.run([strip_tool, str(stripped_copy)], capture_output=True, text=True, timeout=30)
+            if sp.returncode == 0 and stripped_copy.exists():
+                stripped_bytes = stripped_copy.stat().st_size
+        finally:
+            stripped_copy.unlink(missing_ok=True)
+
+    elided = int(bld_json.get("elided_checks", proof_info.get("elidable_checks", 0)))
+    guarded = int(proof_info.get("guarded", proof_info.get("runtime_guarded", 0)))
+    total_checks = int(bld_json.get("total_checks", elided + guarded))
     return {
         "source": stone_file.name,
-        "binary_bytes": int(bld_json.get("bytes", out_bin.stat().st_size)),
-        "binary_kb": round(int(bld_json.get("bytes", out_bin.stat().st_size)) / 1024.0, 1),
+        "binary_bytes": bin_bytes,
+        "binary_kb": round(bin_bytes / 1024.0, 1),
+        "stripped_bytes": stripped_bytes,
+        "stripped_kb": round(stripped_bytes / 1024.0, 1),
         "compile_ms": round(float(bld_json.get("elapsed_ms", wall_compile_ms)), 1),
-        "elided_checks": int(bld_json.get("elided_checks", 0)),
-        "total_checks": int(bld_json.get("total_checks", 0)),
+        "elided_checks": elided,
+        "total_checks": total_checks,
         "static_proofs_proven": int(proof_info.get("proven", 0)),
-        "static_proofs_guarded": int(proof_info.get("guarded", proof_info.get("runtime_guarded", 0))),
+        "static_proofs_guarded": guarded,
         "static_proofs_disproven": int(proof_info.get("disproven", 0)),
     }
 
@@ -485,7 +504,6 @@ static int64_t dense_matmul_checksum(int64_t n) {
     return chk;
 }
 
-__attribute__((noinline))
 static int64_t fib(int64_t n) {
     if (n <= 1) return n;
     return fib(n - 1) + fib(n - 2);
@@ -507,7 +525,7 @@ int main(int argc, char **argv) {
         encoding="utf-8",
     )
     if rivals["gcc"]["installed"]:
-        c_compute_bin = tmpdir / "c_compute"
+        c_compute_bin = tmpdir / "c_compute_gcc"
         p = subprocess.run(
             ["gcc", "-O3", "-march=native", str(c_compute_src), "-o", str(c_compute_bin)],
             capture_output=True,
@@ -516,7 +534,18 @@ int main(int argc, char **argv) {
         )
         if p.returncode != 0:
             raise RuntimeError(f"gcc compile failed: {p.stderr}")
-        paths["c_compute"] = c_compute_bin
+        paths["c_compute_gcc"] = c_compute_bin
+    if rivals.get("clang", {}).get("installed"):
+        c_compute_clang_bin = tmpdir / "c_compute_clang"
+        p = subprocess.run(
+            ["clang", "-O3", "-march=native", str(c_compute_src), "-o", str(c_compute_clang_bin)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if p.returncode != 0:
+            raise RuntimeError(f"clang compile failed: {p.stderr}")
+        paths["c_compute_clang"] = c_compute_clang_bin
 
     node_compute = tmpdir / "node_compute.js"
     node_compute.write_text(
@@ -806,7 +835,7 @@ def run_suite() -> Dict[str, Any]:
 
         # --- Benchmark 1: 15 MB Text Search ---
         b1_targets: List[Tuple[str, List[str], bool]] = [
-            ("Stone -O3 (BMH)", [str(stone_bins["search"]), SEARCH_PATTERN, str(corpus_log)], True),
+            ("Stone -O3 (SIMD)", [str(stone_bins["search"]), SEARCH_PATTERN, str(corpus_log)], True),
         ]
         if rivals["grep"]["installed"]:
             b1_targets.append(("GNU grep -c", ["grep", "-c", SEARCH_PATTERN, str(corpus_log)], False))
@@ -854,8 +883,10 @@ def run_suite() -> Dict[str, Any]:
         b3_targets: List[Tuple[str, List[str], bool]] = [
             ("Stone -O3 (@sanctuary)", [str(stone_bins["compute"]), *b3_args], True),
         ]
-        if "c_compute" in rival_paths:
-            b3_targets.append(("C (gcc -O3 -march=native)", [str(rival_paths["c_compute"]), *b3_args], False))
+        if "c_compute_gcc" in rival_paths:
+            b3_targets.append(("C (gcc -O3 -march=native)", [str(rival_paths["c_compute_gcc"]), *b3_args], False))
+        if "c_compute_clang" in rival_paths:
+            b3_targets.append(("C (clang -O3 -march=native)", [str(rival_paths["c_compute_clang"]), *b3_args], False))
         if rivals["node"]["installed"]:
             b3_targets.append(("Node.js V8 JIT", ["node", str(rival_paths["node_compute"]), *b3_args], False))
         b3_targets.append(("Python 3", [sys.executable, str(rival_paths["py_compute"]), *b3_args], False))
@@ -1005,29 +1036,43 @@ def render_markdown(data: Dict[str, Any]) -> str:
 
     lines.append("## Stone Native Release Builds & Demonstratio Static Proofs")
     lines.append("")
-    lines.append("| Program | Compile Time (`--release`) | Binary Size | Demonstratio Elided Checks | Static Proofs | `det_drops` | `gc_sweeps` |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    has_mem_stats = any(bool(b.get("stone_mem_stats")) for b in data["benchmarks"])
+    if has_mem_stats:
+        lines.append("| Program | Compile Time (`--release`) | Binary Size (Stripped) | Demonstratio Elided Checks | Static Proofs | `det_drops` | `gc_sweeps` |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|")
+    else:
+        lines.append("| Program | Compile Time (`--release`) | Binary Size (Unstripped / Stripped) | Demonstratio Elided Checks | Static Proofs |")
+        lines.append("|---|---:|---:|---:|---:|")
     mem_by_src = {
-        b["stone_build"]["source"]: b["stone_mem_stats"] for b in data["benchmarks"]
+        b["stone_build"]["source"]: b.get("stone_mem_stats", {}) for b in data["benchmarks"]
     }
     for key in ["search", "json", "compute", "kv"]:
         b = data["stone_builds"][key]
         ms = mem_by_src.get(b["source"], {})
-        elided_pct = (100.0 * b["elided_checks"] / b["total_checks"]) if b["total_checks"] else 100.0
-        lines.append(
-            f"| `{b['source']}` | {b['compile_ms']:.1f} ms | {b['binary_kb']:.1f} KB | "
-            f"**{b['elided_checks']}/{b['total_checks']}** ({elided_pct:.0f}%) | "
-            f"{b['static_proofs_proven']} proven, 0 disproven | "
-            f"{ms.get('det_drops', '—')} | **{ms.get('gc_sweeps', '—')}** |"
-        )
+        elided_pct_str = f"({100.0 * b['elided_checks'] / b['total_checks']:.0f}%)" if b["total_checks"] else "(n/a)"
+        stripped_kb = b.get("stripped_kb", b["binary_kb"])
+        if has_mem_stats:
+            lines.append(
+                f"| `{b['source']}` | {b['compile_ms']:.1f} ms | {stripped_kb:.1f} KiB | "
+                f"**{b['elided_checks']}/{b['total_checks']}** {elided_pct_str} | "
+                f"{b['static_proofs_proven']} proven, {b['static_proofs_guarded']} guarded, {b['static_proofs_disproven']} disproven | "
+                f"{ms.get('det_drops', '—')} | **{ms.get('gc_sweeps', '—')}** |"
+            )
+        else:
+            lines.append(
+                f"| `{b['source']}` | {b['compile_ms']:.1f} ms | {b['binary_kb']:.1f} KiB / {stripped_kb:.1f} KiB | "
+                f"**{b['elided_checks']}/{b['total_checks']}** {elided_pct_str} | "
+                f"{b['static_proofs_proven']} proven, {b['static_proofs_guarded']} guarded, {b['static_proofs_disproven']} disproven |"
+            )
     lines.append("")
 
     lines.append("## Executive Head-to-Head Summary")
     lines.append("")
-    lines.append("| Benchmark | Engine | Median Time (ms) | Stone Speedup | Peak RSS (MB) | Verified Output |")
+    lines.append("| Benchmark | Engine | Median Time (ms) | Stone vs Rival | Peak RSS (MB) | Verified Output |")
     lines.append("|---|---|---:|---:|---:|---|")
     for b in data["benchmarks"]:
         short_title = b["title"].split(".", 1)[1].strip()
+        stone_ms = b["stone_median_ms"]
         for r in b["results"]:
             name_cell = f"**{r['name']}**" if r["is_stone"] else r["name"]
             ms_cell = f"**{r['median_ms']:.2f}**" if r["is_stone"] else f"{r['median_ms']:.2f}"
@@ -1035,7 +1080,16 @@ def render_markdown(data: Dict[str, Any]) -> str:
                 sp_cell = "**1.00× (baseline)**"
             else:
                 sp = r["stone_speedup_vs_rival"]
-                sp_cell = f"**{sp:.2f}× faster**" if sp >= 1.0 else f"{sp:.2f}× (rival {1.0/sp:.2f}×)"
+                exact_ratio = (r["median_ms"] / stone_ms) if stone_ms > 0 else 0.0
+                if abs(exact_ratio - 1.0) < 0.015:
+                    sp_cell = f"**{exact_ratio:.2f}× (parity)**"
+                elif exact_ratio > 1.0:
+                    sp_cell = f"**Stone {exact_ratio:.2f}× faster**"
+                elif r["median_ms"] > 0:
+                    rival_x = stone_ms / r["median_ms"]
+                    sp_cell = f"Rival **{rival_x:.2f}× faster** (Stone {sp:.2f}×)"
+                else:
+                    sp_cell = "—"
             rss_cell = f"{r['peak_rss_mb']:.2f}"
             chk_cell = "MATCH"
             lines.append(f"| {short_title} | {name_cell} | {ms_cell} | {sp_cell} | {rss_cell} | {chk_cell} |")
@@ -1056,17 +1110,37 @@ def render_markdown(data: Dict[str, Any]) -> str:
                 f"`peak_live_bytes={ms.get('peak_live_bytes'):,}`"
             )
         lines.append("")
-        lines.append("| Engine | Median (ms) | Min (ms) | Max (ms) | Stone Speedup | Peak RSS (MB) |")
+        lines.append("| Engine | Median (ms) | Min (ms) | Max (ms) | Stone vs Rival | Peak RSS (MB) |")
         lines.append("|---|---:|---:|---:|---:|---:|")
+        stone_ms = b["stone_median_ms"]
         for r in b["results"]:
             name_cell = f"**{r['name']}**" if r["is_stone"] else r["name"]
             sp = r["stone_speedup_vs_rival"]
-            sp_cell = "**1.00×**" if r["is_stone"] else (f"**{sp:.2f}×**" if sp >= 1.0 else f"{sp:.2f}×")
+            exact_ratio = (r["median_ms"] / stone_ms) if stone_ms > 0 else 0.0
+            if r["is_stone"]:
+                sp_cell = "**1.00×**"
+            elif abs(exact_ratio - 1.0) < 0.015:
+                sp_cell = f"**{exact_ratio:.2f}× (parity)**"
+            elif exact_ratio > 1.0:
+                sp_cell = f"**Stone {exact_ratio:.2f}×**"
+            elif r["median_ms"] > 0:
+                rival_x = stone_ms / r["median_ms"]
+                sp_cell = f"Rival **{rival_x:.2f}×** ({sp:.2f}×)"
+            else:
+                sp_cell = "—"
             lines.append(
                 f"| {name_cell} | {r['median_ms']:.2f} | {r['min_ms']:.2f} | {r['max_ms']:.2f} | "
                 f"{sp_cell} | {r['peak_rss_mb']:.2f} |"
             )
         lines.append("")
+
+    lines.append("## Fairness & Methodology Notes")
+    lines.append("")
+    lines.append("- **No C handicaps:** The C compute kernel (`c_compute.c`) uses plain `static int64_t fib(int64_t n)` with zero `__attribute__((noinline))` or artificial compiler barriers, compiled at both `gcc -O3 -march=native` and `clang -O3 -march=native` against `./bootstrap/bin/stone build --release` (LLVM 23 `-O3`).")
+    lines.append("- **Workload nuance (Benchmark 2 — JSON-Lines):** `stone_json.stone` implements a schema-specialized single-pass streaming byte scanner that extracts the 6 target fields without materializing full DOM objects, whereas `Node.js JSON.parse`, `Python 3 json`, and `jq` construct full dynamic JSON values per record.")
+    lines.append("- **Workload nuance (Benchmark 1 — Substring Search):** `stone_search.stone` streams the 15 MB file in L2-resident 128 KiB chunks and runs a pure-Stone `@sanctuary` 32-byte SIMD two-byte pre-filter (`Bytes.simd_eq_mask_32` + `trailing_zeros`), matching `GNU grep -c`'s single-threaded streaming architecture and low memory footprint.")
+    lines.append("- **Honest reporting:** Every result above is measured live by `run_benchmarks.py` with identical verified stdout checksums across all engines; where a rival outperforms Stone, the ratio is reported directly.")
+    lines.append("")
 
     lines.append("## Reproduce Locally")
     lines.append("")

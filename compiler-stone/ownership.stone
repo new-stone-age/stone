@@ -1,0 +1,3171 @@
+/// Stone Compiler Static Ownership & Borrow Pass (`compiler-stone/ownership.stone`)
+///
+/// Section 6b: Static NLL view/borrow tracking, move & double-move detection,
+/// immutable binding enforcement, linear struct consumption, `@sanctuary`
+/// closure capture checking, and combined `check_program` entry point.
+
+use ast
+use parser
+use typeck
+
+// ============================================================================
+// Section 6b: Static Ownership & Borrow Pass (NLL Views, Moves, Sanctuary Closures)
+// ============================================================================
+
+@derive(Clone, Eq, Show)
+pub struct OwnState {
+    pub prog: Program,
+    pub errors: Vec<str>,
+    pub copy_structs: Vec<str>,
+    pub copy_enums: Vec<str>,
+    pub linear_structs: Vec<str>,
+    pub names: Vec<str>,
+    pub tys: Vec<str>,
+    pub is_mut: Vec<i64>,
+    pub is_param: Vec<i64>,
+    pub is_move_param: Vec<i64>,
+    pub is_copy: Vec<i64>,
+    pub is_linear: Vec<i64>,
+    pub is_view: Vec<i64>,
+    pub view_target: Vec<str>,
+    pub view_target_bid: Vec<i64>,
+    pub view_target_depth: Vec<i64>,
+    pub view_target_is_param: Vec<i64>,
+    pub moved: Vec<i64>,
+    pub defer_consumed: Vec<i64>,
+    pub defer_depth: Vec<i64>,
+    pub errdefer_consumed: Vec<i64>,
+    pub decl_line: Vec<i64>,
+    pub scope_depth: Vec<i64>,
+    pub binding_ids: Vec<i64>,
+    pub next_binding_id: i64,
+    pub scope_marks: Vec<i64>,
+    pub partial_moved: Vec<str>,
+    pub cur_depth: i64,
+    pub in_sanctuary: bool,
+    pub current_ret_is_view: bool,
+    pub in_defer: bool,
+    pub closure_base_depth: i64,
+    pub loop_base_depth: i64,
+    pub loop_param_start: Vec<i64>,
+    pub loop_param_count: Vec<i64>,
+    pub in_diverging_exit: bool,
+    pub cur_blk_stmts: Vec<i64>,
+    pub cur_blk_idx: i64,
+    pub cur_blk_tail: i64,
+    pub blk_stack_stmts: Vec<i64>,
+    pub blk_stack_starts: Vec<i64>,
+    pub blk_stack_lens: Vec<i64>,
+    pub blk_stack_tails: Vec<i64>,
+    pub loop_body_exprs: Vec<i64>,
+    pub loop_body_depths: Vec<i64>,
+    pub is_resume: Vec<i64>,
+    pub resume_scope_depth: Vec<i64>,
+    pub resume_expr_ids: Vec<i64>,
+    pub resume_expr_depths: Vec<i64>,
+    pub closure_mutates_capture: Vec<i64>,
+    pub mutating_closure_exprs: Vec<i64>,
+    pub is_linear_closure: Vec<i64>,
+    pub linear_closure_exprs: Vec<i64>,
+    pub cur_closure_min_mut_depth: i64,
+}
+
+pub fn own_err(mut st: OwnState, line: i64, msg: str) {
+    st.errors.push("ownership error (line " + line.to_str() + "): " + msg)
+}
+
+@sanctuary
+pub fn own_expr_place_path(prog: Program, expr_id: i64) -> str {
+    if expr_id < 0 || expr_id >= prog.exprs.len().to_i64() {
+        return ""
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_IDENT {
+        return e.sval.clone()
+    }
+    if e.kind == EK_FIELD {
+        let base = own_expr_place_path(prog, e.left)
+        if base.is_empty() {
+            return ""
+        }
+        return base + "." + e.sval
+    }
+    if e.kind == EK_INDEX {
+        return own_expr_place_path(prog, e.left)
+    }
+    ""
+}
+
+@sanctuary
+pub fn own_paths_overlap(p1: str, p2: str) -> bool {
+    if p1.is_empty() || p2.is_empty() {
+        return false
+    }
+    if p1 == p2 {
+        return true
+    }
+    if p1.starts_with(p2 + ".") || p2.starts_with(p1 + ".") {
+        return true
+    }
+    false
+}
+
+@sanctuary
+pub fn own_path_root(path: str) -> str {
+    let chars = path.chars()
+    let n = chars.len().to_i64()
+    let mut out = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if chars[i] == '.' {
+            break
+        }
+        out.push_str(chars[i].to_str())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+pub fn own_pm_key(bid: i64, path: str) -> str {
+    "#" + bid.to_str() + ":" + path
+}
+
+@sanctuary
+pub fn own_has_overlapping_partial_move_bid(st: OwnState, bid: i64, path: str) -> bool {
+    if path.is_empty() || bid < 0 {
+        return false
+    }
+    let key = own_pm_key(bid, path)
+    let n = st.partial_moved.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if own_paths_overlap(st.partial_moved[i], key) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn own_has_strict_ancestor_partial_move_bid(st: OwnState, bid: i64, path: str) -> bool {
+    if path.is_empty() || bid < 0 {
+        return false
+    }
+    let key = own_pm_key(bid, path)
+    let n = st.partial_moved.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if key.starts_with(st.partial_moved[i] + ".") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn own_clear_partial_moves_bid(mut st: OwnState, bid: i64, prefix: str) {
+    if prefix.is_empty() || bid < 0 || st.partial_moved.is_empty() {
+        return
+    }
+    let pkey = own_pm_key(bid, prefix)
+    let mut kept: Vec<str> = Vec.new()
+    let n = st.partial_moved.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let pm = st.partial_moved[i]
+        if pm != pkey && !pm.starts_with(pkey + ".") {
+            kept.push(pm)
+        }
+        i += 1
+    }
+    st.partial_moved = kept
+}
+
+pub fn own_push_scope(mut st: OwnState) {
+    st.scope_marks.push(st.names.len().to_i64())
+    st.cur_depth += 1
+}
+
+pub fn own_pop_scope_checked(mut st: OwnState, exit_line: i64, check_linear: bool) {
+    let mlen = st.scope_marks.len().to_i64()
+    if mlen == 0 {
+        return
+    }
+    let target = st.scope_marks[mlen - 1]
+    let exiting_depth = st.cur_depth
+    let _ = st.scope_marks.pop()
+    if st.cur_depth > 0 {
+        st.cur_depth -= 1
+    }
+    // Any defer registered in this exiting scope that consumed an OUTER variable runs NOW!
+    let mut ok_i = 0
+    while ok_i < target invariant { ok_i >= 0 && ok_i <= target } {
+        if st.defer_consumed[ok_i] == 1 && st.defer_depth[ok_i] == exiting_depth {
+            st.defer_consumed[ok_i] = 0
+            st.defer_depth[ok_i] = -1
+            st.moved[ok_i] = 1
+        }
+        ok_i += 1
+    }
+    while st.names.len().to_i64() > target {
+        let idx = st.names.len().to_i64() - 1
+        let nm = st.names[idx]
+        let bid = st.binding_ids[idx]
+        if check_linear && st.is_linear[idx] == 1 && st.moved[idx] == 0 && st.defer_consumed[idx] == 0 {
+            let err_ln = if exit_line > 0 { exit_line } else { st.decl_line[idx] }
+            own_err(mut st, err_ln, "linear_not_consumed: linear variable '" + nm + "' was not consumed before leaving scope")
+        }
+        own_clear_partial_moves_bid(mut st, bid, nm)
+        let _ = st.names.pop()
+        let _ = st.tys.pop()
+        let _ = st.is_mut.pop()
+        let _ = st.is_param.pop()
+        let _ = st.is_move_param.pop()
+        let _ = st.is_copy.pop()
+        let _ = st.is_linear.pop()
+        let _ = st.is_view.pop()
+        let _ = st.view_target.pop()
+        let _ = st.view_target_bid.pop()
+        let _ = st.view_target_depth.pop()
+        let _ = st.view_target_is_param.pop()
+        let _ = st.moved.pop()
+        let _ = st.defer_consumed.pop()
+        let _ = st.defer_depth.pop()
+        let _ = st.errdefer_consumed.pop()
+        let _ = st.decl_line.pop()
+        let _ = st.scope_depth.pop()
+        let _ = st.binding_ids.pop()
+        let _ = st.is_resume.pop()
+        let _ = st.resume_scope_depth.pop()
+        let _ = st.closure_mutates_capture.pop()
+        let _ = st.is_linear_closure.pop()
+    }
+}
+
+pub fn own_pop_scope(mut st: OwnState) {
+    own_pop_scope_checked(mut st, 0, true)
+}
+
+pub fn own_bind(
+    mut st: OwnState,
+    name: str,
+    ty: str,
+    is_mut: i64,
+    is_param: i64,
+    is_move_param: i64,
+    is_copy: i64,
+    is_linear: i64,
+    is_view: i64,
+    view_target: str,
+    line: i64,
+) {
+    let bid = st.next_binding_id
+    st.next_binding_id += 1
+    st.names.push(name)
+    st.tys.push(ty)
+    st.is_mut.push(is_mut)
+    st.is_param.push(is_param)
+    st.is_move_param.push(is_move_param)
+    st.is_copy.push(if is_linear == 1 { 0 } else { is_copy })
+    st.is_linear.push(is_linear)
+    st.is_view.push(is_view)
+    st.view_target.push(view_target.clone())
+    let mut vt_bid: i64 = -1
+    let mut vt_depth: i64 = -1
+    let mut vt_is_param: i64 = 0
+    if is_view == 1 && !view_target.is_empty() {
+        let vroot = own_path_root(view_target)
+        let vt_idx = own_lookup_idx(st, vroot)
+        if vt_idx >= 0 {
+            vt_bid = st.binding_ids[vt_idx]
+            vt_depth = st.scope_depth[vt_idx]
+            vt_is_param = st.is_param[vt_idx]
+        }
+    }
+    st.view_target_bid.push(vt_bid)
+    st.view_target_depth.push(vt_depth)
+    st.view_target_is_param.push(vt_is_param)
+    st.moved.push(0)
+    st.defer_consumed.push(0)
+    st.defer_depth.push(-1)
+    st.errdefer_consumed.push(0)
+    st.decl_line.push(line)
+    st.scope_depth.push(st.cur_depth)
+    st.binding_ids.push(bid)
+    st.is_resume.push(0)
+    st.resume_scope_depth.push(-1)
+    st.closure_mutates_capture.push(0)
+    st.is_linear_closure.push(0)
+}
+
+@sanctuary
+pub fn own_type_is_linear(st: OwnState, ty: str) -> bool {
+    if ty.is_empty() || ty.starts_with("view ") {
+        return false
+    }
+    let b = str_base_type_name(norm_type(ty))
+    vec_contains_str(st.linear_structs, b)
+}
+
+@sanctuary
+pub fn own_lookup_struct_field_ty(prog: Program, sname: str, fname: str) -> str {
+    let base = str_base_type_name(norm_type(sname))
+    let ns = prog.structs.len().to_i64()
+    let mut si = 0
+    while si < ns invariant { si >= 0 && si <= ns } {
+        if prog.structs[si].name == base {
+            let sd = prog.structs[si]
+            let fc = sd.fields.len().to_i64()
+            let mut fi = 0
+            while fi < fc invariant { fi >= 0 && fi <= fc } {
+                if sd.fields[fi] == fname {
+                    if fi < sd.field_types.len().to_i64() {
+                        return sd.field_types[fi]
+                    }
+                    return ""
+                }
+                fi += 1
+            }
+            return ""
+        }
+        si += 1
+    }
+    ""
+}
+
+@sanctuary
+pub fn own_infer_expr_ty(st: OwnState, expr_id: i64) -> str {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return ""
+    }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_STRUCT_LIT { return e.sval.clone() }
+    if e.kind == EK_MOVE { return own_infer_expr_ty(st, e.left) }
+    if e.kind == EK_VIEW {
+        let inner = own_infer_expr_ty(st, e.left)
+        return if inner.is_empty() { "view unknown" } else { "view " + inner }
+    }
+    if e.kind == EK_CAST { return e.sval.clone() }
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        if idx >= 0 { return st.tys[idx] }
+        return ""
+    }
+    if e.kind == EK_FIELD {
+        let lty = own_infer_expr_ty(st, e.left)
+        if !lty.is_empty() {
+            return own_lookup_struct_field_ty(st.prog, lty, e.sval)
+        }
+        return ""
+    }
+    if e.kind == EK_CALL {
+        let callee = st.prog.exprs[e.left]
+        if callee.kind == EK_IDENT {
+            let nf = st.prog.fns.len().to_i64()
+            let mut fi = 0
+            while fi < nf invariant { fi >= 0 && fi <= nf } {
+                if st.prog.fns[fi].name == callee.sval {
+                    return st.prog.fns[fi].ret_ty.clone()
+                }
+                fi += 1
+            }
+        }
+        return ""
+    }
+    if e.kind == EK_METHOD && e.left >= 0 {
+        if e.sval == "unwrap" || e.sval == "unwrap_or" || e.sval == "expect" {
+            let rt = norm_type(own_infer_expr_ty(st, e.left))
+            if is_result_type(rt) || is_option_type(rt) {
+                let t0 = norm_type(generic_arg_at(rt, 0))
+                if !t0.is_empty() && t0 != "unknown" { return t0 }
+            }
+            if e.sval == "unwrap_or" && !e.args.is_empty() {
+                return own_infer_expr_ty(st, e.args[0])
+            }
+            return ""
+        }
+        if e.sval == "unwrap_err" {
+            let rt = norm_type(own_infer_expr_ty(st, e.left))
+            if is_result_type(rt) {
+                let t1 = norm_type(generic_arg_at(rt, 1))
+                if !t1.is_empty() && t1 != "unknown" { return t1 }
+            }
+            return ""
+        }
+        if e.sval == "clone" {
+            return own_infer_expr_ty(st, e.left)
+        }
+        let recv = st.prog.exprs[e.left]
+        if recv.kind == EK_IDENT {
+            let key = recv.sval + "::" + e.sval
+            let nf = st.prog.fns.len().to_i64()
+            let mut fi = 0
+            while fi < nf invariant { fi >= 0 && fi <= nf } {
+                if st.prog.fns[fi].name == key {
+                    return st.prog.fns[fi].ret_ty.clone()
+                }
+                fi += 1
+            }
+        }
+        let rty_i = own_infer_expr_ty(st, e.left)
+        let rbase_i = str_base_type_name(norm_type(rty_i))
+        if !rbase_i.is_empty() {
+            let key2 = rbase_i + "::" + e.sval
+            let nf2 = st.prog.fns.len().to_i64()
+            let mut fi2 = 0
+            while fi2 < nf2 invariant { fi2 >= 0 && fi2 <= nf2 } {
+                if st.prog.fns[fi2].name == key2 {
+                    return st.prog.fns[fi2].ret_ty.clone()
+                }
+                fi2 += 1
+            }
+        }
+        return ""
+    }
+    if e.kind == EK_TUPLE {
+        let ec = e.args.len().to_i64()
+        let mut out = "("
+        let mut i = 0
+        while i < ec invariant { i >= 0 && i <= ec } {
+            if i > 0 { out.push_str(", ") }
+            let et = own_infer_expr_ty(st, e.args[i])
+            out.push_str(if et.is_empty() { "unknown" } else { et })
+            i += 1
+        }
+        out.push_str(")")
+        return out
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 {
+        return own_infer_expr_ty(st, e.left)
+    }
+    if e.kind == EK_IF {
+        let rt = own_infer_expr_ty(st, e.right)
+        if !rt.is_empty() { return rt }
+        if e.extra >= 0 { return own_infer_expr_ty(st, e.extra) }
+    }
+    ""
+}
+
+pub fn own_check_no_linear_leak_from_depth(mut st: OwnState, min_depth: i64, line: i64, why: str) {
+    let n = st.names.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if st.scope_depth[i] >= min_depth && st.is_linear[i] == 1 && st.moved[i] == 0 && st.defer_consumed[i] == 0 {
+            own_err(mut st, line, "linear_not_consumed: linear variable '" + st.names[i] + "' leaked on " + why)
+        }
+        i += 1
+    }
+}
+
+pub fn own_check_no_linear_leak_all(mut st: OwnState, line: i64, why: str) {
+    own_check_no_linear_leak_from_depth(mut st, 0, line, why)
+}
+
+pub fn own_check_view_escape_depth(mut st: OwnState, expr_id: i64, min_bad_depth: i64, line: i64) {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return
+    }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_VIEW {
+        let root = expr_root_ident(st.prog, e.left)
+        let idx = own_lookup_idx(st, root)
+        if idx >= 0 {
+            let bad = if min_bad_depth < 0 { st.is_param[idx] == 0 } else { st.scope_depth[idx] >= min_bad_depth }
+            if bad {
+                own_err(mut st, line, "view_escapes_local: view of local variable '" + root + "' escapes its scope")
+            }
+        }
+        return
+    }
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        if idx >= 0 && st.is_view[idx] == 1 && !st.view_target[idx].is_empty() {
+            let root = own_path_root(st.view_target[idx])
+            if st.view_target_bid[idx] > 0 {
+                let bad = if min_bad_depth < 0 { st.view_target_is_param[idx] == 0 } else { st.view_target_depth[idx] >= min_bad_depth }
+                if bad {
+                    own_err(mut st, line, "view_escapes_local: view '" + e.sval + "' borrowing local variable '" + root + "' escapes its scope")
+                }
+            } else {
+                let tidx = own_lookup_idx(st, root)
+                if tidx >= 0 {
+                    let bad = if min_bad_depth < 0 { st.is_param[tidx] == 0 } else { st.scope_depth[tidx] >= min_bad_depth }
+                    if bad {
+                        own_err(mut st, line, "view_escapes_local: view '" + e.sval + "' borrowing local variable '" + root + "' escapes its scope")
+                    }
+                }
+            }
+        }
+        return
+    }
+    if e.kind == EK_MOVE || e.kind == EK_SANCTUARY || e.kind == EK_ENTRUST {
+        own_check_view_escape_depth(mut st, e.left, min_bad_depth, line)
+        return
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 {
+        own_check_view_escape_depth(mut st, e.left, min_bad_depth, line)
+        return
+    }
+    if e.kind == EK_IF {
+        own_check_view_escape_depth(mut st, e.right, min_bad_depth, line)
+        if e.extra >= 0 {
+            own_check_view_escape_depth(mut st, e.extra, min_bad_depth, line)
+        }
+        return
+    }
+    if e.kind == EK_MATCH {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm_body = st.prog.match_arms[e.args[i]].body
+            own_check_view_escape_depth(mut st, arm_body, min_bad_depth, line)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_TRY_CATCH {
+        own_check_view_escape_depth(mut st, e.left, min_bad_depth, line)
+        if e.right >= 0 { own_check_view_escape_depth(mut st, e.right, min_bad_depth, line) }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            own_check_view_escape_depth(mut st, e.args[i], min_bad_depth, line)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_HANDLE {
+        own_check_view_escape_depth(mut st, e.left, min_bad_depth, line)
+        if e.right >= 0 { own_check_view_escape_depth(mut st, e.right, min_bad_depth, line) }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            own_check_view_escape_depth(mut st, st.prog.handle_arms[e.args[i]].body, min_bad_depth, line)
+            i += 1
+        }
+        return
+    }
+    if e.kind == EK_TUPLE || e.kind == EK_STRUCT_LIT || e.kind == EK_ARRAY_LIT || e.kind == EK_CALL {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            own_check_view_escape_depth(mut st, e.args[i], min_bad_depth, line)
+            i += 1
+        }
+    }
+}
+
+pub fn own_check_view_escape(mut st: OwnState, expr_id: i64, line: i64) {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return
+    }
+    own_check_view_escape_depth(mut st, expr_id, -1, line)
+}
+
+@sanctuary
+pub fn own_vec_contains_i64(xs: Vec<i64>, v: i64) -> bool {
+    let n = xs.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if xs[i] == v { return true }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn own_lookup_resume_expr_depth(st: OwnState, expr_id: i64) -> i64 {
+    let n = st.resume_expr_ids.len().to_i64()
+    let mut i = n - 1
+    while i >= 0 invariant { i >= -1 && i <= n } {
+        if st.resume_expr_ids[i] == expr_id {
+            return st.resume_expr_depths[i]
+        }
+        i -= 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn own_expr_resume_depth_stmt(st: OwnState, stmt_id: i64, include_callees: bool) -> i64 {
+    if stmt_id < 0 || stmt_id >= st.prog.stmts.len().to_i64() { return -1 }
+    let s = st.prog.stmts[stmt_id]
+    let mut best: i64 = -1
+    if s.expr >= 0 {
+        let d = own_expr_resume_depth_inner(st, s.expr, include_callees)
+        if d > best { best = d }
+    }
+    if s.target >= 0 {
+        let d = own_expr_resume_depth_inner(st, s.target, include_callees)
+        if d > best { best = d }
+    }
+    let bc = s.body.len().to_i64()
+    let mut bi = 0
+    while bi < bc invariant { bi >= 0 && bi <= bc } {
+        let d = own_expr_resume_depth_inner(st, s.body[bi], include_callees)
+        if d > best { best = d }
+        bi += 1
+    }
+    best
+}
+
+@sanctuary
+pub fn own_expr_resume_depth_inner(st: OwnState, expr_id: i64, include_callees: bool) -> i64 {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return -1
+    }
+    let rec = own_lookup_resume_expr_depth(st, expr_id)
+    if rec >= 0 {
+        return rec
+    }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        if idx >= 0 && st.is_resume[idx] == 1 {
+            return st.resume_scope_depth[idx]
+        }
+        return -1
+    }
+    if e.kind == EK_CLOSURE {
+        // Any closure capturing an effect resumption (even just to call it!) is itself bounded by the handler arm
+        return own_expr_resume_depth_inner(st, e.right, true)
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_UNARY || e.kind == EK_CAST ||
+       e.kind == EK_FIELD || e.kind == EK_SANCTUARY || e.kind == EK_IS || e.kind == EK_TRY_PROP || e.kind == EK_FAIL {
+        return own_expr_resume_depth_inner(st, e.left, include_callees)
+    }
+    if e.kind == EK_ENTRUST {
+        let mut best = own_expr_resume_depth_inner(st, e.left, include_callees)
+        if include_callees {
+            let ac = e.args.len().to_i64()
+            let mut i = 0
+            while i < ac invariant { i >= 0 && i <= ac } {
+                let d = own_expr_resume_depth_inner(st, e.args[i], true)
+                if d > best { best = d }
+                i += 1
+            }
+        }
+        return best
+    }
+    if e.kind == EK_BINARY || e.kind == EK_INDEX {
+        let dl = own_expr_resume_depth_inner(st, e.left, include_callees)
+        let dr = own_expr_resume_depth_inner(st, e.right, include_callees)
+        return if dl > dr { dl } else { dr }
+    }
+    if e.kind == EK_CALL || e.kind == EK_METHOD {
+        let mut best: i64 = -1
+        if include_callees {
+            let dl = own_expr_resume_depth_inner(st, e.left, true)
+            if dl > best { best = dl }
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let da = own_expr_resume_depth_inner(st, e.args[i], include_callees)
+            if da > best { best = da }
+            i += 1
+        }
+        return best
+    }
+    if e.kind == EK_STRUCT_LIT || e.kind == EK_ARRAY_LIT || e.kind == EK_TUPLE || e.kind == EK_PERFORM {
+        let mut best: i64 = -1
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let da = own_expr_resume_depth_inner(st, e.args[i], include_callees)
+            if da > best { best = da }
+            i += 1
+        }
+        return best
+    }
+    if e.kind == EK_IF {
+        let mut best: i64 = -1
+        if include_callees {
+            let dc = own_expr_resume_depth_inner(st, e.left, true)
+            if dc > best { best = dc }
+        }
+        let dt = own_expr_resume_depth_inner(st, e.right, include_callees)
+        if dt > best { best = dt }
+        if e.extra >= 0 {
+            let de = own_expr_resume_depth_inner(st, e.extra, include_callees)
+            if de > best { best = de }
+        }
+        return best
+    }
+    if e.kind == EK_MATCH {
+        let mut best: i64 = -1
+        if include_callees {
+            let ds = own_expr_resume_depth_inner(st, e.left, true)
+            if ds > best { best = ds }
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = st.prog.match_arms[e.args[i]]
+            if include_callees && arm.guard >= 0 {
+                let dg = own_expr_resume_depth_inner(st, arm.guard, true)
+                if dg > best { best = dg }
+            }
+            let db = own_expr_resume_depth_inner(st, arm.body, include_callees)
+            if db > best { best = db }
+            i += 1
+        }
+        return best
+    }
+    if e.kind == EK_TRY_CATCH {
+        let mut best = own_expr_resume_depth_inner(st, e.left, include_callees)
+        if e.right >= 0 {
+            let dr = own_expr_resume_depth_inner(st, e.right, include_callees)
+            if dr > best { best = dr }
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let da = own_expr_resume_depth_inner(st, e.args[i], include_callees)
+            if da > best { best = da }
+            i += 1
+        }
+        return best
+    }
+    if e.kind == EK_HANDLE {
+        let mut best = own_expr_resume_depth_inner(st, e.left, include_callees)
+        if e.right >= 0 {
+            let dr = own_expr_resume_depth_inner(st, e.right, include_callees)
+            if dr > best { best = dr }
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = st.prog.handle_arms[e.args[i]]
+            let db = own_expr_resume_depth_inner(st, arm.body, include_callees)
+            if db > best { best = db }
+            i += 1
+        }
+        return best
+    }
+    if e.kind == EK_BLOCK {
+        let mut best: i64 = -1
+        if include_callees {
+            let sc = e.args.len().to_i64()
+            let mut i = 0
+            while i < sc invariant { i >= 0 && i <= sc } {
+                let ds = own_expr_resume_depth_stmt(st, e.args[i], true)
+                if ds > best { best = ds }
+                i += 1
+            }
+        }
+        if e.left >= 0 {
+            let dt = own_expr_resume_depth_inner(st, e.left, include_callees)
+            if dt > best { best = dt }
+        }
+        return best
+    }
+    if e.kind == EK_LOOP {
+        let mut best = own_expr_resume_depth_inner(st, e.left, include_callees)
+        if include_callees {
+            let ac = e.args.len().to_i64()
+            let mut i = 0
+            while i < ac invariant { i >= 0 && i <= ac } {
+                let da = own_expr_resume_depth_inner(st, e.args[i], true)
+                if da > best { best = da }
+                i += 1
+            }
+        }
+        return best
+    }
+    -1
+}
+
+@sanctuary
+pub fn own_expr_resume_depth(st: OwnState, expr_id: i64) -> i64 {
+    own_expr_resume_depth_inner(st, expr_id, false)
+}
+
+@sanctuary
+pub fn own_is_top_level_fn(prog: Program, name: str) -> bool {
+    let nf = prog.fns.len().to_i64()
+    let mut i = 0
+    while i < nf invariant { i >= 0 && i <= nf } {
+        if prog.fns[i].name == name { return true }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn own_is_mod_alias(prog: Program, name: str) -> bool {
+    let nm = prog.module_names.len().to_i64()
+    let mut i = 0
+    while i < nm invariant { i >= 0 && i <= nm } {
+        if prog.module_names[i] == name { return true }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn own_is_non_callable_prim(ty: str) -> bool {
+    let t = norm_type(ty)
+    is_int_type(t) || is_float_type(t) || t == "bool" || t == "char" || t == "str" || t == "()" || t == "ptr" || t == "RawPtr"
+}
+
+@sanctuary
+pub fn own_expr_is_mutating_closure(st: OwnState, expr_id: i64) -> bool {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return false
+    }
+    if own_vec_contains_i64(st.mutating_closure_exprs, expr_id) {
+        return true
+    }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_CLOSURE {
+        return false
+    }
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        if idx >= 0 {
+            if st.is_resume[idx] == 1 {
+                return st.closure_base_depth > 0 && st.resume_scope_depth[idx] < st.closure_base_depth
+            }
+            return st.closure_mutates_capture[idx] == 1 || st.is_param[idx] == 1
+        }
+        if own_is_top_level_fn(st.prog, e.sval) {
+            return false
+        }
+        return true
+    }
+    if e.kind == EK_FIELD {
+        let recv = st.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && own_lookup_idx(st, recv.sval) < 0 {
+            if own_is_mod_alias(st.prog, recv.sval) && own_is_top_level_fn(st.prog, e.sval) {
+                return false
+            }
+            if own_is_top_level_fn(st.prog, recv.sval + "::" + e.sval) {
+                return false
+            }
+        }
+        return true
+    }
+    if e.kind == EK_CALL || e.kind == EK_INDEX || e.kind == EK_METHOD || e.kind == EK_TRY_PROP {
+        return true
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY || e.kind == EK_CAST {
+        return own_expr_is_mutating_closure(st, e.left)
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 {
+        return own_expr_is_mutating_closure(st, e.left)
+    }
+    if e.kind == EK_IF {
+        return own_expr_is_mutating_closure(st, e.right) || (e.extra >= 0 && own_expr_is_mutating_closure(st, e.extra))
+    }
+    if e.kind == EK_MATCH {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_is_mutating_closure(st, st.prog.match_arms[e.args[i]].body) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_TRY_CATCH {
+        if own_expr_is_mutating_closure(st, e.left) || (e.right >= 0 && own_expr_is_mutating_closure(st, e.right)) {
+            return true
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_is_mutating_closure(st, e.args[i]) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_HANDLE {
+        if own_expr_is_mutating_closure(st, e.left) || (e.right >= 0 && own_expr_is_mutating_closure(st, e.right)) {
+            return true
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_is_mutating_closure(st, st.prog.handle_arms[e.args[i]].body) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    false
+}
+
+@sanctuary
+pub fn own_expr_is_linear_closure(st: OwnState, expr_id: i64) -> bool {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return false
+    }
+    if own_vec_contains_i64(st.linear_closure_exprs, expr_id) {
+        return true
+    }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        return idx >= 0 && st.is_linear_closure[idx] == 1
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY {
+        return own_expr_is_linear_closure(st, e.left)
+    }
+    if e.kind == EK_BLOCK && e.left >= 0 {
+        return own_expr_is_linear_closure(st, e.left)
+    }
+    if e.kind == EK_IF {
+        return own_expr_is_linear_closure(st, e.right) || (e.extra >= 0 && own_expr_is_linear_closure(st, e.extra))
+    }
+    if e.kind == EK_MATCH {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_is_linear_closure(st, st.prog.match_arms[e.args[i]].body) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    false
+}
+
+pub fn own_mark_pat_bound_meta(mut st: OwnState, bty: str, scrut_rd: i64, scrut_mut_cl: i64) {
+    let lidx = st.names.len().to_i64() - 1
+    if lidx < 0 { return }
+    if scrut_rd >= 0 {
+        st.is_resume[lidx] = 1
+        st.resume_scope_depth[lidx] = scrut_rd
+    }
+    if scrut_mut_cl == 1 && !own_is_non_callable_prim(bty) {
+        st.closure_mutates_capture[lidx] = 1
+    }
+}
+
+pub fn own_bind_arm_pats_full(mut st: OwnState, arm_id: i64, is_mut: i64, scrut_ty: str, scrut_rd: i64, scrut_mut_cl: i64) {
+    if arm_id < 0 || arm_id >= st.prog.match_arms.len().to_i64() {
+        return
+    }
+    let arm = st.prog.match_arms[arm_id]
+    if arm.pat_kind == PK_BIND && arm.variant_name != "_" {
+        let is_lin = if !scrut_ty.is_empty() && own_type_is_linear(st, scrut_ty) { 1 } else { 0 }
+        let cpy = if is_lin == 1 { 0 } else if !scrut_ty.is_empty() && own_type_is_copy(st, scrut_ty) { 1 } else { 0 }
+        own_bind(mut st, arm.variant_name, scrut_ty.clone(), is_mut, 0, 0, cpy, is_lin, 0, "", arm.line)
+        own_mark_pat_bound_meta(mut st, scrut_ty, scrut_rd, scrut_mut_cl)
+    } else if arm.pat_kind == PK_VARIANT {
+        let bc = arm.bindings.len().to_i64()
+        let sc = arm.sub_pats.len().to_i64()
+        let sh = norm_type(scrut_ty)
+        let mut bi = 0
+        while bi < bc invariant { bi >= 0 && bi <= bc } {
+            let mut bty = ""
+            if bi == 0 && (arm.variant_name == "Ok" || arm.variant_name == "Some") && (is_result_type(sh) || is_option_type(sh)) {
+                bty = norm_type(generic_arg_at(sh, 0))
+            } else if bi == 0 && arm.variant_name == "Err" && is_result_type(sh) {
+                bty = norm_type(generic_arg_at(sh, 1))
+            }
+            if bty == "unknown" { bty = "" }
+            if bi < sc && arm.sub_pats[bi] >= 0 {
+                own_bind_arm_pats_full(mut st, arm.sub_pats[bi], is_mut, bty, scrut_rd, scrut_mut_cl)
+            } else if arm.bindings[bi] != "_" {
+                let is_lin = if !bty.is_empty() && own_type_is_linear(st, bty) { 1 } else { 0 }
+                let cpy = if is_lin == 1 { 0 } else if !bty.is_empty() && own_type_is_copy(st, bty) { 1 } else { 0 }
+                own_bind(mut st, arm.bindings[bi], bty.clone(), is_mut, 0, 0, cpy, is_lin, 0, "", arm.line)
+                own_mark_pat_bound_meta(mut st, bty, scrut_rd, scrut_mut_cl)
+            }
+            bi += 1
+        }
+    } else if arm.pat_kind == PK_STRUCT {
+        let sname = if !arm.enum_name.is_empty() { arm.enum_name.clone() } else { str_base_type_name(norm_type(scrut_ty)) }
+        let bc = arm.bindings.len().to_i64()
+        let fnc = arm.field_names.len().to_i64()
+        let sc = arm.sub_pats.len().to_i64()
+        let mut bi = 0
+        while bi < bc invariant { bi >= 0 && bi <= bc } {
+            let fname = if bi < fnc { arm.field_names[bi] } else { arm.bindings[bi] }
+            let fty = own_lookup_struct_field_ty(st.prog, sname, fname)
+            if bi < sc && arm.sub_pats[bi] >= 0 {
+                own_bind_arm_pats_full(mut st, arm.sub_pats[bi], is_mut, fty, scrut_rd, scrut_mut_cl)
+            } else if arm.bindings[bi] != "_" {
+                let is_lin = if !fty.is_empty() && own_type_is_linear(st, fty) { 1 } else { 0 }
+                let cpy = if is_lin == 1 { 0 } else if !fty.is_empty() && own_type_is_copy(st, fty) { 1 } else { 0 }
+                own_bind(mut st, arm.bindings[bi], fty.clone(), is_mut, 0, 0, cpy, is_lin, 0, "", arm.line)
+                own_mark_pat_bound_meta(mut st, fty, scrut_rd, scrut_mut_cl)
+            }
+            bi += 1
+        }
+    } else if arm.pat_kind == PK_TUPLE {
+        let bc = arm.bindings.len().to_i64()
+        let sc = arm.sub_pats.len().to_i64()
+        let mut bi = 0
+        while bi < bc invariant { bi >= 0 && bi <= bc } {
+            let mut ety = norm_type(tuple_elem_type(scrut_ty, bi))
+            if ety == "unknown" { ety = "" }
+            if bi < sc && arm.sub_pats[bi] >= 0 {
+                own_bind_arm_pats_full(mut st, arm.sub_pats[bi], is_mut, ety, scrut_rd, scrut_mut_cl)
+            } else if arm.bindings[bi] != "_" {
+                let is_lin = if !ety.is_empty() && own_type_is_linear(st, ety) { 1 } else { 0 }
+                let cpy = if is_lin == 1 { 0 } else if !ety.is_empty() && own_type_is_copy(st, ety) { 1 } else { 0 }
+                own_bind(mut st, arm.bindings[bi], ety.clone(), is_mut, 0, 0, cpy, is_lin, 0, "", arm.line)
+                own_mark_pat_bound_meta(mut st, ety, scrut_rd, scrut_mut_cl)
+            }
+            bi += 1
+        }
+    }
+}
+
+pub fn own_bind_arm_pats_typed(mut st: OwnState, arm_id: i64, is_mut: i64, scrut_ty: str) {
+    own_bind_arm_pats_full(mut st, arm_id, is_mut, scrut_ty, -1, 1)
+}
+
+pub fn own_bind_is_cond_locals(mut st: OwnState, expr_id: i64) {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() { return }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_BINARY && e.sval == "&&" {
+        own_bind_is_cond_locals(mut st, e.left)
+        own_bind_is_cond_locals(mut st, e.right)
+        return
+    }
+    if e.kind == EK_IS {
+        let rd = own_expr_resume_depth(st, e.left)
+        let sty = own_infer_expr_ty(st, e.left)
+        own_bind_arm_pats_full(mut st, e.right, 0, sty, rd, 1)
+    }
+}
+
+@sanctuary
+pub fn own_scan_loop_cont_rd_expr(st: OwnState, eid: i64, param_idx: i64) -> i64 {
+    if eid < 0 || eid >= st.prog.exprs.len().to_i64() { return -1 }
+    let e = st.prog.exprs[eid]
+    if e.kind == EK_LOOP || e.kind == EK_CLOSURE { return -1 }
+    let mut best: i64 = -1
+    if e.kind == EK_BLOCK {
+        let sc = e.args.len().to_i64()
+        let mut i: i64 = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            let r = own_scan_loop_cont_rd_stmt(st, e.args[i], param_idx)
+            if r > best { best = r }
+            i += 1
+        }
+        let tr = own_scan_loop_cont_rd_expr(st, e.left, param_idx)
+        return if tr > best { tr } else { best }
+    }
+    if e.kind == EK_MATCH {
+        let r0 = own_scan_loop_cont_rd_expr(st, e.left, param_idx)
+        if r0 > best { best = r0 }
+        let ac = e.args.len().to_i64()
+        let mut ai: i64 = 0
+        while ai < ac invariant { ai >= 0 && ai <= ac } {
+            let arm = st.prog.match_arms[e.args[ai]]
+            let rg = own_scan_loop_cont_rd_expr(st, arm.guard, param_idx)
+            if rg > best { best = rg }
+            let rb = own_scan_loop_cont_rd_expr(st, arm.body, param_idx)
+            if rb > best { best = rb }
+            ai += 1
+        }
+        return best
+    }
+    if e.kind == EK_HANDLE {
+        let r0 = own_scan_loop_cont_rd_expr(st, e.left, param_idx)
+        if r0 > best { best = r0 }
+        let r1 = own_scan_loop_cont_rd_expr(st, e.right, param_idx)
+        if r1 > best { best = r1 }
+        let ac = e.args.len().to_i64()
+        let mut ai: i64 = 0
+        while ai < ac invariant { ai >= 0 && ai <= ac } {
+            let rb = own_scan_loop_cont_rd_expr(st, st.prog.handle_arms[e.args[ai]].body, param_idx)
+            if rb > best { best = rb }
+            ai += 1
+        }
+        return best
+    }
+    let rl = own_scan_loop_cont_rd_expr(st, e.left, param_idx)
+    if rl > best { best = rl }
+    let rr = own_scan_loop_cont_rd_expr(st, e.right, param_idx)
+    if rr > best { best = rr }
+    let rx = own_scan_loop_cont_rd_expr(st, e.extra, param_idx)
+    if rx > best { best = rx }
+    let ac = e.args.len().to_i64()
+    let mut ai: i64 = 0
+    while ai < ac invariant { ai >= 0 && ai <= ac } {
+        let ra = own_scan_loop_cont_rd_expr(st, e.args[ai], param_idx)
+        if ra > best { best = ra }
+        ai += 1
+    }
+    best
+}
+
+@sanctuary
+pub fn own_scan_loop_cont_rd_stmt(st: OwnState, sid: i64, param_idx: i64) -> i64 {
+    if sid < 0 || sid >= st.prog.stmts.len().to_i64() { return -1 }
+    let s = st.prog.stmts[sid]
+    if s.kind == SK_WHILE || s.kind == SK_LOOP || s.kind == SK_FOR { return -1 }
+    if s.kind == SK_CONTINUE {
+        if param_idx >= 0 && param_idx < s.body.len().to_i64() {
+            return own_expr_resume_depth(st, s.body[param_idx])
+        }
+        return -1
+    }
+    let mut best: i64 = -1
+    let r1 = own_scan_loop_cont_rd_expr(st, s.expr, param_idx)
+    if r1 > best { best = r1 }
+    let r2 = own_scan_loop_cont_rd_expr(st, s.target, param_idx)
+    if r2 > best { best = r2 }
+    best
+}
+
+pub fn own_bind_arm_pats(mut st: OwnState, arm_id: i64, is_mut: i64) {
+    own_bind_arm_pats_typed(mut st, arm_id, is_mut, "")
+}
+
+@sanctuary
+pub fn own_expr_moves_ident(prog: Program, expr_id: i64, target: str) -> bool {
+    if expr_id < 0 || expr_id >= prog.exprs.len().to_i64() {
+        return false
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_MOVE {
+        return expr_root_ident(prog, e.left) == target
+    }
+    if e.kind == EK_UNARY || e.kind == EK_CAST || e.kind == EK_FIELD ||
+       e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY ||
+       e.kind == EK_IS || e.kind == EK_TRY_PROP || e.kind == EK_FAIL {
+        return own_expr_moves_ident(prog, e.left, target)
+    }
+    if e.kind == EK_CLOSURE { return own_expr_moves_ident(prog, e.right, target) }
+    if e.kind == EK_BINARY || e.kind == EK_INDEX || e.kind == EK_TRY_CATCH {
+        return own_expr_moves_ident(prog, e.left, target) || own_expr_moves_ident(prog, e.right, target)
+    }
+    if e.kind == EK_IF {
+        return own_expr_moves_ident(prog, e.left, target) ||
+               own_expr_moves_ident(prog, e.right, target) ||
+               (e.extra >= 0 && own_expr_moves_ident(prog, e.extra, target))
+    }
+    if e.kind == EK_CALL || e.kind == EK_METHOD || e.kind == EK_LOOP {
+        if own_expr_moves_ident(prog, e.left, target) { return true }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_moves_ident(prog, e.args[i], target) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_STRUCT_LIT || e.kind == EK_ARRAY_LIT || e.kind == EK_TUPLE || e.kind == EK_PERFORM {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_moves_ident(prog, e.args[i], target) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_HANDLE {
+        if own_expr_moves_ident(prog, e.left, target) { return true }
+        if e.right >= 0 && own_expr_moves_ident(prog, e.right, target) { return true }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = prog.handle_arms[e.args[i]]
+            if own_expr_moves_ident(prog, arm.body, target) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_MATCH {
+        if own_expr_moves_ident(prog, e.left, target) { return true }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = prog.match_arms[e.args[i]]
+            if arm.guard >= 0 && own_expr_moves_ident(prog, arm.guard, target) { return true }
+            if own_expr_moves_ident(prog, arm.body, target) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_BLOCK {
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            if own_stmt_moves_ident(prog, e.args[i], target) { return true }
+            i += 1
+        }
+        return e.left >= 0 && own_expr_moves_ident(prog, e.left, target)
+    }
+    false
+}
+
+@sanctuary
+pub fn own_stmt_moves_ident(prog: Program, stmt_id: i64, target: str) -> bool {
+    if stmt_id < 0 || stmt_id >= prog.stmts.len().to_i64() {
+        return false
+    }
+    let st = prog.stmts[stmt_id]
+    if st.kind == SK_LET {
+        return own_expr_moves_ident(prog, st.expr, target) || (st.target >= 0 && own_expr_moves_ident(prog, st.target, target))
+    }
+    if st.kind == SK_ASSIGN {
+        return own_expr_moves_ident(prog, st.target, target) || own_expr_moves_ident(prog, st.expr, target)
+    }
+    if st.kind == SK_EXPR || st.kind == SK_ASSERT || st.kind == SK_RETURN || st.kind == SK_BREAK || st.kind == SK_DEFER {
+        return own_expr_moves_ident(prog, st.expr, target)
+    }
+    if st.kind == SK_WHILE {
+        return own_expr_moves_ident(prog, st.expr, target) || own_expr_moves_ident(prog, st.target, target)
+    }
+    if st.kind == SK_LOOP || st.kind == SK_ENTRUST || st.kind == SK_SANCTUARY {
+        return own_expr_moves_ident(prog, st.target, target)
+    }
+    if st.kind == SK_FOR {
+        return own_expr_moves_ident(prog, st.expr, target) ||
+               own_expr_moves_ident(prog, st.target, target) ||
+               (!st.body.is_empty() && own_expr_moves_ident(prog, st.body[0], target))
+    }
+    false
+}
+
+@sanctuary
+pub fn own_fn_moves_param(prog: Program, fd: FnDecl, pname: str) -> bool {
+    let sc = fd.body.len().to_i64()
+    let mut i = 0
+    while i < sc invariant { i >= 0 && i <= sc } {
+        if own_stmt_moves_ident(prog, fd.body[i], pname) { return true }
+        i += 1
+    }
+    fd.tail_expr >= 0 && own_expr_moves_ident(prog, fd.tail_expr, pname)
+}
+
+@sanctuary
+pub fn own_lookup_idx(st: OwnState, name: str) -> i64 {
+    let mut i = st.names.len().to_i64() - 1
+    while i >= 0 invariant { i >= -1 } {
+        if st.names[i] == name {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+@sanctuary
+pub fn own_type_is_copy(st: OwnState, ty: str) -> bool {
+    if ty.starts_with("view ") {
+        return true
+    }
+    let s = norm_type(ty)
+    if is_int_type(s) || is_float_type(s) || s == "bool" || s == "char" || s == "()" || s == "never" || s == "!" {
+        return true
+    }
+    let b = str_base_type_name(s)
+    if vec_contains_str(st.copy_structs, b) || vec_contains_str(st.copy_enums, b) {
+        return true
+    }
+    false
+}
+
+@sanctuary
+pub fn own_infer_is_copy_expr(st: OwnState, expr_id: i64) -> bool {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return true
+    }
+    let e = st.prog.exprs[expr_id]
+    if e.kind == EK_UNIT || e.kind == EK_INT || e.kind == EK_FLOAT || e.kind == EK_BOOL || e.kind == EK_CHAR || e.kind == EK_IS || e.kind == EK_VIEW {
+        return true
+    }
+    if e.kind == EK_STR || e.kind == EK_ARRAY_LIT || e.kind == EK_CLOSURE {
+        return false
+    }
+    if e.kind == EK_MOVE {
+        return own_infer_is_copy_expr(st, e.left)
+    }
+    if e.kind == EK_CAST {
+        return own_type_is_copy(st, e.sval)
+    }
+    if e.kind == EK_UNARY {
+        return true
+    }
+    if e.kind == EK_BINARY {
+        if e.sval == "+" {
+            return own_infer_is_copy_expr(st, e.left) && own_infer_is_copy_expr(st, e.right)
+        }
+        return true
+    }
+    if e.kind == EK_STRUCT_LIT {
+        return vec_contains_str(st.copy_structs, e.sval)
+    }
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        if idx >= 0 {
+            return st.is_copy[idx] == 1
+        }
+        return true
+    }
+    if e.kind == EK_METHOD {
+        if e.sval == "len" || e.sval == "is_empty" || e.sval == "contains" || e.sval == "starts_with" ||
+           e.sval == "ends_with" || e.sval == "to_i64" || e.sval == "to_f64" || e.sval == "to_u64" ||
+           e.sval == "to_u8" || e.sval == "to_char" || e.sval == "abs" || e.sval == "sqrt" ||
+           e.sval == "floor" || e.sval == "ceil" || e.sval == "round" || e.sval == "is_finite" ||
+           e.sval == "is_ok" || e.sval == "is_err" || e.sval == "is_some" || e.sval == "is_none" ||
+           e.sval == "byte" || e.sval == "sin" || e.sval == "cos" || e.sval == "num_threads" ||
+           e.sval == "monotonic_ns" || e.sval == "now_ms" || e.sval == "exists" || e.sval == "insert" ||
+           e.sval == "as_ptr" || e.sval == "read_i32_le" || e.sval == "read_u32_le" || e.sval == "read_i64_le" ||
+           e.sval == "read_f32_le" || e.sval == "read_f64_le" || e.sval == "write_ppm_flipped" ||
+           e.sval == "trailing_zeros" || e.sval == "leading_zeros" || e.sval == "count_ones" || e.sval == "byte_swap" ||
+           e.sval == "rotate_left" || e.sval == "rotate_right" ||
+           e.sval == "simd_eq_mask_32" || e.sval == "simd_eq_mask_16" || e.sval == "simd_eq_32" ||
+           e.sval == "read_masked_i64_le" || e.sval == "simd_eq_bytes_32" || e.sval == "copy_32" {
+            return true
+        }
+        return false
+    }
+    if e.kind == EK_CALL {
+        let callee = st.prog.exprs[e.left]
+        if callee.kind == EK_IDENT {
+            let nf = st.prog.fns.len().to_i64()
+            let mut fi = 0
+            while fi < nf invariant { fi >= 0 && fi <= nf } {
+                if st.prog.fns[fi].name == callee.sval {
+                    return own_type_is_copy(st, st.prog.fns[fi].ret_ty)
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if e.kind == EK_IF {
+        return own_infer_is_copy_expr(st, e.right) && (e.extra < 0 || own_infer_is_copy_expr(st, e.extra))
+    }
+    if e.kind == EK_BLOCK {
+        if e.left >= 0 {
+            return own_infer_is_copy_expr(st, e.left)
+        }
+        return true
+    }
+    false
+}
+
+@sanctuary
+pub fn own_expr_mentions_ident(prog: Program, expr_id: i64, target: str) -> bool {
+    if expr_id < 0 || expr_id >= prog.exprs.len().to_i64() {
+        return false
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_IDENT {
+        return e.sval == target
+    }
+    if e.kind == EK_ENTRUST {
+        let sac = e.args.len().to_i64()
+        let mut sai = 0
+        while sai < sac invariant { sai >= 0 && sai <= sac } {
+            if own_expr_mentions_ident(prog, e.args[sai], target) {
+                return true
+            }
+            sai += 1
+        }
+        if e.right >= 0 && own_expr_mentions_ident(prog, e.right, target) {
+            return true
+        }
+        return own_expr_mentions_ident(prog, e.left, target)
+    }
+    if e.kind == EK_UNARY || e.kind == EK_CAST || e.kind == EK_FIELD ||
+       e.kind == EK_MOVE || e.kind == EK_VIEW ||
+       e.kind == EK_SANCTUARY || e.kind == EK_IS || e.kind == EK_TRY_PROP || e.kind == EK_FAIL {
+        return own_expr_mentions_ident(prog, e.left, target)
+    }
+    if e.kind == EK_CLOSURE {
+        return own_expr_mentions_ident(prog, e.right, target)
+    }
+    if e.kind == EK_BINARY || e.kind == EK_INDEX || e.kind == EK_TRY_CATCH {
+        return own_expr_mentions_ident(prog, e.left, target) || own_expr_mentions_ident(prog, e.right, target)
+    }
+    if e.kind == EK_IF {
+        return own_expr_mentions_ident(prog, e.left, target) ||
+               own_expr_mentions_ident(prog, e.right, target) ||
+               (e.extra >= 0 && own_expr_mentions_ident(prog, e.extra, target))
+    }
+    if e.kind == EK_CALL || e.kind == EK_METHOD || e.kind == EK_LOOP {
+        if own_expr_mentions_ident(prog, e.left, target) {
+            return true
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_mentions_ident(prog, e.args[i], target) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_STRUCT_LIT || e.kind == EK_ARRAY_LIT || e.kind == EK_TUPLE || e.kind == EK_PERFORM {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if own_expr_mentions_ident(prog, e.args[i], target) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_HANDLE {
+        if own_expr_mentions_ident(prog, e.left, target) { return true }
+        if e.right >= 0 && own_expr_mentions_ident(prog, e.right, target) { return true }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = prog.handle_arms[e.args[i]]
+            if own_expr_mentions_ident(prog, arm.body, target) { return true }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_MATCH {
+        if own_expr_mentions_ident(prog, e.left, target) {
+            return true
+        }
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = prog.match_arms[e.args[i]]
+            if arm.guard >= 0 && own_expr_mentions_ident(prog, arm.guard, target) {
+                return true
+            }
+            if own_expr_mentions_ident(prog, arm.body, target) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if e.kind == EK_BLOCK {
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            if own_stmt_mentions_ident(prog, e.args[i], target) {
+                return true
+            }
+            i += 1
+        }
+        return e.left >= 0 && own_expr_mentions_ident(prog, e.left, target)
+    }
+    false
+}
+
+@sanctuary
+pub fn own_stmt_mentions_ident(prog: Program, stmt_id: i64, target: str) -> bool {
+    if stmt_id < 0 || stmt_id >= prog.stmts.len().to_i64() {
+        return false
+    }
+    let st = prog.stmts[stmt_id]
+    if st.kind == SK_LET {
+        return own_expr_mentions_ident(prog, st.expr, target) ||
+               (st.target >= 0 && own_expr_mentions_ident(prog, st.target, target))
+    }
+    if st.kind == SK_ASSIGN {
+        return own_expr_mentions_ident(prog, st.target, target) || own_expr_mentions_ident(prog, st.expr, target)
+    }
+    if st.kind == SK_EXPR || st.kind == SK_ASSERT || st.kind == SK_RETURN || st.kind == SK_BREAK || st.kind == SK_DEFER {
+        return own_expr_mentions_ident(prog, st.expr, target)
+    }
+    if st.kind == SK_CONTINUE {
+        let cc = st.body.len().to_i64()
+        let mut i = 0
+        while i < cc invariant { i >= 0 && i <= cc } {
+            if own_expr_mentions_ident(prog, st.body[i], target) { return true }
+            i += 1
+        }
+        return false
+    }
+    if st.kind == SK_WHILE {
+        return own_expr_mentions_ident(prog, st.expr, target) || own_expr_mentions_ident(prog, st.target, target)
+    }
+    if st.kind == SK_LOOP || st.kind == SK_ENTRUST || st.kind == SK_SANCTUARY {
+        return own_expr_mentions_ident(prog, st.target, target)
+    }
+    if st.kind == SK_FOR {
+        return own_expr_mentions_ident(prog, st.expr, target) ||
+               own_expr_mentions_ident(prog, st.target, target) ||
+               (!st.body.is_empty() && own_expr_mentions_ident(prog, st.body[0], target))
+    }
+    false
+}
+
+@sanctuary
+pub fn own_view_still_live_nll_depth(st: OwnState, view_name: str, view_depth: i64) -> bool {
+    let sc = st.cur_blk_stmts.len().to_i64()
+    if st.cur_blk_idx >= 0 && st.cur_blk_idx < sc {
+        let mut i = st.cur_blk_idx + 1
+        while i < sc invariant { i >= 0 && i <= sc } {
+            if own_stmt_mentions_ident(st.prog, st.cur_blk_stmts[i], view_name) {
+                return true
+            }
+            i += 1
+        }
+        if st.cur_blk_tail >= 0 && own_expr_mentions_ident(st.prog, st.cur_blk_tail, view_name) {
+            return true
+        }
+    }
+    // Check outer enclosing block continuations (e.g., mutation inside `if`/`while`/`match` with view used after!)
+    let nf = st.blk_stack_starts.len().to_i64()
+    let mut fi = nf - 1
+    while fi >= 0 invariant { fi >= -1 && fi <= nf } {
+        let bstart = st.blk_stack_starts[fi]
+        let blen = st.blk_stack_lens[fi]
+        let mut bi = 0
+        while bi < blen invariant { bi >= 0 && bi <= blen } {
+            if own_stmt_mentions_ident(st.prog, st.blk_stack_stmts[bstart + bi], view_name) {
+                return true
+            }
+            bi += 1
+        }
+        let btail = st.blk_stack_tails[fi]
+        if btail >= 0 && own_expr_mentions_ident(st.prog, btail, view_name) {
+            return true
+        }
+        fi -= 1
+    }
+    // Check enclosing loops: a view declared outside a loop and mentioned anywhere in the loop stays live across iterations!
+    let nl = st.loop_body_exprs.len().to_i64()
+    let mut li = 0
+    while li < nl invariant { li >= 0 && li <= nl } {
+        if view_depth < st.loop_body_depths[li] && own_expr_mentions_ident(st.prog, st.loop_body_exprs[li], view_name) {
+            return true
+        }
+        li += 1
+    }
+    false
+}
+
+@sanctuary
+pub fn own_view_still_live_nll(st: OwnState, view_name: str) -> bool {
+    own_view_still_live_nll_depth(st, view_name, 0)
+}
+
+pub fn own_check_no_live_view_conflict(mut st: OwnState, target_path: str, line: i64, action: str) {
+    let troot = own_path_root(target_path)
+    let tidx = own_lookup_idx(st, troot)
+    let tbid = if tidx >= 0 { st.binding_ids[tidx] } else { -1 }
+    let n = st.names.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        if st.is_view[i] == 1 && own_paths_overlap(st.view_target[i], target_path) {
+            let same_binding = st.view_target_bid[i] <= 0 || tbid <= 0 || st.view_target_bid[i] == tbid
+            if same_binding && own_view_still_live_nll_depth(st, st.names[i], st.scope_depth[i]) {
+                own_err(mut st, line, "cannot " + action + " '" + target_path + "' while view '" + st.names[i] + "' is still live")
+                return
+            }
+        }
+        i += 1
+    }
+}
+
+@sanctuary
+pub fn own_expr_diverges(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 || expr_id >= prog.exprs.len().to_i64() {
+        return false
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_FAIL {
+        return true
+    }
+    if e.kind == EK_BLOCK {
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            let st_i = prog.stmts[e.args[i]]
+            let k = st_i.kind
+            if k == SK_RETURN || k == SK_BREAK || k == SK_CONTINUE {
+                return true
+            }
+            if k == SK_EXPR && st_i.expr >= 0 && prog.exprs[st_i.expr].kind == EK_FAIL {
+                return true
+            }
+            i += 1
+        }
+        if e.left >= 0 {
+            return own_expr_diverges(prog, e.left)
+        }
+        return false
+    }
+    if e.kind == EK_IF && e.extra >= 0 {
+        return own_expr_diverges(prog, e.right) && own_expr_diverges(prog, e.extra)
+    }
+    false
+}
+
+pub fn own_check_mutation(mut st: OwnState, target_expr_id: i64, line: i64, what: str) {
+    let root = expr_root_ident(st.prog, target_expr_id)
+    if root.is_empty() {
+        return
+    }
+    let idx = own_lookup_idx(st, root)
+    if idx < 0 {
+        return
+    }
+    if st.is_view[idx] == 1 {
+        own_err(mut st, line, "cannot " + what + " immutable view '" + root + "'")
+        return
+    }
+    if st.is_mut[idx] == 0 {
+        own_err(mut st, line, "cannot " + what + " immutable binding '" + root + "'")
+        return
+    }
+    if st.scope_depth[idx] < st.cur_closure_min_mut_depth {
+        st.cur_closure_min_mut_depth = st.scope_depth[idx]
+    }
+    if st.in_sanctuary && st.closure_base_depth >= 0 && st.scope_depth[idx] < st.closure_base_depth {
+        own_err(mut st, line, "cannot " + what + " captured variable '" + root + "' inside @sanctuary closure")
+        return
+    }
+    let tpath = own_expr_place_path(st.prog, target_expr_id)
+    let check_path = if tpath.is_empty() { root } else { tpath }
+    own_check_no_live_view_conflict(mut st, check_path, line, what)
+}
+
+pub fn own_check_expr(mut st: OwnState, expr_id: i64) {
+    if expr_id < 0 || expr_id >= st.prog.exprs.len().to_i64() {
+        return
+    }
+    let e = st.prog.exprs[expr_id]
+
+    if e.kind == EK_UNIT || e.kind == EK_INT || e.kind == EK_FLOAT || e.kind == EK_BOOL || e.kind == EK_CHAR || e.kind == EK_STR {
+        return
+    }
+
+    if e.kind == EK_IDENT {
+        let idx = own_lookup_idx(st, e.sval)
+        if idx >= 0 {
+            if st.moved[idx] == 1 {
+                own_err(mut st, e.line, "use of moved variable '" + e.sval + "'")
+            } else if own_has_overlapping_partial_move_bid(st, st.binding_ids[idx], e.sval) {
+                own_err(mut st, e.line, "partial_move_read: use of partially moved variable '" + e.sval + "'")
+            }
+        }
+        return
+    }
+
+    if e.kind == EK_MOVE {
+        if e.left >= 0 && e.left < st.prog.exprs.len().to_i64() {
+            let inner = st.prog.exprs[e.left]
+            if inner.kind == EK_IDENT {
+                let idx = own_lookup_idx(st, inner.sval)
+                if idx >= 0 {
+                    if st.is_view[idx] == 1 {
+                        own_err(mut st, e.line, "cannot move out of view '" + inner.sval + "'")
+                        return
+                    }
+                    if st.is_param[idx] == 1 && st.is_move_param[idx] == 0 && st.is_copy[idx] == 0 {
+                        own_err(mut st, e.line, "cannot move out of immutable borrow parameter '" + inner.sval + "'")
+                        return
+                    }
+                    if st.is_copy[idx] == 0 {
+                        if st.moved[idx] == 1 || (!st.in_defer && st.defer_consumed[idx] == 1) {
+                            own_err(mut st, e.line, "double move of moved variable '" + inner.sval + "'")
+                            return
+                        }
+                        if own_has_overlapping_partial_move_bid(st, st.binding_ids[idx], inner.sval) {
+                            own_err(mut st, e.line, "cannot move partially moved variable '" + inner.sval + "'")
+                            return
+                        }
+                        own_check_no_live_view_conflict(mut st, inner.sval, e.line, "move")
+                        if !st.in_diverging_exit && !st.in_defer && st.loop_base_depth >= 0 && st.scope_depth[idx] < st.loop_base_depth {
+                            own_err(mut st, e.line, "cannot move outer variable '" + inner.sval + "' inside loop")
+                        }
+                        st.moved[idx] = 1
+                    }
+                }
+                return
+            }
+            if inner.kind == EK_FIELD {
+                let fpath = own_expr_place_path(st.prog, e.left)
+                let root = expr_root_ident(st.prog, e.left)
+                let idx = own_lookup_idx(st, root)
+                if idx >= 0 && !fpath.is_empty() {
+                    if st.is_view[idx] == 1 {
+                        own_err(mut st, e.line, "cannot move out of view '" + root + "'")
+                        return
+                    }
+                    let fty = own_infer_expr_ty(st, e.left)
+                    let f_is_copy = !fty.is_empty() && own_type_is_copy(st, fty)
+                    if !f_is_copy {
+                        if st.is_param[idx] == 1 && st.is_move_param[idx] == 0 {
+                            own_err(mut st, e.line, "cannot move out of immutable borrow parameter '" + fpath + "'")
+                            return
+                        }
+                        if st.moved[idx] == 1 {
+                            own_err(mut st, e.line, "use of moved variable '" + root + "'")
+                            return
+                        }
+                        if own_has_overlapping_partial_move_bid(st, st.binding_ids[idx], fpath) {
+                            own_err(mut st, e.line, "double move of moved field '" + fpath + "'")
+                            return
+                        }
+                        own_check_no_live_view_conflict(mut st, fpath, e.line, "move")
+                        if !st.in_diverging_exit && !st.in_defer && st.loop_base_depth >= 0 && st.scope_depth[idx] < st.loop_base_depth {
+                            own_err(mut st, e.line, "cannot move outer field '" + fpath + "' inside loop")
+                        }
+                        st.partial_moved.push(own_pm_key(st.binding_ids[idx], fpath))
+                    }
+                    return
+                }
+            }
+        }
+        own_check_expr(mut st, e.left)
+        return
+    }
+
+    if e.kind == EK_FIELD {
+        let fpath = own_expr_place_path(st.prog, expr_id)
+        let root = expr_root_ident(st.prog, expr_id)
+        if !fpath.is_empty() && !root.is_empty() {
+            let idx = own_lookup_idx(st, root)
+            if idx >= 0 {
+                if st.moved[idx] == 1 {
+                    own_err(mut st, e.line, "use of moved variable '" + root + "'")
+                } else if own_has_overlapping_partial_move_bid(st, st.binding_ids[idx], fpath) {
+                    own_err(mut st, e.line, "use of partially moved field '" + fpath + "'")
+                }
+            }
+            return
+        }
+        own_check_expr(mut st, e.left)
+        return
+    }
+
+    if e.kind == EK_TRY_PROP {
+        own_check_expr(mut st, e.left)
+        own_check_no_linear_leak_all(mut st, e.line, "early return via '?'")
+        return
+    }
+
+    if e.kind == EK_FAIL {
+        let prev_div = st.in_diverging_exit
+        st.in_diverging_exit = true
+        own_check_expr(mut st, e.left)
+        st.in_diverging_exit = prev_div
+        if own_expr_resume_depth(st, e.left) >= 0 {
+            own_err(mut st, e.line, "resume_escapes_handler: effect resumption cannot escape via fail")
+        }
+        own_check_no_linear_leak_all(mut st, e.line, "fail")
+        return
+    }
+
+    if e.kind == EK_VIEW || e.kind == EK_UNARY || e.kind == EK_CAST || e.kind == EK_IS {
+        own_check_expr(mut st, e.left)
+        return
+    }
+
+    if e.kind == EK_ENTRUST {
+        let sac = e.args.len().to_i64()
+        let mut sai = 0
+        while sai < sac invariant { sai >= 0 && sai <= sac } {
+            own_check_expr(mut st, e.args[sai])
+            sai += 1
+        }
+        own_check_expr(mut st, e.left)
+        return
+    }
+
+    if e.kind == EK_SANCTUARY {
+        let prev = st.in_sanctuary
+        st.in_sanctuary = true
+        own_check_expr(mut st, e.left)
+        st.in_sanctuary = prev
+        return
+    }
+
+    if e.kind == EK_BINARY && (e.sval == "&&" || e.sval == "||" || e.sval == "=>" || e.sval == "??") {
+        own_check_expr(mut st, e.left)
+        let base_moved = st.moved.clone()
+        let base_dc = st.defer_consumed.clone()
+        let base_dd = st.defer_depth.clone()
+        let base_pm = st.partial_moved.clone()
+        let n_m = base_moved.len().to_i64()
+        if e.sval == "&&" {
+            own_push_scope(mut st)
+            own_bind_is_cond_locals(mut st, e.left)
+            own_check_expr(mut st, e.right)
+            own_pop_scope_checked(mut st, e.line, true)
+        } else {
+            own_check_expr(mut st, e.right)
+        }
+        let mut j = 0
+        while j < n_m invariant { j >= 0 && j <= n_m } {
+            if st.is_linear[j] == 1 && base_dc[j] == 0 && base_moved[j] == 0 && (st.moved[j] == 1 || st.defer_consumed[j] == 1) {
+                own_err(mut st, e.line, "linear_not_consumed: linear variable '" + st.names[j] + "' conditionally consumed on RHS of short-circuit '" + e.sval + "'")
+            }
+            if base_moved[j] == 1 { st.moved[j] = 1 }
+            if base_dc[j] == 0 {
+                st.defer_consumed[j] = 0
+                st.defer_depth[j] = base_dd[j]
+            }
+            j += 1
+        }
+        let pmc = base_pm.len().to_i64()
+        let mut pmi = 0
+        while pmi < pmc invariant { pmi >= 0 && pmi <= pmc } {
+            if !vec_contains_str(st.partial_moved, base_pm[pmi]) {
+                st.partial_moved.push(base_pm[pmi])
+            }
+            pmi += 1
+        }
+        return
+    }
+
+    if e.kind == EK_BINARY || e.kind == EK_INDEX {
+        own_check_expr(mut st, e.left)
+        own_check_expr(mut st, e.right)
+        return
+    }
+
+    if e.kind == EK_TRY_CATCH {
+        let base_moved = st.moved.clone()
+        let base_dc = st.defer_consumed.clone()
+        let base_dd = st.defer_depth.clone()
+        let base_pm = st.partial_moved.clone()
+        let n_m = base_moved.len().to_i64()
+        own_check_expr(mut st, e.left)
+        let try_moved = st.moved.clone()
+        let try_pm = st.partial_moved.clone()
+        let try_div = own_expr_diverges(st.prog, e.left)
+
+        let mut joined = base_moved.clone()
+        let mut joined_pm = base_pm.clone()
+        let mut first_path_moved: Vec<i64> = Vec.new()
+        let mut any_non_div = false
+        if !try_div {
+            any_non_div = true
+            let mut j0 = 0
+            while j0 < n_m invariant { j0 >= 0 && j0 <= n_m } {
+                first_path_moved.push(try_moved[j0])
+                if try_moved[j0] == 1 { joined[j0] = 1 }
+                j0 += 1
+            }
+            let tpc = try_pm.len().to_i64()
+            let mut tpi = 0
+            while tpi < tpc invariant { tpi >= 0 && tpi <= tpc } {
+                if !vec_contains_str(joined_pm, try_pm[tpi]) {
+                    joined_pm.push(try_pm[tpi])
+                }
+                tpi += 1
+            }
+        }
+
+        let mut catch_exprs: Vec<i64> = Vec.new()
+        let mut catch_names: Vec<str> = Vec.new()
+        let nc_arms = e.names.len().to_i64()
+        if e.right >= 0 {
+            catch_exprs.push(e.right)
+            catch_names.push(e.sval.clone())
+        }
+        let ex_ac = e.args.len().to_i64()
+        let mut xi = 0
+        while xi < ex_ac invariant { xi >= 0 && xi <= ex_ac } {
+            catch_exprs.push(e.args[xi])
+            if xi + 1 < nc_arms {
+                catch_names.push(e.names[xi + 1].clone())
+            } else {
+                catch_names.push("")
+            }
+            xi += 1
+        }
+
+        let nce = catch_exprs.len().to_i64()
+        let mut ci = 0
+        while ci < nce invariant { ci >= 0 && ci <= nce } {
+            let mut k = 0
+            while k < n_m invariant { k >= 0 && k <= n_m } {
+                st.moved[k] = if base_moved[k] == 1 || try_moved[k] == 1 { 1 } else { 0 }
+                st.defer_consumed[k] = base_dc[k]
+                st.defer_depth[k] = base_dd[k]
+                k += 1
+            }
+            st.partial_moved = base_pm.clone()
+            let tpc_c = try_pm.len().to_i64()
+            let mut tpi_c = 0
+            while tpi_c < tpc_c invariant { tpi_c >= 0 && tpi_c <= tpc_c } {
+                if !vec_contains_str(st.partial_moved, try_pm[tpi_c]) {
+                    st.partial_moved.push(try_pm[tpi_c])
+                }
+                tpi_c += 1
+            }
+            own_push_scope(mut st)
+            let cn = catch_names[ci]
+            if !cn.is_empty() && cn != "_" && !cn.contains(".") && !is_builtin_error_type(cn) {
+                own_bind(mut st, cn, "str", 0, 1, 0, 1, 0, 0, "", e.line)
+            }
+            let bspec_o = catch_arm_bind_spec(e.fval, ci)
+            if !bspec_o.is_empty() {
+                let bitems = bspec_o.split(",")
+                let bnc = bitems.len().to_i64()
+                let mut bi_o = 0
+                while bi_o < bnc invariant { bi_o >= 0 && bi_o <= bnc } {
+                    let kv = bitems[bi_o].split(":")
+                    if kv.len().to_i64() >= 2 && !kv[1].is_empty() && kv[1] != "_" {
+                        own_bind(mut st, kv[1], "str", 0, 1, 0, 1, 0, 0, "", e.line)
+                    }
+                    bi_o += 1
+                }
+            }
+            own_check_expr(mut st, catch_exprs[ci])
+            let cdiv = own_expr_diverges(st.prog, catch_exprs[ci])
+            own_pop_scope_checked(mut st, e.line, !cdiv)
+            if !cdiv {
+                let mut jl = 0
+                while jl < n_m invariant { jl >= 0 && jl <= n_m } {
+                    if st.is_linear[jl] == 1 && base_moved[jl] == 0 && try_moved[jl] == 1 && base_dc[jl] == 0 {
+                        own_err(mut st, e.line, "linear_not_consumed: linear variable '" + st.names[jl] + "' moved in try block may leak or double-consume if catch runs")
+                    }
+                    jl += 1
+                }
+                if !any_non_div {
+                    any_non_div = true
+                    let mut j1 = 0
+                    while j1 < n_m invariant { j1 >= 0 && j1 <= n_m } {
+                        first_path_moved.push(st.moved[j1])
+                        if st.moved[j1] == 1 { joined[j1] = 1 }
+                        j1 += 1
+                    }
+                } else {
+                    let mut j = 0
+                    while j < n_m invariant { j >= 0 && j <= n_m } {
+                        if st.is_linear[j] == 1 && st.defer_consumed[j] == 0 && first_path_moved[j] != st.moved[j] {
+                            own_err(mut st, e.line, "linear_not_consumed: linear variable '" + st.names[j] + "' consumed inconsistently across try/catch")
+                        }
+                        if st.moved[j] == 1 { joined[j] = 1 }
+                        j += 1
+                    }
+                }
+                let pmc = st.partial_moved.len().to_i64()
+                let mut pmi = 0
+                while pmi < pmc invariant { pmi >= 0 && pmi <= pmc } {
+                    if !vec_contains_str(joined_pm, st.partial_moved[pmi]) {
+                        joined_pm.push(st.partial_moved[pmi])
+                    }
+                    pmi += 1
+                }
+            }
+            ci += 1
+        }
+        if any_non_div {
+            let mut j = 0
+            while j < n_m invariant { j >= 0 && j <= n_m } {
+                st.moved[j] = joined[j]
+                st.defer_consumed[j] = base_dc[j]
+                st.defer_depth[j] = base_dd[j]
+                j += 1
+            }
+            st.partial_moved = joined_pm
+        } else {
+            let mut j = 0
+            while j < n_m invariant { j >= 0 && j <= n_m } {
+                st.moved[j] = base_moved[j]
+                st.defer_consumed[j] = base_dc[j]
+                st.defer_depth[j] = base_dd[j]
+                j += 1
+            }
+            st.partial_moved = base_pm
+        }
+        return
+    }
+
+    if e.kind == EK_PERFORM {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            own_check_expr(mut st, e.args[i])
+            i += 1
+        }
+        return
+    }
+
+    if e.kind == EK_HANDLE {
+        own_check_expr(mut st, e.left)
+        if e.right >= 0 {
+            own_push_scope(mut st)
+            if !e.sval.is_empty() && e.sval != "_" {
+                own_bind(mut st, e.sval, "unknown", 0, 1, 0, 1, 0, 0, "", e.line)
+            }
+            own_check_expr(mut st, e.right)
+            own_pop_scope_checked(mut st, e.line, true)
+        }
+        let ac = e.args.len().to_i64()
+        let mut ai = 0
+        while ai < ac invariant { ai >= 0 && ai <= ac } {
+            let arm = st.prog.handle_arms[e.args[ai]]
+            own_push_scope(mut st)
+            let pc = arm.param_names.len().to_i64()
+            let mut pi = 0
+            while pi < pc invariant { pi >= 0 && pi <= pc } {
+                let pn = arm.param_names[pi]
+                if !pn.is_empty() && pn != "_" {
+                    own_bind(mut st, pn, "unknown", 0, 1, 0, 1, 0, 0, "", arm.line)
+                }
+                pi += 1
+            }
+            let arm_depth = st.cur_depth
+            if !arm.resume_name.is_empty() && arm.resume_name != "_" {
+                own_bind(mut st, arm.resume_name, "Closure", 0, 1, 0, 1, 0, 0, "", arm.line)
+                let r_lidx = st.names.len().to_i64() - 1
+                if r_lidx >= 0 {
+                    st.is_resume[r_lidx] = 1
+                    st.resume_scope_depth[r_lidx] = arm_depth
+                }
+            }
+            own_check_expr(mut st, arm.body)
+            let esc_rd = own_expr_resume_depth(st, arm.body)
+            if esc_rd >= arm_depth {
+                own_err(mut st, arm.line, "resume_escapes_handler: effect resumption '" + arm.resume_name + "' cannot escape its handler arm")
+            }
+            own_pop_scope_checked(mut st, arm.line, true)
+            ai += 1
+        }
+        return
+    }
+
+    if e.kind == EK_CLOSURE {
+        let prev_cbase = st.closure_base_depth
+        let prev_lbase = st.loop_base_depth
+        let prev_min_mut = st.cur_closure_min_mut_depth
+        let pre_n = st.names.len().to_i64()
+        let pre_moved = st.moved.clone()
+        own_push_scope(mut st)
+        let my_depth = st.cur_depth
+        st.closure_base_depth = my_depth
+        st.loop_base_depth = -1
+        st.cur_closure_min_mut_depth = 999999
+        let pstart = e.left
+        let pcnt = e.extra
+        let mut pi = 0
+        while pi < pcnt invariant { pi >= 0 && pi <= pcnt } {
+            let pidx = pstart + pi
+            if pidx >= 0 && pidx < st.prog.closure_params.len().to_i64() {
+                let cp = st.prog.closure_params[pidx]
+                let isv = if cp.ty_name.starts_with("view ") { 1 } else { 0 }
+                let is_lin = if cp.is_move && isv == 0 && own_type_is_linear(st, cp.ty_name) { 1 } else { 0 }
+                let cpy = if is_lin == 1 { 0 } else if own_type_is_copy(st, cp.ty_name) { 1 } else { 0 }
+                own_bind(mut st, cp.name, cp.ty_name, if cp.is_mut { 1 } else { 0 }, 1, if cp.is_move { 1 } else { 0 }, cpy, is_lin, isv, "", e.line)
+            }
+            pi += 1
+        }
+        own_check_expr(mut st, e.right)
+        let body_min_mut = st.cur_closure_min_mut_depth
+        let cl_rd = own_expr_resume_depth_inner(st, e.right, true)
+        if cl_rd >= 0 && cl_rd < my_depth {
+            st.resume_expr_ids.push(expr_id)
+            st.resume_expr_depths.push(cl_rd)
+        }
+        own_pop_scope_checked(mut st, e.line, true)
+        let mut captured_move = false
+        let mut cj = 0
+        while cj < pre_n invariant { cj >= 0 && cj <= pre_n } {
+            if pre_moved[cj] == 0 && st.moved[cj] == 1 {
+                captured_move = true
+                if !st.in_diverging_exit && !st.in_defer && prev_lbase >= 0 && st.scope_depth[cj] < prev_lbase {
+                    own_err(mut st, e.line, "cannot capture and move outer variable '" + st.names[cj] + "' in closure inside loop")
+                }
+            }
+            cj += 1
+        }
+        if captured_move && !own_vec_contains_i64(st.linear_closure_exprs, expr_id) {
+            st.linear_closure_exprs.push(expr_id)
+        }
+        if body_min_mut < my_depth && !own_vec_contains_i64(st.mutating_closure_exprs, expr_id) {
+            st.mutating_closure_exprs.push(expr_id)
+        }
+        st.cur_closure_min_mut_depth = if body_min_mut < prev_min_mut { body_min_mut } else { prev_min_mut }
+        st.closure_base_depth = prev_cbase
+        st.loop_base_depth = prev_lbase
+        return
+    }
+
+    if e.kind == EK_LOOP {
+        let ic = e.args.len().to_i64()
+        let mut ii = 0
+        while ii < ic invariant { ii >= 0 && ii <= ic } {
+            own_check_expr(mut st, e.args[ii])
+            ii += 1
+        }
+        let prev_lbase = st.loop_base_depth
+        own_push_scope(mut st)
+        st.loop_base_depth = st.cur_depth
+        let pstart = e.right
+        let pcnt = e.extra
+        let lp_local_start = st.names.len().to_i64()
+        let mut lp_bound_cnt: i64 = 0
+        let mut pi = 0
+        while pi < pcnt invariant { pi >= 0 && pi <= pcnt } {
+            let pidx = pstart + pi
+            if pidx >= 0 && pidx < st.prog.closure_params.len().to_i64() {
+                let lp = st.prog.closure_params[pidx]
+                let eff_ty = if !lp.ty_name.is_empty() { lp.ty_name.clone() } else if pi < ic { own_infer_expr_ty(st, e.args[pi]) } else { "" }
+                let is_lin = if own_type_is_linear(st, eff_ty) { 1 } else { 0 }
+                let cpy = if is_lin == 1 {
+                    0
+                } else if !lp.ty_name.is_empty() {
+                    if own_type_is_copy(st, lp.ty_name) { 1 } else { 0 }
+                } else if pi < ic && own_infer_is_copy_expr(st, e.args[pi]) { 1 } else { 0 }
+                let init_rd = if pi < ic { own_expr_resume_depth(st, e.args[pi]) } else { -1 }
+                let cont_rd = own_scan_loop_cont_rd_expr(st, e.left, pi)
+                let eff_rd = if cont_rd > init_rd { cont_rd } else { init_rd }
+                let init_mcl = if pi < ic && !own_is_non_callable_prim(eff_ty) && own_expr_is_mutating_closure(st, e.args[pi]) { 1 } else { 0 }
+                own_bind(mut st, lp.name, eff_ty, 1, 0, 0, cpy, is_lin, 0, "", e.line)
+                let lidx_lp = st.names.len().to_i64() - 1
+                if lidx_lp >= 0 {
+                    if eff_rd >= 0 {
+                        st.is_resume[lidx_lp] = 1
+                        st.resume_scope_depth[lidx_lp] = eff_rd
+                    }
+                    st.closure_mutates_capture[lidx_lp] = init_mcl
+                }
+                lp_bound_cnt += 1
+            }
+            pi += 1
+        }
+        st.loop_param_start.push(lp_local_start)
+        st.loop_param_count.push(lp_bound_cnt)
+        st.loop_body_exprs.push(e.left)
+        st.loop_body_depths.push(st.cur_depth)
+        own_check_expr(mut st, e.left)
+        let _ = st.loop_body_exprs.pop()
+        let _ = st.loop_body_depths.pop()
+        let _ = st.loop_param_start.pop()
+        let _ = st.loop_param_count.pop()
+        own_pop_scope_checked(mut st, e.line, true)
+        st.loop_base_depth = prev_lbase
+        return
+    }
+
+    if e.kind == EK_CALL {
+        own_check_expr(mut st, e.left)
+        if own_expr_is_mutating_closure(st, e.left) {
+            st.cur_closure_min_mut_depth = 0
+        }
+        if e.left >= 0 && e.left < st.prog.exprs.len().to_i64() {
+            let cal_e = st.prog.exprs[e.left]
+            if cal_e.kind == EK_IDENT {
+                let cl_idx = own_lookup_idx(st, cal_e.sval)
+                if cl_idx >= 0 && st.is_linear_closure[cl_idx] == 1 {
+                    if !st.in_diverging_exit && !st.in_defer && st.loop_base_depth >= 0 && st.scope_depth[cl_idx] < st.loop_base_depth {
+                        own_err(mut st, e.line, "cannot call linear-capturing closure '" + cal_e.sval + "' inside loop")
+                    }
+                    st.moved[cl_idx] = 1
+                }
+            }
+        }
+        let ac = e.args.len().to_i64()
+        let fc = e.flags.len().to_i64()
+        let mut mut_paths: Vec<str> = Vec.new()
+        let mut mut_roots: Vec<str> = Vec.new()
+        let mut max_arg_rd: i64 = -1
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if (i < fc && e.flags[i] == 1) || call_formal_param_is_mut(st.prog, e, i) {
+                own_check_mutation(mut st, e.args[i], e.line, "pass mut argument")
+                let mr = expr_root_ident(st.prog, e.args[i])
+                if !mr.is_empty() { mut_roots.push(mr) }
+                let mp = own_expr_place_path(st.prog, e.args[i])
+                if !mp.is_empty() {
+                    let mc = mut_paths.len().to_i64()
+                    let mut mi = 0
+                    while mi < mc invariant { mi >= 0 && mi <= mc } {
+                        if own_paths_overlap(mp, mut_paths[mi]) {
+                            own_err(mut st, e.line, "aliased_mut_args: mutable argument '" + mp + "' aliases '" + mut_paths[mi] + "'")
+                            break
+                        }
+                        mi += 1
+                    }
+                    mut_paths.push(mp)
+                }
+            }
+            own_check_expr(mut st, e.args[i])
+            if e.args[i] >= 0 && e.args[i] < st.prog.exprs.len().to_i64() {
+                let ae_mv = st.prog.exprs[e.args[i]]
+                if ae_mv.kind == EK_IDENT {
+                    let aidx_mv = own_lookup_idx(st, ae_mv.sval)
+                    if aidx_mv >= 0 && st.is_linear[aidx_mv] == 1 && call_formal_param_is_move(st.prog, e, i) {
+                        own_err(mut st, e.line, "argument " + (i + 1).to_str() + " requires explicit 'move' for linear variable '" + ae_mv.sval + "'")
+                        st.moved[aidx_mv] = 1
+                    }
+                }
+            }
+            if own_expr_is_linear_closure(st, e.args[i]) {
+                own_err(mut st, e.line, "cannot pass linear-capturing closure as reusable function value")
+            }
+            let ard = own_expr_resume_depth(st, e.args[i])
+            if ard > max_arg_rd { max_arg_rd = ard }
+            i += 1
+        }
+        if max_arg_rd >= 0 {
+            let mrc = mut_roots.len().to_i64()
+            let mut mri = 0
+            while mri < mrc invariant { mri >= 0 && mri <= mrc } {
+                let ridx = own_lookup_idx(st, mut_roots[mri])
+                if ridx < 0 || st.scope_depth[ridx] < max_arg_rd {
+                    own_err(mut st, e.line, "resume_escapes_handler: cannot store effect resumption via outer mut argument '" + mut_roots[mri] + "'")
+                } else {
+                    st.is_resume[ridx] = 1
+                    if max_arg_rd > st.resume_scope_depth[ridx] {
+                        st.resume_scope_depth[ridx] = max_arg_rd
+                    }
+                }
+                mri += 1
+            }
+        }
+        return
+    }
+
+    if e.kind == EK_METHOD {
+        let recv = st.prog.exprs[e.left]
+        let is_par_closure = recv.kind == EK_IDENT && recv.sval == "Parallel"
+        let mut mut_paths: Vec<str> = Vec.new()
+        let mut mut_roots: Vec<str> = Vec.new()
+        let recv_ty = own_infer_expr_ty(st, e.left)
+        let recv_base = str_base_type_name(norm_type(recv_ty))
+        let mut found_user_impl = false
+        let mut user_self_mut = false
+        if !recv_base.is_empty() && recv_base != "unknown" {
+            let mkey = recv_base + "::" + e.sval
+            let nf_m = st.prog.fns.len().to_i64()
+            let mut fi_m = 0
+            while fi_m < nf_m invariant { fi_m >= 0 && fi_m <= nf_m } {
+                if st.prog.fns[fi_m].name == mkey {
+                    found_user_impl = true
+                    if !st.prog.fns[fi_m].params.is_empty() && st.prog.fns[fi_m].params[0].is_mut {
+                        user_self_mut = true
+                    }
+                    break
+                }
+                fi_m += 1
+            }
+        }
+        let is_mut_call = if found_user_impl { user_self_mut } else { own_is_mutating_method(e.sval) }
+        if is_mut_call {
+            own_check_mutation(mut st, e.left, e.line, "mutate via ." + e.sval + "()")
+            let rroot = expr_root_ident(st.prog, e.left)
+            if !rroot.is_empty() { mut_roots.push(rroot) }
+            let rp = own_expr_place_path(st.prog, e.left)
+            if !rp.is_empty() {
+                mut_paths.push(rp)
+            }
+        }
+        own_check_expr(mut st, e.left)
+        let ac = e.args.len().to_i64()
+        let fc = e.flags.len().to_i64()
+        let mut max_arg_rd: i64 = -1
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            if (i < fc && e.flags[i] == 1) || call_formal_param_is_mut(st.prog, e, i) {
+                own_check_mutation(mut st, e.args[i], e.line, "pass mut argument")
+                let mr = expr_root_ident(st.prog, e.args[i])
+                if !mr.is_empty() { mut_roots.push(mr) }
+                let mp = own_expr_place_path(st.prog, e.args[i])
+                if !mp.is_empty() {
+                    let mc = mut_paths.len().to_i64()
+                    let mut mi = 0
+                    while mi < mc invariant { mi >= 0 && mi <= mc } {
+                        if own_paths_overlap(mp, mut_paths[mi]) {
+                            own_err(mut st, e.line, "aliased_mut_args: mutable argument '" + mp + "' aliases '" + mut_paths[mi] + "'")
+                            break
+                        }
+                        mi += 1
+                    }
+                    mut_paths.push(mp)
+                }
+            }
+            let is_par_fn_arg = is_par_closure && (((e.sval == "chunk_collect" || e.sval == "reduce_i64" || e.sval == "reduce_f64") && i == 2) || ((e.sval == "map" || e.sval == "for_each") && i == 1))
+            if is_par_fn_arg && st.prog.exprs[e.args[i]].kind == EK_CLOSURE {
+                let prev_sanc = st.in_sanctuary
+                let prev_errs = st.errors.len().to_i64()
+                st.in_sanctuary = true
+                own_check_expr(mut st, e.args[i])
+                st.in_sanctuary = prev_sanc
+                if st.errors.len().to_i64() == prev_errs && own_expr_is_mutating_closure(st, e.args[i]) {
+                    own_err(mut st, e.line, "parallel_mutating_closure: cannot pass closure that mutates captured variable into Parallel." + e.sval + "()")
+                }
+            } else {
+                own_check_expr(mut st, e.args[i])
+                if is_par_fn_arg && own_expr_is_mutating_closure(st, e.args[i]) {
+                    own_err(mut st, e.line, "parallel_mutating_closure: cannot pass closure that mutates captured variable into Parallel." + e.sval + "()")
+                }
+            }
+            let ard = own_expr_resume_depth(st, e.args[i])
+            if ard > max_arg_rd { max_arg_rd = ard }
+            if is_par_closure && ard >= 0 {
+                own_err(mut st, e.line, "resume_escapes_handler: effect resumption cannot be passed into Parallel." + e.sval + "()")
+            }
+            i += 1
+        }
+        if max_arg_rd >= 0 {
+            let mrc = mut_roots.len().to_i64()
+            let mut mri = 0
+            while mri < mrc invariant { mri >= 0 && mri <= mrc } {
+                let ridx = own_lookup_idx(st, mut_roots[mri])
+                if ridx < 0 || st.scope_depth[ridx] < max_arg_rd {
+                    own_err(mut st, e.line, "resume_escapes_handler: cannot store effect resumption into outer variable '" + mut_roots[mri] + "'")
+                } else {
+                    st.is_resume[ridx] = 1
+                    if max_arg_rd > st.resume_scope_depth[ridx] {
+                        st.resume_scope_depth[ridx] = max_arg_rd
+                    }
+                }
+                mri += 1
+            }
+        }
+        return
+    }
+
+    if e.kind == EK_STRUCT_LIT || e.kind == EK_ARRAY_LIT || e.kind == EK_TUPLE {
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            own_check_expr(mut st, e.args[i])
+            i += 1
+        }
+        return
+    }
+
+    if e.kind == EK_IF {
+        own_check_expr(mut st, e.left)
+        let base_moved = st.moved.clone()
+        let base_dc = st.defer_consumed.clone()
+        let base_dd = st.defer_depth.clone()
+        let base_pm = st.partial_moved.clone()
+        let n_m = base_moved.len().to_i64()
+        own_push_scope(mut st)
+        own_bind_is_cond_locals(mut st, e.left)
+        own_check_expr(mut st, e.right)
+        let then_div = own_expr_diverges(st.prog, e.right)
+        own_pop_scope_checked(mut st, e.line, !then_div)
+        let then_moved = st.moved.clone()
+        let then_pm = st.partial_moved.clone()
+        if e.extra >= 0 {
+            let mut k = 0
+            while k < n_m invariant { k >= 0 && k <= n_m } {
+                st.moved[k] = base_moved[k]
+                st.defer_consumed[k] = base_dc[k]
+                st.defer_depth[k] = base_dd[k]
+                k += 1
+            }
+            st.partial_moved = base_pm.clone()
+            own_check_expr(mut st, e.extra)
+            let else_div = own_expr_diverges(st.prog, e.extra)
+            let mut j = 0
+            while j < n_m invariant { j >= 0 && j <= n_m } {
+                if then_div && !else_div {
+                    // keep else moved state
+                } else if !then_div && else_div {
+                    st.moved[j] = then_moved[j]
+                } else {
+                    if st.is_linear[j] == 1 && base_dc[j] == 0 && then_moved[j] != st.moved[j] {
+                        own_err(mut st, e.line, "linear_not_consumed: linear variable '" + st.names[j] + "' consumed in only one branch of if/else")
+                    }
+                    if then_moved[j] == 1 {
+                        st.moved[j] = 1
+                    }
+                }
+                st.defer_consumed[j] = base_dc[j]
+                st.defer_depth[j] = base_dd[j]
+                j += 1
+            }
+            if !then_div && else_div {
+                st.partial_moved = then_pm
+            } else if !then_div && !else_div {
+                let tpc = then_pm.len().to_i64()
+                let mut tpi = 0
+                while tpi < tpc invariant { tpi >= 0 && tpi <= tpc } {
+                    if !vec_contains_str(st.partial_moved, then_pm[tpi]) {
+                        st.partial_moved.push(then_pm[tpi])
+                    }
+                    tpi += 1
+                }
+            }
+        } else {
+            let mut j = 0
+            while j < n_m invariant { j >= 0 && j <= n_m } {
+                if then_div {
+                    st.moved[j] = base_moved[j]
+                } else {
+                    if st.is_linear[j] == 1 && base_dc[j] == 0 && then_moved[j] == 1 && base_moved[j] == 0 {
+                        own_err(mut st, e.line, "linear_not_consumed: linear variable '" + st.names[j] + "' conditionally consumed in if without else")
+                    }
+                    if then_moved[j] == 1 || base_moved[j] == 1 {
+                        st.moved[j] = 1
+                    }
+                }
+                st.defer_consumed[j] = base_dc[j]
+                st.defer_depth[j] = base_dd[j]
+                j += 1
+            }
+            if then_div {
+                st.partial_moved = base_pm
+            } else {
+                let mut jpm = base_pm.clone()
+                let tpc = then_pm.len().to_i64()
+                let mut tpi = 0
+                while tpi < tpc invariant { tpi >= 0 && tpi <= tpc } {
+                    if !vec_contains_str(jpm, then_pm[tpi]) {
+                        jpm.push(then_pm[tpi])
+                    }
+                    tpi += 1
+                }
+                st.partial_moved = jpm
+            }
+        }
+        return
+    }
+
+    if e.kind == EK_MATCH {
+        own_check_expr(mut st, e.left)
+        let base_moved = st.moved.clone()
+        let base_dc = st.defer_consumed.clone()
+        let base_dd = st.defer_depth.clone()
+        let base_pm = st.partial_moved.clone()
+        let n_m = base_moved.len().to_i64()
+        let mut joined = base_moved.clone()
+        let mut joined_pm = base_pm.clone()
+        let mut first_arm_moved: Vec<i64> = Vec.new()
+        let mut any_non_div = false
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let mut k = 0
+            while k < n_m invariant { k >= 0 && k <= n_m } {
+                st.moved[k] = base_moved[k]
+                st.defer_consumed[k] = base_dc[k]
+                st.defer_depth[k] = base_dd[k]
+                k += 1
+            }
+            st.partial_moved = base_pm.clone()
+            let aid = e.args[i]
+            let arm = st.prog.match_arms[aid]
+            own_push_scope(mut st)
+            let m_scrut_rd = own_expr_resume_depth(st, e.left)
+            own_bind_arm_pats_full(mut st, aid, 0, own_infer_expr_ty(st, e.left), m_scrut_rd, 1)
+            if arm.guard >= 0 {
+                own_check_expr(mut st, arm.guard)
+                let mut gj = 0
+                while gj < n_m invariant { gj >= 0 && gj <= n_m } {
+                    if base_moved[gj] == 0 && st.moved[gj] == 1 {
+                        own_err(mut st, arm.line, "cannot move variable '" + st.names[gj] + "' inside match guard (guard may fail)")
+                    }
+                    gj += 1
+                }
+            }
+            own_check_expr(mut st, arm.body)
+            let div = own_expr_diverges(st.prog, arm.body)
+            own_pop_scope_checked(mut st, arm.line, !div)
+            if !div {
+                if !any_non_div {
+                    any_non_div = true
+                    let mut j0 = 0
+                    while j0 < n_m invariant { j0 >= 0 && j0 <= n_m } {
+                        first_arm_moved.push(st.moved[j0])
+                        if st.moved[j0] == 1 { joined[j0] = 1 }
+                        j0 += 1
+                    }
+                } else {
+                    let mut j = 0
+                    while j < n_m invariant { j >= 0 && j <= n_m } {
+                        if st.is_linear[j] == 1 && base_dc[j] == 0 && first_arm_moved[j] != st.moved[j] {
+                            own_err(mut st, arm.line, "linear_not_consumed: linear variable '" + st.names[j] + "' consumed inconsistently across match arms")
+                        }
+                        if st.moved[j] == 1 { joined[j] = 1 }
+                        j += 1
+                    }
+                }
+                let pmc = st.partial_moved.len().to_i64()
+                let mut pmi = 0
+                while pmi < pmc invariant { pmi >= 0 && pmi <= pmc } {
+                    if !vec_contains_str(joined_pm, st.partial_moved[pmi]) {
+                        joined_pm.push(st.partial_moved[pmi])
+                    }
+                    pmi += 1
+                }
+            }
+            i += 1
+        }
+        if any_non_div {
+            let mut j = 0
+            while j < n_m invariant { j >= 0 && j <= n_m } {
+                st.moved[j] = joined[j]
+                st.defer_consumed[j] = base_dc[j]
+                st.defer_depth[j] = base_dd[j]
+                j += 1
+            }
+            st.partial_moved = joined_pm
+        } else {
+            let mut j = 0
+            while j < n_m invariant { j >= 0 && j <= n_m } {
+                st.moved[j] = base_moved[j]
+                st.defer_consumed[j] = base_dc[j]
+                st.defer_depth[j] = base_dd[j]
+                j += 1
+            }
+            st.partial_moved = base_pm
+        }
+        return
+    }
+
+    if e.kind == EK_BLOCK {
+        let saved_stmts = st.cur_blk_stmts.clone()
+        let saved_idx = st.cur_blk_idx
+        let saved_tail = st.cur_blk_tail
+        // Push outer block's remaining continuation onto blk_stack for NLL view liveness!
+        let rem_start = st.blk_stack_stmts.len().to_i64()
+        let outer_sc = st.cur_blk_stmts.len().to_i64()
+        let mut rem_cnt: i64 = 0
+        if st.cur_blk_idx >= 0 && st.cur_blk_idx < outer_sc {
+            let mut ri = st.cur_blk_idx + 1
+            while ri < outer_sc invariant { ri >= 0 && ri <= outer_sc } {
+                st.blk_stack_stmts.push(st.cur_blk_stmts[ri])
+                rem_cnt += 1
+                ri += 1
+            }
+        }
+        st.blk_stack_starts.push(rem_start)
+        st.blk_stack_lens.push(rem_cnt)
+        st.blk_stack_tails.push(st.cur_blk_tail)
+
+        st.cur_blk_stmts = e.args.clone()
+        st.cur_blk_tail = e.left
+        own_push_scope(mut st)
+        let blk_depth = st.cur_depth
+        let sc = e.args.len().to_i64()
+        let mut blk_div = false
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            st.cur_blk_idx = i
+            let st_i = st.prog.stmts[e.args[i]]
+            own_check_stmt(mut st, e.args[i])
+            if st_i.kind == SK_RETURN || (st_i.kind == SK_EXPR && st_i.expr >= 0 && st.prog.exprs[st_i.expr].kind == EK_FAIL) {
+                blk_div = true
+            }
+            i += 1
+        }
+        if e.left >= 0 {
+            st.cur_blk_idx = sc
+            own_check_expr(mut st, e.left)
+            // Check view escape BEFORE popping block locals so `{ let xs = [1]; view xs }` is rejected!
+            own_check_view_escape_depth(mut st, e.left, blk_depth, e.line)
+            if st.prog.exprs[e.left].kind == EK_FAIL {
+                blk_div = true
+            }
+            let blk_rd = own_expr_resume_depth(st, e.left)
+            if blk_rd >= 0 {
+                st.resume_expr_ids.push(expr_id)
+                st.resume_expr_depths.push(blk_rd)
+            }
+            if own_expr_is_mutating_closure(st, e.left) && !own_vec_contains_i64(st.mutating_closure_exprs, expr_id) {
+                st.mutating_closure_exprs.push(expr_id)
+            }
+            if own_expr_is_linear_closure(st, e.left) && !own_vec_contains_i64(st.linear_closure_exprs, expr_id) {
+                st.linear_closure_exprs.push(expr_id)
+            }
+        }
+        own_pop_scope_checked(mut st, e.line, !blk_div)
+        // Pop outer continuation frame
+        let _ = st.blk_stack_starts.pop()
+        let _ = st.blk_stack_lens.pop()
+        let _ = st.blk_stack_tails.pop()
+        while st.blk_stack_stmts.len().to_i64() > rem_start {
+            let _ = st.blk_stack_stmts.pop()
+        }
+        st.cur_blk_stmts = saved_stmts
+        st.cur_blk_idx = saved_idx
+        st.cur_blk_tail = saved_tail
+        return
+    }
+}
+
+pub fn own_check_stmt(mut st: OwnState, stmt_id: i64) {
+    if stmt_id < 0 || stmt_id >= st.prog.stmts.len().to_i64() {
+        return
+    }
+    let s = st.prog.stmts[stmt_id]
+
+    if s.kind == SK_LET {
+        own_check_expr(mut st, s.expr)
+        if s.target >= 0 {
+            own_check_expr(mut st, s.target)
+        }
+        if s.extra_flag && !s.body.is_empty() {
+            let p_eff_ty = if !s.ty_name.is_empty() { s.ty_name.clone() } else { own_infer_expr_ty(st, s.expr) }
+            let p_scrut_rd = own_expr_resume_depth(st, s.expr)
+            own_bind_arm_pats_full(mut st, s.body[0], if s.is_mut { 1 } else { 0 }, p_eff_ty, p_scrut_rd, 1)
+            return
+        }
+        if s.name == "_" {
+            if own_expr_is_linear_closure(st, s.expr) {
+                own_err(mut st, s.line, "linear_not_consumed: linear-capturing closure discarded without calling")
+            }
+        } else {
+            let mut is_v: i64 = 0
+            let mut vtarget = ""
+            let mut inherit_vt_bid: i64 = -1
+            let mut inherit_vt_depth: i64 = -1
+            let mut inherit_vt_is_param: i64 = 0
+            if s.ty_name.starts_with("view ") {
+                is_v = 1
+            }
+            if s.expr >= 0 && s.expr < st.prog.exprs.len().to_i64() {
+                let ie = st.prog.exprs[s.expr]
+                if ie.kind == EK_VIEW {
+                    is_v = 1
+                    let vp = own_expr_place_path(st.prog, ie.left)
+                    vtarget = if vp.is_empty() { expr_root_ident(st.prog, ie.left) } else { vp }
+                } else if ie.kind == EK_IDENT {
+                    let vsrc = own_lookup_idx(st, ie.sval)
+                    if vsrc >= 0 && st.is_view[vsrc] == 1 {
+                        is_v = 1
+                        vtarget = st.view_target[vsrc].clone()
+                        inherit_vt_bid = st.view_target_bid[vsrc]
+                        inherit_vt_depth = st.view_target_depth[vsrc]
+                        inherit_vt_is_param = st.view_target_is_param[vsrc]
+                    }
+                }
+            }
+            let eff_ty = if !s.ty_name.is_empty() { s.ty_name.clone() } else { own_infer_expr_ty(st, s.expr) }
+            let let_lin_cl = if own_expr_is_linear_closure(st, s.expr) { 1 } else { 0 }
+            let is_lin = if let_lin_cl == 1 { 1 } else if is_v == 1 { 0 } else if own_type_is_linear(st, eff_ty) { 1 } else { 0 }
+            let cpy = if is_lin == 1 {
+                0
+            } else if is_v == 1 {
+                1
+            } else if !eff_ty.is_empty() {
+                if own_type_is_copy(st, eff_ty) { 1 } else { 0 }
+            } else if own_infer_is_copy_expr(st, s.expr) {
+                1
+            } else {
+                0
+            }
+            let let_rd = own_expr_resume_depth(st, s.expr)
+            let let_mut_cl = if !own_is_non_callable_prim(eff_ty) && own_expr_is_mutating_closure(st, s.expr) { 1 } else { 0 }
+            own_bind(mut st, s.name, eff_ty, if s.is_mut && is_v == 0 { 1 } else { 0 }, 0, 0, cpy, is_lin, is_v, vtarget, s.line)
+            let lidx_new = st.names.len().to_i64() - 1
+            if lidx_new >= 0 {
+                if inherit_vt_bid > 0 {
+                    st.view_target_bid[lidx_new] = inherit_vt_bid
+                    st.view_target_depth[lidx_new] = inherit_vt_depth
+                    st.view_target_is_param[lidx_new] = inherit_vt_is_param
+                }
+                if let_rd >= 0 {
+                    st.is_resume[lidx_new] = 1
+                    st.resume_scope_depth[lidx_new] = let_rd
+                }
+                st.closure_mutates_capture[lidx_new] = let_mut_cl
+                st.is_linear_closure[lidx_new] = let_lin_cl
+            }
+        }
+        return
+    }
+
+    if s.kind == SK_ASSIGN {
+        own_check_mutation(mut st, s.target, s.line, "assign to")
+        own_check_expr(mut st, s.expr)
+        let asgn_rd = own_expr_resume_depth(st, s.expr)
+        if asgn_rd >= 0 {
+            let aroot = expr_root_ident(st.prog, s.target)
+            let aidx = own_lookup_idx(st, aroot)
+            if aidx < 0 || st.scope_depth[aidx] < asgn_rd {
+                own_err(mut st, s.line, "resume_escapes_handler: cannot store effect resumption into outer variable '" + aroot + "'")
+            } else {
+                st.is_resume[aidx] = 1
+                if asgn_rd > st.resume_scope_depth[aidx] {
+                    st.resume_scope_depth[aidx] = asgn_rd
+                }
+            }
+        }
+        if s.target >= 0 && s.target < st.prog.exprs.len().to_i64() {
+            let te = st.prog.exprs[s.target]
+            let tpath = own_expr_place_path(st.prog, s.target)
+            if s.name == "=" && te.kind == EK_IDENT {
+                let idx = own_lookup_idx(st, te.sval)
+                if idx >= 0 {
+                    if st.is_linear[idx] == 1 && st.moved[idx] == 0 && st.defer_consumed[idx] == 0 {
+                        own_err(mut st, s.line, "linear_not_consumed: overwriting unconsumed linear variable '" + te.sval + "'")
+                    }
+                    own_check_view_escape_depth(mut st, s.expr, st.scope_depth[idx] + 1, s.line)
+                    st.moved[idx] = 0
+                    st.closure_mutates_capture[idx] = if own_expr_is_mutating_closure(st, s.expr) { 1 } else { 0 }
+                    let asgn_lin_cl = if own_expr_is_linear_closure(st, s.expr) { 1 } else { 0 }
+                    st.is_linear_closure[idx] = asgn_lin_cl
+                    if asgn_lin_cl == 1 { st.is_linear[idx] = 1 }
+                    own_clear_partial_moves_bid(mut st, st.binding_ids[idx], te.sval)
+                }
+            } else if s.name == "=" && !tpath.is_empty() {
+                let rroot = expr_root_ident(st.prog, s.target)
+                let ridx = own_lookup_idx(st, rroot)
+                if ridx >= 0 {
+                    if st.moved[ridx] == 1 {
+                        own_err(mut st, s.line, "use of moved variable '" + rroot + "'")
+                    } else if own_has_strict_ancestor_partial_move_bid(st, st.binding_ids[ridx], tpath) {
+                        own_err(mut st, s.line, "use of partially moved field '" + tpath + "'")
+                    } else {
+                        // Refilling a field like `h.a = Payload { ... }` clears any partial move of `h.a`
+                        own_clear_partial_moves_bid(mut st, st.binding_ids[ridx], tpath)
+                    }
+                }
+                if te.kind == EK_INDEX {
+                    own_check_expr(mut st, te.right)
+                }
+            } else {
+                own_check_expr(mut st, s.target)
+            }
+        }
+        return
+    }
+
+    if s.kind == SK_DEFER {
+        let saved_moved = st.moved.clone()
+        let saved_pm = st.partial_moved.clone()
+        let prev_defer = st.in_defer
+        st.in_defer = true
+        own_check_expr(mut st, s.expr)
+        st.in_defer = prev_defer
+        let nm = saved_moved.len().to_i64()
+        let mut i = 0
+        while i < nm invariant { i >= 0 && i <= nm } {
+            if saved_moved[i] == 0 && st.moved[i] == 1 {
+                if st.loop_base_depth >= 0 && st.scope_depth[i] < st.loop_base_depth {
+                    own_err(mut st, s.line, "cannot defer-consume outer variable '" + st.names[i] + "' inside loop")
+                } else if !s.extra_flag {
+                    if st.defer_consumed[i] == 1 || st.errdefer_consumed[i] == 1 {
+                        own_err(mut st, s.line, "double defer/errdefer consumption of variable '" + st.names[i] + "'")
+                    }
+                    st.defer_consumed[i] = 1
+                    st.defer_depth[i] = st.cur_depth
+                } else {
+                    if st.defer_consumed[i] == 1 || st.errdefer_consumed[i] == 1 {
+                        own_err(mut st, s.line, "double defer/errdefer consumption of variable '" + st.names[i] + "'")
+                    }
+                    st.errdefer_consumed[i] = 1
+                }
+                st.moved[i] = 0
+            }
+            i += 1
+        }
+        st.partial_moved = saved_pm
+        return
+    }
+
+    if s.kind == SK_EXPR || s.kind == SK_ASSERT {
+        own_check_expr(mut st, s.expr)
+        if s.kind == SK_EXPR && own_expr_is_linear_closure(st, s.expr) {
+            own_err(mut st, s.line, "linear_not_consumed: linear-capturing closure dropped without calling")
+        }
+        return
+    }
+
+    if s.kind == SK_RETURN {
+        let prev_div = st.in_diverging_exit
+        st.in_diverging_exit = true
+        own_check_expr(mut st, s.expr)
+        st.in_diverging_exit = prev_div
+        if s.expr >= 0 {
+            own_check_view_escape(mut st, s.expr, s.line)
+            if own_expr_resume_depth(st, s.expr) >= 0 {
+                own_err(mut st, s.line, "resume_escapes_handler: effect resumption cannot escape via return")
+            }
+        }
+        own_check_no_linear_leak_all(mut st, s.line, "early return")
+        return
+    }
+
+    if s.kind == SK_BREAK {
+        let prev_div = st.in_diverging_exit
+        st.in_diverging_exit = true
+        own_check_expr(mut st, s.expr)
+        st.in_diverging_exit = prev_div
+        if s.expr >= 0 && own_expr_resume_depth(st, s.expr) >= 0 {
+            own_err(mut st, s.line, "resume_escapes_handler: effect resumption cannot escape via break")
+        }
+        if st.loop_base_depth >= 0 {
+            own_check_no_linear_leak_from_depth(mut st, st.loop_base_depth, s.line, "break")
+        }
+        return
+    }
+
+    if s.kind == SK_CONTINUE {
+        let cc = s.body.len().to_i64()
+        let has_lp = !st.loop_param_start.is_empty()
+        let lp_s = if has_lp { st.loop_param_start[st.loop_param_start.len().to_i64() - 1] } else { -1 }
+        let lp_c = if has_lp { st.loop_param_count[st.loop_param_count.len().to_i64() - 1] } else { 0 }
+        let mut i = 0
+        while i < cc invariant { i >= 0 && i <= cc } {
+            own_check_expr(mut st, s.body[i])
+            let crd = own_expr_resume_depth(st, s.body[i])
+            if crd >= 0 && has_lp && i < lp_c {
+                let lidx = lp_s + i
+                if lidx >= 0 && lidx < st.names.len().to_i64() {
+                    if st.scope_depth[lidx] < crd {
+                        own_err(mut st, s.line, "resume_escapes_handler: effect resumption cannot escape via continue to outer loop parameter '" + st.names[lidx] + "'")
+                    } else {
+                        st.is_resume[lidx] = 1
+                        if crd > st.resume_scope_depth[lidx] {
+                            st.resume_scope_depth[lidx] = crd
+                        }
+                    }
+                }
+            } else if crd >= 0 {
+                own_err(mut st, s.line, "resume_escapes_handler: effect resumption cannot escape via continue")
+            }
+            i += 1
+        }
+        if st.loop_base_depth >= 0 {
+            own_check_no_linear_leak_from_depth(mut st, st.loop_base_depth, s.line, "continue")
+        }
+        return
+    }
+
+    if s.kind == SK_WHILE {
+        let prev_lbase = st.loop_base_depth
+        let lp_depth = st.cur_depth + 1
+        st.loop_base_depth = lp_depth
+        let base_moved_w = st.moved.clone()
+        let base_dc_w = st.defer_consumed.clone()
+        let base_dd_w = st.defer_depth.clone()
+        let n_mw = base_moved_w.len().to_i64()
+        st.loop_body_exprs.push(s.expr)
+        st.loop_body_depths.push(lp_depth)
+        st.loop_body_exprs.push(s.target)
+        st.loop_body_depths.push(lp_depth)
+        own_check_expr(mut st, s.expr)
+        own_push_scope(mut st)
+        own_bind_is_cond_locals(mut st, s.expr)
+        own_check_expr(mut st, s.target)
+        own_pop_scope_checked(mut st, s.line, true)
+        let _ = st.loop_body_exprs.pop()
+        let _ = st.loop_body_depths.pop()
+        let _ = st.loop_body_exprs.pop()
+        let _ = st.loop_body_depths.pop()
+        // A while loop may execute 0 times: outer linear variables remain unconsumed after exit!
+        let mut jw = 0
+        while jw < n_mw invariant { jw >= 0 && jw <= n_mw } {
+            if st.is_linear[jw] == 1 && base_moved_w[jw] == 0 {
+                st.moved[jw] = 0
+                st.defer_consumed[jw] = base_dc_w[jw]
+                st.defer_depth[jw] = base_dd_w[jw]
+            }
+            jw += 1
+        }
+        st.loop_base_depth = prev_lbase
+        return
+    }
+
+    if s.kind == SK_LOOP {
+        let prev_lbase = st.loop_base_depth
+        let lp_depth = st.cur_depth + 1
+        st.loop_base_depth = lp_depth
+        st.loop_body_exprs.push(s.target)
+        st.loop_body_depths.push(lp_depth)
+        own_check_expr(mut st, s.target)
+        let _ = st.loop_body_exprs.pop()
+        let _ = st.loop_body_depths.pop()
+        st.loop_base_depth = prev_lbase
+        return
+    }
+
+    if s.kind == SK_FOR {
+        own_check_expr(mut st, s.expr)
+        own_check_expr(mut st, s.target)
+        let prev_lbase = st.loop_base_depth
+        let base_moved_f = st.moved.clone()
+        let base_dc_f = st.defer_consumed.clone()
+        let base_dd_f = st.defer_depth.clone()
+        let n_mf = base_moved_f.len().to_i64()
+        own_push_scope(mut st)
+        let lp_depth = st.cur_depth
+        st.loop_base_depth = lp_depth
+        own_bind(mut st, s.name, "i64", 0, 0, 0, 1, 0, 0, "", s.line)
+        if !s.body.is_empty() {
+            st.loop_body_exprs.push(s.body[0])
+            st.loop_body_depths.push(lp_depth)
+            own_check_expr(mut st, s.body[0])
+            let _ = st.loop_body_exprs.pop()
+            let _ = st.loop_body_depths.pop()
+        }
+        own_pop_scope_checked(mut st, s.line, true)
+        // A for loop may execute 0 times: outer linear variables remain unconsumed after exit!
+        let mut jf = 0
+        while jf < n_mf invariant { jf >= 0 && jf <= n_mf } {
+            if st.is_linear[jf] == 1 && base_moved_f[jf] == 0 {
+                st.moved[jf] = 0
+                st.defer_consumed[jf] = base_dc_f[jf]
+                st.defer_depth[jf] = base_dd_f[jf]
+            }
+            jf += 1
+        }
+        st.loop_base_depth = prev_lbase
+        return
+    }
+
+    if s.kind == SK_ENTRUST {
+        if s.expr >= 0 && s.expr < st.prog.exprs.len().to_i64() {
+            let ee = st.prog.exprs[s.expr]
+            let sac = ee.args.len().to_i64()
+            let mut sai = 0
+            while sai < sac invariant { sai >= 0 && sai <= sac } {
+                own_check_expr(mut st, ee.args[sai])
+                sai += 1
+            }
+        }
+        own_check_expr(mut st, s.target)
+        return
+    }
+
+    if s.kind == SK_SANCTUARY {
+        let prev = st.in_sanctuary
+        st.in_sanctuary = true
+        own_check_expr(mut st, s.target)
+        st.in_sanctuary = prev
+        return
+    }
+}
+
+@sanctuary
+pub fn check_ownership(prog: Program) -> OwnershipReport {
+    let mut copy_structs: Vec<str> = Vec.new()
+    let mut linear_structs: Vec<str> = Vec.new()
+    let ns = prog.structs.len().to_i64()
+    let mut si = 0
+    while si < ns invariant { si >= 0 && si <= ns } {
+        if prog.structs[si].is_linear {
+            linear_structs.push(prog.structs[si].name.clone())
+        } else if prog.structs[si].is_copy {
+            copy_structs.push(prog.structs[si].name.clone())
+        }
+        si += 1
+    }
+
+    let mut copy_enums: Vec<str> = Vec.new()
+    let ne = prog.enums.len().to_i64()
+    let mut ei = 0
+    while ei < ne invariant { ei >= 0 && ei <= ne } {
+        let ed = prog.enums[ei]
+        let mut all_unit = true
+        let vc = ed.variant_arities.len().to_i64()
+        let mut vi = 0
+        while vi < vc invariant { vi >= 0 && vi <= vc } {
+            if ed.variant_arities[vi] != 0 {
+                all_unit = false
+            }
+            vi += 1
+        }
+        if ed.is_copy || all_unit {
+            copy_enums.push(ed.name.clone())
+        }
+        ei += 1
+    }
+
+    let mut st = OwnState {
+        prog: prog.clone(),
+        errors: Vec.new(),
+        copy_structs: copy_structs,
+        copy_enums: copy_enums,
+        linear_structs: linear_structs,
+        names: Vec.new(),
+        tys: Vec.new(),
+        is_mut: Vec.new(),
+        is_param: Vec.new(),
+        is_move_param: Vec.new(),
+        is_copy: Vec.new(),
+        is_linear: Vec.new(),
+        is_view: Vec.new(),
+        view_target: Vec.new(),
+        view_target_bid: Vec.new(),
+        view_target_depth: Vec.new(),
+        view_target_is_param: Vec.new(),
+        moved: Vec.new(),
+        defer_consumed: Vec.new(),
+        defer_depth: Vec.new(),
+        errdefer_consumed: Vec.new(),
+        decl_line: Vec.new(),
+        scope_depth: Vec.new(),
+        binding_ids: Vec.new(),
+        next_binding_id: 1,
+        scope_marks: Vec.new(),
+        partial_moved: Vec.new(),
+        cur_depth: 0,
+        in_sanctuary: false,
+        current_ret_is_view: false,
+        in_defer: false,
+        closure_base_depth: -1,
+        loop_base_depth: -1,
+        loop_param_start: Vec.new(),
+        loop_param_count: Vec.new(),
+        in_diverging_exit: false,
+        cur_blk_stmts: Vec.new(),
+        cur_blk_idx: -1,
+        cur_blk_tail: -1,
+        blk_stack_stmts: Vec.new(),
+        blk_stack_starts: Vec.new(),
+        blk_stack_lens: Vec.new(),
+        blk_stack_tails: Vec.new(),
+        loop_body_exprs: Vec.new(),
+        loop_body_depths: Vec.new(),
+        is_resume: Vec.new(),
+        resume_scope_depth: Vec.new(),
+        resume_expr_ids: Vec.new(),
+        resume_expr_depths: Vec.new(),
+        closure_mutates_capture: Vec.new(),
+        mutating_closure_exprs: Vec.new(),
+        is_linear_closure: Vec.new(),
+        linear_closure_exprs: Vec.new(),
+        cur_closure_min_mut_depth: 999999,
+    }
+
+    let nf = prog.fns.len().to_i64()
+    let mut fi = 0
+    while fi < nf invariant { fi >= 0 && fi <= nf } {
+        let fd = prog.fns[fi]
+        if fd.is_extern {
+            fi += 1
+            continue
+        }
+        st.in_sanctuary = fd.is_sanctuary == true
+        st.current_ret_is_view = fd.ret_ty.starts_with("view ")
+        st.in_defer = false
+        st.closure_base_depth = -1
+        st.loop_base_depth = -1
+        st.in_diverging_exit = false
+        st.partial_moved = Vec.new()
+        st.cur_closure_min_mut_depth = 999999
+        own_push_scope(mut st)
+
+        let pc = fd.params.len().to_i64()
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            let par = fd.params[pi]
+            let isv = if par.ty_name.starts_with("view ") { 1 } else { 0 }
+            let raw_lin = par.is_move && isv == 0 && own_type_is_linear(st, par.ty_name)
+            let is_sink = raw_lin && norm_type(fd.ret_ty) == "()" && !own_fn_moves_param(prog, fd, par.name)
+            let is_lin = if raw_lin && !is_sink { 1 } else { 0 }
+            let cpy = if is_lin == 1 { 0 } else if own_type_is_copy(st, par.ty_name) { 1 } else { 0 }
+            own_bind(
+                mut st,
+                par.name,
+                par.ty_name,
+                if par.is_mut && isv == 0 { 1 } else { 0 },
+                1,
+                if par.is_move { 1 } else { 0 },
+                cpy,
+                is_lin,
+                isv,
+                "",
+                fd.line,
+            )
+            pi += 1
+        }
+
+        st.cur_blk_stmts = fd.body.clone()
+        st.cur_blk_tail = fd.tail_expr
+        let sc = fd.body.len().to_i64()
+        let mut fn_div = false
+        let mut bi = 0
+        while bi < sc invariant { bi >= 0 && bi <= sc } {
+            st.cur_blk_idx = bi
+            let st_b = st.prog.stmts[fd.body[bi]]
+            own_check_stmt(mut st, fd.body[bi])
+            if st_b.kind == SK_RETURN || (st_b.kind == SK_EXPR && st_b.expr >= 0 && st.prog.exprs[st_b.expr].kind == EK_FAIL) {
+                fn_div = true
+            }
+            bi += 1
+        }
+        if fd.tail_expr >= 0 {
+            st.cur_blk_idx = sc
+            own_check_expr(mut st, fd.tail_expr)
+            own_check_view_escape(mut st, fd.tail_expr, fd.line)
+            if st.prog.exprs[fd.tail_expr].kind == EK_FAIL {
+                fn_div = true
+            }
+        }
+        st.cur_blk_stmts = Vec.new()
+        st.cur_blk_idx = -1
+        st.cur_blk_tail = -1
+        own_pop_scope_checked(mut st, fd.line, !fn_div)
+        fi += 1
+    }
+
+    let nt = prog.tests.len().to_i64()
+    let mut ti = 0
+    while ti < nt invariant { ti >= 0 && ti <= nt } {
+        let td = prog.tests[ti]
+        st.in_sanctuary = false
+        st.current_ret_is_view = false
+        st.in_defer = false
+        st.closure_base_depth = -1
+        st.loop_base_depth = -1
+        st.in_diverging_exit = false
+        st.partial_moved = Vec.new()
+        st.cur_closure_min_mut_depth = 999999
+        own_push_scope(mut st)
+        let tpc = td.params.len().to_i64()
+        let mut tpi = 0
+        while tpi < tpc invariant { tpi >= 0 && tpi <= tpc } {
+            let par = td.params[tpi]
+            let isv = if par.ty_name.starts_with("view ") { 1 } else { 0 }
+            let cpy = if own_type_is_copy(st, par.ty_name) { 1 } else { 0 }
+            own_bind(mut st, par.name, par.ty_name, if par.is_mut && isv == 0 { 1 } else { 0 }, 1, if par.is_move { 1 } else { 0 }, cpy, 0, isv, "", td.line)
+            tpi += 1
+        }
+        st.cur_blk_stmts = td.body.clone()
+        st.cur_blk_tail = -1
+        let tsc = td.body.len().to_i64()
+        let mut tbi = 0
+        while tbi < tsc invariant { tbi >= 0 && tbi <= tsc } {
+            st.cur_blk_idx = tbi
+            own_check_stmt(mut st, td.body[tbi])
+            tbi += 1
+        }
+        st.cur_blk_stmts = Vec.new()
+        st.cur_blk_idx = -1
+        own_pop_scope_checked(mut st, td.line, true)
+        ti += 1
+    }
+
+    OwnershipReport {
+        ok: st.errors.is_empty(),
+        errors: st.errors,
+    }
+}
+
+@sanctuary
+pub fn check_program(prog: Program) -> CheckReport {
+    let mut rep = check_program_types(prog)
+    if rep.ok {
+        let orep = check_ownership(prog)
+        let oec = orep.errors.len().to_i64()
+        let mut oi = 0
+        while oi < oec invariant { oi >= 0 && oi <= oec } {
+            rep.errors.push(orep.errors[oi])
+            oi += 1
+        }
+        rep.ok = rep.errors.is_empty()
+    }
+    rep
+}
+
+// ============================================================================
+// Ownership & Borrow Pass Unit Tests
+// ============================================================================
+
+test "ownership pass accepts valid borrows and rejects use-after-move" {
+    let ok_src = "pub fn ok_fn() -> i64 { let mut v: Vec<i64> = Vec.new(); v.push(1); v.len().to_i64() }\n"
+    let ok_rep = check_program(parse_source(ok_src))
+    assert ok_rep.ok
+
+    let bad_src = "pub fn bad_fn() -> i64 { let a: Vec<i64> = Vec.new(); let b = move a; a.len().to_i64() }\n"
+    let bad_rep = check_ownership(parse_source(bad_src))
+    assert !bad_rep.ok
+}

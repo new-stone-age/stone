@@ -1,6 +1,6 @@
 # Stone 0.2.0 — Founder & Engineering FAQ
 
-Direct answers to the engineering questions developers ask most often about **Stone 0.2.0** (`github.com/ModularDevLabs/stone`).
+Direct answers to the engineering questions developers ask most often about **Stone 0.2.0** (`github.com/new-stone-age/stone`).
 
 ---
 
@@ -171,7 +171,7 @@ You do not need any background in classical terminology to use Stone; every cons
 Stone 0.2.0 is MIT-licensed (`LICENSE`) with no CLA and no telemetry. Every commit passes the zero-Rust, zero-C/H verification gates:
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone && cd stone
+git clone https://github.com/new-stone-age/stone && cd stone
 sh bootstrap/build-standalone.sh        # double 3-way LLVM 23 IR fixed point (compiler + runtime)
 bash compiler-stone/bootstrap.sh        # 8/8 verification stages
 python3 bench/hillclimb.py              # 100.00 / 100.00 scorecard (201 B wasm32, 1.9 ms check)

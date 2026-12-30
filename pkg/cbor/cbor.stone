@@ -337,19 +337,21 @@ pub fn encode_cbor(doc: CborDoc, root: i64) -> Bytes
 // RFC 8949 Binary Decoder & UTF-8 Decoder
 // ============================================================================
 
+pub const CBOR_MAX_DEPTH: i64 = 64
+
 @sanctuary
 fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
     requires { start >= 0, len >= 0 }
 {
     let total = data.len().to_i64()
-    if start + len > total {
+    if len < 0 || start < 0 || start > total || len > total - start {
         return Result.Err("truncated UTF-8 text string in CBOR")
     }
     let end = start + len
     let mut out = ""
     let mut i = start
     while i < end invariant { i >= start } {
-        let b0 = data[i].to_i64()
+        let b0 = data[i].to_i64() & 0xFF
         if b0 < 128 {
             out.push_str(b0.to_char().to_str())
             i += 1
@@ -357,7 +359,7 @@ fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
             if i + 1 >= end {
                 return Result.Err("truncated 2-byte UTF-8 sequence")
             }
-            let b1 = data[i + 1].to_i64()
+            let b1 = data[i + 1].to_i64() & 0xFF
             if b1 < 128 || b1 > 191 {
                 return Result.Err("invalid UTF-8 continuation byte")
             }
@@ -368,25 +370,31 @@ fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
             if i + 2 >= end {
                 return Result.Err("truncated 3-byte UTF-8 sequence")
             }
-            let b1 = data[i + 1].to_i64()
-            let b2 = data[i + 2].to_i64()
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
             if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 {
                 return Result.Err("invalid UTF-8 continuation byte")
             }
             let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                return Result.Err("overlong or surrogate UTF-8 sequence in CBOR text string")
+            }
             out.push_str(cp.to_char().to_str())
             i += 3
         } else if b0 >= 240 && b0 <= 244 {
             if i + 3 >= end {
                 return Result.Err("truncated 4-byte UTF-8 sequence")
             }
-            let b1 = data[i + 1].to_i64()
-            let b2 = data[i + 2].to_i64()
-            let b3 = data[i + 3].to_i64()
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let b3 = data[i + 3].to_i64() & 0xFF
             if b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 {
                 return Result.Err("invalid UTF-8 continuation byte")
             }
             let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            if cp < 65536 || cp > 1114111 {
+                return Result.Err("overlong or out-of-range UTF-8 sequence in CBOR text string")
+            }
             out.push_str(cp.to_char().to_str())
             i += 4
         } else {
@@ -412,14 +420,14 @@ fn read_head(data: Bytes, pos: i64) -> Result<HeadStep, str>
         return Result.Ok(HeadStep { major: major, arg: ai, next_pos: pos + 1 })
     }
     if ai == 24 {
-        if pos + 2 > total {
+        if total - pos < 2 {
             return Result.Err("truncated 1-byte CBOR argument")
         }
         let v = data[pos + 1].to_i64()
         return Result.Ok(HeadStep { major: major, arg: v, next_pos: pos + 2 })
     }
     if ai == 25 {
-        if pos + 3 > total {
+        if total - pos < 3 {
             return Result.Err("truncated 2-byte CBOR argument")
         }
         let b0 = data[pos + 1].to_i64()
@@ -428,7 +436,7 @@ fn read_head(data: Bytes, pos: i64) -> Result<HeadStep, str>
         return Result.Ok(HeadStep { major: major, arg: v, next_pos: pos + 3 })
     }
     if ai == 26 {
-        if pos + 5 > total {
+        if total - pos < 5 {
             return Result.Err("truncated 4-byte CBOR argument")
         }
         let b0 = data[pos + 1].to_i64()
@@ -439,7 +447,7 @@ fn read_head(data: Bytes, pos: i64) -> Result<HeadStep, str>
         return Result.Ok(HeadStep { major: major, arg: v, next_pos: pos + 5 })
     }
     if ai == 27 {
-        if pos + 9 > total {
+        if total - pos < 9 {
             return Result.Err("truncated 8-byte CBOR argument")
         }
         let b0 = data[pos + 1].to_i64()
@@ -457,9 +465,12 @@ fn read_head(data: Bytes, pos: i64) -> Result<HeadStep, str>
     Result.Err("unsupported CBOR additional info: ${ai}")
 }
 
-fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, str>
-    requires { pos >= 0 }
+fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64, depth: i64) -> Result<DecodeStep, str>
+    requires { pos >= 0, depth >= 0 }
 {
+    if depth > CBOR_MAX_DEPTH {
+        return Result.Err("CBOR maximum nesting depth exceeded")
+    }
     let total = data.len().to_i64()
     if pos >= total {
         return Result.Err("unexpected end of CBOR input")
@@ -495,7 +506,7 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
     if head.major == 2 {
         let start = head.next_pos + 0
         let len = head.arg + 0
-        if len < 0 || start + len > total {
+        if len < 0 || start < 0 || start > total || len > total - start {
             return Result.Err("truncated CBOR byte string")
         }
         let mut bs = Bytes.new()
@@ -510,7 +521,7 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
     if head.major == 3 {
         let start = head.next_pos
         let len = head.arg
-        if len < 0 || start < 0 || start + len > total {
+        if len < 0 || start < 0 || start > total || len > total - start {
             return Result.Err("truncated CBOR text string")
         }
         let s = match decode_utf8_slice(data, start, len) {
@@ -523,13 +534,16 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
     if head.major == 4 {
         let count = head.arg + 0
         let mut cur = head.next_pos + 0
+        if count < 0 || cur < 0 || cur > total || count > total - cur {
+            return Result.Err("truncated CBOR array")
+        }
         let mut items: Vec<i64> = Vec.new()
         let mut i = 0
         while i < count invariant { i >= 0 } {
             if cur < 0 {
                 return Result.Err("invalid CBOR cursor")
             }
-            let step = match decode_node(mut doc, data, cur) {
+            let step = match decode_node(mut doc, data, cur, depth + 1) {
                 Result.Ok(s) => s,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -543,6 +557,9 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
     if head.major == 5 {
         let pairs = head.arg + 0
         let mut cur = head.next_pos + 0
+        if pairs < 0 || cur < 0 || cur > total || pairs > (total - cur) / 2 {
+            return Result.Err("truncated CBOR map")
+        }
         let mut keys: Vec<i64> = Vec.new()
         let mut vals: Vec<i64> = Vec.new()
         let mut i = 0
@@ -550,7 +567,7 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
             if cur < 0 {
                 return Result.Err("invalid CBOR cursor")
             }
-            let kstep = match decode_node(mut doc, data, cur) {
+            let kstep = match decode_node(mut doc, data, cur, depth + 1) {
                 Result.Ok(s) => s,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -558,7 +575,7 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
             if cur < 0 {
                 return Result.Err("invalid CBOR cursor")
             }
-            let vstep = match decode_node(mut doc, data, cur) {
+            let vstep = match decode_node(mut doc, data, cur, depth + 1) {
                 Result.Ok(s) => s,
                 Result.Err(e) => { return Result.Err(e) }
             }
@@ -577,7 +594,7 @@ fn decode_node(mut doc: CborDoc, data: Bytes, pos: i64) -> Result<DecodeStep, st
 /// Decodes a single complete RFC 8949 CBOR value from `data`, rejecting trailing bytes.
 pub fn decode_cbor(data: Bytes) -> Result<CborDecoded, str> {
     let mut doc = CborDoc.new()
-    let step = match decode_node(mut doc, data, 0) {
+    let step = match decode_node(mut doc, data, 0, 0) {
         Result.Ok(s) => s,
         Result.Err(e) => { return Result.Err(e) }
     }
@@ -801,6 +818,28 @@ test "cbor nested structures byte strings and error handling" {
 
     let trailing = bytes_from_ints([1, 2].to_vec()) // two values concatenated
     assert decode_cbor(trailing).is_err()
+
+    // i64 wraparound OOB attack: major 2 (byte string) or major 3 (text string) with len = I64_MAX
+    let wrap_bytes = bytes_from_ints([0x5B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF].to_vec())
+    assert decode_cbor(wrap_bytes).is_err()
+    let wrap_text = bytes_from_ints([0x7B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF].to_vec())
+    assert decode_cbor(wrap_text).is_err()
+
+    // Deep nesting bomb (> CBOR_MAX_DEPTH = 64) rejected cleanly without stack overflow
+    let mut deep = Bytes.new()
+    let mut d = 0
+    while d < 70 {
+        deep.push(0x81u8) // 1-element array
+        d += 1
+    }
+    deep.push(0x00u8)
+    assert decode_cbor(deep).is_err()
+
+    // Overlong 3-byte UTF-8 and UTF-16 surrogate in CBOR text string rejected
+    let overlong_text = bytes_from_ints([0x63, 0xE0, 0x80, 0xAF].to_vec())
+    assert decode_cbor(overlong_text).is_err()
+    let surrogate_text = bytes_from_ints([0x63, 0xED, 0xA0, 0x80].to_vec())
+    assert decode_cbor(surrogate_text).is_err()
 }
 
 test "prop: cbor integers text bytes and arrays roundtrip losslessly" (seed: u64, mut rng: Tape) {

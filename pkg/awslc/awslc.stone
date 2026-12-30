@@ -1,0 +1,1538 @@
+/// Stone First-Party Package — Zero-C AWS-LC Cryptographic & TLS 1.3 Stewards (`pkg.awslc`)
+///
+/// Provides lexical entrypoint dependency injection for Stone's built-in `Crypto` and `Tls` offices
+/// backed by AWS-LC (AWS libcrypto/libssl, BoringSSL-derived FIPS-validated cryptography) with
+/// **ZERO `.c`/`.h` files** and **ZERO extra `--link` flags** via dynamic `dlopen`/`dlsym`.
+///
+/// Set `STONE_AWSLC_LIBCRYPTO` and `STONE_AWSLC_LIBSSL` to point to your installed AWS-LC shared
+/// libraries (or install them on standard system library paths). If AWS-LC is not present on the
+/// host, every `AwsLcCrypto` and `AwsLcTls` operation **fails closed** with `CryptoError`/`TlsError`
+/// and NEVER silently falls back to pure-Stone crypto.
+///
+/// Usage:
+/// ```stone
+/// use awslc.{AwsLcCrypto, AwsLcTls}
+///
+/// pub fn main() -> u8 {
+///     entrust { Host, AwsLcCrypto, AwsLcTls } {
+///         let digest = Crypto.sha256("abc")
+///         let h = Tls.connect("example.com", 443)
+///         ...
+///         Tls.close(h)
+///     }
+///     0u8
+/// }
+/// ```
+
+extern "C" {
+    fn malloc(n: i64) -> ptr
+    fn realloc(p: ptr, n: i64) -> ptr
+    fn free(p: ptr)
+    fn getenv(name: ptr) -> ptr
+    fn dlopen(filename: ptr, flags: i32) -> ptr
+    fn dlsym(hdl: ptr, symbol: ptr) -> ptr
+    fn dlclose(hdl: ptr) -> i32
+    fn LoadLibraryA(name: ptr) -> ptr
+    fn GetProcAddress(hmod: ptr, name: ptr) -> ptr
+    fn FreeLibrary(hmod: ptr) -> i32
+    fn getaddrinfo(node: ptr, service: ptr, hints: ptr, res: ptr) -> i32
+    fn freeaddrinfo(res: ptr)
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32
+    fn setsockopt(fd: i32, level: i32, optname: i32, optval: ptr, optlen: i32) -> i32
+    fn connect(fd: i32, addr: ptr, addrlen: i32) -> i32
+    fn close(fd: i32) -> i32
+    fn signal(signum: i32, handler: ptr) -> ptr
+    fn WSAStartup(ver: i16, data: ptr) -> i32
+    fn closesocket(s: i64) -> i32
+    fn win_socket(af: i32, ty: i32, proto: i32) -> i64
+    fn win_setsockopt(s: i64, level: i32, optname: i32, optval: ptr, optlen: i32) -> i32
+    fn win_connect(s: i64, addr: ptr, addrlen: i32) -> i32
+}
+
+const AWSLC_TLS1_3_VERSION: i64             = 0x0304
+const AWSLC_SSL_VERIFY_PEER: i64            = 1
+const AWSLC_SSL_CTRL_SET_TLSEXT_HOST: i64   = 55
+const AWSLC_SSL_ERROR_ZERO_RETURN: i64      = 6
+
+const AWSLC_TH_MAX: i64                     = 256
+const AWSLC_TH_ENT_SIZE: i64                = 40 // { lock@0, gen@8, ctx@16, ssl@24, fd@32 }
+
+// ============================================================================
+// Low-Level Memory, Hex, and Dynamic Loader Helpers
+// ============================================================================
+
+fn awslc_zero(p: ptr, n: i64) needs { Unsafe } {
+    if !Ptr.is_null(p) && n > 0 {
+        Ptr.memset_volatile(p, 0, n)
+    }
+}
+
+fn awslc_cstrlen(s: ptr) -> i64 needs { Unsafe } {
+    if Ptr.is_null(s) { return 0 }
+    let mut i: i64 = 0
+    while Ptr.read_u8(s, i) != 0 {
+        i += 1
+    }
+    i
+}
+
+fn awslc_cstr_to_str(s: ptr) -> str needs { Unsafe } {
+    if Ptr.is_null(s) { return "" }
+    let n = awslc_cstrlen(s)
+    if n <= 0 { return "" }
+    let b = Bytes.zeros(n)
+    Ptr.memcpy(Ptr.from_i64(b.as_ptr()), s, n)
+    b.to_utf8().unwrap_or("")
+}
+
+fn awslc_ptr_to_bytes(src: ptr, len: i64) -> Bytes needs { Unsafe } {
+    if len <= 0 || Ptr.is_null(src) { return Bytes.new() }
+    let b = Bytes.zeros(len)
+    Ptr.memcpy(Ptr.from_i64(b.as_ptr()), src, len)
+    b
+}
+
+fn awslc_hex_char(v: i64) -> i64 {
+    let d = v & 15
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+fn awslc_hex_nibble(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    -1
+}
+
+fn awslc_bytes_to_hex(src: ptr, len: i64) -> str needs { Unsafe } {
+    if len <= 0 || Ptr.is_null(src) { return "" }
+    let out = Bytes.zeros(len * 2)
+    let dst = Ptr.from_i64(out.as_ptr())
+    let mut i: i64 = 0
+    while i < len {
+        let b = Ptr.read_u8(src, i)
+        Ptr.write_u8(dst, i * 2, awslc_hex_char((b >> 4) & 15))
+        Ptr.write_u8(dst, i * 2 + 1, awslc_hex_char(b & 15))
+        i += 1
+    }
+    out.to_utf8().unwrap_or("")
+}
+
+fn awslc_pair_to_hex(a: ptr, alen: i64, b: ptr, blen: i64) -> str needs { Unsafe } {
+    let total = alen * 2 + 1 + blen * 2
+    let out = Bytes.zeros(total)
+    let dst = Ptr.from_i64(out.as_ptr())
+    let mut i: i64 = 0
+    while i < alen {
+        let x = Ptr.read_u8(a, i)
+        Ptr.write_u8(dst, i * 2, awslc_hex_char((x >> 4) & 15))
+        Ptr.write_u8(dst, i * 2 + 1, awslc_hex_char(x & 15))
+        i += 1
+    }
+    let sep = alen * 2
+    Ptr.write_u8(dst, sep, 58)
+    let base = sep + 1
+    let mut j: i64 = 0
+    while j < blen {
+        let y = Ptr.read_u8(b, j)
+        Ptr.write_u8(dst, base + j * 2, awslc_hex_char((y >> 4) & 15))
+        Ptr.write_u8(dst, base + j * 2 + 1, awslc_hex_char(y & 15))
+        j += 1
+    }
+    out.to_utf8().unwrap_or("")
+}
+
+fn awslc_hex_decode_exact(hex: str, dst: ptr, expected_bytes: i64) -> bool needs { Unsafe } {
+    let hlen = hex.len().to_i64()
+    if hlen != expected_bytes * 2 { return false }
+    if expected_bytes == 0 { return true }
+    let src = Ptr.from_i64(hex.as_ptr())
+    let mut i: i64 = 0
+    while i < expected_bytes {
+        let hi = awslc_hex_nibble(Ptr.read_u8(src, i * 2))
+        let lo = awslc_hex_nibble(Ptr.read_u8(src, i * 2 + 1))
+        if hi < 0 || lo < 0 { return false }
+        Ptr.write_u8(dst, i, (hi << 4) | lo)
+        i += 1
+    }
+    true
+}
+
+fn awslc_hex_decode_alloc(src: ptr, hlen: i64, out_len_slot: ptr) -> ptr needs { Unsafe } {
+    Ptr.write_i64(out_len_slot, 0, 0)
+    if hlen < 0 || (hlen & 1) != 0 { return Ptr.null() }
+    let blen = hlen / 2
+    let buf = malloc(if blen > 0 { blen } else { 1 })
+    if Ptr.is_null(buf) { return Ptr.null() }
+    let mut i: i64 = 0
+    while i < blen {
+        let hi = awslc_hex_nibble(Ptr.read_u8(src, i * 2))
+        let lo = awslc_hex_nibble(Ptr.read_u8(src, i * 2 + 1))
+        if hi < 0 || lo < 0 {
+            awslc_zero(buf, blen)
+            free(buf)
+            return Ptr.null()
+        }
+        Ptr.write_u8(buf, i, (hi << 4) | lo)
+        i += 1
+    }
+    Ptr.write_i64(out_len_slot, 0, blen)
+    buf
+}
+
+fn awslc_dlopen_one(name: ptr) -> ptr needs { Unsafe } {
+    if Ptr.is_null(name) || Ptr.read_u8(name, 0) == 0 { return Ptr.null() }
+    if Ptr.target_os() == 2 {
+        return LoadLibraryA(name)
+    }
+    dlopen(name, 2) // RTLD_NOW
+}
+
+fn awslc_dlsym_raw(lib: ptr, name: ptr) -> ptr needs { Unsafe } {
+    if Ptr.is_null(lib) || Ptr.is_null(name) { return Ptr.null() }
+    if Ptr.target_os() == 2 {
+        return GetProcAddress(lib, name)
+    }
+    dlsym(lib, name)
+}
+
+fn awslc_dlclose_one(lib: ptr) needs { Unsafe } {
+    if Ptr.is_null(lib) { return }
+    if Ptr.target_os() == 2 {
+        let _ = FreeLibrary(lib)
+    } else {
+        let _ = dlclose(lib)
+    }
+}
+
+fn awslc_spin_lock(lp: ptr) needs { Unsafe } {
+    while !Ptr.atomic_cas_i64(lp, 0, 1) {}
+}
+
+fn awslc_spin_unlock(lp: ptr) needs { Unsafe } {
+    Ptr.atomic_store_i64(lp, 0)
+}
+
+fn awslc_ignore_sigpipe_once() needs { Unsafe } {
+    if Ptr.target_os() == 0 {
+        let slot = Ptr.global_slot("awslc_sigpipe_ign", 8)
+        while Ptr.atomic_load_i64(slot) != 2 {
+            if Ptr.atomic_cas_i64(slot, 0, 1) {
+                let _ = signal(13, Ptr.from_i64(1))
+                Ptr.atomic_store_i64(slot, 2)
+            }
+        }
+    }
+}
+
+fn awslc_wsa_ensure_init() needs { Unsafe } {
+    if Ptr.target_os() == 2 {
+        let slot = Ptr.global_slot("awslc_wsa_inited", 8)
+        while Ptr.atomic_load_i64(slot) != 2 {
+            if Ptr.atomic_cas_i64(slot, 0, 1) {
+                let wsa = Ptr.stack_buf(512)
+                let rc = WSAStartup(514, wsa)
+                if rc == 0 {
+                    Ptr.atomic_store_i64(slot, 2)
+                } else {
+                    Ptr.atomic_store_i64(slot, 0)
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn awslc_close_sock(fd: i64) needs { Unsafe } {
+    if fd < 0 { return }
+    if Ptr.target_os() == 2 {
+        let _ = closesocket(fd)
+    } else {
+        let _ = close(fd as i32)
+    }
+}
+
+// Verify candidate libcrypto actually exports BoringSSL/AWS-LC `EVP_aead_aes_256_gcm`
+// so we never accidentally bind to OpenSSL and misreport it as AWS-LC.
+fn awslc_try_crypto(path: ptr) -> ptr needs { Unsafe } {
+    let lib = awslc_dlopen_one(path)
+    if Ptr.is_null(lib) { return Ptr.null() }
+    if Ptr.is_null(awslc_dlsym_raw(lib, Ptr.cstr("EVP_aead_aes_256_gcm"))) {
+        awslc_dlclose_one(lib)
+        return Ptr.null()
+    }
+    lib
+}
+
+fn awslc_load_libcrypto() -> ptr needs { Unsafe } {
+    let slot = Ptr.global_slot("awslc_libcrypto_hdl", 8)
+    let cached = Ptr.atomic_load_i64(slot)
+    if cached != 0 { return Ptr.from_i64(cached) }
+
+    let ilock = Ptr.global_slot("awslc_init_lock", 8)
+    awslc_spin_lock(ilock)
+    let cached2 = Ptr.atomic_load_i64(slot)
+    if cached2 != 0 {
+        awslc_spin_unlock(ilock)
+        return Ptr.from_i64(cached2)
+    }
+
+    let mut lib = Ptr.null()
+    let env_p = getenv(Ptr.cstr("STONE_AWSLC_LIBCRYPTO"))
+    if !Ptr.is_null(env_p) && Ptr.read_u8(env_p, 0) != 0 {
+        lib = awslc_try_crypto(env_p)
+    }
+    if Ptr.is_null(lib) {
+        if Ptr.target_os() == 1 {
+            lib = awslc_try_crypto(Ptr.cstr("/opt/homebrew/opt/aws-lc/lib/libcrypto.dylib"))
+            if Ptr.is_null(lib) { lib = awslc_try_crypto(Ptr.cstr("/usr/local/opt/aws-lc/lib/libcrypto.dylib")) }
+        } else if Ptr.target_os() == 2 {
+            lib = awslc_try_crypto(Ptr.cstr("aws-lc-crypto.dll"))
+        } else {
+            lib = awslc_try_crypto(Ptr.cstr("libaws-lc-crypto.so"))
+            if Ptr.is_null(lib) { lib = awslc_try_crypto(Ptr.cstr("/usr/local/lib/libaws-lc-crypto.so")) }
+            if Ptr.is_null(lib) { lib = awslc_try_crypto(Ptr.cstr("/usr/local/lib64/libaws-lc-crypto.so")) }
+            if Ptr.is_null(lib) { lib = awslc_try_crypto(Ptr.cstr("/opt/aws-lc/lib/libcrypto.so")) }
+            if Ptr.is_null(lib) { lib = awslc_try_crypto(Ptr.cstr("/opt/aws-lc/lib64/libcrypto.so")) }
+        }
+    }
+    if !Ptr.is_null(lib) {
+        Ptr.atomic_store_i64(slot, Ptr.to_i64(lib))
+    }
+    awslc_spin_unlock(ilock)
+    lib
+}
+
+fn awslc_try_ssl(path: ptr) -> ptr needs { Unsafe } {
+    let lib = awslc_dlopen_one(path)
+    if Ptr.is_null(lib) { return Ptr.null() }
+    if Ptr.is_null(awslc_dlsym_raw(lib, Ptr.cstr("SSL_CTX_set_min_proto_version"))) {
+        awslc_dlclose_one(lib)
+        return Ptr.null()
+    }
+    lib
+}
+
+fn awslc_load_libssl() -> ptr needs { Unsafe } {
+    let slot = Ptr.global_slot("awslc_libssl_hdl", 8)
+    let cached = Ptr.atomic_load_i64(slot)
+    if cached != 0 { return Ptr.from_i64(cached) }
+
+    if Ptr.is_null(awslc_load_libcrypto()) { return Ptr.null() }
+    let ilock = Ptr.global_slot("awslc_ssl_init_lock", 8)
+    awslc_spin_lock(ilock)
+    let cached2 = Ptr.atomic_load_i64(slot)
+    if cached2 != 0 {
+        awslc_spin_unlock(ilock)
+        return Ptr.from_i64(cached2)
+    }
+
+    let mut lib = Ptr.null()
+    let env_p = getenv(Ptr.cstr("STONE_AWSLC_LIBSSL"))
+    if !Ptr.is_null(env_p) && Ptr.read_u8(env_p, 0) != 0 {
+        lib = awslc_try_ssl(env_p)
+    }
+    if Ptr.is_null(lib) {
+        if Ptr.target_os() == 1 {
+            lib = awslc_try_ssl(Ptr.cstr("/opt/homebrew/opt/aws-lc/lib/libssl.dylib"))
+            if Ptr.is_null(lib) { lib = awslc_try_ssl(Ptr.cstr("/usr/local/opt/aws-lc/lib/libssl.dylib")) }
+        } else if Ptr.target_os() == 2 {
+            lib = awslc_try_ssl(Ptr.cstr("aws-lc-ssl.dll"))
+        } else {
+            lib = awslc_try_ssl(Ptr.cstr("libaws-lc-ssl.so"))
+            if Ptr.is_null(lib) { lib = awslc_try_ssl(Ptr.cstr("/usr/local/lib/libaws-lc-ssl.so")) }
+            if Ptr.is_null(lib) { lib = awslc_try_ssl(Ptr.cstr("/usr/local/lib64/libaws-lc-ssl.so")) }
+            if Ptr.is_null(lib) { lib = awslc_try_ssl(Ptr.cstr("/opt/aws-lc/lib/libssl.so")) }
+            if Ptr.is_null(lib) { lib = awslc_try_ssl(Ptr.cstr("/opt/aws-lc/lib64/libssl.so")) }
+        }
+    }
+    if !Ptr.is_null(lib) {
+        Ptr.atomic_store_i64(slot, Ptr.to_i64(lib))
+    }
+    awslc_spin_unlock(ilock)
+    lib
+}
+
+pub fn awslc_available() -> bool {
+    entrust { Unsafe } {
+        !Ptr.is_null(awslc_load_libcrypto()) && !Ptr.is_null(awslc_load_libssl())
+    }
+}
+
+fn awslc_require_crypto() -> ptr fails { CryptoError } needs { Unsafe } {
+    let lib = awslc_load_libcrypto()
+    if Ptr.is_null(lib) {
+        fail CryptoError { message: "AwsLcCrypto: AWS-LC libcrypto not found (set STONE_AWSLC_LIBCRYPTO)" }
+    }
+    lib
+}
+
+fn awslc_require_crypto_sym(lib: ptr, name: ptr, label: str) -> ptr fails { CryptoError } needs { Unsafe } {
+    let fp = awslc_dlsym_raw(lib, name)
+    if Ptr.is_null(fp) {
+        fail CryptoError { message: "AwsLcCrypto: missing AWS-LC symbol '" + label + "'" }
+    }
+    fp
+}
+
+fn awslc_require_ssl() -> ptr fails { TlsError } needs { Unsafe } {
+    let lib = awslc_load_libssl()
+    if Ptr.is_null(lib) {
+        fail TlsError { message: "AwsLcTls: AWS-LC libssl not found (set STONE_AWSLC_LIBSSL)" }
+    }
+    lib
+}
+
+fn awslc_require_ssl_sym(lib: ptr, name: ptr, label: str) -> ptr fails { TlsError } needs { Unsafe } {
+    let fp = awslc_dlsym_raw(lib, name)
+    if Ptr.is_null(fp) {
+        fail TlsError { message: "AwsLcTls: missing AWS-LC symbol '" + label + "'" }
+    }
+    fp
+}
+
+fn awslc_digest_raw(md_sym: ptr, md_name: str, data: ptr, dlen: i64, out_buf: ptr, out_cap: i64) -> i64 fails { CryptoError } needs { Unsafe } {
+    let lib = awslc_require_crypto()
+    let fn_md = awslc_require_crypto_sym(lib, md_sym, md_name)
+    let fn_digest = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_Digest"), "EVP_Digest")
+    let md = Ptr.ccall_p(fn_md, "")
+    let sz_slot = Ptr.stack_buf(8)
+    Ptr.write_u32(sz_slot, 0, out_cap)
+    let in_ptr = if dlen > 0 { data } else { Ptr.cstr("") }
+    let rc = Ptr.ccall_i32(fn_digest, "plpppp", in_ptr, dlen, out_buf, sz_slot, md, Ptr.null())
+    if rc != 1 {
+        fail CryptoError { message: "AwsLcCrypto: EVP_Digest failed for " + md_name }
+    }
+    Ptr.read_u32(sz_slot, 0)
+}
+
+fn awslc_hmac_raw(kdata: ptr, klen: i64, mdata: ptr, mlen: i64, out_buf: ptr) fails { CryptoError } needs { Unsafe } {
+    let lib = awslc_require_crypto()
+    let fn_sha256 = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_sha256"), "EVP_sha256")
+    let fn_hmac = awslc_require_crypto_sym(lib, Ptr.cstr("HMAC"), "HMAC")
+    let md = Ptr.ccall_p(fn_sha256, "")
+    let kp = if klen > 0 { kdata } else { Ptr.cstr("") }
+    let mp = if mlen > 0 { mdata } else { Ptr.cstr("") }
+    let out_len_p = Ptr.stack_buf(8)
+    Ptr.write_u32(out_len_p, 0, 32)
+    let res = Ptr.ccall_p(fn_hmac, "pplplpp", md, kp, klen, mp, mlen, out_buf, out_len_p)
+    if Ptr.is_null(res) || Ptr.read_u32(out_len_p, 0) != 32 {
+        fail CryptoError { message: "AwsLcCrypto: HMAC(EVP_sha256) failed" }
+    }
+}
+
+fn awslc_resolve_mlkem768_nids(lib: ptr, out_kem_nid: ptr, out_mlkem_nid: ptr) fails { CryptoError } needs { Unsafe } {
+    let fn_sn2nid = awslc_require_crypto_sym(lib, Ptr.cstr("OBJ_sn2nid"), "OBJ_sn2nid")
+    let mut kem_nid = Ptr.ccall_i32(fn_sn2nid, "p", Ptr.cstr("KEM"))
+    if kem_nid <= 0 { kem_nid = 1118 } // AWS-LC NID_kem fallback
+    let mut mlkem_nid = Ptr.ccall_i32(fn_sn2nid, "p", Ptr.cstr("MLKEM768"))
+    if mlkem_nid <= 0 { mlkem_nid = Ptr.ccall_i32(fn_sn2nid, "p", Ptr.cstr("ML-KEM-768")) }
+    if mlkem_nid <= 0 {
+        fail CryptoError { message: "AwsLcCrypto: loaded AWS-LC build does not expose ML-KEM-768 NID" }
+    }
+    Ptr.write_i64(out_kem_nid, 0, kem_nid)
+    Ptr.write_i64(out_mlkem_nid, 0, mlkem_nid)
+}
+
+// ============================================================================
+// Steward 1: AwsLcCrypto for Crypto
+// ============================================================================
+
+pub steward AwsLcCrypto for Crypto {
+    fn provider_name() -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let lib = awslc_require_crypto()
+            let fn_ver = awslc_dlsym_raw(lib, Ptr.cstr("OpenSSL_version"))
+            let ver = if Ptr.is_null(fn_ver) { "AWS-LC" } else { awslc_cstr_to_str(Ptr.ccall_p(fn_ver, "i", 0)) }
+            "AWS-LC (" + ver + ") zero-C steward"
+        }
+    }
+
+    fn sha256(msg: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let digest = Ptr.stack_buf(32)
+            let got = awslc_digest_raw(Ptr.cstr("EVP_sha256"), "EVP_sha256", Ptr.from_i64(msg.as_ptr()), msg.len().to_i64(), digest, 32)
+            if got != 32 { fail CryptoError { message: "AwsLcCrypto: unexpected SHA-256 digest length" } }
+            awslc_bytes_to_hex(digest, 32)
+        }
+    }
+
+    fn sha256_bytes(data: Bytes) -> Bytes fails { CryptoError } {
+        entrust { Unsafe } {
+            let digest = Ptr.stack_buf(32)
+            let got = awslc_digest_raw(Ptr.cstr("EVP_sha256"), "EVP_sha256", Ptr.from_i64(data.as_ptr()), data.len().to_i64(), digest, 32)
+            if got != 32 { fail CryptoError { message: "AwsLcCrypto: unexpected SHA-256 digest length" } }
+            awslc_ptr_to_bytes(digest, 32)
+        }
+    }
+
+    fn sha512(msg: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let digest = Ptr.stack_buf(64)
+            let got = awslc_digest_raw(Ptr.cstr("EVP_sha512"), "EVP_sha512", Ptr.from_i64(msg.as_ptr()), msg.len().to_i64(), digest, 64)
+            if got != 64 { fail CryptoError { message: "AwsLcCrypto: unexpected SHA-512 digest length" } }
+            awslc_bytes_to_hex(digest, 64)
+        }
+    }
+
+    fn hmac_sha256(key: str, msg: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let mac = Ptr.stack_buf(32)
+            awslc_hmac_raw(Ptr.from_i64(key.as_ptr()), key.len().to_i64(), Ptr.from_i64(msg.as_ptr()), msg.len().to_i64(), mac)
+            let hex = awslc_bytes_to_hex(mac, 32)
+            awslc_zero(mac, 32)
+            hex
+        }
+    }
+
+    fn hmac_sha256_bytes(key: Bytes, msg: Bytes) -> Bytes fails { CryptoError } {
+        entrust { Unsafe } {
+            let mac = Ptr.stack_buf(32)
+            awslc_hmac_raw(Ptr.from_i64(key.as_ptr()), key.len().to_i64(), Ptr.from_i64(msg.as_ptr()), msg.len().to_i64(), mac)
+            let out = awslc_ptr_to_bytes(mac, 32)
+            awslc_zero(mac, 32)
+            out
+        }
+    }
+
+    fn hkdf_sha256(salt: Bytes, ikm: Bytes, info: Bytes, out_len: i64) -> Bytes fails { CryptoError } {
+        entrust { Unsafe } {
+            if out_len < 0 || out_len > 8160 {
+                fail CryptoError { message: "AwsLcCrypto: HKDF-SHA256 out_len must be in 0..8160" }
+            }
+            if out_len == 0 { return Bytes.new() }
+            let lib = awslc_require_crypto()
+            let fn_sha256 = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_sha256"), "EVP_sha256")
+            let fn_hkdf = awslc_require_crypto_sym(lib, Ptr.cstr("HKDF"), "HKDF")
+            let md = Ptr.ccall_p(fn_sha256, "")
+            let slen = salt.len().to_i64()
+            let ilen = ikm.len().to_i64()
+            let flen = info.len().to_i64()
+            let sp = if slen > 0 { Ptr.from_i64(salt.as_ptr()) } else { Ptr.cstr("") }
+            let ip = if ilen > 0 { Ptr.from_i64(ikm.as_ptr()) } else { Ptr.cstr("") }
+            let fp = if flen > 0 { Ptr.from_i64(info.as_ptr()) } else { Ptr.cstr("") }
+            let out = Bytes.zeros(out_len)
+            let rc = Ptr.ccall_i32(fn_hkdf, "plpplplpl", Ptr.from_i64(out.as_ptr()), out_len, md, ip, ilen, sp, slen, fp, flen)
+            if rc != 1 {
+                fail CryptoError { message: "AwsLcCrypto: HKDF(EVP_sha256) failed" }
+            }
+            out
+        }
+    }
+
+    fn random_bytes(nbytes: i64) -> Bytes fails { CryptoError } {
+        entrust { Unsafe } {
+            if nbytes < 0 { fail CryptoError { message: "AwsLcCrypto: random_bytes negative length" } }
+            if nbytes == 0 { return Bytes.new() }
+            let lib = awslc_require_crypto()
+            let fn_rand = awslc_require_crypto_sym(lib, Ptr.cstr("RAND_bytes"), "RAND_bytes")
+            let out = Bytes.zeros(nbytes)
+            let dst = Ptr.from_i64(out.as_ptr())
+            if Ptr.ccall_i32(fn_rand, "pl", dst, nbytes) != 1 {
+                awslc_zero(dst, nbytes)
+                fail CryptoError { message: "AwsLcCrypto: RAND_bytes failed" }
+            }
+            out
+        }
+    }
+
+    fn random_hex(nbytes: i64) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            if nbytes < 0 { fail CryptoError { message: "AwsLcCrypto: random_hex negative length" } }
+            if nbytes == 0 { return "" }
+            let lib = awslc_require_crypto()
+            let fn_rand = awslc_require_crypto_sym(lib, Ptr.cstr("RAND_bytes"), "RAND_bytes")
+            let buf = malloc(nbytes)
+            if Ptr.is_null(buf) { fail CryptoError { message: "AwsLcCrypto: out of memory in random_hex" } }
+            if Ptr.ccall_i32(fn_rand, "pl", buf, nbytes) != 1 {
+                awslc_zero(buf, nbytes)
+                free(buf)
+                fail CryptoError { message: "AwsLcCrypto: RAND_bytes failed" }
+            }
+            let hex = awslc_bytes_to_hex(buf, nbytes)
+            awslc_zero(buf, nbytes)
+            free(buf)
+            hex
+        }
+    }
+
+    fn ct_eq(a: str, b: str) -> bool fails { CryptoError } {
+        entrust { Unsafe } {
+            let la = a.len().to_i64()
+            let lb = b.len().to_i64()
+            if la != lb { return false }
+            if la == 0 { return true }
+            let lib = awslc_require_crypto()
+            let fn_cmp = awslc_require_crypto_sym(lib, Ptr.cstr("CRYPTO_memcmp"), "CRYPTO_memcmp")
+            Ptr.ccall_i32(fn_cmp, "ppl", Ptr.from_i64(a.as_ptr()), Ptr.from_i64(b.as_ptr()), la) == 0
+        }
+    }
+
+    fn aes256_gcm_encrypt(key_hex: str, iv_hex: str, aad: str, pt: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let pt_len = pt.len().to_i64()
+            let aad_len = aad.len().to_i64()
+            if pt_len < 0 || pt_len > 2147483647 || aad_len < 0 || aad_len > 2147483647 {
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM input exceeds i32 length bound" }
+            }
+            let lib = awslc_require_crypto()
+            let fn_aead = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_aead_aes_256_gcm"), "EVP_aead_aes_256_gcm")
+            let fn_new = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_AEAD_CTX_new"), "EVP_AEAD_CTX_new")
+            let fn_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_AEAD_CTX_free"), "EVP_AEAD_CTX_free")
+            let fn_seal = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_AEAD_CTX_seal"), "EVP_AEAD_CTX_seal")
+
+            let key = Ptr.stack_buf(32)
+            if !awslc_hex_decode_exact(key_hex, key, 32) {
+                awslc_zero(key, 32)
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM requires 32-byte key" }
+            }
+            let iv_len_slot = Ptr.stack_buf(8)
+            let iv = awslc_hex_decode_alloc(Ptr.from_i64(iv_hex.as_ptr()), iv_hex.len().to_i64(), iv_len_slot)
+            let iv_len = Ptr.read_i64(iv_len_slot, 0)
+            if Ptr.is_null(iv) || iv_len != 12 {
+                awslc_zero(key, 32)
+                if !Ptr.is_null(iv) {
+                    awslc_zero(iv, iv_len)
+                    free(iv)
+                }
+                fail CryptoError { message: "AwsLcCrypto: EVP_aead_aes_256_gcm requires a 12-byte nonce" }
+            }
+
+            let ctx = Ptr.ccall_p(fn_new, "ppll", Ptr.ccall_p(fn_aead, ""), key, 32, 16)
+            awslc_zero(key, 32)
+            let max_out = pt_len + 16
+            let out_buf = malloc(max_out)
+            if Ptr.is_null(ctx) || Ptr.is_null(out_buf) {
+                if !Ptr.is_null(ctx) { Ptr.ccall_v(fn_free, "p", ctx) }
+                if !Ptr.is_null(out_buf) { free(out_buf) }
+                awslc_zero(iv, iv_len)
+                free(iv)
+                fail CryptoError { message: "AwsLcCrypto: EVP_AEAD_CTX_new failed" }
+            }
+            let out_len_p = Ptr.stack_buf(8)
+            Ptr.write_i64(out_len_p, 0, 0)
+            let pt_p = if pt_len > 0 { Ptr.from_i64(pt.as_ptr()) } else { Ptr.cstr("") }
+            let aad_p = if aad_len > 0 { Ptr.from_i64(aad.as_ptr()) } else { Ptr.cstr("") }
+            let ok = Ptr.ccall_i32(fn_seal, "ppplplplpl", ctx, out_buf, out_len_p, max_out, iv, iv_len, pt_p, pt_len, aad_p, aad_len) == 1
+            Ptr.ccall_v(fn_free, "p", ctx)
+            awslc_zero(iv, iv_len)
+            free(iv)
+            let out_len = Ptr.read_i64(out_len_p, 0)
+            if !ok || out_len < 16 {
+                awslc_zero(out_buf, max_out)
+                free(out_buf)
+                fail CryptoError { message: "AwsLcCrypto: EVP_AEAD_CTX_seal failed" }
+            }
+            let ct_len = out_len - 16
+            let sealed = awslc_pair_to_hex(out_buf, ct_len, Ptr.add(out_buf, ct_len), 16)
+            free(out_buf)
+            sealed
+        }
+    }
+
+    fn aes256_gcm_decrypt(key_hex: str, iv_hex: str, aad: str, ct_tag: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let aad_len = aad.len().to_i64()
+            if aad_len < 0 || aad_len > 2147483647 {
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM AAD exceeds i32 length bound" }
+            }
+            let lib = awslc_require_crypto()
+            let fn_aead = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_aead_aes_256_gcm"), "EVP_aead_aes_256_gcm")
+            let fn_new = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_AEAD_CTX_new"), "EVP_AEAD_CTX_new")
+            let fn_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_AEAD_CTX_free"), "EVP_AEAD_CTX_free")
+            let fn_open = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_AEAD_CTX_open"), "EVP_AEAD_CTX_open")
+
+            let key = Ptr.stack_buf(32)
+            if !awslc_hex_decode_exact(key_hex, key, 32) {
+                awslc_zero(key, 32)
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM requires 32-byte key" }
+            }
+            let iv_len_slot = Ptr.stack_buf(8)
+            let iv = awslc_hex_decode_alloc(Ptr.from_i64(iv_hex.as_ptr()), iv_hex.len().to_i64(), iv_len_slot)
+            let iv_len = Ptr.read_i64(iv_len_slot, 0)
+            let sptr = Ptr.from_i64(ct_tag.as_ptr())
+            let slen = ct_tag.len().to_i64()
+            let mut sep: i64 = -1
+            let mut fi_c: i64 = 0
+            while fi_c < slen {
+                if Ptr.read_u8(sptr, fi_c) == 58 { sep = fi_c; break }
+                fi_c += 1
+            }
+            if Ptr.is_null(iv) || iv_len != 12 || sep < 0 {
+                awslc_zero(key, 32)
+                if !Ptr.is_null(iv) {
+                    awslc_zero(iv, iv_len)
+                    free(iv)
+                }
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM invalid nonce or sealed format" }
+            }
+            let ct_len_slot = Ptr.stack_buf(8)
+            let tag_len_slot = Ptr.stack_buf(8)
+            let ct = awslc_hex_decode_alloc(sptr, sep, ct_len_slot)
+            let tag = awslc_hex_decode_alloc(Ptr.add(sptr, sep + 1), slen - sep - 1, tag_len_slot)
+            let ct_len = Ptr.read_i64(ct_len_slot, 0)
+            let tag_len = Ptr.read_i64(tag_len_slot, 0)
+            if Ptr.is_null(ct) || Ptr.is_null(tag) || tag_len != 16 || ct_len < 0 || ct_len > 2147483647 {
+                awslc_zero(key, 32)
+                awslc_zero(iv, iv_len)
+                free(iv)
+                if !Ptr.is_null(ct) { free(ct) }
+                if !Ptr.is_null(tag) { free(tag) }
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM invalid ciphertext or 16-byte tag" }
+            }
+            let in_comb = malloc(ct_len + 16)
+            if Ptr.is_null(in_comb) {
+                awslc_zero(key, 32); awslc_zero(iv, iv_len); free(iv); free(ct); free(tag)
+                fail CryptoError { message: "AwsLcCrypto: out of memory" }
+            }
+            if ct_len > 0 { Ptr.memcpy(in_comb, ct, ct_len) }
+            Ptr.memcpy(Ptr.add(in_comb, ct_len), tag, 16)
+            free(ct)
+            free(tag)
+
+            let ctx = Ptr.ccall_p(fn_new, "ppll", Ptr.ccall_p(fn_aead, ""), key, 32, 16)
+            awslc_zero(key, 32)
+            let pt_alloc = if ct_len > 0 { ct_len } else { 1 }
+            let pt = malloc(pt_alloc)
+            if Ptr.is_null(ctx) || Ptr.is_null(pt) {
+                if !Ptr.is_null(ctx) { Ptr.ccall_v(fn_free, "p", ctx) }
+                if !Ptr.is_null(pt) { free(pt) }
+                awslc_zero(iv, iv_len); free(iv); free(in_comb)
+                fail CryptoError { message: "AwsLcCrypto: EVP_AEAD_CTX_open alloc failed" }
+            }
+            let out_len_p = Ptr.stack_buf(8)
+            Ptr.write_i64(out_len_p, 0, 0)
+            let aad_p = if aad_len > 0 { Ptr.from_i64(aad.as_ptr()) } else { Ptr.cstr("") }
+            let ok = Ptr.ccall_i32(fn_open, "ppplplplpl", ctx, pt, out_len_p, ct_len, iv, iv_len, in_comb, ct_len + 16, aad_p, aad_len) == 1
+            Ptr.ccall_v(fn_free, "p", ctx)
+            awslc_zero(iv, iv_len)
+            free(iv)
+            free(in_comb)
+            if !ok {
+                awslc_zero(pt, pt_alloc)
+                free(pt)
+                fail CryptoError { message: "AwsLcCrypto: AES-256-GCM authentication tag verification failed" }
+            }
+            let out_b = awslc_ptr_to_bytes(pt, Ptr.read_i64(out_len_p, 0))
+            awslc_zero(pt, pt_alloc)
+            free(pt)
+            out_b.to_utf8().unwrap_or("")
+        }
+    }
+
+    fn x25519_keygen() -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let lib = awslc_require_crypto()
+            let fn_kp = awslc_require_crypto_sym(lib, Ptr.cstr("X25519_keypair"), "X25519_keypair")
+            let pk = Ptr.stack_buf(32)
+            let sk = Ptr.stack_buf(32)
+            Ptr.ccall_v(fn_kp, "pp", pk, sk)
+            let pair = awslc_pair_to_hex(pk, 32, sk, 32)
+            awslc_zero(sk, 32)
+            pair
+        }
+    }
+
+    fn x25519_dh(sk_hex: str, peer_pk_hex: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let lib = awslc_require_crypto()
+            let fn_x = awslc_require_crypto_sym(lib, Ptr.cstr("X25519"), "X25519")
+            let sk = Ptr.stack_buf(32)
+            let pk = Ptr.stack_buf(32)
+            if !awslc_hex_decode_exact(sk_hex, sk, 32) || !awslc_hex_decode_exact(peer_pk_hex, pk, 32) {
+                awslc_zero(sk, 32)
+                fail CryptoError { message: "AwsLcCrypto: X25519 requires 32-byte keys" }
+            }
+            let ss = Ptr.stack_buf(32)
+            let ok = Ptr.ccall_i32(fn_x, "ppp", ss, sk, pk) == 1
+            awslc_zero(sk, 32)
+            if !ok {
+                awslc_zero(ss, 32)
+                fail CryptoError { message: "AwsLcCrypto: X25519 rejected low-order peer public key" }
+            }
+            let hex = awslc_bytes_to_hex(ss, 32)
+            awslc_zero(ss, 32)
+            hex
+        }
+    }
+
+    fn mlkem768_keygen() -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let lib = awslc_require_crypto()
+            let kem_slot = Ptr.stack_buf(8)
+            let mlkem_slot = Ptr.stack_buf(8)
+            awslc_resolve_mlkem768_nids(lib, kem_slot, mlkem_slot)
+            let kem_nid = Ptr.read_i64(kem_slot, 0)
+            let mlkem_nid = Ptr.read_i64(mlkem_slot, 0)
+
+            let fn_new_id = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_new_id"), "EVP_PKEY_CTX_new_id")
+            let fn_set_p = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_kem_set_params"), "EVP_PKEY_CTX_kem_set_params")
+            let fn_kg_init = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_keygen_init"), "EVP_PKEY_keygen_init")
+            let fn_kg = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_keygen"), "EVP_PKEY_keygen")
+            let fn_get_pub = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_get_raw_public_key"), "EVP_PKEY_get_raw_public_key")
+            let fn_get_priv = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_get_raw_private_key"), "EVP_PKEY_get_raw_private_key")
+            let fn_ctx_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_free"), "EVP_PKEY_CTX_free")
+            let fn_pkey_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_free"), "EVP_PKEY_free")
+
+            let pctx = Ptr.ccall_p(fn_new_id, "ip", kem_nid, Ptr.null())
+            if Ptr.is_null(pctx) { fail CryptoError { message: "AwsLcCrypto: EVP_PKEY_CTX_new_id(KEM) failed" } }
+            let pkey_slot = Ptr.stack_buf(8)
+            Ptr.write_ptr(pkey_slot, 0, Ptr.null())
+            let ok_kg = Ptr.ccall_i32(fn_set_p, "pi", pctx, mlkem_nid) == 1
+                && Ptr.ccall_i32(fn_kg_init, "p", pctx) == 1
+                && Ptr.ccall_i32(fn_kg, "pp", pctx, pkey_slot) == 1
+            Ptr.ccall_v(fn_ctx_free, "p", pctx)
+            let pkey = Ptr.read_ptr(pkey_slot, 0)
+            if !ok_kg || Ptr.is_null(pkey) {
+                if !Ptr.is_null(pkey) { Ptr.ccall_v(fn_pkey_free, "p", pkey) }
+                fail CryptoError { message: "AwsLcCrypto: ML-KEM-768 keygen failed" }
+            }
+            let ek = Ptr.stack_buf(1184)
+            let dk = Ptr.stack_buf(2400)
+            let ek_len = Ptr.stack_buf(8)
+            let dk_len = Ptr.stack_buf(8)
+            Ptr.write_i64(ek_len, 0, 1184)
+            Ptr.write_i64(dk_len, 0, 2400)
+            let ok_raw = Ptr.ccall_i32(fn_get_pub, "ppp", pkey, ek, ek_len) == 1
+                && Ptr.ccall_i32(fn_get_priv, "ppp", pkey, dk, dk_len) == 1
+                && Ptr.read_i64(ek_len, 0) == 1184
+                && Ptr.read_i64(dk_len, 0) == 2400
+            Ptr.ccall_v(fn_pkey_free, "p", pkey)
+            if !ok_raw {
+                awslc_zero(dk, 2400)
+                fail CryptoError { message: "AwsLcCrypto: ML-KEM-768 key export failed" }
+            }
+            let pair = awslc_pair_to_hex(ek, 1184, dk, 2400)
+            awslc_zero(dk, 2400)
+            pair
+        }
+    }
+
+    fn mlkem768_encaps(pk_hex: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let lib = awslc_require_crypto()
+            let kem_slot = Ptr.stack_buf(8)
+            let mlkem_slot = Ptr.stack_buf(8)
+            awslc_resolve_mlkem768_nids(lib, kem_slot, mlkem_slot)
+            let mlkem_nid = Ptr.read_i64(mlkem_slot, 0)
+
+            let fn_new_pub = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_kem_new_raw_public_key"), "EVP_PKEY_kem_new_raw_public_key")
+            let fn_ctx_new = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_new"), "EVP_PKEY_CTX_new")
+            let fn_enc = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_encapsulate"), "EVP_PKEY_encapsulate")
+            let fn_ctx_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_free"), "EVP_PKEY_CTX_free")
+            let fn_pkey_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_free"), "EVP_PKEY_free")
+
+            let ek = Ptr.stack_buf(1184)
+            if !awslc_hex_decode_exact(pk_hex, ek, 1184) {
+                fail CryptoError { message: "AwsLcCrypto: ML-KEM-768 encapsulation key must be 1184 bytes" }
+            }
+
+            let pkey = Ptr.ccall_p(fn_new_pub, "ipl", mlkem_nid, ek, 1184)
+            if Ptr.is_null(pkey) { fail CryptoError { message: "AwsLcCrypto: invalid ML-KEM-768 public key" } }
+            let ectx = Ptr.ccall_p(fn_ctx_new, "pp", pkey, Ptr.null())
+            let ct = Ptr.stack_buf(1088)
+            let ss = Ptr.stack_buf(32)
+            let ct_len = Ptr.stack_buf(8)
+            let ss_len = Ptr.stack_buf(8)
+            Ptr.write_i64(ct_len, 0, 1088)
+            Ptr.write_i64(ss_len, 0, 32)
+            let ok = !Ptr.is_null(ectx)
+                && Ptr.ccall_i32(fn_enc, "ppppp", ectx, ct, ct_len, ss, ss_len) == 1
+                && Ptr.read_i64(ct_len, 0) == 1088
+                && Ptr.read_i64(ss_len, 0) == 32
+            if !Ptr.is_null(ectx) { Ptr.ccall_v(fn_ctx_free, "p", ectx) }
+            Ptr.ccall_v(fn_pkey_free, "p", pkey)
+            if !ok {
+                awslc_zero(ss, 32)
+                fail CryptoError { message: "AwsLcCrypto: ML-KEM-768 encapsulation failed" }
+            }
+            let res = awslc_pair_to_hex(ct, 1088, ss, 32)
+            awslc_zero(ss, 32)
+            res
+        }
+    }
+
+    fn mlkem768_decaps(sk_hex: str, ct_hex: str) -> str fails { CryptoError } {
+        entrust { Unsafe } {
+            let lib = awslc_require_crypto()
+            let kem_slot = Ptr.stack_buf(8)
+            let mlkem_slot = Ptr.stack_buf(8)
+            awslc_resolve_mlkem768_nids(lib, kem_slot, mlkem_slot)
+            let mlkem_nid = Ptr.read_i64(mlkem_slot, 0)
+
+            let fn_new_sk = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_kem_new_raw_secret_key"), "EVP_PKEY_kem_new_raw_secret_key")
+            let fn_ctx_new = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_new"), "EVP_PKEY_CTX_new")
+            let fn_dec = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_decapsulate"), "EVP_PKEY_decapsulate")
+            let fn_ctx_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_CTX_free"), "EVP_PKEY_CTX_free")
+            let fn_pkey_free = awslc_require_crypto_sym(lib, Ptr.cstr("EVP_PKEY_free"), "EVP_PKEY_free")
+
+            let dk = Ptr.stack_buf(2400)
+            let ct = Ptr.stack_buf(1088)
+            if !awslc_hex_decode_exact(sk_hex, dk, 2400) || !awslc_hex_decode_exact(ct_hex, ct, 1088) {
+                awslc_zero(dk, 2400)
+                fail CryptoError { message: "AwsLcCrypto: ML-KEM-768 invalid decapsulation key or ciphertext length" }
+            }
+
+            let pkey = Ptr.ccall_p(fn_new_sk, "ipl", mlkem_nid, dk, 2400)
+            awslc_zero(dk, 2400)
+            if Ptr.is_null(pkey) { fail CryptoError { message: "AwsLcCrypto: invalid ML-KEM-768 private key" } }
+            let dctx = Ptr.ccall_p(fn_ctx_new, "pp", pkey, Ptr.null())
+            let ss = Ptr.stack_buf(32)
+            let ss_len = Ptr.stack_buf(8)
+            Ptr.write_i64(ss_len, 0, 32)
+            let ok = !Ptr.is_null(dctx)
+                && Ptr.ccall_i32(fn_dec, "ppppl", dctx, ss, ss_len, ct, 1088) == 1
+                && Ptr.read_i64(ss_len, 0) == 32
+            if !Ptr.is_null(dctx) { Ptr.ccall_v(fn_ctx_free, "p", dctx) }
+            Ptr.ccall_v(fn_pkey_free, "p", pkey)
+            if !ok {
+                awslc_zero(ss, 32)
+                fail CryptoError { message: "AwsLcCrypto: ML-KEM-768 decapsulation failed" }
+            }
+            let hex = awslc_bytes_to_hex(ss, 32)
+            awslc_zero(ss, 32)
+            hex
+        }
+    }
+}
+
+// ============================================================================
+// TLS Socket & Handle Table Helpers for AwsLcTls
+// ============================================================================
+
+fn awslc_tls_tbl() -> ptr needs { Unsafe } {
+    Ptr.global_slot("awslc_tls_handles", 10240)
+}
+
+fn awslc_tls_hlock() -> ptr needs { Unsafe } {
+    Ptr.global_slot("awslc_tls_hlock", 8)
+}
+
+fn awslc_tls_hgen() -> ptr needs { Unsafe } {
+    Ptr.global_slot("awslc_tls_hgen", 8)
+}
+
+// Strict acyclic lock ordering: glock -> ent[0].
+// NEVER clobber ent[0] non-atomically; all accesses to ent[8..32] happen under ent[0].
+fn awslc_tls_handle_alloc(ctx: ptr, ssl: ptr, fd: i64) -> i64 needs { Unsafe } {
+    let tbl = awslc_tls_tbl()
+    let glock = awslc_tls_hlock()
+    awslc_spin_lock(glock)
+    let mut hdl: i64 = -1
+    let mut pass: i64 = 0
+    while pass < 4 && hdl < 0 {
+        let mut i: i64 = 0
+        while i < AWSLC_TH_MAX {
+            let ent = Ptr.add(tbl, i * AWSLC_TH_ENT_SIZE)
+            if Ptr.atomic_cas_i64(ent, 0, 1) {
+                if Ptr.read_i64(ent, 8) == 0 && Ptr.is_null(Ptr.read_ptr(ent, 24)) {
+                    let gen = Ptr.atomic_add_i64(awslc_tls_hgen(), 1) + 1
+                    Ptr.write_i64(ent, 8, gen)
+                    Ptr.write_ptr(ent, 16, ctx)
+                    Ptr.write_ptr(ent, 24, ssl)
+                    Ptr.write_i64(ent, 32, fd)
+                    hdl = (gen << 16) | (i + 1)
+                    awslc_spin_unlock(ent)
+                    break
+                }
+                awslc_spin_unlock(ent)
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    awslc_spin_unlock(glock)
+    hdl
+}
+
+fn awslc_tls_lock_slot(hdl: i64) -> ptr needs { Unsafe } {
+    if hdl <= 0 { return Ptr.null() }
+    let idx = (hdl & 0xFFFF) - 1
+    let gen = hdl >> 16
+    if idx < 0 || idx >= AWSLC_TH_MAX || gen <= 0 { return Ptr.null() }
+    let ent = Ptr.add(awslc_tls_tbl(), idx * AWSLC_TH_ENT_SIZE)
+    awslc_spin_lock(ent)
+    if Ptr.read_i64(ent, 8) != gen || Ptr.is_null(Ptr.read_ptr(ent, 24)) {
+        awslc_spin_unlock(ent)
+        return Ptr.null()
+    }
+    ent
+}
+
+fn awslc_has_nul_or_ctl(s: str) -> bool {
+    entrust { Unsafe } {
+        let n = s.len().to_i64()
+        let p = Ptr.from_i64(s.as_ptr())
+        let mut i: i64 = 0
+        while i < n {
+            let b = Ptr.read_u8(p, i)
+            if b == 0 || b == 10 || b == 13 { return true }
+            i += 1
+        }
+        false
+    }
+}
+
+fn awslc_has_ws_or_ctl(s: str) -> bool {
+    entrust { Unsafe } {
+        let n = s.len().to_i64()
+        let p = Ptr.from_i64(s.as_ptr())
+        let mut i: i64 = 0
+        while i < n {
+            let b = Ptr.read_u8(p, i)
+            if b <= 32 || b == 127 { return true }
+            i += 1
+        }
+        false
+    }
+}
+
+fn awslc_normalize_dial_host(host: str) -> str fails { TlsError } {
+    if host.is_empty() || awslc_has_ws_or_ctl(host) {
+        fail TlsError { message: "AwsLcTls: invalid host" }
+    }
+    let n = host.len().to_i64()
+    if host.starts_with("[") {
+        if !host.ends_with("]") || n <= 2 {
+            fail TlsError { message: "AwsLcTls: malformed bracketed IPv6 host" }
+        }
+        let inner = host.slice(1, n - 1).clone()
+        if !inner.contains(":") || inner.contains("[") || inner.contains("]") {
+            fail TlsError { message: "AwsLcTls: invalid bracketed IPv6 literal" }
+        }
+        return inner
+    }
+    if host.contains("[") || host.contains("]") {
+        fail TlsError { message: "AwsLcTls: invalid bracket character in host" }
+    }
+    host.clone()
+}
+
+fn awslc_is_ip_literal(dial_host: str) -> bool {
+    entrust { Unsafe } {
+        if dial_host.contains(":") { return true }
+        let parts = dial_host.split(".")
+        if parts.len().to_i64() != 4 { return false }
+        let mut i: i64 = 0
+        while i < 4 {
+            let seg = parts[i]
+            let sn = seg.len().to_i64()
+            if sn <= 0 || sn > 3 { return false }
+            let sp = Ptr.from_i64(seg.as_ptr())
+            let mut val: i64 = 0
+            let mut j: i64 = 0
+            while j < sn {
+                let b = Ptr.read_u8(sp, j)
+                if b < 48 || b > 57 { return false }
+                val = val * 10 + (b - 48)
+                j += 1
+            }
+            if val > 255 { return false }
+            i += 1
+        }
+        true
+    }
+}
+
+fn awslc_clear_err_fn() -> ptr needs { Unsafe } {
+    let clib = awslc_load_libcrypto()
+    if Ptr.is_null(clib) { return Ptr.null() }
+    awslc_dlsym_raw(clib, Ptr.cstr("ERR_clear_error"))
+}
+
+fn awslc_tcp_connect(host: str, port: i64) -> i64 fails { TlsError } needs { Unsafe } {
+    if port <= 0 || port > 65535 {
+        fail TlsError { message: "AwsLcTls: invalid host or port" }
+    }
+    let dial_host = awslc_normalize_dial_host(host)
+    awslc_ignore_sigpipe_once()
+    awslc_wsa_ensure_init()
+
+    let port_s = port.to_str()
+    let hints = Ptr.stack_buf(48)
+    Ptr.memset(hints, 0, 48)
+    Ptr.write_i32(hints, 4, 0)
+    Ptr.write_i32(hints, 8, 1)
+    let res_slot = Ptr.stack_buf(8)
+    Ptr.write_ptr(res_slot, 0, Ptr.null())
+    let gai = getaddrinfo(Ptr.from_i64(dial_host.as_ptr()), Ptr.from_i64(port_s.as_ptr()), hints, res_slot)
+    let res = Ptr.read_ptr(res_slot, 0)
+    if gai != 0 || Ptr.is_null(res) {
+        fail TlsError { message: "AwsLcTls: DNS resolution failed for '" + dial_host + "'" }
+    }
+    let ai_addr_off: i64 = if Ptr.target_os() == 0 { 24 } else { 32 }
+    let mut cur = res
+    let mut fd: i64 = -1
+    let tv = Ptr.stack_buf(16)
+    Ptr.write_i64(tv, 0, 15)
+    Ptr.write_i64(tv, 8, 0)
+    while !Ptr.is_null(cur) {
+        let fam = Ptr.read_i32(cur, 4) as i32
+        let stype = Ptr.read_i32(cur, 8) as i32
+        let proto = Ptr.read_i32(cur, 12) as i32
+        let addrlen = Ptr.read_u32(cur, 16) as i32
+        let addr = Ptr.read_ptr(cur, ai_addr_off)
+        if Ptr.target_os() == 2 {
+            let s = win_socket(fam, stype, proto)
+            if s >= 0 {
+                let ms_buf = Ptr.stack_buf(4)
+                Ptr.write_i32(ms_buf, 0, 15000)
+                let _ = win_setsockopt(s, 65535, 4102, ms_buf, 4)
+                let _ = win_setsockopt(s, 65535, 4101, ms_buf, 4)
+                if win_connect(s, addr, addrlen) == 0 {
+                    fd = s
+                    break
+                }
+                let _ = closesocket(s)
+            }
+        } else {
+            let s = socket(fam, stype, proto)
+            if s >= 0 {
+                if Ptr.target_os() == 1 {
+                    let nosig = Ptr.stack_buf(4)
+                    Ptr.write_i32(nosig, 0, 1)
+                    let _ = setsockopt(s, 65535, 4130, nosig, 4)
+                    let _ = setsockopt(s, 65535, 4102, tv, 16)
+                    let _ = setsockopt(s, 65535, 4101, tv, 16)
+                } else {
+                    let _ = setsockopt(s, 1, 20, tv, 16)
+                    let _ = setsockopt(s, 1, 21, tv, 16)
+                }
+                if connect(s, addr, addrlen) == 0 {
+                    fd = s as i64
+                    break
+                }
+                let _ = close(s)
+            }
+        }
+        cur = Ptr.read_ptr(cur, 40)
+    }
+    freeaddrinfo(res)
+    if fd < 0 {
+        fail TlsError { message: "AwsLcTls: TCP connect failed to '" + dial_host + "'" }
+    }
+    fd
+}
+
+fn awslc_tls_connect_inner(host: str, port: i64, ca_pem_path: str) -> i64 fails { TlsError } needs { Unsafe } {
+    if port <= 0 || port > 65535 {
+        fail TlsError { message: "AwsLcTls: invalid host or port" }
+    }
+    let dial_host = awslc_normalize_dial_host(host)
+    awslc_ignore_sigpipe_once()
+
+    let lib = awslc_require_ssl()
+    let clib = awslc_load_libcrypto()
+    if Ptr.is_null(clib) {
+        fail TlsError { message: "AwsLcTls: AWS-LC libcrypto not found (set STONE_AWSLC_LIBCRYPTO)" }
+    }
+    let fn_meth = awslc_require_ssl_sym(lib, Ptr.cstr("TLS_client_method"), "TLS_client_method")
+    let fn_ctx_new = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_CTX_new"), "SSL_CTX_new")
+    let fn_ctx_free = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_CTX_free"), "SSL_CTX_free")
+    let fn_min_ver = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_CTX_set_min_proto_version"), "SSL_CTX_set_min_proto_version")
+    let fn_groups = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_CTX_set1_groups_list"), "SSL_CTX_set1_groups_list")
+    let fn_def_paths = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_CTX_set_default_verify_paths"), "SSL_CTX_set_default_verify_paths")
+    let fn_load_ca = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_CTX_load_verify_locations"), "SSL_CTX_load_verify_locations")
+    let fn_ssl_new = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_new"), "SSL_new")
+    let fn_ssl_free = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_free"), "SSL_free")
+    let fn_set_fd = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_set_fd"), "SSL_set_fd")
+    let fn_set_verify = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_set_verify"), "SSL_set_verify")
+    let fn_get0_param = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_get0_param"), "SSL_get0_param")
+    let fn_set1_host = awslc_dlsym_raw(clib, Ptr.cstr("X509_VERIFY_PARAM_set1_host"))
+    let fn_set1_ip = awslc_dlsym_raw(clib, Ptr.cstr("X509_VERIFY_PARAM_set1_ip_asc"))
+    let fn_clr_err = awslc_clear_err_fn()
+    let fn_sni = awslc_dlsym_raw(lib, Ptr.cstr("SSL_set_tlsext_host_name"))
+    let fn_ssl_ctrl = awslc_dlsym_raw(lib, Ptr.cstr("SSL_ctrl"))
+    let fn_connect = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_connect"), "SSL_connect")
+    let fn_verify_res = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_get_verify_result"), "SSL_get_verify_result")
+    if Ptr.is_null(fn_set1_host) {
+        fail TlsError { message: "AwsLcTls: missing X509_VERIFY_PARAM_set1_host in AWS-LC" }
+    }
+
+    let fd = awslc_tcp_connect(host, port)
+    let ctx = Ptr.ccall_p(fn_ctx_new, "p", Ptr.ccall_p(fn_meth, ""))
+    if Ptr.is_null(ctx) {
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: SSL_CTX_new failed" }
+    }
+    if Ptr.ccall_i32(fn_min_ver, "pi", ctx, AWSLC_TLS1_3_VERSION) != 1 {
+        Ptr.ccall_v(fn_ctx_free, "p", ctx)
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: failed to enforce TLS 1.3 minimum version" }
+    }
+    if Ptr.ccall_i32(fn_groups, "pp", ctx, Ptr.cstr("X25519MLKEM768:X25519")) != 1 {
+        let _ = Ptr.ccall_i32(fn_groups, "pp", ctx, Ptr.cstr("X25519:P-256"))
+    }
+    let ok_ca = if !ca_pem_path.is_empty() {
+        !awslc_has_nul_or_ctl(ca_pem_path) && Ptr.ccall_i32(fn_load_ca, "ppp", ctx, Ptr.from_i64(ca_pem_path.as_ptr()), Ptr.null()) == 1
+    } else {
+        Ptr.ccall_i32(fn_def_paths, "p", ctx) == 1
+    }
+    if !ok_ca {
+        Ptr.ccall_v(fn_ctx_free, "p", ctx)
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: failed to load trusted CA bundle" }
+    }
+
+    let ssl = Ptr.ccall_p(fn_ssl_new, "p", ctx)
+    if Ptr.is_null(ssl) {
+        Ptr.ccall_v(fn_ctx_free, "p", ctx)
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: SSL_new failed" }
+    }
+
+    Ptr.ccall_v(fn_set_verify, "pip", ssl, AWSLC_SSL_VERIFY_PEER, Ptr.null())
+    let host_p = Ptr.from_i64(dial_host.as_ptr())
+    let host_len = dial_host.len().to_i64()
+    let param = Ptr.ccall_p(fn_get0_param, "p", ssl)
+    let is_ip = awslc_is_ip_literal(dial_host)
+    let ok_id = if is_ip {
+        if !Ptr.is_null(param) && !Ptr.is_null(fn_set1_ip) {
+            Ptr.ccall_i32(fn_set1_ip, "pp", param, host_p) == 1
+        } else {
+            !Ptr.is_null(param) && Ptr.ccall_i32(fn_set1_host, "ppl", param, host_p, host_len) == 1
+        }
+    } else {
+        let ok_sni = if !Ptr.is_null(fn_sni) {
+            Ptr.ccall_i32(fn_sni, "pp", ssl, host_p) == 1
+        } else if !Ptr.is_null(fn_ssl_ctrl) {
+            Ptr.ccall_i64(fn_ssl_ctrl, "pilp", ssl, AWSLC_SSL_CTRL_SET_TLSEXT_HOST, 0, host_p) == 1
+        } else {
+            false
+        }
+        ok_sni && !Ptr.is_null(param) && Ptr.ccall_i32(fn_set1_host, "ppl", param, host_p, host_len) == 1
+    }
+    let ok_setup = ok_id && Ptr.ccall_i32(fn_set_fd, "pi", ssl, fd) == 1
+    if !ok_setup {
+        Ptr.ccall_v(fn_ssl_free, "p", ssl)
+        Ptr.ccall_v(fn_ctx_free, "p", ctx)
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: failed to configure SNI/hostname verification" }
+    }
+
+    if !Ptr.is_null(fn_clr_err) { Ptr.ccall_v(fn_clr_err, "") }
+    let conn_rc = Ptr.ccall_i32(fn_connect, "p", ssl)
+    let vres = Ptr.ccall_i64(fn_verify_res, "p", ssl)
+    if conn_rc != 1 || vres != 0 {
+        Ptr.ccall_v(fn_ssl_free, "p", ssl)
+        Ptr.ccall_v(fn_ctx_free, "p", ctx)
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: TLS 1.3 handshake or X.509 verification failed (verify=" + vres.to_str() + ")" }
+    }
+
+    let hdl = awslc_tls_handle_alloc(ctx, ssl, fd)
+    if hdl < 0 {
+        Ptr.ccall_v(fn_ssl_free, "p", ssl)
+        Ptr.ccall_v(fn_ctx_free, "p", ctx)
+        awslc_close_sock(fd)
+        fail TlsError { message: "AwsLcTls: too many open TLS connections (max 256)" }
+    }
+    hdl
+}
+
+fn awslc_tls_send_inner(hdl: i64, data: Bytes) -> i64 fails { TlsError } needs { Unsafe } {
+    awslc_ignore_sigpipe_once()
+    let lib = awslc_require_ssl()
+    let fn_write = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_write"), "SSL_write")
+    let fn_clr_err = awslc_clear_err_fn()
+    let ent = awslc_tls_lock_slot(hdl)
+    if Ptr.is_null(ent) { fail TlsError { message: "AwsLcTls: invalid or closed TLS handle" } }
+    let ssl = Ptr.read_ptr(ent, 24)
+    let total = data.len().to_i64()
+    let src = Ptr.from_i64(data.as_ptr())
+    let mut sent: i64 = 0
+    let mut ok = true
+    while sent < total {
+        let rem = total - sent
+        let chunk = if rem > 16384 { 16384 } else { rem }
+        if !Ptr.is_null(fn_clr_err) { Ptr.ccall_v(fn_clr_err, "") }
+        let n = Ptr.ccall_i32(fn_write, "ppi", ssl, Ptr.add(src, sent), chunk)
+        if n <= 0 { ok = false; break }
+        sent += n
+    }
+    awslc_spin_unlock(ent)
+    if !ok { fail TlsError { message: "AwsLcTls: SSL_write failed" } }
+    sent
+}
+
+fn awslc_tls_recv_inner(hdl: i64, max_bytes: i64) -> Bytes fails { TlsError } needs { Unsafe } {
+    if max_bytes <= 0 { return Bytes.new() }
+    let lib = awslc_require_ssl()
+    let fn_read = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_read"), "SSL_read")
+    let fn_err = awslc_require_ssl_sym(lib, Ptr.cstr("SSL_get_error"), "SSL_get_error")
+    let fn_clr_err = awslc_clear_err_fn()
+    let ent = awslc_tls_lock_slot(hdl)
+    if Ptr.is_null(ent) { fail TlsError { message: "AwsLcTls: invalid or closed TLS handle" } }
+    let ssl = Ptr.read_ptr(ent, 24)
+    let want = if max_bytes > 1048576 { 1048576 } else { max_bytes }
+    let buf = malloc(want)
+    if Ptr.is_null(buf) {
+        awslc_spin_unlock(ent)
+        fail TlsError { message: "AwsLcTls: out of memory in recv" }
+    }
+    if !Ptr.is_null(fn_clr_err) { Ptr.ccall_v(fn_clr_err, "") }
+    let n = Ptr.ccall_i32(fn_read, "ppi", ssl, buf, want)
+    let mut ssl_err: i64 = 0
+    if n <= 0 { ssl_err = Ptr.ccall_i32(fn_err, "pi", ssl, n) }
+    awslc_spin_unlock(ent)
+    if n > 0 {
+        let out = awslc_ptr_to_bytes(buf, n)
+        awslc_zero(buf, n)
+        free(buf)
+        return out
+    }
+    free(buf)
+    if ssl_err == AWSLC_SSL_ERROR_ZERO_RETURN { return Bytes.new() }
+    fail TlsError { message: "AwsLcTls: SSL_read failed (ssl_err=" + ssl_err.to_str() + ")" }
+}
+
+// Strict acyclic lock ordering: glock -> ent[0], then release both before SSL_shutdown/SSL_free/close.
+fn awslc_tls_close_inner(hdl: i64) needs { Unsafe } {
+    if hdl <= 0 { return }
+    let idx = (hdl & 0xFFFF) - 1
+    let gen = hdl >> 16
+    if idx < 0 || idx >= AWSLC_TH_MAX || gen <= 0 { return }
+
+    let glock = awslc_tls_hlock()
+    awslc_spin_lock(glock)
+    let ent = Ptr.add(awslc_tls_tbl(), idx * AWSLC_TH_ENT_SIZE)
+    awslc_spin_lock(ent)
+    let mut ctx = Ptr.null()
+    let mut ssl = Ptr.null()
+    let mut fd: i64 = -1
+    if Ptr.read_i64(ent, 8) == gen && !Ptr.is_null(Ptr.read_ptr(ent, 24)) {
+        ctx = Ptr.read_ptr(ent, 16)
+        ssl = Ptr.read_ptr(ent, 24)
+        fd = Ptr.read_i64(ent, 32)
+        Ptr.write_ptr(ent, 16, Ptr.null())
+        Ptr.write_ptr(ent, 24, Ptr.null())
+        Ptr.write_i64(ent, 32, -1)
+        Ptr.write_i64(ent, 8, 0)
+    }
+    awslc_spin_unlock(ent)
+    awslc_spin_unlock(glock)
+
+    if Ptr.is_null(ssl) && Ptr.is_null(ctx) && fd < 0 { return }
+
+    awslc_ignore_sigpipe_once()
+    let lib = awslc_load_libssl()
+    if !Ptr.is_null(lib) {
+        let fn_shut = awslc_dlsym_raw(lib, Ptr.cstr("SSL_shutdown"))
+        let fn_ssl_free = awslc_dlsym_raw(lib, Ptr.cstr("SSL_free"))
+        let fn_ctx_free = awslc_dlsym_raw(lib, Ptr.cstr("SSL_CTX_free"))
+        if !Ptr.is_null(ssl) && !Ptr.is_null(fn_shut) { let _ = Ptr.ccall_i32(fn_shut, "p", ssl) }
+        if !Ptr.is_null(ssl) && !Ptr.is_null(fn_ssl_free) { Ptr.ccall_v(fn_ssl_free, "p", ssl) }
+        if !Ptr.is_null(ctx) && !Ptr.is_null(fn_ctx_free) { Ptr.ccall_v(fn_ctx_free, "p", ctx) }
+    }
+    awslc_close_sock(fd)
+}
+
+fn awslc_tls_https_get_inner(host: str, port: i64, path: str, ca_pem_path: str) -> str fails { TlsError } needs { Unsafe } {
+    if host.is_empty() || path.is_empty() || !path.starts_with("/") || awslc_has_ws_or_ctl(host) || awslc_has_ws_or_ctl(path) {
+        fail TlsError { message: "AwsLcTls: invalid HTTP request parameters" }
+    }
+    let dial_host = awslc_normalize_dial_host(host)
+    let hdl = awslc_tls_connect_inner(host, port, ca_pem_path)
+    let host_for_hdr = if dial_host.contains(":") { "[" + dial_host + "]" } else { dial_host }
+    let host_hdr = if port == 443 { host_for_hdr } else { host_for_hdr + ":" + port.to_str() }
+    let req = "GET " + path + " HTTP/1.1\r\nHost: " + host_hdr + "\r\nConnection: close\r\nUser-Agent: Stone-AWSLC-TLS13/0.2\r\nAccept: */*\r\n\r\n"
+
+    let mut cap: i64 = 8192
+    let mut len: i64 = 0
+    let mut acc = malloc(cap)
+    if Ptr.is_null(acc) {
+        awslc_tls_close_inner(hdl)
+        fail TlsError { message: "AwsLcTls: out of memory" }
+    }
+    let mut err_msg = ""
+    let ok = try {
+        let _ = awslc_tls_send_inner(hdl, Bytes.from_str(req))
+        while true {
+            let chunk = awslc_tls_recv_inner(hdl, 16384)
+            let clen = chunk.len().to_i64()
+            if clen == 0 { break }
+            if len + clen > 4194304 {
+                err_msg = "AwsLcTls: HTTP response exceeded 4 MiB limit"
+                break
+            }
+            if len + clen > cap {
+                let mut ncap = cap * 2
+                while ncap < len + clen { ncap = ncap * 2 }
+                let nacc = realloc(acc, ncap)
+                if Ptr.is_null(nacc) {
+                    err_msg = "AwsLcTls: out of memory"
+                    break
+                }
+                acc = nacc
+                cap = ncap
+            }
+            Ptr.memcpy(Ptr.add(acc, len), Ptr.from_i64(chunk.as_ptr()), clen)
+            len += clen
+        }
+        err_msg.is_empty()
+    } catch {
+        TlsError { message } => {
+            err_msg = message
+            false
+        }
+    }
+    awslc_tls_close_inner(hdl)
+    if !ok {
+        free(acc)
+        fail TlsError { message: err_msg }
+    }
+    let resp_b = awslc_ptr_to_bytes(acc, len)
+    free(acc)
+    match resp_b.to_utf8() {
+        .Ok(s) => s,
+        .Err(_) => { fail TlsError { message: "AwsLcTls: HTTP response body is not valid UTF-8" } }
+    }
+}
+
+// ============================================================================
+// Steward 2: AwsLcTls for Tls
+// ============================================================================
+
+pub steward AwsLcTls for Tls {
+    fn version() -> str fails { TlsError } {
+        entrust { Unsafe } {
+            let _ = awslc_require_ssl()
+            let clib = awslc_load_libcrypto()
+            let fn_ver = if Ptr.is_null(clib) { Ptr.null() } else { awslc_dlsym_raw(clib, Ptr.cstr("OpenSSL_version")) }
+            let ver = if Ptr.is_null(fn_ver) { "AWS-LC" } else { awslc_cstr_to_str(Ptr.ccall_p(fn_ver, "i", 0)) }
+            "AWS-LC TLS 1.3 (X25519MLKEM768:X25519, " + ver + ")"
+        }
+    }
+
+    fn connect(host: str, port: i64) -> i64 fails { TlsError } {
+        entrust { Unsafe } {
+            awslc_tls_connect_inner(host, port, "")
+        }
+    }
+
+    fn send(hdl: i64, data: Bytes) -> i64 fails { TlsError } {
+        entrust { Unsafe } {
+            awslc_tls_send_inner(hdl, data)
+        }
+    }
+
+    fn recv(hdl: i64, max_bytes: i64) -> Bytes fails { TlsError } {
+        entrust { Unsafe } {
+            awslc_tls_recv_inner(hdl, max_bytes)
+        }
+    }
+
+    fn close(hdl: i64) {
+        entrust { Unsafe } {
+            awslc_tls_close_inner(hdl)
+        }
+    }
+
+    fn connect_https_get(host: str, port: i64, path: str) -> str fails { TlsError } {
+        entrust { Unsafe } {
+            awslc_tls_https_get_inner(host, port, path, "")
+        }
+    }
+
+    fn connect_https_get_ca(host: str, port: i64, path: str, ca_pem_path: str) -> str fails { TlsError } {
+        entrust { Unsafe } {
+            awslc_tls_https_get_inner(host, port, path, ca_pem_path)
+        }
+    }
+}
+
+// ============================================================================
+// Built-In Package Tests (Verify Real Dispatch + Fail-Closed + Live AWS-LC)
+// ============================================================================
+
+test "AwsLcCrypto & AwsLcTls lexical DI dispatch, fail-closed guarantee, and live KATs when installed" {
+    let avail = awslc_available()
+    entrust { Host, AwsLcCrypto, AwsLcTls } {
+        if !avail {
+            // Prove dispatch genuinely entered AwsLcCrypto / AwsLcTls and NEVER fell back to pure-Stone!
+            let crypto_failed_closed = try {
+                let _ = Crypto.sha256("abc")
+                false
+            } catch {
+                CryptoError { message } => message.contains("AwsLcCrypto"),
+            }
+            assert crypto_failed_closed
+
+            let tls_failed_closed = try {
+                let _ = Tls.connect("example.com", 443)
+                false
+            } catch {
+                TlsError { message } => message.contains("AwsLcTls"),
+            }
+            assert tls_failed_closed
+
+            let unimpl_failed_closed = try {
+                let _ = Crypto.pq_sig_keygen()
+                false
+            } catch {
+                CryptoError { message } => message.contains("does not implement"),
+            }
+            assert unimpl_failed_closed
+
+            // Fail-closed AES-256-GCM encrypt & decrypt must NOT leak iv/ct/tag/in_comb (verified under LSan!)
+            let gcm_enc_fail = try {
+                let _ = Crypto.aes256_gcm_encrypt(
+                    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                    "cafebabefacedbaddecaf888",
+                    "aad",
+                    "plaintext"
+                )
+                false
+            } catch {
+                CryptoError { message } => message.contains("AwsLcCrypto"),
+            }
+            assert gcm_enc_fail
+
+            let gcm_dec_fail = try {
+                let _ = Crypto.aes256_gcm_decrypt(
+                    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                    "cafebabefacedbaddecaf888",
+                    "aad",
+                    "00112233:00112233445566778899aabbccddeeff"
+                )
+                false
+            } catch {
+                CryptoError { message } => message.contains("AwsLcCrypto"),
+            }
+            assert gcm_dec_fail
+
+            // Request-line injection rejected before TLS dial
+            let bad_req_line = try {
+                let _ = Tls.connect_https_get("example.com", 443, "/a HTTP/1.1\r\nX-Evil: 1")
+                false
+            } catch {
+                TlsError { message } => message.contains("invalid HTTP"),
+            }
+            assert bad_req_line
+        } else {
+            assert Crypto.provider_name().contains("AWS-LC")
+            assert Crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            assert Crypto.sha512("abc") == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+            assert Crypto.hmac_sha256("Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+            let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            let iv = "cafebabefacedbaddecaf888"
+            let sealed = Crypto.aes256_gcm_encrypt(key, iv, "aad", "AWS-LC zero-C steward!")
+            assert Crypto.aes256_gcm_decrypt(key, iv, "aad", sealed) == "AWS-LC zero-C steward!"
+            let ka = Crypto.x25519_keygen()
+            let kb = Crypto.x25519_keygen()
+            let pa = ka.split(":")
+            let pb = kb.split(":")
+            assert Crypto.ct_eq(Crypto.x25519_dh(pa[1], pb[0]), Crypto.x25519_dh(pb[1], pa[0]))
+            let kp = Crypto.mlkem768_keygen()
+            let kparts = kp.split(":")
+            let enc = Crypto.mlkem768_encaps(kparts[0])
+            let eparts = enc.split(":")
+            let dec = Crypto.mlkem768_decaps(kparts[1], eparts[0])
+            assert Crypto.ct_eq(eparts[1], dec)
+        }
+    }
+    // After exiting entrust { AwsLcCrypto }, default pure-Stone Crypto is restored immediately!
+    entrust { PqCrypto } {
+        assert Crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}

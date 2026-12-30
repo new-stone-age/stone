@@ -1,0 +1,825 @@
+/// Stone 0.2.0 — Swappable Zero-C Crypto/TLS Lexical Entrypoint DI Regression Suite
+///
+/// Verifies:
+/// 1. Named `use` imports of `pub steward` (`use openssl.{OpenSslCrypto, OpenSslTls}`, `use awslc.{AwsLcCrypto, AwsLcTls}`)
+/// 2. `MockCrypto(seed)`: deterministic identical random bytes/hex/keygen across runs, and immediate OS CSPRNG restoration on exit
+/// 3. Downstream libraries (`needs { Crypto }` / `needs { Tls }`) automatically execute via the entrusted steward
+/// 4. `OpenSslCrypto` (OpenSSL 3.5+ zero-C dlopen): SHA-256, SHA-512, HMAC-SHA256, HKDF-SHA256, AES-256-GCM, X25519 match pure-Stone & NIST KATs
+/// 5. Bidirectional ML-KEM-768 interop (`OpenSslCrypto` <-> pure-Stone)
+/// 6. Fail-closed semantics: unimplemented `Crypto.pq_sig_keygen()` under `OpenSslCrypto` throws `CryptoError` (never falls back to pure-Stone!)
+/// 7. `Parallel.*` worker thread propagation for user offices, custom `Crypto` stewards, `OpenSslCrypto`, and `MockCrypto`
+/// 8. Streaming `Tls.{connect,send,recv,close}` + `Tls.connect_https_get` via BOTH pure-Stone default `Tls` and `OpenSslTls`, plus strict hostname verification rejection
+/// 9. `AwsLcCrypto` & `AwsLcTls` fail-closed dispatch when AWS-LC isn't installed (never falls back to pure-Stone)
+/// 10. Unified Ecosystem DI across ALL 5 client packages (`pkg/jwt`, `pkg/http`, `pkg/grpc`, `pkg/pg`, `pkg/redis`) under `OpenSslCrypto`/`OpenSslTls` AND spy `CountingCrypto`/`CountingTls` (sequential + `Parallel.*`)!
+
+use openssl.{OpenSslCrypto, OpenSslTls}
+use awslc.{AwsLcCrypto, AwsLcTls}
+use jwt.{JwtClaims, JwtError, jwt_sign_raw_hs256, jwt_verify_hs256_at}
+use http.{HttpHeader, HttpError, HttpResponse, https_request, https_get}
+use grpc.{GrpcError, GrpcResponse, decode_rpc_request, encode_rpc_response, grpc_call_tls}
+use pg.{PG_PROTOCOL_V3, TX_IDLE, PgError, FrontendMsg, decode_startup_at, encode_auth_ok, encode_ready_for_query, pg_scram_sha256_proof, pg_connect_tls, pg_close_tls}
+use redis.{RedisError, RespKind, RespValue, decode_resp, redis_connect_tls, redis_exec_tls, redis_close_tls}
+
+// --- Downstream "library" functions knowing ONLY `needs { Crypto }` / `needs { Tls }` ---
+
+fn lib_hash_and_mac(msg: str) -> str needs { Crypto } {
+    Crypto.sha256(msg) + "|" + Crypto.hmac_sha256("Jefe", msg)
+}
+
+fn lib_provider() -> str needs { Crypto } {
+    Crypto.provider_name()
+}
+
+fn lib_streaming_https_get(host: str, port: i64, path: str) -> str needs { Tls } fails { TlsError } {
+    let h = Tls.connect(host, port)
+    let req = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\nUser-Agent: Stone-DI-Test/0.2\r\n\r\n"
+    let sent = Tls.send(h, Bytes.from_str(req))
+    assert sent == req.len().to_i64()
+    let mut out = ""
+    while true {
+        let chunk = Tls.recv(h, 4096)
+        if chunk.len().to_i64() == 0 { break }
+        out.push_str(chunk.to_utf8().unwrap_or(""))
+    }
+    Tls.close(h)
+    out
+}
+
+// --- Custom User Office & Custom Crypto Steward for Parallel Propagation Tests ---
+
+office DiTag {
+    fn tag_id() -> i64
+}
+
+steward DiTagAlpha for DiTag {
+    fn tag_id() -> i64 { 10 }
+}
+
+steward DiTagBeta for DiTag {
+    fn tag_id() -> i64 { 77 }
+}
+
+steward TaggingCrypto for Crypto {
+    fn provider_name() -> str { "TaggingCrypto-Custom-Steward" }
+    fn sha256(msg: str) -> str { "CUSTOM_SHA256:" + msg }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "MockCrypto(seed): deterministic bytes/hex/keygen & immediate OS CSPRNG restoration" {
+    let mut run1_hex = ""
+    let mut run1_b = Bytes.new()
+    let mut run1_x = ""
+    entrust { MockCrypto(42) } {
+        run1_hex = Crypto.random_hex(32)
+        run1_b = Crypto.random_bytes(16)
+        run1_x = Crypto.x25519_keygen()
+        let next_hex = Crypto.random_hex(32)
+        assert run1_hex.len().to_i64() == 64
+        assert run1_b.len().to_i64() == 16
+        assert !Crypto.ct_eq(run1_hex, next_hex)
+    }
+
+    let mut run2_hex = ""
+    let mut run2_b = Bytes.new()
+    let mut run2_x = ""
+    entrust { MockCrypto(42) } {
+        run2_hex = Crypto.random_hex(32)
+        run2_b = Crypto.random_bytes(16)
+        run2_x = Crypto.x25519_keygen()
+    }
+    assert run1_hex == run2_hex
+    assert run1_b == run2_b
+    assert run1_x == run2_x
+
+    // Different seed must produce different deterministic output
+    let mut run3_hex = ""
+    entrust { MockCrypto(99) } {
+        run3_hex = Crypto.random_hex(32)
+    }
+    assert run3_hex != run1_hex
+
+    // Unwind safety: MockCrypto must pop even if body throws
+    let caught = try {
+        entrust { MockCrypto(42) } {
+            let _ = Crypto.aes256_gcm_decrypt("00", "00", "", "bad")
+            false
+        }
+    } catch {
+        CryptoError { .. } => true,
+    }
+    assert caught
+
+    // Immediately after exiting MockCrypto, OS CSPRNG is restored (not equal to seed-42 stream!)
+    entrust { PqCrypto } {
+        let live1 = Crypto.random_hex(32)
+        let live2 = Crypto.random_hex(32)
+        assert live1 != run1_hex
+        assert live2 != run1_hex
+        assert live1 != live2
+    }
+}
+
+test "Lexical DI with OpenSslCrypto: NIST KATs, pure-Stone parity, nested swap, and fail-closed" {
+    let mut ps_sha256 = ""
+    let mut ps_sha512 = ""
+    let mut ps_hmac = ""
+    let mut ps_sha256_b = Bytes.new()
+    let mut ps_hmac_b = Bytes.new()
+    let mut ps_hkdf = Bytes.new()
+
+    let ikm = Bytes.zeros(22)
+    entrust { Unsafe } {
+        Ptr.memset(Ptr.from_i64(ikm.as_ptr()), 0x0b, 22)
+    }
+    let mut salt = Bytes.new()
+    let mut si: i64 = 0
+    while si < 13 { salt.push(si as u8); si += 1 }
+    let mut info = Bytes.new()
+    let mut fi: i64 = 0
+    while fi < 10 { info.push((0xf0 + fi) as u8); fi += 1 }
+
+    entrust { PqCrypto } {
+        assert lib_provider().contains("Stone-PQC")
+        ps_sha256 = Crypto.sha256("abc")
+        ps_sha512 = Crypto.sha512("abc")
+        ps_hmac = Crypto.hmac_sha256("Jefe", "what do ya want for nothing?")
+        ps_sha256_b = Crypto.sha256_bytes(Bytes.from_str("abc"))
+        ps_hmac_b = Crypto.hmac_sha256_bytes(Bytes.from_str("Jefe"), Bytes.from_str("what do ya want for nothing?"))
+        ps_hkdf = Crypto.hkdf_sha256(salt, ikm, info, 42)
+    }
+
+    entrust { Host, OpenSslCrypto } {
+        assert lib_provider().contains("OpenSSL")
+        assert Crypto.sha256("abc") == ps_sha256
+        assert Crypto.sha512("abc") == ps_sha512
+        assert Crypto.hmac_sha256("Jefe", "what do ya want for nothing?") == ps_hmac
+        assert lib_hash_and_mac("what do ya want for nothing?").contains("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        assert Crypto.sha256_bytes(Bytes.from_str("abc")) == ps_sha256_b
+        assert Crypto.hmac_sha256_bytes(Bytes.from_str("Jefe"), Bytes.from_str("what do ya want for nothing?")) == ps_hmac_b
+        assert Crypto.hkdf_sha256(salt, ikm, info, 42) == ps_hkdf
+
+        // Cross-provider AES-256-GCM interop (encrypt in OpenSSL, decrypt in pure-Stone & vice-versa)
+        let key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        let iv = "cafebabefacedbaddecaf888"
+        let sealed_ossl = Crypto.aes256_gcm_encrypt(key, iv, "hdr", "cross-provider-payload")
+        let mut opened_ps = ""
+        let mut sealed_ps = ""
+        entrust { PqCrypto } {
+            assert lib_provider().contains("Stone-PQC")
+            opened_ps = Crypto.aes256_gcm_decrypt(key, iv, "hdr", sealed_ossl)
+            sealed_ps = Crypto.aes256_gcm_encrypt(key, iv, "hdr", "from-pure-stone")
+        }
+        assert opened_ps == "cross-provider-payload"
+        // Restored back to OpenSslCrypto automatically!
+        assert lib_provider().contains("OpenSSL")
+        assert Crypto.aes256_gcm_decrypt(key, iv, "hdr", sealed_ps) == "from-pure-stone"
+
+        // Cross-provider X25519 interop (OpenSSL <-> pure-Stone)
+        let ka_ossl = Crypto.x25519_keygen()
+        let pa = ka_ossl.split(":")
+        let mut kb_ps = ""
+        let mut ss_ps = ""
+        entrust { PqCrypto } {
+            kb_ps = Crypto.x25519_keygen()
+            let pb = kb_ps.split(":")
+            ss_ps = Crypto.x25519_dh(pb[1], pa[0])
+        }
+        let pb2 = kb_ps.split(":")
+        let ss_ossl = Crypto.x25519_dh(pa[1], pb2[0])
+        assert Crypto.ct_eq(ss_ossl, ss_ps)
+
+        // Nested MockCrypto(42) inside OpenSslCrypto switches deterministically and restores OpenSslCrypto!
+        let mut m1 = ""
+        entrust { MockCrypto(42) } {
+            m1 = Crypto.random_hex(16)
+        }
+        let mut m2 = ""
+        entrust { MockCrypto(42) } {
+            m2 = Crypto.random_hex(16)
+        }
+        assert m1 == m2
+        assert lib_provider().contains("OpenSSL")
+
+        // Fail-closed check: unimplemented pq_sig_keygen MUST throw CryptoError, never silently fall back!
+        let rejected = try {
+            let _ = Crypto.pq_sig_keygen()
+            false
+        } catch {
+            CryptoError { message } => message.contains("OpenSslCrypto") && message.contains("does not implement"),
+        }
+        assert rejected
+    }
+}
+
+test "Bidirectional ML-KEM-768 interop: OpenSslCrypto <-> Pure-Stone" {
+    // Direction 1: KeyGen in OpenSslCrypto -> Encaps in Pure-Stone -> Decaps in OpenSslCrypto
+    let mut ossl_ek = ""
+    let mut ossl_dk = ""
+    entrust { OpenSslCrypto } {
+        let kp = Crypto.mlkem768_keygen()
+        let parts = kp.split(":")
+        ossl_ek = parts[0]
+        ossl_dk = parts[1]
+    }
+    assert ossl_ek.len().to_i64() == 1184 * 2
+    assert ossl_dk.len().to_i64() == 2400 * 2
+
+    let mut ps_ct = ""
+    let mut ps_ss = ""
+    entrust { PqCrypto } {
+        let enc = Crypto.mlkem768_encaps(ossl_ek)
+        let parts = enc.split(":")
+        ps_ct = parts[0]
+        ps_ss = parts[1]
+    }
+    assert ps_ct.len().to_i64() == 1088 * 2
+    assert ps_ss.len().to_i64() == 64
+
+    let mut ossl_ss = ""
+    entrust { OpenSslCrypto } {
+        ossl_ss = Crypto.mlkem768_decaps(ossl_dk, ps_ct)
+    }
+    assert ossl_ss == ps_ss
+
+    // Direction 2: KeyGen in Pure-Stone -> Encaps in OpenSslCrypto -> Decaps in Pure-Stone
+    let mut ps_ek = ""
+    let mut ps_dk = ""
+    entrust { PqCrypto } {
+        let kp = Crypto.mlkem768_keygen()
+        let parts = kp.split(":")
+        ps_ek = parts[0]
+        ps_dk = parts[1]
+    }
+
+    let mut ossl_ct = ""
+    let mut ossl_ss2 = ""
+    entrust { OpenSslCrypto } {
+        let enc = Crypto.mlkem768_encaps(ps_ek)
+        let parts = enc.split(":")
+        ossl_ct = parts[0]
+        ossl_ss2 = parts[1]
+    }
+
+    let mut ps_ss2 = ""
+    entrust { PqCrypto } {
+        ps_ss2 = Crypto.mlkem768_decaps(ps_dk, ossl_ct)
+    }
+    assert ps_ss2 == ossl_ss2
+}
+
+test "Parallel.* propagates active stewards (user offices, custom Crypto, OpenSslCrypto, MockCrypto) to ALL workers" {
+    // 1. User office + custom Crypto steward propagated across all Parallel.reduce_i64 workers
+    entrust { Host, Parallel, DiTagBeta, TaggingCrypto } {
+        let total = Parallel.reduce_i64(0, 64, |i: i64| -> i64 {
+            let t = DiTag.tag_id()
+            let h = Crypto.sha256("x")
+            if t == 77 && h == "CUSTOM_SHA256:x" { 1 } else { 0 }
+        })
+        assert total == 64
+    }
+
+    // 2. OpenSslCrypto propagated across Parallel.chunk_collect workers
+    entrust { Host, Parallel, OpenSslCrypto } {
+        let res = Parallel.chunk_collect(32, 8, |lo: i64, hi: i64| -> Vec<i64> {
+            let mut ok_cnt: i64 = 0
+            let mut i = lo
+            while i < hi {
+                if Crypto.provider_name().contains("OpenSSL")
+                    && Crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+                    ok_cnt += 1
+                }
+                i += 1
+            }
+            let mut out_v: Vec<i64> = Vec.new()
+            out_v.push(ok_cnt)
+            out_v
+        })
+        let mut sum: i64 = 0
+        let mut j: i64 = 0
+        while j < res.len().to_i64() {
+            sum += res[j]
+            j += 1
+        }
+        assert sum == 32
+    }
+
+    // 3. MockCrypto propagated across Parallel.reduce_i64 workers (deterministic, non-empty)
+    entrust { Host, Parallel, MockCrypto(12345) } {
+        let r1 = Parallel.reduce_i64(0, 16, |i: i64| -> i64 {
+            let b = Crypto.random_bytes(8)
+            if b.len().to_i64() == 8 { 1 } else { 0 }
+        })
+        assert r1 == 16
+    }
+}
+
+test "AwsLcCrypto & AwsLcTls dispatch via named import (fail-closed when not installed)" {
+    entrust { Host, AwsLcCrypto, AwsLcTls } {
+        let res = try {
+            Crypto.provider_name()
+        } catch {
+            CryptoError { message } => "FAIL_CLOSED:" + message,
+        }
+        assert res.contains("AWS-LC") || res.contains("FAIL_CLOSED:AwsLcCrypto")
+
+        let tls_res = try {
+            Tls.version()
+        } catch {
+            TlsError { message } => "FAIL_CLOSED:" + message,
+        }
+        assert tls_res.contains("AWS-LC") || tls_res.contains("FAIL_CLOSED:AwsLcTls")
+    }
+}
+
+test "Streaming Tls.{connect,send,recv,close} & bad-host rejection via BOTH Pure-Stone and OpenSslTls" {
+    // Skip external internet roundtrip only if STONE_OFFLINE=1 is explicitly set
+    let mut offline = false
+    entrust { LiveEnv } {
+        if Env.var("STONE_OFFLINE").unwrap_or("") == "1" {
+            offline = true
+        }
+    }
+    if offline { return }
+
+    // 1. Pure-Stone default Tls streaming client -> example.com:443
+    entrust { Host, PqTls } {
+        let resp = lib_streaming_https_get("example.com", 443, "/")
+        assert resp.starts_with("HTTP/1.1 200")
+        assert resp.contains("Example Domain")
+
+        // Also verify invalid handle fails cleanly
+        let bad_hdl = try {
+            let _ = Tls.recv(999999, 64)
+            false
+        } catch {
+            TlsError { .. } => true,
+        }
+        assert bad_hdl
+
+        // Peer/hostname verification MUST reject wrong hostname / untrusted cert
+        let bad_host_rejected = try {
+            let h = Tls.connect("wrong.host.badssl.com", 443)
+            Tls.close(h)
+            false
+        } catch {
+            TlsError { .. } => true,
+        }
+        assert bad_host_rejected
+    }
+
+    // 2. OpenSslTls steward streaming client -> example.com:443 (same downstream lib function!)
+    entrust { Host, OpenSslTls } {
+        assert Tls.version().contains("OpenSSL TLS 1.3")
+        let resp = lib_streaming_https_get("example.com", 443, "/")
+        assert resp.starts_with("HTTP/1.1 200")
+        assert resp.contains("Example Domain")
+
+        let direct_get = Tls.connect_https_get("example.com", 443, "/")
+        assert direct_get.starts_with("HTTP/1.1 200")
+        assert direct_get.contains("Example Domain")
+
+        // OpenSslTls hostname verification MUST reject wrong.host.badssl.com!
+        let bad_host_rejected = try {
+            let h = Tls.connect("wrong.host.badssl.com", 443)
+            Tls.close(h)
+            false
+        } catch {
+            TlsError { .. } => true,
+        }
+        assert bad_host_rejected
+    }
+}
+
+// ============================================================================
+// Unified Ecosystem DI: CountingCrypto + CountingTls Spy Stewards & Helpers
+// ============================================================================
+
+fn di_hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else { 0 }
+}
+
+fn di_hex_to_bytes(hex: str) -> Bytes {
+    let raw = hex.as_bytes()
+    let n = raw.len().to_i64() / 2
+    let mut out = Bytes.new()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let hi = di_hex_nibble(raw[i * 2].to_i64() & 0xFF)
+        let lo = di_hex_nibble(raw[i * 2 + 1].to_i64() & 0xFF)
+        out.push(((hi << 4) | lo).to_u8())
+        i += 1
+    }
+    out
+}
+
+fn spy_reset_all() {
+    entrust { Unsafe } {
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_crypto_sha256_b", 8), 0)
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_crypto_hmac_b", 8), 0)
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_crypto_ct_eq", 8), 0)
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_tls_connect", 8), 0)
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_tls_send", 8), 0)
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_tls_recv", 8), 0)
+        Ptr.atomic_store_i64(Ptr.global_slot("di_spy_tls_close", 8), 0)
+    }
+}
+
+fn spy_tls_slot_ptr(hdl: i64) -> ptr {
+    entrust { Unsafe } {
+        let base = Ptr.global_slot("di_spy_tls_slots", 8192) // 256 * 32 bytes
+        Ptr.add(base, (hdl - 1) * 32)
+    }
+}
+
+steward CountingCrypto for Crypto {
+    fn provider_name() -> str {
+        "CountingCrypto-Spy-Steward"
+    }
+
+    fn sha256_bytes(data: Bytes) -> Bytes {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_crypto_sha256_b", 8), 1)
+        }
+        let mut out = Bytes.new()
+        entrust { PqCrypto } {
+            out = Crypto.sha256_bytes(data)
+        }
+        out
+    }
+
+    fn hmac_sha256_bytes(key: Bytes, msg: Bytes) -> Bytes {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_crypto_hmac_b", 8), 1)
+        }
+        let mut out = Bytes.new()
+        entrust { PqCrypto } {
+            out = Crypto.hmac_sha256_bytes(key, msg)
+        }
+        out
+    }
+
+    fn ct_eq(a: str, b: str) -> bool {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_crypto_ct_eq", 8), 1)
+        }
+        let mut eq = false
+        entrust { PqCrypto } {
+            eq = Crypto.ct_eq(a, b)
+        }
+        eq
+    }
+}
+
+steward CountingTls for Tls {
+    fn version() -> str {
+        "CountingTls-Spy-Steward"
+    }
+
+    fn connect(host: str, port: i64) -> i64 fails { TlsError } {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_tls_connect", 8), 1)
+            let mode: i64 = if host == "http.spy.local" || port == 443 {
+                1
+            } else if host == "grpc.spy.local" || port == 50051 {
+                2
+            } else if host == "pg.spy.local" || port == 5432 {
+                3
+            } else if host == "redis.spy.local" || port == 6379 {
+                4
+            } else {
+                fail TlsError { message: "CountingTls: unknown spy host '" + host + "'" }
+            }
+            let base = Ptr.global_slot("di_spy_tls_slots", 8192)
+            let mut i: i64 = 0
+            while i < 256 {
+                let ent = Ptr.add(base, i * 32)
+                if Ptr.atomic_cas_i64(ent, 0, 1) {
+                    Ptr.write_i64(ent, 8, mode)
+                    Ptr.write_i64(ent, 16, 0)
+                    Ptr.write_i64(ent, 24, 0)
+                    return i + 1
+                }
+                i += 1
+            }
+            fail TlsError { message: "CountingTls: handle table exhausted" }
+        }
+    }
+
+    fn send(hdl: i64, data: Bytes) -> i64 fails { TlsError } {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_tls_send", 8), 1)
+            if hdl < 1 || hdl > 256 {
+                fail TlsError { message: "CountingTls: invalid handle in send" }
+            }
+            let ent = spy_tls_slot_ptr(hdl)
+            let mode = Ptr.read_i64(ent, 8)
+            if mode == 1 {
+                let s = data.to_utf8().unwrap_or("")
+                if !s.starts_with("GET ") || !s.contains("\r\n\r\n") {
+                    fail TlsError { message: "CountingTls: malformed HTTP request wire" }
+                }
+            } else if mode == 2 {
+                match decode_rpc_request(data.clone()) {
+                    .Ok(req) => {
+                        if req.frames.is_empty() {
+                            fail TlsError { message: "CountingTls: gRPC request missing frame" }
+                        }
+                    }
+                    .Err(e) => { fail TlsError { message: "CountingTls: bad gRPC wire: " + e } }
+                }
+            } else if mode == 3 {
+                let is_term = data.len().to_i64() == 5 && data[0].to_i64() == 88
+                if !is_term {
+                    let ok_st = match decode_startup_at(data.clone(), 0) {
+                        .Ok(dec) => match dec.msg {
+                            FrontendMsg.Startup(sm) => sm.protocol_version == PG_PROTOCOL_V3,
+                            _ => false,
+                        },
+                        .Err(_) => false,
+                    }
+                    if !ok_st {
+                        fail TlsError { message: "CountingTls: bad PG v3 startup wire" }
+                    }
+                }
+            } else if mode == 4 {
+                let dec = match decode_resp(data.clone()) {
+                    .Ok(d) => d,
+                    .Err(e) => { fail TlsError { message: "CountingTls: bad Redis RESP wire: " + e } }
+                }
+                let rnode = dec.doc.nodes[dec.root]
+                let op = if rnode.kind == RespKind.Array && !rnode.arr_items.is_empty() {
+                    dec.doc.nodes[rnode.arr_items[0]].str_val.to_upper()
+                } else {
+                    ""
+                }
+                let cid: i64 = if op == "PING" { 1 } else if op == "GET" { 2 } else if op == "SET" { 3 } else { 4 }
+                Ptr.write_i64(ent, 24, cid)
+            }
+            data.len().to_i64()
+        }
+    }
+
+    fn recv(hdl: i64, max_bytes: i64) -> Bytes fails { TlsError } {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_tls_recv", 8), 1)
+            if hdl < 1 || hdl > 256 {
+                fail TlsError { message: "CountingTls: invalid handle in recv" }
+            }
+            let ent = spy_tls_slot_ptr(hdl)
+            let mode = Ptr.read_i64(ent, 8)
+            let step = Ptr.read_i64(ent, 16)
+            Ptr.write_i64(ent, 16, step + 1)
+
+            if mode == 1 {
+                if step == 0 {
+                    return Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Steward: CountingTls\r\nContent-Length: 19\r\nConnection: close\r\n\r\nHello from Spy TLS!")
+                }
+                return Bytes.new()
+            }
+            if mode == 2 {
+                if step == 0 {
+                    return encode_rpc_response(GrpcResponse.ok_unary(Bytes.from_str("grpc-tls-ok")))
+                }
+                return Bytes.new()
+            }
+            if mode == 3 {
+                if step == 0 {
+                    let mut out = encode_auth_ok()
+                    out.extend(encode_ready_for_query(TX_IDLE))
+                    return out
+                }
+                return Bytes.new()
+            }
+            if mode == 4 {
+                let cid = Ptr.read_i64(ent, 24)
+                if cid == 1 { return Bytes.from_str("+PONG\r\n") }
+                if cid == 2 { return Bytes.from_str("$8\r\nstone-di\r\n") }
+                if cid == 3 { return Bytes.from_str("+OK\r\n") }
+                return Bytes.from_str("-ERR unknown\r\n")
+            }
+            Bytes.new()
+        }
+    }
+
+    fn close(hdl: i64) {
+        entrust { Unsafe } {
+            let _ = Ptr.atomic_add_i64(Ptr.global_slot("di_spy_tls_close", 8), 1)
+            if hdl >= 1 && hdl <= 256 {
+                let ent = spy_tls_slot_ptr(hdl)
+                Ptr.write_i64(ent, 8, 0)
+                Ptr.write_i64(ent, 16, 0)
+                Ptr.write_i64(ent, 24, 0)
+                Ptr.atomic_store_i64(ent, 0)
+            }
+        }
+    }
+}
+
+// --- Provider-Agnostic Application Code (ZERO provider params — pure `needs { Crypto, Tls }`) ---
+
+fn app_jwt_and_pg_scram_rfc_vectors() -> bool needs { Crypto } fails { CryptoError } {
+    // 1. pkg/jwt HS256 official jwt.io RFC 7519 vector
+    let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let pay = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
+    let sec = "your-256-bit-secret"
+    let tok = jwt_sign_raw_hs256(hdr, pay, sec)
+    if tok != "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" {
+        return false
+    }
+    let jwt_ok = match jwt_verify_hs256_at(tok, sec, 1516239100) {
+        .Ok(c) => c.sub == "1234567890" && c.iat == 1516239022,
+        .Err(_) => false,
+    }
+    if !jwt_ok { return false }
+
+    // 2. pkg/pg SCRAM-SHA-256 official RFC 7677 Section 3 vector (4096 PBKDF2 iterations)
+    let salt = di_hex_to_bytes("5b6d99689d12358eeca04b141236fa81")
+    let auth_msg = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+    let expected_proof = di_hex_to_bytes("747cdb65aa56224e2352137e52d7bdcad6a0f738df30782caa69a2cfb0277554")
+    let proof = pg_scram_sha256_proof("pencil", salt, 4096, auth_msg)
+    proof == expected_proof
+}
+
+fn app_run_all_five_packages_di(scram_iters: i64) -> bool
+    needs { Crypto, Tls }
+    fails { CryptoError, HttpError, GrpcError, PgError, RedisError, TlsError }
+{
+    // 1. pkg/jwt sign + verify (uses Crypto.hmac_sha256_bytes x2 + Crypto.ct_eq x1)
+    let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}"
+    let pay = "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}"
+    let tok = jwt_sign_raw_hs256(hdr, pay, "your-256-bit-secret")
+    let jwt_ok = match jwt_verify_hs256_at(tok, "your-256-bit-secret", 1516239100) {
+        .Ok(c) => c.sub == "1234567890",
+        .Err(_) => false,
+    }
+    if !jwt_ok { return false }
+
+    // 2. pkg/pg SCRAM-SHA-256 (uses Crypto.hmac_sha256_bytes x(scram_iters+2) + Crypto.sha256_bytes x1)
+    let salt = di_hex_to_bytes("5b6d99689d12358eeca04b141236fa81")
+    let auth_msg = "n=user,r=rOprNGfwEbeRWgbNEkqO,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+    let proof = pg_scram_sha256_proof("pencil", salt, scram_iters, auth_msg)
+    if proof.len().to_i64() != 32 { return false }
+    if scram_iters == 4096 {
+        let expected_proof = di_hex_to_bytes("747cdb65aa56224e2352137e52d7bdcad6a0f738df30782caa69a2cfb0277554")
+        if proof != expected_proof { return false }
+    }
+
+    // 3. pkg/http https_get over Tls
+    let hresp = https_get("http.spy.local", 443, "/status")
+    if hresp.status != 200 || hresp.body != "Hello from Spy TLS!" { return false }
+    if hresp.header("x-steward") != .Some("CountingTls") { return false }
+
+    // 4. pkg/grpc grpc_call_tls over Tls
+    let gresp = grpc_call_tls("grpc.spy.local", 50051, "stone.echo.Echo", "Ping", Bytes.from_str("hi"))
+    if gresp != Bytes.from_str("grpc-tls-ok") { return false }
+
+    // 5. pkg/pg pg_connect_tls + pg_close_tls over Tls
+    let pgh = pg_connect_tls("pg.spy.local", 5432, "postgres", "stone_db")
+    if pgh <= 0 { return false }
+    pg_close_tls(pgh)
+
+    // 6. pkg/redis redis_connect_tls + redis_exec_tls (PING + GET) + redis_close_tls over Tls
+    let rdh = redis_connect_tls("redis.spy.local", 6379)
+    if rdh <= 0 { return false }
+    let mut ping_args: Vec<str> = Vec.new()
+    ping_args.push("PING")
+    let r1 = redis_exec_tls(rdh, ping_args)
+    let mut get_args: Vec<str> = Vec.new()
+    get_args.push("GET")
+    get_args.push("key")
+    let r2 = redis_exec_tls(rdh, get_args)
+    redis_close_tls(rdh)
+    r1 == RespValue.Simple("PONG") && r2 == RespValue.Bulk("stone-di")
+}
+
+test "Unified Ecosystem DI under OpenSslCrypto + OpenSslTls: jwt, pg SCRAM, live https_get, grpc/pg/redis TLS routing" {
+    let mut offline = false
+    entrust { LiveEnv } {
+        if Env.var("STONE_OFFLINE").unwrap_or("") == "1" {
+            offline = true
+        }
+    }
+
+    entrust { Host, OpenSslCrypto, OpenSslTls } {
+        // 1. pkg/jwt RFC 7519 + pkg/pg RFC 7677 SCRAM-SHA-256 via OpenSslCrypto
+        assert Crypto.provider_name().contains("OpenSSL")
+        assert app_jwt_and_pg_scram_rfc_vectors()
+
+        // 2. pkg/http live https_get("example.com", 443, "/") via OpenSslTls (HTTP 200!)
+        if !offline {
+            let resp = https_get("example.com", 443, "/")
+            assert resp.status == 200
+            assert resp.body.contains("Example Domain")
+        }
+
+        // 3. Verify pkg/grpc, pkg/pg, and pkg/redis TLS calls route directly through OpenSslTls
+        //    (loopback port 1 fails fast with ECONNREFUSED; error message proves OpenSslTls dispatch)
+        let grpc_via_ossl = try {
+            let _ = grpc_call_tls("127.0.0.1", 1, "stone.echo.Echo", "Ping", Bytes.from_str("hi"))
+            false
+        } catch {
+            TlsError { message } => message.contains("OpenSslTls"),
+            GrpcError { .. } => false,
+        }
+        assert grpc_via_ossl
+
+        let pg_via_ossl = try {
+            let h = pg_connect_tls("127.0.0.1", 1, "postgres", "stone_db")
+            pg_close_tls(h)
+            false
+        } catch {
+            TlsError { message } => message.contains("OpenSslTls"),
+            PgError { .. } => false,
+        }
+        assert pg_via_ossl
+
+        let redis_via_ossl = try {
+            let h = redis_connect_tls("127.0.0.1", 1)
+            redis_close_tls(h)
+            false
+        } catch {
+            TlsError { message } => message.contains("OpenSslTls"),
+        }
+        assert redis_via_ossl
+    }
+}
+
+test "Unified Ecosystem DI under CountingCrypto + CountingTls (sequential + Parallel.* zero-change swap)" {
+    // Part A: Sequential single entrypoint swap across ALL 5 packages
+    spy_reset_all()
+    entrust { Host, CountingCrypto, CountingTls } {
+        assert Crypto.provider_name() == "CountingCrypto-Spy-Steward"
+        assert Tls.version() == "CountingTls-Spy-Steward"
+        assert app_run_all_five_packages_di(4096)
+    }
+
+    // Verify exact spy counts:
+    // Crypto: hmac_sha256_bytes = 1 (jwt sign) + 1 (jwt verify) + 4096 (PBKDF2) + 1 (ClientKey) + 1 (ClientSig) = 4100
+    //         sha256_bytes = 1 (StoredKey), ct_eq = 1 (jwt verify)
+    // Tls:    connect = 4 (http, grpc, pg, redis)
+    //         send    = 6 (http GET, grpc req, pg startup, pg terminate, redis PING, redis GET)
+    //         recv    = 6 (http 200 + EOF = 2, grpc resp + EOF = 2, redis PONG = 1, redis GET = 1)
+    //         close   = 4 (http, grpc, pg, redis)
+    entrust { Unsafe } {
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_crypto_hmac_b", 8)) == 4100
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_crypto_sha256_b", 8)) == 1
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_crypto_ct_eq", 8)) == 1
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_connect", 8)) == 4
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_send", 8)) == 6
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_recv", 8)) == 6
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_close", 8)) == 4
+    }
+
+    // Verify RFC 7677 SCRAM-SHA-256 minimum iteration guard (< 4096 rejected cleanly)
+    entrust { Host, CountingCrypto, CountingTls } {
+        let low_iter_ok = try {
+            app_run_all_five_packages_di(4)
+        } catch {
+            CryptoError { .. } => false,
+            HttpError { .. } => false,
+            GrpcError { .. } => false,
+            PgError { .. } => false,
+            RedisError { .. } => false,
+            TlsError { .. } => false,
+        }
+        assert !low_iter_ok
+    }
+
+    // Part B: Identical zero-change application code inside Parallel.reduce_i64 across worker threads!
+    spy_reset_all()
+    entrust { Host, Parallel, CountingCrypto, CountingTls } {
+        let passed = Parallel.reduce_i64(0, 16, |i: i64| -> i64 {
+            let ok = try {
+                app_run_all_five_packages_di(4096)
+            } catch {
+                CryptoError { .. } => false,
+                HttpError { .. } => false,
+                GrpcError { .. } => false,
+                PgError { .. } => false,
+                RedisError { .. } => false,
+                TlsError { .. } => false,
+            }
+            if ok { 1 } else { 0 }
+        })
+        assert passed == 16
+    }
+
+    // 16 parallel tasks * per-task counts:
+    // hmac_sha256_bytes = 16 * (2 + 4096 + 2) = 65600, sha256_bytes = 16, ct_eq = 16
+    // tls_connect = 64, tls_send = 96, tls_recv = 96, tls_close = 64
+    entrust { Unsafe } {
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_crypto_hmac_b", 8)) == 65600
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_crypto_sha256_b", 8)) == 16
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_crypto_ct_eq", 8)) == 16
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_connect", 8)) == 64
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_send", 8)) == 96
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_recv", 8)) == 96
+        assert Ptr.atomic_load_i64(Ptr.global_slot("di_spy_tls_close", 8)) == 64
+    }
+}

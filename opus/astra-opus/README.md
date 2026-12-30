@@ -64,10 +64,10 @@ Run all commands from the Stone repository root. The commands use the repository
 set -e
 mkdir -p /tmp/astra_opus_work
 export TMPDIR=/tmp/astra_opus_work
-./target/release/stone check --prove opus/astra-opus/main.stone
-./target/release/stone verify opus/astra-opus/main.stone
-./target/release/stone test opus/astra-opus/main.stone
-./target/release/stone build --release opus/astra-opus/main.stone -o /tmp/astra_opus
+./bootstrap/bin/stone check --prove opus/astra-opus/main.stone
+./bootstrap/bin/stone verify opus/astra-opus/main.stone
+./bootstrap/bin/stone test opus/astra-opus/main.stone
+./bootstrap/bin/stone build --release opus/astra-opus/main.stone -o /tmp/astra_opus
 ldd /tmp/astra_opus
 STONE_MEM_STATS=1 /tmp/astra_opus
 ```
@@ -83,9 +83,9 @@ The default run makes a 1,344 × 756 proof at `/tmp/astra_opus_sample.ppm`, then
 The next block recompiles the kernel and refreshes the inline copy. Run the build block above first to set up the temporary directory. It also checks HTML nesting, validates the module interface and checks all detector readings against the native CSV.
 
 ```sh
-./target/release/stone check --prove opus/astra-opus/wasm_kernel.stone
-./target/release/stone test opus/astra-opus/wasm_kernel.stone
-./target/release/stone build --emit wasm opus/astra-opus/wasm_kernel.stone -o opus/astra-opus/web/first_light.wasm
+./bootstrap/bin/stone check --prove opus/astra-opus/wasm_kernel.stone
+./bootstrap/bin/stone test opus/astra-opus/wasm_kernel.stone
+./bootstrap/bin/stone build --emit wasm opus/astra-opus/wasm_kernel.stone -o opus/astra-opus/web/first_light.wasm
 mv -f opus/astra-opus/web/first_light.ll /tmp/astra_opus_work/first_light.ll
 python3 - <<'PY'
 from base64 import b64encode

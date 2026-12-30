@@ -4,7 +4,7 @@
 
 *Welcome to the New Stone Age. Systems software built to last. Written 100% in Stone with zero `.rs`, zero `.c`, and zero `.h` files in its compiler, runtime, and bootstrap, Stone 0.2.0 compiles both itself and its 14-module freestanding runtime to a double 3-way bit-for-bit LLVM 23 IR fixed point, takes #1 overall on the One Billion Row Challenge (`1.01 s` median), drives raw AES-256-GCM at `2,695.44 MiB/s` encrypt / `3,246.39 MiB/s` decrypt, and opens, checks, and renders a 100,000-track KiCad PCB in a pure-Stone OpenGL 3.3 desktop GUI in `325.5 ms`.*
 
-**December 2026** — ModularDevLabs today released **Stone 0.2.0**, an MIT-licensed systems programming language whose compiler (`compiler-stone/`, 6 Stone modules) and freestanding runtime (`runtime/`, 14 Stone modules) are written 100% in Stone. The compiler, runtime, and bootstrap contain `0` `.rs`, `0` `.c`, and `0` `.h` files. Available at `https://github.com/ModularDevLabs/stone`, Stone 0.2.0 combines compile-time ownership without lifetime annotations, resumable algebraic effect handlers, capability stewardship, first-class `extern "C"` FFI, static contract proofs, deterministic RC-1 memory management, and 100% pure-Stone hardware-accelerated post-quantum cryptography.
+**December 2026** — ModularDevLabs today released **Stone 0.2.0**, an MIT-licensed systems programming language whose compiler (`compiler-stone/`, 6 Stone modules) and freestanding runtime (`runtime/`, 14 Stone modules) are written 100% in Stone. The compiler, runtime, and bootstrap contain `0` `.rs`, `0` `.c`, and `0` `.h` files. Available at `https://github.com/new-stone-age/stone`, Stone 0.2.0 combines compile-time ownership without lifetime annotations, resumable algebraic effect handlers, capability stewardship, first-class `extern "C"` FFI, static contract proofs, deterministic RC-1 memory management, and 100% pure-Stone hardware-accelerated post-quantum cryptography.
 
 ### 100% Pure Self-Hosted Compiler + Freestanding Pure-Stone Runtime (Zero Rust, Zero C/H)
 
@@ -67,7 +67,7 @@ Without linking OpenSSL or `libzstd` — and with zero C files — Stone's pure-
 - **Release:** Stone 0.2.0 (*Systems software built to last. Carved in Stone.*)
 - **Organization:** ModularDevLabs
 - **License:** MIT (`LICENSE`)
-- **Repository:** `https://github.com/ModularDevLabs/stone`
+- **Repository:** `https://github.com/new-stone-age/stone`
 - **Compiler & Freestanding Runtime:** 100% pure Stone (`compiler-stone/` 6 modules + `runtime/` 14 freestanding modules; `0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `5.7 MB` stripped compiler, `7.9×` smaller than `blood 0.0.20` at `45.0 MB`)
 - **Double 3-Way LLVM 23 Fixed Point (`0 B` diff):**
   - Compiler (`bootstrap/stonec_seed.ll.gz`, `2.1 MB` gz, `20,332,893 B` raw, `861` fns): `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`
@@ -83,7 +83,7 @@ Without linking OpenSSL or `libzstd` — and with zero C files — Stone's pure-
 ## Verification Commands
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone && cd stone
+git clone https://github.com/new-stone-age/stone && cd stone
 
 # 1. Double 3-way pure LLVM 23 IR fixed-point bootstrap (0 Rust, 0 C/H runtime)
 sh bootstrap/build-standalone.sh
@@ -102,8 +102,8 @@ env -i ./bootstrap/bin/stone emit-arm64-macho compiler-stone/examples/native_hel
 
 ## About ModularDevLabs
 
-ModularDevLabs builds open-source systems languages, compilers, and low-dependency developer tools. Stone 0.2.0 is available under the MIT License at `https://github.com/ModularDevLabs/stone`.
+ModularDevLabs builds open-source systems languages, compilers, and low-dependency developer tools. Stone 0.2.0 is available under the MIT License at `https://github.com/new-stone-age/stone`.
 
 ### Media Contact
 
-ModularDevLabs Press Desk — `https://github.com/ModularDevLabs/stone` (open an issue or discussion tagged `press`).
+ModularDevLabs Press Desk — `https://github.com/new-stone-age/stone` (open an issue or discussion tagged `press`).

@@ -1,0 +1,2076 @@
+/// Stone Compiler Direct LLVM 23 IR WebAssembly (`wasm32`) Code Generator (`compiler-stone/codegen_wasm.stone`)
+///
+/// Section 8: Direct LLVM 23 IR generator targeting `wasm32-unknown-unknown` with
+/// opaque `ptr`, `"wasm-export-name"` exports, and Demonstratio div-zero elision.
+
+use ast
+use parser
+use typeck
+
+// ============================================================================
+// Section 8: Direct LLVM 23 IR & WebAssembly (`wasm32`) Code Generator
+// ============================================================================
+
+@sanctuary
+pub fn lt_ir_name(ty: i64) -> str {
+    if ty == LT_VOID { return "void" }
+    if ty == LT_I1 { return "i1" }
+    if ty == LT_I64 { return "i64" }
+    if ty == LT_F64 { return "double" }
+    if ty == LT_PTR { return "ptr" }
+    "i64"
+}
+
+@sanctuary
+pub fn lt_default_lit(ty: i64) -> str {
+    if ty == LT_VOID { return "" }
+    if ty == LT_I1 { return "false" }
+    if ty == LT_I64 { return "0" }
+    if ty == LT_F64 { return "0.0" }
+    if ty == LT_PTR { return "null" }
+    "0"
+}
+
+@sanctuary
+pub fn stone_ty_to_llvm(ty_name: str, enum_names: Vec<str>) -> i64 {
+    if ty_name.is_empty() || ty_name == "()" || ty_name == "Unit" {
+        return LT_VOID
+    }
+    if ty_name == "bool" {
+        return LT_I1
+    }
+    if ty_name == "f32" || ty_name == "f64" {
+        return LT_F64
+    }
+    if ty_name == "u8" || ty_name == "u16" || ty_name == "u32" || ty_name == "u64" || ty_name == "usize" {
+        return LT_U64
+    }
+    if ty_name == "i8" || ty_name == "i16" || ty_name == "i32" || ty_name == "i64" ||
+       ty_name == "isize" || ty_name == "char" {
+        return LT_I64
+    }
+    if vec_contains_str(enum_names, ty_name) {
+        return LT_I64
+    }
+    LT_PTR
+}
+
+@sanctuary
+pub fn llvm_val(reg: str, ty: i64) -> LlvmVal {
+    LlvmVal { reg: reg.clone(), ty: ty, hint: "" }
+}
+
+@sanctuary
+pub fn llvm_val_h(reg: str, ty: i64, hint: str) -> LlvmVal {
+    LlvmVal { reg: reg.clone(), ty: ty, hint: hint.clone() }
+}
+
+pub fn llvm_mask_narrow(mut g: LlvmGen, reg: str, ty_name: str) -> str {
+    let t = norm_type(ty_name)
+    if t == "u8" {
+        let m = llvm_fresh_reg(mut g, "msk.u8")
+        llvm_line(mut g, m + " = and i64 " + reg + ", 255")
+        return m
+    }
+    if t == "u16" {
+        let m = llvm_fresh_reg(mut g, "msk.u16")
+        llvm_line(mut g, m + " = and i64 " + reg + ", 65535")
+        return m
+    }
+    if t == "u32" {
+        let m = llvm_fresh_reg(mut g, "msk.u32")
+        llvm_line(mut g, m + " = and i64 " + reg + ", 4294967295")
+        return m
+    }
+    if t == "i8" {
+        let s1 = llvm_fresh_reg(mut g, "msk.i8s")
+        let s2 = llvm_fresh_reg(mut g, "msk.i8")
+        llvm_line(mut g, s1 + " = shl i64 " + reg + ", 56")
+        llvm_line(mut g, s2 + " = ashr i64 " + s1 + ", 56")
+        return s2
+    }
+    if t == "i16" {
+        let s1 = llvm_fresh_reg(mut g, "msk.i16s")
+        let s2 = llvm_fresh_reg(mut g, "msk.i16")
+        llvm_line(mut g, s1 + " = shl i64 " + reg + ", 48")
+        llvm_line(mut g, s2 + " = ashr i64 " + s1 + ", 48")
+        return s2
+    }
+    if t == "i32" {
+        let s1 = llvm_fresh_reg(mut g, "msk.i32s")
+        let s2 = llvm_fresh_reg(mut g, "msk.i32")
+        llvm_line(mut g, s1 + " = shl i64 " + reg + ", 32")
+        llvm_line(mut g, s2 + " = ashr i64 " + s1 + ", 32")
+        return s2
+    }
+    reg.clone()
+}
+
+pub fn llvm_fresh_reg(mut g: LlvmGen, prefix: str) -> str {
+    let id = g.reg_id
+    g.reg_id += 1
+    "%" + prefix + "." + id.to_str()
+}
+
+pub fn llvm_fresh_lbl(mut g: LlvmGen, prefix: str) -> str {
+    let id = g.lbl_id
+    g.lbl_id += 1
+    prefix + "." + id.to_str()
+}
+
+pub fn llvm_alloc_local(mut g: LlvmGen, hint: str, ty: i64) -> str {
+    let reg = llvm_fresh_reg(mut g, "addr." + hint)
+    g.allocas.push_str("  " + reg + " = alloca " + lt_ir_name(ty) + "\n")
+    reg
+}
+
+pub fn llvm_line(mut g: LlvmGen, line: str) {
+    g.body.push_str("  " + line + "\n")
+}
+
+pub fn llvm_emit_label(mut g: LlvmGen, lbl: str) {
+    g.body.push_str(lbl + ":\n")
+    g.terminated = false
+}
+
+pub fn llvm_emit_trap(mut g: LlvmGen) {
+    g.uses_trap = true
+    llvm_line(mut g, "call void @llvm.trap()")
+    llvm_line(mut g, "unreachable")
+    g.terminated = true
+}
+
+pub fn llvm_fail(mut g: LlvmGen, msg: str) {
+    g.ok = false
+    if g.error.is_empty() {
+        g.error = msg.clone()
+    }
+    g.terminated = true
+}
+
+pub fn llvm_push_scope(mut g: LlvmGen) {
+    g.scope_marks.push(g.local_name.len().to_i64())
+}
+
+pub fn llvm_pop_scope(mut g: LlvmGen) {
+    let mlen = g.scope_marks.len().to_i64()
+    if mlen == 0 {
+        return
+    }
+    let target = g.scope_marks[mlen - 1]
+    let _ = g.scope_marks.pop()
+    while g.local_name.len().to_i64() > target {
+        let _ = g.local_name.pop()
+        let _ = g.local_ptr.pop()
+        let _ = g.local_ty.pop()
+        let _ = g.local_hint.pop()
+    }
+}
+
+pub fn llvm_insert_local_h(mut g: LlvmGen, name: str, ptr_reg: str, ty: i64, hint: str) {
+    g.local_name.push(name)
+    g.local_ptr.push(ptr_reg)
+    g.local_ty.push(ty)
+    g.local_hint.push(norm_type(hint))
+}
+
+pub fn llvm_insert_local(mut g: LlvmGen, name: str, ptr_reg: str, ty: i64) {
+    llvm_insert_local_h(mut g, name, ptr_reg, ty, if ty == LT_U64 { "u64" } else if ty == LT_F64 { "f64" } else if ty == LT_I1 { "bool" } else { "i64" })
+}
+
+@sanctuary
+pub fn llvm_lookup_local_idx(g: LlvmGen, name: str) -> i64 {
+    let mut i = g.local_name.len().to_i64() - 1
+    while i >= 0 {
+        if g.local_name[i] == name {
+            return i
+        }
+        i -= 1
+    }
+    -1
+}
+
+pub fn llvm_coerce(mut g: LlvmGen, v: LlvmVal, to_ty: i64) -> str {
+    if v.ty == to_ty {
+        return v.reg.clone()
+    }
+    if to_ty == LT_VOID {
+        return ""
+    }
+    if v.ty == LT_VOID {
+        return lt_default_lit(to_ty)
+    }
+    if (v.ty == LT_I64 && to_ty == LT_U64) || (v.ty == LT_U64 && to_ty == LT_I64) {
+        return v.reg.clone()
+    }
+    if v.ty == LT_I64 && to_ty == LT_F64 {
+        let r = llvm_fresh_reg(mut g, "sitofp")
+        llvm_line(mut g, r + " = sitofp i64 " + v.reg + " to double")
+        return r
+    }
+    if v.ty == LT_U64 && to_ty == LT_F64 {
+        let r = llvm_fresh_reg(mut g, "uitofp")
+        llvm_line(mut g, r + " = uitofp i64 " + v.reg + " to double")
+        return r
+    }
+    if v.ty == LT_F64 && to_ty == LT_I64 {
+        let r = llvm_fresh_reg(mut g, "fptosi")
+        llvm_line(mut g, r + " = fptosi double " + v.reg + " to i64")
+        return r
+    }
+    if v.ty == LT_F64 && to_ty == LT_U64 {
+        let r = llvm_fresh_reg(mut g, "fptoui")
+        llvm_line(mut g, r + " = fptoui double " + v.reg + " to i64")
+        return r
+    }
+    if v.ty == LT_I1 && (to_ty == LT_I64 || to_ty == LT_U64) {
+        let r = llvm_fresh_reg(mut g, "zext")
+        llvm_line(mut g, r + " = zext i1 " + v.reg + " to i64")
+        return r
+    }
+    if (v.ty == LT_I64 || v.ty == LT_U64) && to_ty == LT_I1 {
+        let r = llvm_fresh_reg(mut g, "tobool")
+        llvm_line(mut g, r + " = icmp ne i64 " + v.reg + ", 0")
+        return r
+    }
+    if v.ty == LT_F64 && to_ty == LT_I1 {
+        let r = llvm_fresh_reg(mut g, "ftobool")
+        llvm_line(mut g, r + " = fcmp une double " + v.reg + ", 0.0")
+        return r
+    }
+    if v.ty == LT_I1 && to_ty == LT_F64 {
+        let r1 = llvm_fresh_reg(mut g, "zext")
+        llvm_line(mut g, r1 + " = zext i1 " + v.reg + " to i64")
+        let r2 = llvm_fresh_reg(mut g, "sitofp")
+        llvm_line(mut g, r2 + " = sitofp i64 " + r1 + " to double")
+        return r2
+    }
+    llvm_fail(mut g, "unsupported type coercion from " + lt_ir_name(v.ty) + " to " + lt_ir_name(to_ty) + " in stonec LLVM IR backend")
+    lt_default_lit(to_ty)
+}
+
+@sanctuary
+pub fn llvm_infer_expr_ty_scoped(g: LlvmGen, expr_id: i64, extra_names: Vec<str>, extra_tys: Vec<i64>) -> i64 {
+    if expr_id < 0 {
+        return LT_VOID
+    }
+    let e = g.prog.exprs[expr_id]
+    if e.kind == EK_INT {
+        if !e.fval.is_empty() && stone_ty_to_llvm(e.fval, g.enum_names) == LT_U64 {
+            return LT_U64
+        }
+        return LT_I64
+    }
+    if e.kind == EK_CHAR { return LT_I64 }
+    if e.kind == EK_FLOAT { return LT_F64 }
+    if e.kind == EK_BOOL { return LT_I1 }
+    if e.kind == EK_UNIT { return LT_VOID }
+    if e.kind == EK_IDENT {
+        let mut ei = extra_names.len().to_i64() - 1
+        while ei >= 0 invariant { ei >= -1 } {
+            if extra_names[ei] == e.sval {
+                return extra_tys[ei]
+            }
+            ei -= 1
+        }
+        let lidx = llvm_lookup_local_idx(g, e.sval)
+        if lidx >= 0 { return g.local_ty[lidx] }
+        let cidx = vec_index_of_str(g.const_names, e.sval)
+        if cidx >= 0 { return g.const_tys[cidx] }
+        if vec_contains_str(g.bare_var_names, e.sval) { return LT_I64 }
+        return LT_I64
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY {
+        return llvm_infer_expr_ty_scoped(g, e.left, extra_names, extra_tys)
+    }
+    if e.kind == EK_UNARY {
+        if e.sval == "!" { return LT_I1 }
+        return llvm_infer_expr_ty_scoped(g, e.left, extra_names, extra_tys)
+    }
+    if e.kind == EK_CAST {
+        return stone_ty_to_llvm(e.sval, g.enum_names)
+    }
+    if e.kind == EK_BINARY {
+        if e.sval == "&&" || e.sval == "||" || e.sval == "=>" || e.sval == "==" || e.sval == "!=" ||
+           e.sval == "<" || e.sval == "<=" || e.sval == ">" || e.sval == ">=" {
+            return LT_I1
+        }
+        let lt = llvm_infer_expr_ty_scoped(g, e.left, extra_names, extra_tys)
+        let rt = llvm_infer_expr_ty_scoped(g, e.right, extra_names, extra_tys)
+        if lt == LT_F64 || rt == LT_F64 { return LT_F64 }
+        if e.sval == "<<" || e.sval == ">>" { return lt }
+        if lt == LT_U64 || rt == LT_U64 { return LT_U64 }
+        return LT_I64
+    }
+    if e.kind == EK_CALL {
+        let callee = g.prog.exprs[e.left]
+        let fidx = vec_index_of_str(g.fn_names, callee.sval)
+        if fidx >= 0 { return g.fn_ret_tys[fidx] }
+        return LT_I64
+    }
+    if e.kind == EK_METHOD {
+        let recv = g.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && vec_contains_str(g.mod_names, recv.sval) {
+            let fidx = vec_index_of_str(g.fn_names, e.sval)
+            if fidx >= 0 { return g.fn_ret_tys[fidx] }
+        }
+        if e.sval == "to_u64" || e.sval == "to_usize" || e.sval == "to_u8" || e.sval == "to_u32" || e.sval == "to_u16" {
+            return LT_U64
+        }
+        if e.sval == "to_i64" || e.sval == "to_isize" || e.sval == "to_i32" || e.sval == "to_i16" || e.sval == "to_i8" || e.sval == "to_char" {
+            return LT_I64
+        }
+        if e.sval == "to_f64" || e.sval == "to_f32" || e.sval == "sqrt" || e.sval == "floor" || e.sval == "ceil" || e.sval == "trunc" || e.sval == "round" {
+            return LT_F64
+        }
+        if e.sval == "abs" || e.sval == "min" || e.sval == "max" || e.sval == "clamp" {
+            return llvm_infer_expr_ty_scoped(g, e.left, extra_names, extra_tys)
+        }
+        return LT_I64
+    }
+    if e.kind == EK_FIELD {
+        let recv = g.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && vec_contains_str(g.enum_names, recv.sval) {
+            return LT_I64
+        }
+        if recv.kind == EK_IDENT && vec_contains_str(g.mod_names, recv.sval) {
+            let cidx = vec_index_of_str(g.const_names, e.sval)
+            if cidx >= 0 { return g.const_tys[cidx] }
+        }
+        return LT_I64
+    }
+    if e.kind == EK_IF {
+        let tt = llvm_infer_expr_ty_scoped(g, e.right, extra_names, extra_tys)
+        if tt != LT_VOID { return tt }
+        if e.extra >= 0 { return llvm_infer_expr_ty_scoped(g, e.extra, extra_names, extra_tys) }
+        return LT_VOID
+    }
+    if e.kind == EK_MATCH {
+        let scrut_ty = llvm_infer_expr_ty_scoped(g, e.left, extra_names, extra_tys)
+        let ac = e.args.len().to_i64()
+        let mut i = 0
+        while i < ac invariant { i >= 0 && i <= ac } {
+            let arm = g.prog.match_arms[e.args[i]]
+            let is_bare_var = arm.pat_kind == PK_BIND && vec_contains_str(g.bare_var_names, arm.variant_name)
+            let mut en = extra_names.clone()
+            let mut et = extra_tys.clone()
+            if arm.pat_kind == PK_BIND && !is_bare_var && arm.variant_name != "_" {
+                en.push(arm.variant_name.clone())
+                et.push(scrut_ty)
+            }
+            let at = llvm_infer_expr_ty_scoped(g, arm.body, en, et)
+            if at != LT_VOID { return at }
+            i += 1
+        }
+        return LT_VOID
+    }
+    if e.kind == EK_BLOCK {
+        let mut en = extra_names.clone()
+        let mut et = extra_tys.clone()
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            let st = g.prog.stmts[e.args[i]]
+            if st.kind == SK_LET && st.name != "_" {
+                let mut lty = if !st.ty_name.is_empty() {
+                    stone_ty_to_llvm(st.ty_name, g.enum_names)
+                } else {
+                    llvm_infer_expr_ty_scoped(g, st.expr, en, et)
+                }
+                if lty == LT_VOID { lty = LT_I64 }
+                en.push(st.name.clone())
+                et.push(lty)
+            }
+            i += 1
+        }
+        if e.left >= 0 {
+            return llvm_infer_expr_ty_scoped(g, e.left, en, et)
+        }
+        return LT_VOID
+    }
+    LT_I64
+}
+
+@sanctuary
+pub fn llvm_infer_expr_ty(g: LlvmGen, expr_id: i64) -> i64 {
+    let en: Vec<str> = Vec.new()
+    let et: Vec<i64> = Vec.new()
+    llvm_infer_expr_ty_scoped(g, expr_id, en, et)
+}
+
+pub fn llvm_extract_proof_facts(mut g: LlvmGen, expr_id: i64) {
+    let mut ltys: Vec<str> = Vec.new()
+    let n = g.local_ty.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        ltys.push(if g.local_ty[i] == LT_U64 { "u64" } else { "i64" })
+        i += 1
+    }
+    extract_proof_facts_typed(g.prog, expr_id, mut g.facts, g.local_name, ltys)
+}
+
+pub fn llvm_emit_binop(mut g: LlvmGen, op: str, lv: LlvmVal, rv: LlvmVal, rhs_expr_id: i64) -> LlvmVal {
+    llvm_emit_binop_ex(mut g, op, lv, rv, -1, rhs_expr_id)
+}
+
+pub fn llvm_emit_binop_ex(mut g: LlvmGen, op: str, lv: LlvmVal, rv: LlvmVal, lhs_expr_id: i64, rhs_expr_id: i64) -> LlvmVal {
+    if lv.ty == LT_F64 || rv.ty == LT_F64 {
+        let l = llvm_coerce(mut g, lv, LT_F64)
+        let r = llvm_coerce(mut g, rv, LT_F64)
+        let res = llvm_fresh_reg(mut g, "fop")
+        if op == "+" { llvm_line(mut g, res + " = fadd double " + l + ", " + r); return llvm_val(res, LT_F64) }
+        if op == "-" { llvm_line(mut g, res + " = fsub double " + l + ", " + r); return llvm_val(res, LT_F64) }
+        if op == "*" { llvm_line(mut g, res + " = fmul double " + l + ", " + r); return llvm_val(res, LT_F64) }
+        if op == "/" { llvm_line(mut g, res + " = fdiv double " + l + ", " + r); return llvm_val(res, LT_F64) }
+        if op == "%" {
+            g.uses_fmod = true
+            llvm_line(mut g, res + " = call double @stone_wasm_fmod(double " + l + ", double " + r + ")")
+            return llvm_val(res, LT_F64)
+        }
+        let mut pred = "oeq"
+        if op == "!=" { pred = "une" }
+        else if op == "<" { pred = "olt" }
+        else if op == "<=" { pred = "ole" }
+        else if op == ">" { pred = "ogt" }
+        else if op == ">=" { pred = "oge" }
+        llvm_line(mut g, res + " = fcmp " + pred + " double " + l + ", " + r)
+        return llvm_val(res, LT_I1)
+    }
+
+    if lv.ty == LT_I1 && rv.ty == LT_I1 && (op == "==" || op == "!=") {
+        let pred = if op == "==" { "eq" } else { "ne" }
+        let res = llvm_fresh_reg(mut g, "bcmp")
+        llvm_line(mut g, res + " = icmp " + pred + " i1 " + lv.reg + ", " + rv.reg)
+        return llvm_val(res, LT_I1)
+    }
+
+    let is_u = lv.ty == LT_U64 || rv.ty == LT_U64
+    let ity = if is_u { LT_U64 } else { LT_I64 }
+    let lb = int_type_bits_name(lv.hint)
+    let rb = int_type_bits_name(rv.hint)
+    let rbits = if lb < 64 && rb < 64 {
+        if lb > rb { lb } else { rb }
+    } else if lb < 64 && rhs_expr_id >= 0 && rhs_expr_id < g.prog.exprs.len().to_i64() &&
+              g.prog.exprs[rhs_expr_id].kind == EK_INT && g.prog.exprs[rhs_expr_id].fval.is_empty() {
+        lb
+    } else if rb < 64 && lhs_expr_id >= 0 && lhs_expr_id < g.prog.exprs.len().to_i64() &&
+              g.prog.exprs[lhs_expr_id].kind == EK_INT && g.prog.exprs[lhs_expr_id].fval.is_empty() {
+        rb
+    } else {
+        64
+    }
+    let ihint = if rbits == 8 {
+        if is_u { "u8" } else { "i8" }
+    } else if rbits == 16 {
+        if is_u { "u16" } else { "i16" }
+    } else if rbits == 32 {
+        if is_u { "u32" } else { "i32" }
+    } else {
+        if is_u { "u64" } else { "i64" }
+    }
+    let l = llvm_coerce(mut g, lv, ity)
+    let r = llvm_coerce(mut g, rv, ity)
+    let res = llvm_fresh_reg(mut g, "iop")
+    if op == "+" {
+        llvm_line(mut g, res + " = add i64 " + l + ", " + r)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), ity, ihint)
+    }
+    if op == "-" {
+        llvm_line(mut g, res + " = sub i64 " + l + ", " + r)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), ity, ihint)
+    }
+    if op == "*" {
+        llvm_line(mut g, res + " = mul i64 " + l + ", " + r)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), ity, ihint)
+    }
+    if op == "/" || op == "%" {
+        g.total_checks += 1
+        let w_rbits = if rb < 64 { rb } else { infer_expr_int_bits_simple(g.prog, rhs_expr_id, g.local_name, g.local_hint) }
+        if is_u {
+            let instr = if op == "/" { "udiv" } else { "urem" }
+            let proven_nz = is_proven_nonzero_typed(g.prog, rhs_expr_id, g.facts, true, w_rbits)
+            if proven_nz {
+                g.elided_checks += 1
+                llvm_line(mut g, res + " = " + instr + " i64 " + l + ", " + r + " ; Demonstratio: PROVEN unsigned != 0")
+            } else {
+                let is_z = llvm_fresh_reg(mut g, "udivz")
+                let trap_lbl = llvm_fresh_lbl(mut g, "udiv.trap")
+                let ok_lbl = llvm_fresh_lbl(mut g, "udiv.ok")
+                llvm_line(mut g, is_z + " = icmp eq i64 " + r + ", 0")
+                llvm_line(mut g, "br i1 " + is_z + ", label %" + trap_lbl + ", label %" + ok_lbl)
+                llvm_emit_label(mut g, trap_lbl)
+                llvm_emit_trap(mut g)
+                llvm_emit_label(mut g, ok_lbl)
+                llvm_line(mut g, res + " = " + instr + " i64 " + l + ", " + r)
+            }
+            return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), LT_U64, ihint)
+        }
+        let instr = if op == "/" { "sdiv" } else { "srem" }
+        let proven_nz = is_proven_nonzero_typed(g.prog, rhs_expr_id, g.facts, false, w_rbits)
+        let proven_not_m1 = is_proven_not_neg1_typed(g.prog, rhs_expr_id, g.facts, w_rbits)
+        if proven_nz && proven_not_m1 {
+            g.elided_checks += 1
+            llvm_line(mut g, res + " = " + instr + " i64 " + l + ", " + r + " ; Demonstratio: PROVEN (check elided)")
+        } else if proven_nz {
+            g.elided_checks += 1
+            let is_min = llvm_fresh_reg(mut g, "divmin")
+            let is_neg1 = llvm_fresh_reg(mut g, "divneg1")
+            let is_ovf = llvm_fresh_reg(mut g, "divovf")
+            let trap_lbl = llvm_fresh_lbl(mut g, "div.trap")
+            let ok_lbl = llvm_fresh_lbl(mut g, "div.ok")
+            llvm_line(mut g, is_min + " = icmp eq i64 " + l + ", -9223372036854775808")
+            llvm_line(mut g, is_neg1 + " = icmp eq i64 " + r + ", -1")
+            llvm_line(mut g, is_ovf + " = and i1 " + is_min + ", " + is_neg1)
+            llvm_line(mut g, "br i1 " + is_ovf + ", label %" + trap_lbl + ", label %" + ok_lbl)
+            llvm_emit_label(mut g, trap_lbl)
+            llvm_emit_trap(mut g)
+            llvm_emit_label(mut g, ok_lbl)
+            llvm_line(mut g, res + " = " + instr + " i64 " + l + ", " + r + " ; Demonstratio: PROVEN nonzero (overflow guarded)")
+        } else {
+            let is_z = llvm_fresh_reg(mut g, "divz")
+            let trap_lbl = llvm_fresh_lbl(mut g, "div.trap")
+            let ok_lbl = llvm_fresh_lbl(mut g, "div.ok")
+            llvm_line(mut g, is_z + " = icmp eq i64 " + r + ", 0")
+            if proven_not_m1 {
+                llvm_line(mut g, "br i1 " + is_z + ", label %" + trap_lbl + ", label %" + ok_lbl)
+            } else {
+                let is_min = llvm_fresh_reg(mut g, "divmin")
+                let is_neg1 = llvm_fresh_reg(mut g, "divneg1")
+                let is_ovf = llvm_fresh_reg(mut g, "divovf")
+                let is_bad = llvm_fresh_reg(mut g, "divbad")
+                llvm_line(mut g, is_min + " = icmp eq i64 " + l + ", -9223372036854775808")
+                llvm_line(mut g, is_neg1 + " = icmp eq i64 " + r + ", -1")
+                llvm_line(mut g, is_ovf + " = and i1 " + is_min + ", " + is_neg1)
+                llvm_line(mut g, is_bad + " = or i1 " + is_z + ", " + is_ovf)
+                llvm_line(mut g, "br i1 " + is_bad + ", label %" + trap_lbl + ", label %" + ok_lbl)
+            }
+            llvm_emit_label(mut g, trap_lbl)
+            llvm_emit_trap(mut g)
+            llvm_emit_label(mut g, ok_lbl)
+            llvm_line(mut g, res + " = " + instr + " i64 " + l + ", " + r)
+        }
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), LT_I64, ihint)
+    }
+    if op == "&" {
+        llvm_line(mut g, res + " = and i64 " + l + ", " + r)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), ity, ihint)
+    }
+    if op == "|" {
+        llvm_line(mut g, res + " = or i64 " + l + ", " + r)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), ity, ihint)
+    }
+    if op == "^" {
+        llvm_line(mut g, res + " = xor i64 " + l + ", " + r)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, ihint), ity, ihint)
+    }
+    if op == "<<" {
+        let shh = if !lv.hint.is_empty() { lv.hint.clone() } else if lv.ty == LT_U64 { "u64" } else { "i64" }
+        let m = llvm_fresh_reg(mut g, "shl.m")
+        llvm_line(mut g, m + " = and i64 " + r + ", 63")
+        llvm_line(mut g, res + " = shl i64 " + l + ", " + m)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, shh), lv.ty, shh)
+    }
+    if op == ">>" {
+        let lhs_u = lv.ty == LT_U64
+        let shh = if !lv.hint.is_empty() { lv.hint.clone() } else if lhs_u { "u64" } else { "i64" }
+        let m = llvm_fresh_reg(mut g, "shr.m")
+        llvm_line(mut g, m + " = and i64 " + r + ", 63")
+        llvm_line(mut g, res + " = " + (if lhs_u { "lshr" } else { "ashr" }) + " i64 " + l + ", " + m)
+        return llvm_val_h(llvm_mask_narrow(mut g, res, shh), lv.ty, shh)
+    }
+    let mut pred = "eq"
+    if op == "!=" { pred = "ne" }
+    else if op == "<" { pred = if is_u { "ult" } else { "slt" } }
+    else if op == "<=" { pred = if is_u { "ule" } else { "sle" } }
+    else if op == ">" { pred = if is_u { "ugt" } else { "sgt" } }
+    else if op == ">=" { pred = if is_u { "uge" } else { "sge" } }
+    llvm_line(mut g, res + " = icmp " + pred + " i64 " + l + ", " + r)
+    llvm_val(res, LT_I1)
+}
+
+pub fn llvm_emit_call_direct(mut g: LlvmGen, fname: str, args: Vec<i64>) -> LlvmVal {
+    let fidx = vec_index_of_str(g.fn_names, fname)
+    if fidx < 0 {
+        let mut is_ext_fn = false
+        let nfp = g.prog.fns.len().to_i64()
+        let mut efi = 0
+        while efi < nfp invariant { efi >= 0 && efi <= nfp } {
+            if g.prog.fns[efi].name == fname && g.prog.fns[efi].is_extern {
+                is_ext_fn = true
+                break
+            }
+            efi += 1
+        }
+        if is_ext_fn {
+            llvm_fail(mut g, "unsupported unresolved extern \"C\" function '" + fname + "' in direct wasm32/LLVM IR backend")
+        } else {
+            llvm_fail(mut g, "unresolved function call '" + fname + "' in stonec LLVM IR backend")
+        }
+        return llvm_val("", LT_VOID)
+    }
+    let ret_ty = g.fn_ret_tys[fidx]
+    let pstart = g.fn_param_start[fidx]
+    let pcnt = g.fn_param_count[fidx]
+
+    let ac = args.len().to_i64()
+    if ac != pcnt {
+        llvm_fail(mut g, "function '" + fname + "' expects " + pcnt.to_str() + " argument(s), got " + ac.to_str())
+        return llvm_val("", LT_VOID)
+    }
+    let mut ir_args: Vec<str> = Vec.new()
+    let mut i = 0
+    while i < ac invariant { i >= 0 && i <= ac } {
+        let expected_ty = g.fn_param_tys[pstart + i]
+        let is_mut = g.fn_param_is_mut[pstart + i] == 1
+        if is_mut {
+            let ae = g.prog.exprs[args[i]]
+            let mut pushed_ptr = false
+            if ae.kind == EK_IDENT {
+                let lidx = llvm_lookup_local_idx(g, ae.sval)
+                if lidx >= 0 {
+                    if g.local_ty[lidx] != expected_ty {
+                        llvm_fail(mut g, "mut argument '" + ae.sval + "' type mismatch in call to '" + fname + "' (expected " + lt_ir_name(expected_ty) + ", got " + lt_ir_name(g.local_ty[lidx]) + ")")
+                        return llvm_val("", LT_VOID)
+                    }
+                    invalidate_fact(mut g.facts, ae.sval)
+                    ir_args.push("ptr " + g.local_ptr[lidx])
+                    pushed_ptr = true
+                }
+            }
+            if !pushed_ptr {
+                let av = llvm_emit_expr(mut g, args[i])
+                if g.terminated { return llvm_val("", LT_VOID) }
+                let cv = llvm_coerce(mut g, av, expected_ty)
+                if g.terminated { return llvm_val("", LT_VOID) }
+                let tmp = llvm_alloc_local(mut g, "mutarg", expected_ty)
+                llvm_line(mut g, "store " + lt_ir_name(expected_ty) + " " + cv + ", ptr " + tmp)
+                ir_args.push("ptr " + tmp)
+            }
+        } else {
+            let av = llvm_emit_expr(mut g, args[i])
+            if g.terminated { return llvm_val("", LT_VOID) }
+            let cv = llvm_coerce(mut g, av, expected_ty)
+            if g.terminated { return llvm_val("", LT_VOID) }
+            ir_args.push(lt_ir_name(expected_ty) + " " + cv)
+        }
+        i += 1
+    }
+
+    let mut arg_str = ""
+    let mut k = 0
+    while k < ac invariant { k >= 0 && k <= ac } {
+        if k > 0 { arg_str.push_str(", ") }
+        arg_str.push_str(ir_args[k])
+        k += 1
+    }
+
+    if ret_ty == LT_VOID {
+        llvm_line(mut g, "call void @" + fname + "(" + arg_str + ")")
+        return llvm_val("", LT_VOID)
+    }
+    let r = llvm_fresh_reg(mut g, "call")
+    llvm_line(mut g, r + " = call " + lt_ir_name(ret_ty) + " @" + fname + "(" + arg_str + ")")
+    let rh = if fidx < g.fn_ret_hints.len().to_i64() { g.fn_ret_hints[fidx] } else { "" }
+    llvm_val_h(r, ret_ty, rh)
+}
+
+pub fn llvm_emit_expr(mut g: LlvmGen, expr_id: i64) -> LlvmVal {
+    if expr_id < 0 || g.terminated {
+        return llvm_val("", LT_VOID)
+    }
+    let e = g.prog.exprs[expr_id]
+
+    if e.kind == EK_UNIT {
+        return llvm_val("", LT_VOID)
+    }
+    if e.kind == EK_INT {
+        let mv = x64_mask_narrow(e.ival, e.fval)
+        if !e.fval.is_empty() && stone_ty_to_llvm(e.fval, g.enum_names) == LT_U64 {
+            return llvm_val_h(mv.to_str(), LT_U64, norm_type(e.fval))
+        }
+        return llvm_val_h(mv.to_str(), LT_I64, if !e.fval.is_empty() { norm_type(e.fval) } else { "i64" })
+    }
+    if e.kind == EK_CHAR {
+        return llvm_val(e.ival.to_str(), LT_I64)
+    }
+    if e.kind == EK_FLOAT {
+        return llvm_val(normalize_llvm_float(e.fval), LT_F64)
+    }
+    if e.kind == EK_BOOL {
+        return llvm_val(if e.ival != 0 { "true" } else { "false" }, LT_I1)
+    }
+    if e.kind == EK_IDENT {
+        let lidx = llvm_lookup_local_idx(g, e.sval)
+        if lidx >= 0 {
+            let lty = g.local_ty[lidx]
+            let lptr = g.local_ptr[lidx]
+            let lh = if lidx < g.local_hint.len().to_i64() { g.local_hint[lidx] } else { "" }
+            let r = llvm_fresh_reg(mut g, e.sval)
+            llvm_line(mut g, r + " = load " + lt_ir_name(lty) + ", ptr " + lptr)
+            return llvm_val_h(r, lty, lh)
+        }
+        let cidx = vec_index_of_str(g.const_names, e.sval)
+        if cidx >= 0 {
+            let ch = if cidx < g.const_hints.len().to_i64() { g.const_hints[cidx] } else { "" }
+            return llvm_val_h(g.const_lits[cidx], g.const_tys[cidx], ch)
+        }
+        let bidx = vec_index_of_str(g.bare_var_names, e.sval)
+        if bidx >= 0 {
+            return llvm_val(g.bare_var_tags[bidx].to_str(), LT_I64)
+        }
+        llvm_fail(mut g, "unresolved identifier '" + e.sval + "' in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+        return llvm_val("", LT_VOID)
+    }
+    if e.kind == EK_MOVE || e.kind == EK_VIEW || e.kind == EK_ENTRUST || e.kind == EK_SANCTUARY {
+        return llvm_emit_expr(mut g, e.left)
+    }
+    if e.kind == EK_UNARY {
+        let v = llvm_emit_expr(mut g, e.left)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        if e.sval == "!" {
+            let bv = llvm_coerce(mut g, v, LT_I1)
+            let r = llvm_fresh_reg(mut g, "not")
+            llvm_line(mut g, r + " = xor i1 " + bv + ", true")
+            return llvm_val(r, LT_I1)
+        }
+        if e.sval == "~" {
+            let ity = if v.ty == LT_U64 { LT_U64 } else { LT_I64 }
+            let iv = llvm_coerce(mut g, v, ity)
+            let r = llvm_fresh_reg(mut g, "bnot")
+            llvm_line(mut g, r + " = xor i64 " + iv + ", -1")
+            return llvm_val_h(llvm_mask_narrow(mut g, r, v.hint), ity, v.hint)
+        }
+        if v.ty == LT_F64 {
+            let r = llvm_fresh_reg(mut g, "fneg")
+            llvm_line(mut g, r + " = fneg double " + v.reg)
+            return llvm_val(r, LT_F64)
+        }
+        let ity = if v.ty == LT_U64 { LT_U64 } else { LT_I64 }
+        let iv = llvm_coerce(mut g, v, ity)
+        let r = llvm_fresh_reg(mut g, "neg")
+        llvm_line(mut g, r + " = sub i64 0, " + iv)
+        return llvm_val_h(llvm_mask_narrow(mut g, r, v.hint), ity, v.hint)
+    }
+    if e.kind == EK_CAST {
+        let v = llvm_emit_expr(mut g, e.left)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        let tgt_s = norm_type(e.sval)
+        let target = stone_ty_to_llvm(tgt_s, g.enum_names)
+        let cv = llvm_mask_narrow(mut g, llvm_coerce(mut g, v, target), tgt_s)
+        return llvm_val_h(cv, target, tgt_s)
+    }
+    if e.kind == EK_BINARY {
+        if e.sval == "&&" || e.sval == "||" || e.sval == "=>" {
+            let slot = llvm_alloc_local(mut g, "sc", LT_I1)
+            let lv = llvm_emit_expr(mut g, e.left)
+            if g.terminated { return llvm_val("", LT_VOID) }
+            let lb = llvm_coerce(mut g, lv, LT_I1)
+            if e.sval == "=>" {
+                llvm_line(mut g, "store i1 true, ptr " + slot)
+            } else {
+                llvm_line(mut g, "store i1 " + lb + ", ptr " + slot)
+            }
+            let rhs_lbl = llvm_fresh_lbl(mut g, "sc.rhs")
+            let end_lbl = llvm_fresh_lbl(mut g, "sc.end")
+            if e.sval == "&&" || e.sval == "=>" {
+                llvm_line(mut g, "br i1 " + lb + ", label %" + rhs_lbl + ", label %" + end_lbl)
+            } else {
+                llvm_line(mut g, "br i1 " + lb + ", label %" + end_lbl + ", label %" + rhs_lbl)
+            }
+            llvm_emit_label(mut g, rhs_lbl)
+            invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+            let saved_sc = clone_facts(g.facts)
+            if e.sval == "&&" || e.sval == "=>" {
+                llvm_extract_proof_facts(mut g, e.left)
+                invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+            }
+            let rv = llvm_emit_expr(mut g, e.right)
+            if !g.terminated {
+                let rb = llvm_coerce(mut g, rv, LT_I1)
+                llvm_line(mut g, "store i1 " + rb + ", ptr " + slot)
+                llvm_line(mut g, "br label %" + end_lbl)
+            }
+            g.facts = saved_sc
+            invalidate_written_in_expr(g.prog, e.right, mut g.facts)
+            llvm_emit_label(mut g, end_lbl)
+            let r = llvm_fresh_reg(mut g, "sc.val")
+            llvm_line(mut g, r + " = load i1, ptr " + slot)
+            return llvm_val(r, LT_I1)
+        }
+        let lv = llvm_emit_expr(mut g, e.left)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        let rv = llvm_emit_expr(mut g, e.right)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        return llvm_emit_binop_ex(mut g, e.sval, lv, rv, e.left, e.right)
+    }
+    if e.kind == EK_FIELD {
+        let recv = g.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && vec_contains_str(g.enum_names, recv.sval) {
+            let key = recv.sval + "." + e.sval
+            let kidx = vec_index_of_str(g.enum_var_keys, key)
+            if kidx < 0 {
+                llvm_fail(mut g, "unknown enum variant '" + key + "' in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+                return llvm_val("", LT_VOID)
+            }
+            return llvm_val(g.enum_var_tags[kidx].to_str(), LT_I64)
+        }
+        if recv.kind == EK_IDENT && vec_contains_str(g.mod_names, recv.sval) {
+            let cidx = vec_index_of_str(g.const_names, e.sval)
+            if cidx >= 0 {
+                return llvm_val(g.const_lits[cidx], g.const_tys[cidx])
+            }
+        }
+        llvm_fail(mut g, "unsupported struct/field access '." + e.sval + "' in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+        return llvm_val("", LT_VOID)
+    }
+    if e.kind == EK_CALL {
+        let callee = g.prog.exprs[e.left]
+        if callee.kind != EK_IDENT {
+            llvm_fail(mut g, "unsupported indirect call in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+            return llvm_val("", LT_VOID)
+        }
+        return llvm_emit_call_direct(mut g, callee.sval, e.args)
+    }
+    if e.kind == EK_METHOD {
+        let recv = g.prog.exprs[e.left]
+        if recv.kind == EK_IDENT && vec_contains_str(g.enum_names, recv.sval) {
+            llvm_fail(mut g, "unsupported tuple enum variant constructor '" + recv.sval + "." + e.sval + "' in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+            return llvm_val("", LT_VOID)
+        }
+        if recv.kind == EK_IDENT && vec_contains_str(g.mod_names, recv.sval) && vec_contains_str(g.fn_names, e.sval) {
+            return llvm_emit_call_direct(mut g, e.sval, e.args)
+        }
+        let rv = llvm_emit_expr(mut g, e.left)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        if e.sval == "to_i64" || e.sval == "to_isize" || e.sval == "to_char" {
+            return llvm_val_h(llvm_coerce(mut g, rv, LT_I64), LT_I64, "i64")
+        }
+        if e.sval == "to_i32" {
+            return llvm_val_h(llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, LT_I64), "i32"), LT_I64, "i32")
+        }
+        if e.sval == "to_i16" {
+            return llvm_val_h(llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, LT_I64), "i16"), LT_I64, "i16")
+        }
+        if e.sval == "to_i8" {
+            return llvm_val_h(llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, LT_I64), "i8"), LT_I64, "i8")
+        }
+        if e.sval == "to_u64" || e.sval == "to_usize" {
+            return llvm_val_h(llvm_coerce(mut g, rv, LT_U64), LT_U64, "u64")
+        }
+        if e.sval == "to_u32" {
+            return llvm_val_h(llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, LT_U64), "u32"), LT_U64, "u32")
+        }
+        if e.sval == "to_u16" {
+            return llvm_val_h(llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, LT_U64), "u16"), LT_U64, "u16")
+        }
+        if e.sval == "to_u8" {
+            return llvm_val_h(llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, LT_U64), "u8"), LT_U64, "u8")
+        }
+        if e.sval == "to_f64" || e.sval == "to_f32" {
+            return llvm_val(llvm_coerce(mut g, rv, LT_F64), LT_F64)
+        }
+        if e.sval == "fmod" && e.args.len().to_i64() == 1 {
+            let av = llvm_emit_expr(mut g, e.args[0])
+            if g.terminated { return llvm_val("", LT_VOID) }
+            let l = llvm_coerce(mut g, rv, LT_F64)
+            let r = llvm_coerce(mut g, av, LT_F64)
+            g.uses_fmod = true
+            let res = llvm_fresh_reg(mut g, "fmod")
+            llvm_line(mut g, res + " = call double @stone_wasm_fmod(double " + l + ", double " + r + ")")
+            return llvm_val(res, LT_F64)
+        }
+        if e.sval == "abs" {
+            if rv.ty == LT_U64 { return rv }
+            if rv.ty == LT_F64 {
+                g.uses_fabs = true
+                let r = llvm_fresh_reg(mut g, "fabs")
+                llvm_line(mut g, r + " = call double @llvm.fabs.f64(double " + rv.reg + ")")
+                return llvm_val(r, LT_F64)
+            }
+            let iv = llvm_coerce(mut g, rv, LT_I64)
+            let neg = llvm_fresh_reg(mut g, "neg")
+            let cmp = llvm_fresh_reg(mut g, "ltz")
+            let sel = llvm_fresh_reg(mut g, "iabs")
+            llvm_line(mut g, neg + " = sub i64 0, " + iv)
+            llvm_line(mut g, cmp + " = icmp slt i64 " + iv + ", 0")
+            llvm_line(mut g, sel + " = select i1 " + cmp + ", i64 " + neg + ", i64 " + iv)
+            return llvm_val_h(llvm_mask_narrow(mut g, sel, rv.hint), LT_I64, rv.hint)
+        }
+        if e.sval == "sqrt" {
+            let fv = llvm_coerce(mut g, rv, LT_F64)
+            g.uses_sqrt = true
+            let r = llvm_fresh_reg(mut g, "fsqrt")
+            llvm_line(mut g, r + " = call double @llvm.sqrt.f64(double " + fv + ")")
+            return llvm_val(r, LT_F64)
+        }
+        if e.sval == "floor" {
+            let fv = llvm_coerce(mut g, rv, LT_F64)
+            g.uses_floor = true
+            let r = llvm_fresh_reg(mut g, "floor")
+            llvm_line(mut g, r + " = call double @llvm.floor.f64(double " + fv + ")")
+            return llvm_val(r, LT_F64)
+        }
+        if e.sval == "ceil" {
+            let fv = llvm_coerce(mut g, rv, LT_F64)
+            g.uses_ceil = true
+            let r = llvm_fresh_reg(mut g, "ceil")
+            llvm_line(mut g, r + " = call double @llvm.ceil.f64(double " + fv + ")")
+            return llvm_val(r, LT_F64)
+        }
+        if e.sval == "trunc" {
+            let fv = llvm_coerce(mut g, rv, LT_F64)
+            g.uses_trunc = true
+            let r = llvm_fresh_reg(mut g, "trunc")
+            llvm_line(mut g, r + " = call double @llvm.trunc.f64(double " + fv + ")")
+            return llvm_val(r, LT_F64)
+        }
+        if e.sval == "round" {
+            let fv = llvm_coerce(mut g, rv, LT_F64)
+            g.uses_round = true
+            let r = llvm_fresh_reg(mut g, "round")
+            llvm_line(mut g, r + " = call double @llvm.round.f64(double " + fv + ")")
+            return llvm_val(r, LT_F64)
+        }
+        if (e.sval == "min" || e.sval == "max") && e.args.len().to_i64() == 1 {
+            let av = llvm_emit_expr(mut g, e.args[0])
+            if g.terminated { return llvm_val("", LT_VOID) }
+            if rv.ty == LT_F64 || av.ty == LT_F64 {
+                let l = llvm_coerce(mut g, rv, LT_F64)
+                let rop = llvm_coerce(mut g, av, LT_F64)
+                let pred = if e.sval == "min" { "olt" } else { "ogt" }
+                let cmp = llvm_fresh_reg(mut g, "fcmp")
+                let r = llvm_fresh_reg(mut g, e.sval)
+                llvm_line(mut g, cmp + " = fcmp " + pred + " double " + l + ", " + rop)
+                llvm_line(mut g, r + " = select i1 " + cmp + ", double " + l + ", double " + rop)
+                return llvm_val(r, LT_F64)
+            }
+            let is_u_mm = rv.ty == LT_U64 || av.ty == LT_U64
+            let ity_mm = if is_u_mm { LT_U64 } else { LT_I64 }
+            let l = llvm_coerce(mut g, rv, ity_mm)
+            let rop = llvm_coerce(mut g, av, ity_mm)
+            let pred = if e.sval == "min" { (if is_u_mm { "ult" } else { "slt" }) } else { (if is_u_mm { "ugt" } else { "sgt" }) }
+            let cmp = llvm_fresh_reg(mut g, "icmp")
+            let r = llvm_fresh_reg(mut g, e.sval)
+            llvm_line(mut g, cmp + " = icmp " + pred + " i64 " + l + ", " + rop)
+            llvm_line(mut g, r + " = select i1 " + cmp + ", i64 " + l + ", i64 " + rop)
+            return llvm_val(r, ity_mm)
+        }
+        if e.sval == "clamp" && e.args.len().to_i64() == 2 {
+            let lov = llvm_emit_expr(mut g, e.args[0])
+            if g.terminated { return llvm_val("", LT_VOID) }
+            let hiv = llvm_emit_expr(mut g, e.args[1])
+            if g.terminated { return llvm_val("", LT_VOID) }
+            if rv.ty == LT_F64 || lov.ty == LT_F64 || hiv.ty == LT_F64 {
+                let x = llvm_coerce(mut g, rv, LT_F64)
+                let lo = llvm_coerce(mut g, lov, LT_F64)
+                let hi = llvm_coerce(mut g, hiv, LT_F64)
+                let c1 = llvm_fresh_reg(mut g, "clo")
+                let r1 = llvm_fresh_reg(mut g, "cmax")
+                let c2 = llvm_fresh_reg(mut g, "chi")
+                let r2 = llvm_fresh_reg(mut g, "cmin")
+                llvm_line(mut g, c1 + " = fcmp olt double " + x + ", " + lo)
+                llvm_line(mut g, r1 + " = select i1 " + c1 + ", double " + lo + ", double " + x)
+                llvm_line(mut g, c2 + " = fcmp ogt double " + r1 + ", " + hi)
+                llvm_line(mut g, r2 + " = select i1 " + c2 + ", double " + hi + ", double " + r1)
+                return llvm_val(r2, LT_F64)
+            }
+            let is_u_cl = rv.ty == LT_U64 || lov.ty == LT_U64 || hiv.ty == LT_U64
+            let ity_cl = if is_u_cl { LT_U64 } else { LT_I64 }
+            let x = llvm_coerce(mut g, rv, ity_cl)
+            let lo = llvm_coerce(mut g, lov, ity_cl)
+            let hi = llvm_coerce(mut g, hiv, ity_cl)
+            let c1 = llvm_fresh_reg(mut g, "clo")
+            let r1 = llvm_fresh_reg(mut g, "cmax")
+            let c2 = llvm_fresh_reg(mut g, "chi")
+            let r2 = llvm_fresh_reg(mut g, "cmin")
+            llvm_line(mut g, c1 + " = icmp " + (if is_u_cl { "ult" } else { "slt" }) + " i64 " + x + ", " + lo)
+            llvm_line(mut g, r1 + " = select i1 " + c1 + ", i64 " + lo + ", i64 " + x)
+            llvm_line(mut g, c2 + " = icmp " + (if is_u_cl { "ugt" } else { "sgt" }) + " i64 " + r1 + ", " + hi)
+            llvm_line(mut g, r2 + " = select i1 " + c2 + ", i64 " + hi + ", i64 " + r1)
+            return llvm_val(r2, ity_cl)
+        }
+        g.ok = false
+        if g.error.is_empty() {
+            g.error = "unsupported method '." + e.sval + "()' in stonec LLVM IR backend"
+        }
+        g.terminated = true
+        return llvm_val("", LT_VOID)
+    }
+    if e.kind == EK_IF {
+        let cv = llvm_emit_expr(mut g, e.left)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        let cond_i1 = llvm_coerce(mut g, cv, LT_I1)
+
+        let then_lbl = llvm_fresh_lbl(mut g, "if.then")
+        let else_lbl = llvm_fresh_lbl(mut g, "if.else")
+        let merge_lbl = llvm_fresh_lbl(mut g, "if.merge")
+
+        if e.extra >= 0 {
+            let mut res_ty = llvm_infer_expr_ty(g, e.right)
+            if res_ty == LT_VOID {
+                res_ty = llvm_infer_expr_ty(g, e.extra)
+            }
+            let res_slot = if res_ty != LT_VOID { llvm_alloc_local(mut g, "if.res", res_ty) } else { "" }
+
+            llvm_line(mut g, "br i1 " + cond_i1 + ", label %" + then_lbl + ", label %" + else_lbl)
+
+            // Then branch with refined proof facts
+            invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+            let saved_facts = clone_facts(g.facts)
+            llvm_extract_proof_facts(mut g, e.left)
+            invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+            llvm_emit_label(mut g, then_lbl)
+            let tv = llvm_emit_expr(mut g, e.right)
+            let then_term = g.terminated == true
+            if !then_term {
+                if !res_slot.is_empty() {
+                    let c = llvm_coerce(mut g, tv, res_ty)
+                    if !g.terminated {
+                        llvm_line(mut g, "store " + lt_ir_name(res_ty) + " " + c + ", ptr " + res_slot)
+                    }
+                }
+                if !g.terminated {
+                    llvm_line(mut g, "br label %" + merge_lbl)
+                }
+            }
+            g.facts = saved_facts
+
+            // Else branch
+            llvm_emit_label(mut g, else_lbl)
+            let ev = llvm_emit_expr(mut g, e.extra)
+            let else_term = g.terminated == true
+            if !else_term {
+                if !res_slot.is_empty() {
+                    let c = llvm_coerce(mut g, ev, res_ty)
+                    if !g.terminated {
+                        llvm_line(mut g, "store " + lt_ir_name(res_ty) + " " + c + ", ptr " + res_slot)
+                    }
+                }
+                if !g.terminated {
+                    llvm_line(mut g, "br label %" + merge_lbl)
+                }
+            }
+            invalidate_written_in_expr(g.prog, e.right, mut g.facts)
+            invalidate_written_in_expr(g.prog, e.extra, mut g.facts)
+
+            if then_term && else_term {
+                g.terminated = true
+                return llvm_val(lt_default_lit(res_ty), res_ty)
+            }
+
+            llvm_emit_label(mut g, merge_lbl)
+            if !res_slot.is_empty() {
+                let r = llvm_fresh_reg(mut g, "if.val")
+                llvm_line(mut g, r + " = load " + lt_ir_name(res_ty) + ", ptr " + res_slot)
+                return llvm_val(r, res_ty)
+            }
+            return llvm_val("", LT_VOID)
+        } else {
+            llvm_line(mut g, "br i1 " + cond_i1 + ", label %" + then_lbl + ", label %" + merge_lbl)
+            invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+            let saved_facts = clone_facts(g.facts)
+            llvm_extract_proof_facts(mut g, e.left)
+            invalidate_written_in_expr(g.prog, e.left, mut g.facts)
+            llvm_emit_label(mut g, then_lbl)
+            let _ = llvm_emit_expr(mut g, e.right)
+            if !g.terminated {
+                llvm_line(mut g, "br label %" + merge_lbl)
+            }
+            g.facts = saved_facts
+            invalidate_written_in_expr(g.prog, e.right, mut g.facts)
+            llvm_emit_label(mut g, merge_lbl)
+            return llvm_val("", LT_VOID)
+        }
+    }
+    if e.kind == EK_MATCH {
+        let sv = llvm_emit_expr(mut g, e.left)
+        if g.terminated { return llvm_val("", LT_VOID) }
+        let res_ty = llvm_infer_expr_ty(g, expr_id)
+        let res_slot = if res_ty != LT_VOID { llvm_alloc_local(mut g, "match.res", res_ty) } else { "" }
+        let end_lbl = llvm_fresh_lbl(mut g, "match.end")
+        let mut any_reachable = false
+
+        let ac = e.args.len().to_i64()
+        let mut ai = 0
+        while ai < ac invariant { ai >= 0 && ai <= ac } {
+            let arm = g.prog.match_arms[e.args[ai]]
+            if arm.pat_kind == PK_STR {
+                llvm_fail(mut g, "unsupported string pattern in match in stonec LLVM IR backend (line " + arm.line.to_str() + ")")
+                return llvm_val("", LT_VOID)
+            }
+            if arm.pat_kind == PK_VARIANT && !arm.bindings.is_empty() {
+                llvm_fail(mut g, "unsupported tuple enum variant binding in match in stonec LLVM IR backend (line " + arm.line.to_str() + ")")
+                return llvm_val("", LT_VOID)
+            }
+            let body_lbl = llvm_fresh_lbl(mut g, "match.arm")
+            let next_lbl = llvm_fresh_lbl(mut g, "match.next")
+            let is_bare_var = arm.pat_kind == PK_BIND && vec_contains_str(g.bare_var_names, arm.variant_name)
+
+            if arm.pat_kind == PK_WILDCARD || (arm.pat_kind == PK_BIND && !is_bare_var) {
+                llvm_line(mut g, "br label %" + body_lbl)
+            } else if arm.pat_kind == PK_INT || arm.pat_kind == PK_CHAR {
+                let si = llvm_coerce(mut g, sv, LT_I64)
+                let cmp = llvm_fresh_reg(mut g, "mcmp")
+                llvm_line(mut g, cmp + " = icmp eq i64 " + si + ", " + arm.ival.to_str())
+                llvm_line(mut g, "br i1 " + cmp + ", label %" + body_lbl + ", label %" + next_lbl)
+            } else if arm.pat_kind == PK_BOOL {
+                let sb = llvm_coerce(mut g, sv, LT_I1)
+                let cmp = llvm_fresh_reg(mut g, "mcmp")
+                let blit = if arm.ival != 0 { "true" } else { "false" }
+                llvm_line(mut g, cmp + " = icmp eq i1 " + sb + ", " + blit)
+                llvm_line(mut g, "br i1 " + cmp + ", label %" + body_lbl + ", label %" + next_lbl)
+            } else if arm.pat_kind == PK_VARIANT || is_bare_var {
+                let mut tag: i64 = 0
+                if !arm.enum_name.is_empty() {
+                    let kidx = vec_index_of_str(g.enum_var_keys, arm.enum_name + "." + arm.variant_name)
+                    if kidx >= 0 { tag = g.enum_var_tags[kidx] }
+                } else {
+                    let bidx = vec_index_of_str(g.bare_var_names, arm.variant_name)
+                    if bidx >= 0 { tag = g.bare_var_tags[bidx] }
+                }
+                let si = llvm_coerce(mut g, sv, LT_I64)
+                let cmp = llvm_fresh_reg(mut g, "mcmp")
+                llvm_line(mut g, cmp + " = icmp eq i64 " + si + ", " + tag.to_str())
+                llvm_line(mut g, "br i1 " + cmp + ", label %" + body_lbl + ", label %" + next_lbl)
+            } else {
+                llvm_line(mut g, "br label %" + next_lbl)
+            }
+
+            llvm_emit_label(mut g, body_lbl)
+            llvm_push_scope(mut g)
+            let arm_saved_facts = clone_facts(g.facts)
+            if arm.pat_kind == PK_BIND && !is_bare_var && arm.variant_name != "_" {
+                let bslot = llvm_alloc_local(mut g, arm.variant_name, sv.ty)
+                llvm_line(mut g, "store " + lt_ir_name(sv.ty) + " " + sv.reg + ", ptr " + bslot)
+                llvm_insert_local(mut g, arm.variant_name, bslot, sv.ty)
+                invalidate_fact(mut g.facts, arm.variant_name)
+            }
+            if arm.guard >= 0 {
+                let gv = llvm_emit_expr(mut g, arm.guard)
+                if !g.terminated {
+                    let gb = llvm_coerce(mut g, gv, LT_I1)
+                    let gok = llvm_fresh_lbl(mut g, "match.guard.ok")
+                    llvm_line(mut g, "br i1 " + gb + ", label %" + gok + ", label %" + next_lbl)
+                    llvm_emit_label(mut g, gok)
+                }
+            }
+            let av = llvm_emit_expr(mut g, arm.body)
+            g.facts = arm_saved_facts
+            if arm.guard >= 0 {
+                invalidate_written_in_expr(g.prog, arm.guard, mut g.facts)
+            }
+            invalidate_written_in_expr(g.prog, arm.body, mut g.facts)
+            llvm_pop_scope(mut g)
+            if !g.terminated {
+                any_reachable = true
+                if !res_slot.is_empty() {
+                    let c = llvm_coerce(mut g, av, res_ty)
+                    if !g.terminated {
+                        llvm_line(mut g, "store " + lt_ir_name(res_ty) + " " + c + ", ptr " + res_slot)
+                    }
+                }
+                if !g.terminated {
+                    llvm_line(mut g, "br label %" + end_lbl)
+                }
+            }
+            llvm_emit_label(mut g, next_lbl)
+            ai += 1
+        }
+
+        llvm_emit_trap(mut g)
+        if !any_reachable {
+            g.terminated = true
+            return llvm_val(lt_default_lit(res_ty), res_ty)
+        }
+        llvm_emit_label(mut g, end_lbl)
+        if !res_slot.is_empty() {
+            let r = llvm_fresh_reg(mut g, "match.val")
+            llvm_line(mut g, r + " = load " + lt_ir_name(res_ty) + ", ptr " + res_slot)
+            return llvm_val(r, res_ty)
+        }
+        return llvm_val("", LT_VOID)
+    }
+    if e.kind == EK_BLOCK {
+        llvm_push_scope(mut g)
+        let saved_facts = clone_facts(g.facts)
+        let sc = e.args.len().to_i64()
+        let mut i = 0
+        while i < sc invariant { i >= 0 && i <= sc } {
+            if g.terminated {
+                break
+            }
+            llvm_emit_stmt(mut g, e.args[i])
+            i += 1
+        }
+        let res = if g.terminated {
+            llvm_val("", LT_VOID)
+        } else if e.left >= 0 {
+            llvm_emit_expr(mut g, e.left)
+        } else {
+            llvm_val("", LT_VOID)
+        }
+        g.facts = saved_facts
+        invalidate_written_in_expr(g.prog, expr_id, mut g.facts)
+        llvm_pop_scope(mut g)
+        return res
+    }
+    if e.kind == EK_STR {
+        llvm_fail(mut g, "unsupported string literal in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+    } else if e.kind == EK_ARRAY_LIT {
+        llvm_fail(mut g, "unsupported array literal in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+    } else if e.kind == EK_STRUCT_LIT {
+        llvm_fail(mut g, "unsupported struct literal '" + e.sval + "' in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+    } else if e.kind == EK_INDEX {
+        llvm_fail(mut g, "unsupported index expression in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+    } else if e.kind == EK_TRY_CATCH {
+        llvm_fail(mut g, "unsupported try/catch expression in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+    } else {
+        llvm_fail(mut g, "unsupported expression kind " + e.kind.to_str() + " in stonec LLVM IR backend (line " + e.line.to_str() + ")")
+    }
+    llvm_val("", LT_VOID)
+}
+
+pub fn llvm_emit_stmt(mut g: LlvmGen, stmt_id: i64) {
+    if g.terminated {
+        return
+    }
+    let st = g.prog.stmts[stmt_id]
+
+    if st.kind == SK_LET {
+        let v = llvm_emit_expr(mut g, st.expr)
+        if g.terminated { return }
+        let mut target_ty = if !st.ty_name.is_empty() {
+            stone_ty_to_llvm(st.ty_name, g.enum_names)
+        } else if v.ty != LT_VOID {
+            v.ty
+        } else {
+            LT_I64
+        }
+        if target_ty == LT_PTR {
+            llvm_fail(mut g, "unsupported aggregate/string local '" + st.name + "' in stonec LLVM IR backend (line " + st.line.to_str() + ")")
+            return
+        }
+        if target_ty == LT_VOID { target_ty = LT_I64 }
+        let eff_hint = if !st.ty_name.is_empty() { norm_type(st.ty_name) } else if !v.hint.is_empty() { v.hint.clone() } else if target_ty == LT_U64 { "u64" } else if target_ty == LT_F64 { "f64" } else if target_ty == LT_I1 { "bool" } else { "i64" }
+        let cv = llvm_mask_narrow(mut g, llvm_coerce(mut g, v, target_ty), eff_hint)
+        if g.terminated { return }
+        if st.name != "_" {
+            let slot = llvm_alloc_local(mut g, st.name, target_ty)
+            llvm_line(mut g, "store " + lt_ir_name(target_ty) + " " + cv + ", ptr " + slot)
+            llvm_insert_local_h(mut g, st.name, slot, target_ty, eff_hint.clone())
+            invalidate_fact(mut g.facts, st.name)
+            if st.expr >= 0 {
+                let init = g.prog.exprs[st.expr]
+                if init.kind == EK_INT {
+                    let eff_iv = ck_mask_int_const(init.ival, eff_hint)
+                    if is_unsigned_type_name(eff_hint) {
+                        if eff_iv != 0 { add_nonzero(mut g.facts, st.name) }
+                        else { add_zero(mut g.facts, st.name) }
+                    } else if eff_iv > 0 { add_positive(mut g.facts, st.name) }
+                    else if eff_iv != 0 { add_nonzero(mut g.facts, st.name) }
+                    else { add_zero(mut g.facts, st.name) }
+                }
+            }
+        }
+        return
+    }
+    if st.kind == SK_ASSIGN {
+        let te = g.prog.exprs[st.target]
+        if te.kind != EK_IDENT {
+            llvm_fail(mut g, "unsupported non-identifier assignment target in stonec LLVM IR backend (line " + st.line.to_str() + ")")
+            return
+        }
+        let lidx = llvm_lookup_local_idx(g, te.sval)
+        if lidx < 0 {
+            llvm_fail(mut g, "unknown assignment target '" + te.sval + "' in stonec LLVM IR backend (line " + st.line.to_str() + ")")
+            return
+        }
+        let lty = g.local_ty[lidx]
+        let lptr = g.local_ptr[lidx]
+        let lhint = if lidx < g.local_hint.len().to_i64() { g.local_hint[lidx] } else { "" }
+        let rv = llvm_emit_expr(mut g, st.expr)
+        if g.terminated { return }
+        let rhs = llvm_coerce(mut g, rv, lty)
+        if g.terminated { return }
+        let mut final_val = rhs.clone()
+        if st.name != "=" {
+            let cur = llvm_fresh_reg(mut g, "cur")
+            llvm_line(mut g, cur + " = load " + lt_ir_name(lty) + ", ptr " + lptr)
+            let mut bop = "+"
+            if st.name == "-=" { bop = "-" }
+            else if st.name == "*=" { bop = "*" }
+            else if st.name == "/=" { bop = "/" }
+            else if st.name == "%=" { bop = "%" }
+            else if st.name == "&=" { bop = "&" }
+            else if st.name == "|=" { bop = "|" }
+            else if st.name == "^=" { bop = "^" }
+            else if st.name == "<<=" { bop = "<<" }
+            else if st.name == ">>=" { bop = ">>" }
+            let bv = llvm_emit_binop_ex(mut g, bop, llvm_val_h(cur, lty, lhint.clone()), llvm_val_h(rhs, lty, rv.hint.clone()), -1, st.expr)
+            final_val = llvm_coerce(mut g, bv, lty)
+            if g.terminated { return }
+        }
+        final_val = llvm_mask_narrow(mut g, final_val, lhint)
+        llvm_line(mut g, "store " + lt_ir_name(lty) + " " + final_val + ", ptr " + lptr)
+        invalidate_fact(mut g.facts, te.sval)
+        return
+    }
+    if st.kind == SK_EXPR {
+        let _ = llvm_emit_expr(mut g, st.expr)
+        return
+    }
+    if st.kind == SK_RETURN {
+        if g.ret_ty == LT_VOID {
+            if st.expr >= 0 {
+                let _ = llvm_emit_expr(mut g, st.expr)
+            }
+            if !g.terminated {
+                llvm_line(mut g, "ret void")
+                g.terminated = true
+            }
+        } else {
+            let rty: i64 = g.ret_ty
+            let rv = if st.expr >= 0 {
+                llvm_emit_expr(mut g, st.expr)
+            } else {
+                llvm_val(lt_default_lit(rty), rty)
+            }
+            if !g.terminated {
+                let cv = llvm_mask_narrow(mut g, llvm_coerce(mut g, rv, rty), g.ret_hint)
+                llvm_line(mut g, "ret " + lt_ir_name(rty) + " " + cv)
+                g.terminated = true
+            }
+        }
+        return
+    }
+    if st.kind == SK_BREAK {
+        let n = g.loop_end_lbls.len().to_i64()
+        if n > 0 {
+            llvm_line(mut g, "br label %" + g.loop_end_lbls[n - 1])
+            g.terminated = true
+        }
+        return
+    }
+    if st.kind == SK_CONTINUE {
+        let n = g.loop_cond_lbls.len().to_i64()
+        if n > 0 {
+            llvm_line(mut g, "br label %" + g.loop_cond_lbls[n - 1])
+            g.terminated = true
+        }
+        return
+    }
+    if st.kind == SK_ASSERT {
+        let cv = llvm_emit_expr(mut g, st.expr)
+        if g.terminated { return }
+        let cond_i1 = llvm_coerce(mut g, cv, LT_I1)
+        let ok_lbl = llvm_fresh_lbl(mut g, "assert.ok")
+        let fail_lbl = llvm_fresh_lbl(mut g, "assert.fail")
+        llvm_line(mut g, "br i1 " + cond_i1 + ", label %" + ok_lbl + ", label %" + fail_lbl)
+        llvm_emit_label(mut g, fail_lbl)
+        llvm_emit_trap(mut g)
+        llvm_emit_label(mut g, ok_lbl)
+        return
+    }
+    if st.kind == SK_WHILE {
+        invalidate_written_in_expr(g.prog, st.expr, mut g.facts)
+        invalidate_written_in_expr(g.prog, st.target, mut g.facts)
+        let cond_lbl = llvm_fresh_lbl(mut g, "while.cond")
+        let body_lbl = llvm_fresh_lbl(mut g, "while.body")
+        let end_lbl = llvm_fresh_lbl(mut g, "while.end")
+
+        llvm_line(mut g, "br label %" + cond_lbl)
+        llvm_emit_label(mut g, cond_lbl)
+        let cv = llvm_emit_expr(mut g, st.expr)
+        if g.terminated { return }
+        let cond_i1 = llvm_coerce(mut g, cv, LT_I1)
+        if g.terminated { return }
+        llvm_line(mut g, "br i1 " + cond_i1 + ", label %" + body_lbl + ", label %" + end_lbl)
+
+        let saved_facts = clone_facts(g.facts)
+        llvm_extract_proof_facts(mut g, st.expr)
+        invalidate_written_in_expr(g.prog, st.expr, mut g.facts)
+        llvm_emit_label(mut g, body_lbl)
+        g.loop_cond_lbls.push(cond_lbl.clone())
+        g.loop_end_lbls.push(end_lbl.clone())
+        let _ = llvm_emit_expr(mut g, st.target)
+        let _ = g.loop_cond_lbls.pop()
+        let _ = g.loop_end_lbls.pop()
+        g.facts = saved_facts
+        if !g.terminated {
+            llvm_line(mut g, "br label %" + cond_lbl)
+        }
+        llvm_emit_label(mut g, end_lbl)
+        return
+    }
+    if st.kind == SK_LOOP {
+        invalidate_written_in_expr(g.prog, st.target, mut g.facts)
+        let head_lbl = llvm_fresh_lbl(mut g, "loop.head")
+        let end_lbl = llvm_fresh_lbl(mut g, "loop.end")
+        llvm_line(mut g, "br label %" + head_lbl)
+        llvm_emit_label(mut g, head_lbl)
+        g.loop_cond_lbls.push(head_lbl.clone())
+        g.loop_end_lbls.push(end_lbl.clone())
+        let _ = llvm_emit_expr(mut g, st.target)
+        let _ = g.loop_cond_lbls.pop()
+        let _ = g.loop_end_lbls.pop()
+        if !g.terminated {
+            llvm_line(mut g, "br label %" + head_lbl)
+        }
+        llvm_emit_label(mut g, end_lbl)
+        return
+    }
+    if st.kind == SK_FOR {
+        let sv = llvm_emit_expr(mut g, st.expr)
+        if g.terminated { return }
+        let start_i64 = llvm_coerce(mut g, sv, LT_I64)
+        if g.terminated { return }
+        let ev = llvm_emit_expr(mut g, st.target)
+        if g.terminated { return }
+        let end_i64 = llvm_coerce(mut g, ev, LT_I64)
+        if g.terminated { return }
+        if !st.body.is_empty() {
+            invalidate_written_in_expr(g.prog, st.body[0], mut g.facts)
+        }
+
+        let idx_slot = llvm_alloc_local(mut g, st.name, LT_I64)
+        llvm_line(mut g, "store i64 " + start_i64 + ", ptr " + idx_slot)
+
+        let cond_lbl = llvm_fresh_lbl(mut g, "for.cond")
+        let body_lbl = llvm_fresh_lbl(mut g, "for.body")
+        let step_lbl = llvm_fresh_lbl(mut g, "for.step")
+        let end_lbl = llvm_fresh_lbl(mut g, "for.end")
+
+        llvm_line(mut g, "br label %" + cond_lbl)
+        llvm_emit_label(mut g, cond_lbl)
+        let cur = llvm_fresh_reg(mut g, "for.i")
+        llvm_line(mut g, cur + " = load i64, ptr " + idx_slot)
+        let cmp = llvm_fresh_reg(mut g, "for.cmp")
+        let pred = if st.extra_flag { "sle" } else { "slt" }
+        llvm_line(mut g, cmp + " = icmp " + pred + " i64 " + cur + ", " + end_i64)
+        llvm_line(mut g, "br i1 " + cmp + ", label %" + body_lbl + ", label %" + end_lbl)
+
+        llvm_emit_label(mut g, body_lbl)
+        llvm_push_scope(mut g)
+        let saved_facts = clone_facts(g.facts)
+        llvm_insert_local(mut g, st.name, idx_slot.clone(), LT_I64)
+        invalidate_fact(mut g.facts, st.name)
+        g.loop_cond_lbls.push(step_lbl.clone())
+        g.loop_end_lbls.push(end_lbl.clone())
+        if !st.body.is_empty() {
+            let _ = llvm_emit_expr(mut g, st.body[0])
+        }
+        let _ = g.loop_cond_lbls.pop()
+        let _ = g.loop_end_lbls.pop()
+        g.facts = saved_facts
+        llvm_pop_scope(mut g)
+        if !g.terminated {
+            llvm_line(mut g, "br label %" + step_lbl)
+        }
+
+        llvm_emit_label(mut g, step_lbl)
+        let cur2 = llvm_fresh_reg(mut g, "for.cur")
+        llvm_line(mut g, cur2 + " = load i64, ptr " + idx_slot)
+        if st.extra_flag {
+            let done_inc = llvm_fresh_reg(mut g, "for.done")
+            let inc_lbl = llvm_fresh_lbl(mut g, "for.inc")
+            llvm_line(mut g, done_inc + " = icmp sge i64 " + cur2 + ", " + end_i64)
+            llvm_line(mut g, "br i1 " + done_inc + ", label %" + end_lbl + ", label %" + inc_lbl)
+            llvm_emit_label(mut g, inc_lbl)
+            let next = llvm_fresh_reg(mut g, "for.next")
+            llvm_line(mut g, next + " = add i64 " + cur2 + ", 1")
+            llvm_line(mut g, "store i64 " + next + ", ptr " + idx_slot)
+            llvm_line(mut g, "br label %" + body_lbl)
+        } else {
+            let next = llvm_fresh_reg(mut g, "for.next")
+            llvm_line(mut g, next + " = add i64 " + cur2 + ", 1")
+            llvm_line(mut g, "store i64 " + next + ", ptr " + idx_slot)
+            llvm_line(mut g, "br label %" + cond_lbl)
+        }
+
+        llvm_emit_label(mut g, end_lbl)
+        return
+    }
+    if st.kind == SK_ENTRUST {
+        let _ = llvm_emit_expr(mut g, if st.expr >= 0 { st.expr } else { st.target })
+        return
+    }
+    if st.kind == SK_SANCTUARY {
+        let _ = llvm_emit_expr(mut g, st.target)
+        return
+    }
+    if st.kind == SK_DEFER {
+        llvm_fail(mut g, "unsupported defer/errdefer statement in stonec LLVM IR backend (line " + st.line.to_str() + ")")
+        return
+    }
+    llvm_fail(mut g, "unsupported statement kind " + st.kind.to_str() + " in stonec LLVM IR backend (line " + st.line.to_str() + ")")
+}
+
+@sanctuary
+pub fn llvm_is_const_lit(prog: Program, expr_id: i64) -> bool {
+    if expr_id < 0 {
+        return false
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_INT || e.kind == EK_CHAR || e.kind == EK_FLOAT || e.kind == EK_BOOL {
+        return true
+    }
+    if e.kind == EK_UNARY && e.sval == "-" && e.left >= 0 {
+        let inner = prog.exprs[e.left]
+        if inner.kind == EK_INT || inner.kind == EK_FLOAT {
+            return true
+        }
+    }
+    false
+}
+
+@sanctuary
+pub fn llvm_eval_const_lit(prog: Program, expr_id: i64, expected_ty: i64) -> str {
+    if expr_id < 0 {
+        return lt_default_lit(expected_ty)
+    }
+    let e = prog.exprs[expr_id]
+    if e.kind == EK_INT || e.kind == EK_CHAR {
+        if expected_ty == LT_F64 { return e.ival.to_str() + ".0" }
+        return e.ival.to_str()
+    }
+    if e.kind == EK_FLOAT {
+        return normalize_llvm_float(e.fval)
+    }
+    if e.kind == EK_BOOL {
+        return if e.ival != 0 { "true" } else { "false" }
+    }
+    if e.kind == EK_UNARY && e.sval == "-" && e.left >= 0 {
+        let inner = prog.exprs[e.left]
+        if inner.kind == EK_INT {
+            if expected_ty == LT_F64 { return (-inner.ival).to_str() + ".0" }
+            return (-inner.ival).to_str()
+        }
+        if inner.kind == EK_FLOAT { return "-" + normalize_llvm_float(inner.fval) }
+    }
+    lt_default_lit(expected_ty)
+}
+
+@sanctuary
+pub fn emit_llvm_wasm_multi3() -> str {
+    let mut s = "define hidden i128 @__multi3(i128 %a, i128 %b) nounwind {\n"
+    s.push_str("entry:\n")
+    s.push_str("  %al = trunc i128 %a to i64\n")
+    s.push_str("  %bl = trunc i128 %b to i64\n")
+    s.push_str("  %ah_s = lshr i128 %a, 64\n")
+    s.push_str("  %ah = trunc i128 %ah_s to i64\n")
+    s.push_str("  %bh_s = lshr i128 %b, 64\n")
+    s.push_str("  %bh = trunc i128 %bh_s to i64\n")
+    s.push_str("  %al_lo = and i64 %al, 4294967295\n")
+    s.push_str("  %al_hi = lshr i64 %al, 32\n")
+    s.push_str("  %bl_lo = and i64 %bl, 4294967295\n")
+    s.push_str("  %bl_hi = lshr i64 %bl, 32\n")
+    s.push_str("  %p0 = mul i64 %al_lo, %bl_lo\n")
+    s.push_str("  %p1 = mul i64 %al_lo, %bl_hi\n")
+    s.push_str("  %p2 = mul i64 %al_hi, %bl_lo\n")
+    s.push_str("  %p3 = mul i64 %al_hi, %bl_hi\n")
+    s.push_str("  %p0_hi = lshr i64 %p0, 32\n")
+    s.push_str("  %m1 = add i64 %p0_hi, %p1\n")
+    s.push_str("  %m1_lo = and i64 %m1, 4294967295\n")
+    s.push_str("  %m1_hi = lshr i64 %m1, 32\n")
+    s.push_str("  %m2 = add i64 %m1_lo, %p2\n")
+    s.push_str("  %m2_hi = lshr i64 %m2, 32\n")
+    s.push_str("  %hi0 = add i64 %p3, %m1_hi\n")
+    s.push_str("  %hi1 = add i64 %hi0, %m2_hi\n")
+    s.push_str("  %c1 = mul i64 %al, %bh\n")
+    s.push_str("  %c2 = mul i64 %ah, %bl\n")
+    s.push_str("  %hi2 = add i64 %hi1, %c1\n")
+    s.push_str("  %hi = add i64 %hi2, %c2\n")
+    s.push_str("  %lo_hi = shl i64 %m2, 32\n")
+    s.push_str("  %p0_lo = and i64 %p0, 4294967295\n")
+    s.push_str("  %lo = or i64 %lo_hi, %p0_lo\n")
+    s.push_str("  %hi128 = zext i64 %hi to i128\n")
+    s.push_str("  %hi_sh = shl i128 %hi128, 64\n")
+    s.push_str("  %lo128 = zext i64 %lo to i128\n")
+    s.push_str("  %res = or i128 %hi_sh, %lo128\n")
+    s.push_str("  ret i128 %res\n")
+    s.push_str("}\n")
+    s
+}
+
+@sanctuary
+pub fn emit_llvm_wasm_fmod() -> str {
+    let mut s = "\ndefine internal double @stone_wasm_fmod(double %x, double %y) nounwind {\n"
+    s.push_str("entry:\n")
+    s.push_str("  %ux = bitcast double %x to i64\n")
+    s.push_str("  %uy = bitcast double %y to i64\n")
+    s.push_str("  %sx = and i64 %ux, -9223372036854775808\n")
+    s.push_str("  %ax = and i64 %ux, 9223372036854775807\n")
+    s.push_str("  %ay = and i64 %uy, 9223372036854775807\n")
+    s.push_str("  %y_zero = icmp eq i64 %ay, 0\n")
+    s.push_str("  %x_infnan = icmp uge i64 %ax, 9218868437227405312\n")
+    s.push_str("  %y_nan = icmp ugt i64 %ay, 9218868437227405312\n")
+    s.push_str("  %bad1 = or i1 %y_zero, %x_infnan\n")
+    s.push_str("  %bad = or i1 %bad1, %y_nan\n")
+    s.push_str("  br i1 %bad, label %ret_nan, label %chk_le\n")
+    s.push_str("ret_nan:\n")
+    s.push_str("  %xy = fmul double %x, %y\n")
+    s.push_str("  %nan = fdiv double %xy, %xy\n")
+    s.push_str("  ret double %nan\n")
+    s.push_str("chk_le:\n")
+    s.push_str("  %le = icmp ule i64 %ax, %ay\n")
+    s.push_str("  br i1 %le, label %do_le, label %norm_x_init\n")
+    s.push_str("do_le:\n")
+    s.push_str("  %eq = icmp eq i64 %ax, %ay\n")
+    s.push_str("  %zero_d = bitcast i64 %sx to double\n")
+    s.push_str("  %le_res = select i1 %eq, double %zero_d, double %x\n")
+    s.push_str("  ret double %le_res\n")
+    s.push_str("norm_x_init:\n")
+    s.push_str("  %ex0 = lshr i64 %ax, 52\n")
+    s.push_str("  %ex_sub = icmp eq i64 %ex0, 0\n")
+    s.push_str("  br i1 %ex_sub, label %nx_loop_pre, label %nx_norm\n")
+    s.push_str("nx_norm:\n")
+    s.push_str("  %ax_m = and i64 %ax, 4503599627370495\n")
+    s.push_str("  %mx_n = or i64 %ax_m, 4503599627370496\n")
+    s.push_str("  br label %norm_y_init\n")
+    s.push_str("nx_loop_pre:\n")
+    s.push_str("  br label %nx_loop\n")
+    s.push_str("nx_loop:\n")
+    s.push_str("  %mx_s = phi i64 [ %ax, %nx_loop_pre ], [ %mx_sh, %nx_step ]\n")
+    s.push_str("  %ex_s = phi i64 [ 1, %nx_loop_pre ], [ %ex_dec, %nx_step ]\n")
+    s.push_str("  %mx_hi = and i64 %mx_s, 4503599627370496\n")
+    s.push_str("  %mx_ok = icmp ne i64 %mx_hi, 0\n")
+    s.push_str("  br i1 %mx_ok, label %norm_y_init, label %nx_step\n")
+    s.push_str("nx_step:\n")
+    s.push_str("  %mx_sh = shl i64 %mx_s, 1\n")
+    s.push_str("  %ex_dec = sub i64 %ex_s, 1\n")
+    s.push_str("  br label %nx_loop\n")
+    s.push_str("norm_y_init:\n")
+    s.push_str("  %mx_init = phi i64 [ %mx_n, %nx_norm ], [ %mx_s, %nx_loop ]\n")
+    s.push_str("  %ex_init = phi i64 [ %ex0, %nx_norm ], [ %ex_s, %nx_loop ]\n")
+    s.push_str("  %ey0 = lshr i64 %ay, 52\n")
+    s.push_str("  %ey_sub = icmp eq i64 %ey0, 0\n")
+    s.push_str("  br i1 %ey_sub, label %ny_loop_pre, label %ny_norm\n")
+    s.push_str("ny_norm:\n")
+    s.push_str("  %ay_m = and i64 %ay, 4503599627370495\n")
+    s.push_str("  %my_n = or i64 %ay_m, 4503599627370496\n")
+    s.push_str("  br label %red_pre\n")
+    s.push_str("ny_loop_pre:\n")
+    s.push_str("  br label %ny_loop\n")
+    s.push_str("ny_loop:\n")
+    s.push_str("  %my_s = phi i64 [ %ay, %ny_loop_pre ], [ %my_sh, %ny_step ]\n")
+    s.push_str("  %ey_s = phi i64 [ 1, %ny_loop_pre ], [ %ey_dec, %ny_step ]\n")
+    s.push_str("  %my_hi = and i64 %my_s, 4503599627370496\n")
+    s.push_str("  %my_ok = icmp ne i64 %my_hi, 0\n")
+    s.push_str("  br i1 %my_ok, label %red_pre, label %ny_step\n")
+    s.push_str("ny_step:\n")
+    s.push_str("  %my_sh = shl i64 %my_s, 1\n")
+    s.push_str("  %ey_dec = sub i64 %ey_s, 1\n")
+    s.push_str("  br label %ny_loop\n")
+    s.push_str("red_pre:\n")
+    s.push_str("  %my = phi i64 [ %my_n, %ny_norm ], [ %my_s, %ny_loop ]\n")
+    s.push_str("  %ey = phi i64 [ %ey0, %ny_norm ], [ %ey_s, %ny_loop ]\n")
+    s.push_str("  br label %red_loop\n")
+    s.push_str("red_loop:\n")
+    s.push_str("  %mx_c = phi i64 [ %mx_init, %red_pre ], [ %mx_next, %red_step ]\n")
+    s.push_str("  %ex_c = phi i64 [ %ex_init, %red_pre ], [ %ex_next, %red_step ]\n")
+    s.push_str("  %gt_e = icmp sgt i64 %ex_c, %ey\n")
+    s.push_str("  br i1 %gt_e, label %red_body, label %red_last\n")
+    s.push_str("red_body:\n")
+    s.push_str("  %d1 = sub i64 %mx_c, %my\n")
+    s.push_str("  %ge1 = icmp sge i64 %d1, 0\n")
+    s.push_str("  %mx_sub = select i1 %ge1, i64 %d1, i64 %mx_c\n")
+    s.push_str("  %is_z1 = icmp eq i64 %mx_sub, 0\n")
+    s.push_str("  br i1 %is_z1, label %ret_zero, label %red_step\n")
+    s.push_str("red_step:\n")
+    s.push_str("  %mx_next = shl i64 %mx_sub, 1\n")
+    s.push_str("  %ex_next = sub i64 %ex_c, 1\n")
+    s.push_str("  br label %red_loop\n")
+    s.push_str("red_last:\n")
+    s.push_str("  %d2 = sub i64 %mx_c, %my\n")
+    s.push_str("  %ge2 = icmp sge i64 %d2, 0\n")
+    s.push_str("  %mx_fin0 = select i1 %ge2, i64 %d2, i64 %mx_c\n")
+    s.push_str("  %is_z2 = icmp eq i64 %mx_fin0, 0\n")
+    s.push_str("  br i1 %is_z2, label %ret_zero, label %renorm_pre\n")
+    s.push_str("ret_zero:\n")
+    s.push_str("  %zd2 = bitcast i64 %sx to double\n")
+    s.push_str("  ret double %zd2\n")
+    s.push_str("renorm_pre:\n")
+    s.push_str("  br label %renorm_loop\n")
+    s.push_str("renorm_loop:\n")
+    s.push_str("  %rmx = phi i64 [ %mx_fin0, %renorm_pre ], [ %rmx_sh, %renorm_step ]\n")
+    s.push_str("  %rex = phi i64 [ %ey, %renorm_pre ], [ %rex_dec, %renorm_step ]\n")
+    s.push_str("  %rhi = and i64 %rmx, 4503599627370496\n")
+    s.push_str("  %rok = icmp ne i64 %rhi, 0\n")
+    s.push_str("  br i1 %rok, label %pack, label %renorm_step\n")
+    s.push_str("renorm_step:\n")
+    s.push_str("  %rmx_sh = shl i64 %rmx, 1\n")
+    s.push_str("  %rex_dec = sub i64 %rex, 1\n")
+    s.push_str("  br label %renorm_loop\n")
+    s.push_str("pack:\n")
+    s.push_str("  %pos_e = icmp sgt i64 %rex, 0\n")
+    s.push_str("  br i1 %pos_e, label %pack_norm, label %pack_sub\n")
+    s.push_str("pack_norm:\n")
+    s.push_str("  %e_sh = shl i64 %rex, 52\n")
+    s.push_str("  %m_lo = and i64 %rmx, 4503599627370495\n")
+    s.push_str("  %p1 = or i64 %sx, %e_sh\n")
+    s.push_str("  %p2 = or i64 %p1, %m_lo\n")
+    s.push_str("  %res_n = bitcast i64 %p2 to double\n")
+    s.push_str("  ret double %res_n\n")
+    s.push_str("pack_sub:\n")
+    s.push_str("  %sh_amt = sub i64 1, %rex\n")
+    s.push_str("  %m_sub = lshr i64 %rmx, %sh_amt\n")
+    s.push_str("  %ps = or i64 %sx, %m_sub\n")
+    s.push_str("  %res_s = bitcast i64 %ps to double\n")
+    s.push_str("  ret double %res_s\n")
+    s.push_str("}\n")
+    s
+}
+
+@sanctuary
+pub fn emit_llvm_wasm_program(prog: Program) -> LlvmReport {
+    let mut g = LlvmGen {
+        prog: prog.clone(),
+        wasm32: true,
+        uses_trap: false,
+        uses_sqrt: false,
+        uses_floor: false,
+        uses_ceil: false,
+        uses_trunc: false,
+        uses_round: false,
+        uses_fabs: false,
+        uses_fmod: false,
+        ok: true,
+        error: "",
+        elided_checks: 0,
+        total_checks: 0,
+        allocas: "",
+        body: "",
+        reg_id: 0,
+        lbl_id: 0,
+        ret_ty: LT_VOID,
+        ret_hint: "",
+        terminated: false,
+        local_name: Vec.new(),
+        local_ptr: Vec.new(),
+        local_ty: Vec.new(),
+        local_hint: Vec.new(),
+        scope_marks: Vec.new(),
+        loop_cond_lbls: Vec.new(),
+        loop_end_lbls: Vec.new(),
+        fn_names: Vec.new(),
+        fn_ret_tys: Vec.new(),
+        fn_ret_hints: Vec.new(),
+        fn_param_start: Vec.new(),
+        fn_param_count: Vec.new(),
+        fn_param_tys: Vec.new(),
+        fn_param_is_mut: Vec.new(),
+        const_names: Vec.new(),
+        const_tys: Vec.new(),
+        const_hints: Vec.new(),
+        const_lits: Vec.new(),
+        enum_names: Vec.new(),
+        enum_var_keys: Vec.new(),
+        enum_var_tags: Vec.new(),
+        bare_var_names: Vec.new(),
+        bare_var_tags: Vec.new(),
+        mod_names: Vec.new(),
+        facts: empty_facts(),
+    }
+
+    // Index enums
+    let ne = g.prog.enums.len().to_i64()
+    let mut ei = 0
+    while ei < ne invariant { ei >= 0 && ei <= ne } {
+        let ed = g.prog.enums[ei]
+        g.enum_names.push(ed.name)
+        let vc = ed.variants.len().to_i64()
+        let mut vi = 0
+        while vi < vc invariant { vi >= 0 && vi <= vc } {
+            g.enum_var_keys.push(ed.name + "." + ed.variants[vi])
+            g.enum_var_tags.push(vi)
+            g.bare_var_names.push(ed.variants[vi])
+            g.bare_var_tags.push(vi)
+            vi += 1
+        }
+        ei += 1
+    }
+
+    // Index imported module names
+    let nu = g.prog.uses.len().to_i64()
+    let mut ui = 0
+    while ui < nu invariant { ui >= 0 && ui <= nu } {
+        let ud = g.prog.uses[ui]
+        let mut mname = ud.alias.clone()
+        if mname.is_empty() && !ud.segments.is_empty() {
+            mname = ud.segments[ud.segments.len().to_i64() - 1]
+        }
+        if !mname.is_empty() && !vec_contains_str(g.mod_names, mname) {
+            g.mod_names.push(mname)
+        }
+        ui += 1
+    }
+
+    // Index consts
+    let mut w_const_names: Vec<str> = Vec.new()
+    let mut w_const_vals: Vec<i64> = Vec.new()
+    let mut w_const_tys: Vec<str> = Vec.new()
+    let w_empty_s: Vec<str> = Vec.new()
+    let w_empty_i: Vec<i64> = Vec.new()
+    let nc = g.prog.consts.len().to_i64()
+    let mut ci = 0
+    while ci < nc invariant { ci >= 0 && ci <= nc } {
+        let cd = g.prog.consts[ci]
+        let inferred_cty_s = if !cd.ty_name.is_empty() {
+            norm_type(cd.ty_name)
+        } else {
+            x64_const_expr_ty(g.prog, cd.expr, w_const_names, w_const_tys, g.mod_names)
+        }
+        let cty = stone_ty_to_llvm(inferred_cty_s, g.enum_names)
+        let mut lit = ""
+        if cty != LT_PTR && (cty == LT_I64 || cty == LT_U64 || cty == LT_I1) &&
+           x64_is_const_int_ctx(g.prog, cd.expr, w_const_names, w_const_vals, g.enum_names, g.enum_var_keys, g.bare_var_names, g.mod_names) {
+            let mut cv = x64_eval_const_int_typed(g.prog, cd.expr, w_const_names, w_const_vals, w_const_tys, g.enum_names, g.enum_var_keys, g.enum_var_tags, g.bare_var_names, g.bare_var_tags, g.mod_names)
+            if !cd.ty_name.is_empty() {
+                cv = x64_mask_narrow(cv, cd.ty_name)
+            }
+            w_const_names.push(cd.name.clone())
+            w_const_vals.push(cv)
+            w_const_tys.push(inferred_cty_s.clone())
+            lit = if cty == LT_I1 { if cv != 0 { "true" } else { "false" } } else { cv.to_str() }
+        } else {
+            if cty == LT_PTR || !llvm_is_const_lit(g.prog, cd.expr) {
+                llvm_fail(mut g, "unsupported non-literal or aggregate const '" + cd.name + "' in stonec LLVM IR backend (line " + cd.line.to_str() + ")")
+            }
+            lit = llvm_eval_const_lit(g.prog, cd.expr, cty)
+        }
+        g.const_names.push(cd.name)
+        g.const_tys.push(cty)
+        g.const_hints.push(inferred_cty_s)
+        g.const_lits.push(lit)
+        ci += 1
+    }
+
+    // Index function prototypes (skip `extern "C"` so calls reject cleanly instead of emitting zero stubs)
+    let nf = g.prog.fns.len().to_i64()
+    let mut fi = 0
+    while fi < nf invariant { fi >= 0 && fi <= nf } {
+        let fd = g.prog.fns[fi]
+        if fd.is_extern {
+            fi += 1
+            continue
+        }
+        g.fn_names.push(fd.name)
+        g.fn_ret_tys.push(stone_ty_to_llvm(fd.ret_ty, g.enum_names))
+        g.fn_ret_hints.push(norm_type(fd.ret_ty))
+        g.fn_param_start.push(g.fn_param_tys.len().to_i64())
+        let pc = fd.params.len().to_i64()
+        g.fn_param_count.push(pc)
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            g.fn_param_tys.push(stone_ty_to_llvm(fd.params[pi].ty_name, g.enum_names))
+            g.fn_param_is_mut.push(if fd.params[pi].is_mut { 1 } else { 0 })
+            pi += 1
+        }
+        fi += 1
+    }
+
+    // Emit function bodies first so we know whether @llvm.trap() is needed
+    let mut fn_ir = ""
+    let mut fslot = 0
+    let mut f2 = 0
+    while f2 < nf invariant { f2 >= 0 && f2 <= nf } {
+        let fd = g.prog.fns[f2]
+        if fd.is_extern {
+            f2 += 1
+            continue
+        }
+        let ret_ty: i64 = g.fn_ret_tys[fslot]
+        let pstart: i64 = g.fn_param_start[fslot]
+        fslot += 1
+        let pc: i64 = fd.params.len().to_i64()
+
+        g.allocas = ""
+        g.body = ""
+        g.reg_id = 0
+        g.lbl_id = 0
+        g.ret_ty = ret_ty
+        g.ret_hint = norm_type(fd.ret_ty)
+        g.terminated = false
+        g.local_name.clear()
+        g.local_ptr.clear()
+        g.local_ty.clear()
+        g.local_hint.clear()
+        g.scope_marks.clear()
+        g.loop_cond_lbls.clear()
+        g.loop_end_lbls.clear()
+        g.facts = empty_facts()
+
+        if ret_ty == LT_PTR {
+            llvm_fail(mut g, "unsupported aggregate/string return type '" + fd.ret_ty + "' in fn '" + fd.name + "' in stonec LLVM IR backend")
+        }
+
+        // Build parameter signature & entry allocas
+        let mut param_sig = ""
+        let mut seen_params: Vec<str> = Vec.new()
+        let mut pi = 0
+        while pi < pc invariant { pi >= 0 && pi <= pc } {
+            if pi > 0 { param_sig.push_str(", ") }
+            let par = fd.params[pi]
+            if par.name != "_" && vec_contains_str(seen_params, par.name) {
+                llvm_fail(mut g, "duplicate parameter '" + par.name + "' in fn '" + fd.name + "'")
+            } else {
+                seen_params.push(par.name.clone())
+            }
+            let pty = g.fn_param_tys[pstart + pi]
+            if pty == LT_PTR || pty == LT_VOID {
+                llvm_fail(mut g, "unsupported parameter type '" + par.ty_name + "' for '" + par.name + "' in fn '" + fd.name + "' in stonec LLVM IR backend")
+            }
+            let arg_reg = if par.name == "_" { "%arg.__" + pi.to_str() } else { "%arg." + par.name }
+            if par.is_mut {
+                param_sig.push_str("ptr " + arg_reg)
+                llvm_insert_local_h(mut g, par.name, arg_reg, pty, par.ty_name)
+            } else {
+                param_sig.push_str(lt_ir_name(pty) + " " + arg_reg)
+                let slot = llvm_alloc_local(mut g, par.name, pty)
+                llvm_line(mut g, "store " + lt_ir_name(pty) + " " + arg_reg + ", ptr " + slot)
+                llvm_insert_local_h(mut g, par.name, slot, pty, par.ty_name)
+            }
+            pi += 1
+        }
+
+        // Enforce runtime `requires { ... }` preconditions at function entry, then record Demonstratio facts
+        let rc = fd.requires_exprs.len().to_i64()
+        let mut ri = 0
+        while ri < rc invariant { ri >= 0 && ri <= rc } {
+            if g.terminated { break }
+            let req_e = fd.requires_exprs[ri]
+            let rv = llvm_emit_expr(mut g, req_e)
+            if !g.terminated {
+                let rcond = llvm_coerce(mut g, rv, LT_I1)
+                if !g.terminated {
+                    let rok = llvm_fresh_lbl(mut g, "req.ok")
+                    let rfail = llvm_fresh_lbl(mut g, "req.fail")
+                    llvm_line(mut g, "br i1 " + rcond + ", label %" + rok + ", label %" + rfail)
+                    llvm_emit_label(mut g, rfail)
+                    llvm_emit_trap(mut g)
+                    llvm_emit_label(mut g, rok)
+                }
+            }
+            llvm_extract_proof_facts(mut g, req_e)
+            invalidate_written_in_expr(g.prog, req_e, mut g.facts)
+            ri += 1
+        }
+
+        let sc = fd.body.len().to_i64()
+        let mut bi = 0
+        while bi < sc invariant { bi >= 0 && bi <= sc } {
+            if g.terminated { break }
+            llvm_emit_stmt(mut g, fd.body[bi])
+            bi += 1
+        }
+        if !g.terminated {
+            if ret_ty == LT_VOID {
+                if fd.tail_expr >= 0 {
+                    let _ = llvm_emit_expr(mut g, fd.tail_expr)
+                }
+                if !g.terminated {
+                    llvm_line(mut g, "ret void")
+                }
+            } else {
+                let tv = if fd.tail_expr >= 0 {
+                    llvm_emit_expr(mut g, fd.tail_expr)
+                } else {
+                    llvm_val(lt_default_lit(ret_ty), ret_ty)
+                }
+                if !g.terminated {
+                    let cv = llvm_mask_narrow(mut g, llvm_coerce(mut g, tv, ret_ty), g.ret_hint)
+                    llvm_line(mut g, "ret " + lt_ir_name(ret_ty) + " " + cv)
+                }
+            }
+        }
+
+        let exported = fd.is_pub || fd.name == "main"
+        let linkage = if exported { "" } else { "internal " }
+        let fn_attrs = if g.wasm32 && exported {
+            " nounwind \"wasm-export-name\"=\"" + fd.name + "\""
+        } else {
+            " nounwind"
+        }
+
+        fn_ir.push_str("define " + linkage + lt_ir_name(ret_ty) + " @" + fd.name + "(" + param_sig + ")" + fn_attrs + " {\n")
+        fn_ir.push_str("entry:\n")
+        fn_ir.push_str(g.allocas)
+        fn_ir.push_str(g.body)
+        fn_ir.push_str("}\n\n")
+        f2 += 1
+    }
+
+    let mut out = "; Generated by stonec 0.2.0 — Direct LLVM 23 IR Backend\n"
+    out.push_str("; Demonstratio check elision: " + g.elided_checks.to_str() + "/" + g.total_checks.to_str() + " div/rem checks statically proven & elided\n")
+    if g.wasm32 {
+        out.push_str("target triple = \"wasm32-unknown-unknown\"\n\n")
+    } else {
+        out.push_str("target triple = \"x86_64-unknown-linux-gnu\"\n\n")
+    }
+
+    let mut has_decls = false
+    if g.uses_trap {
+        out.push_str("declare void @llvm.trap()\n")
+        has_decls = true
+    }
+    if g.uses_fabs {
+        out.push_str("declare double @llvm.fabs.f64(double)\n")
+        has_decls = true
+    }
+    if g.uses_sqrt {
+        out.push_str("declare double @llvm.sqrt.f64(double)\n")
+        has_decls = true
+    }
+    if g.uses_floor {
+        out.push_str("declare double @llvm.floor.f64(double)\n")
+        has_decls = true
+    }
+    if g.uses_ceil {
+        out.push_str("declare double @llvm.ceil.f64(double)\n")
+        has_decls = true
+    }
+    if g.uses_trunc {
+        out.push_str("declare double @llvm.trunc.f64(double)\n")
+        has_decls = true
+    }
+    if g.uses_round {
+        out.push_str("declare double @llvm.round.f64(double)\n")
+        has_decls = true
+    }
+    if has_decls {
+        out.push_str("\n")
+    }
+
+    out.push_str(fn_ir)
+
+    if g.wasm32 {
+        out.push_str(emit_llvm_wasm_multi3())
+        if g.uses_fmod {
+            out.push_str(emit_llvm_wasm_fmod())
+        }
+    }
+
+    LlvmReport {
+        ir: out,
+        elided_checks: g.elided_checks,
+        total_checks: g.total_checks,
+        fn_count: nf,
+        uses_parallel: false,
+        uses_pqc: false,
+        uses_compress: false,
+        ok: g.ok,
+        error: g.error,
+    }
+}
+
+// ============================================================================
+// WebAssembly LLVM IR Codegen Unit Tests
+// ============================================================================
+
+test "codegen_wasm emits wasm32 LLVM 23 IR with export attributes" {
+    let src = "pub fn add_wasm(a: i64, b: i64) -> i64 { a + b }\n"
+    let rep = emit_llvm_wasm_program(parse_source(src))
+    assert rep.ok
+    assert rep.ir.contains("wasm32-unknown-unknown")
+    assert rep.ir.contains("wasm-export-name")
+}

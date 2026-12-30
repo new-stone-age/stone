@@ -13,13 +13,77 @@
 @derive(Clone, Eq, Show)
 struct FmtState {
     depth: i64,
+    paren_depth: i64,
+    bracket_depth: i64,
     block_comment_depth: i64,
     in_string: bool,
     in_triple_string: bool,
+    interp_brace_stack: Vec<i64>,
+}
+
+@derive(Clone, Eq, Show)
+struct FmtRawLine {
+    text: str,
+    eol: str,
+}
+
+fn fmt_state_clone(st: FmtState) -> FmtState {
+    let mut stack: Vec<i64> = Vec.new()
+    let n = st.interp_brace_stack.len().to_i64()
+    let mut i: i64 = 0
+    while i < n {
+        stack.push(st.interp_brace_stack[i])
+        i += 1
+    }
+    FmtState {
+        depth: st.depth,
+        paren_depth: st.paren_depth,
+        bracket_depth: st.bracket_depth,
+        block_comment_depth: st.block_comment_depth,
+        in_string: st.in_string,
+        in_triple_string: st.in_triple_string,
+        interp_brace_stack: stack,
+    }
 }
 
 fn fmt_is_horiz_ws(c: char) -> bool {
     c == ' ' || c == '\t'
+}
+
+fn fmt_is_hex_digit(c: char) -> bool {
+    let code = c.to_i64()
+    (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102)
+}
+
+fn fmt_skip_char_lit(chars: Vec<char>, start: i64) -> i64 {
+    let n: i64 = chars.len().to_i64()
+    let mut j = start + 1
+    if j < n && chars[j] == '\\' && j + 1 < n {
+        let nx = chars[j + 1]
+        if nx == 'x' && j + 3 < n && fmt_is_hex_digit(chars[j + 2]) && fmt_is_hex_digit(chars[j + 3]) {
+            j += 4
+        } else if nx == 'u' && j + 2 < n && chars[j + 2] == '{' {
+            let mut k = j + 3
+            let mut digits: i64 = 0
+            while k < n && chars[k] != '}' && fmt_is_hex_digit(chars[k]) && digits < 6 {
+                digits += 1
+                k += 1
+            }
+            if k < n && chars[k] == '}' && digits > 0 {
+                j = k + 1
+            } else {
+                j += 2
+            }
+        } else {
+            j += 2
+        }
+    } else if j < n && chars[j] != '\'' && chars[j] != '\n' {
+        j += 1
+    }
+    if j < n && chars[j] == '\'' {
+        return j + 1
+    }
+    start + 1
 }
 
 fn fmt_trim_end_horiz(s: str) -> str {
@@ -53,8 +117,8 @@ fn fmt_trim_start_horiz(s: str) -> str {
     out
 }
 
-fn fmt_split_lines(src: str) -> Vec<str> {
-    let mut lines: Vec<str> = Vec.new()
+fn fmt_split_lines(src: str) -> Vec<FmtRawLine> {
+    let mut lines: Vec<FmtRawLine> = Vec.new()
     let chars = src.chars()
     let n: i64 = chars.len().to_i64()
     let mut cur = ""
@@ -62,15 +126,17 @@ fn fmt_split_lines(src: str) -> Vec<str> {
     while i < n {
         let c = chars[i]
         if c == '\r' {
-            lines.push(cur.clone())
-            cur = ""
             if i + 1 < n && chars[i + 1] == '\n' {
+                lines.push(FmtRawLine { text: cur.clone(), eol: "\r\n" })
+                cur = ""
                 i += 2
             } else {
+                lines.push(FmtRawLine { text: cur.clone(), eol: "\r" })
+                cur = ""
                 i += 1
             }
         } else if c == '\n' {
-            lines.push(cur.clone())
+            lines.push(FmtRawLine { text: cur.clone(), eol: "\n" })
             cur = ""
             i += 1
         } else {
@@ -79,7 +145,7 @@ fn fmt_split_lines(src: str) -> Vec<str> {
         }
     }
     if !cur.is_empty() {
-        lines.push(cur)
+        lines.push(FmtRawLine { text: cur, eol: "" })
     }
     lines
 }
@@ -94,15 +160,29 @@ fn fmt_indent_str(depth: i64) -> str {
     out
 }
 
-fn fmt_count_leading_close_braces(trimmed: str) -> i64 {
+fn fmt_line_depth_after_leading_closes(trimmed: str, brace_d: i64, paren_d: i64, bracket_d: i64) -> i64 {
     let chars = trimmed.chars()
     let n: i64 = chars.len().to_i64()
-    let mut count: i64 = 0
+    let mut bd = brace_d
+    let mut pd = paren_d
+    let mut kd = bracket_d
     let mut i: i64 = 0
     while i < n {
         let c = chars[i]
         if c == '}' {
-            count += 1
+            if bd > 0 {
+                bd -= 1
+            }
+            i += 1
+        } else if c == ')' {
+            if pd > 0 {
+                pd -= 1
+            }
+            i += 1
+        } else if c == ']' {
+            if kd > 0 {
+                kd -= 1
+            }
             i += 1
         } else if fmt_is_horiz_ws(c) {
             i += 1
@@ -110,7 +190,25 @@ fn fmt_count_leading_close_braces(trimmed: str) -> i64 {
             break
         }
     }
-    count
+    bd + pd + kd
+}
+
+fn fmt_starts_with_clause_kw(trimmed: str, kw: str) -> bool {
+    if !trimmed.starts_with(kw) {
+        return false
+    }
+    let chars = trimmed.chars()
+    let n: i64 = chars.len().to_i64()
+    let kw_len: i64 = kw.chars().len().to_i64()
+    let mut i = kw_len
+    while i < n && fmt_is_horiz_ws(chars[i]) {
+        i += 1
+    }
+    i < n && chars[i] == '{'
+}
+
+fn fmt_is_clause_line(trimmed: str) -> bool {
+    fmt_starts_with_clause_kw(trimmed, "needs") || fmt_starts_with_clause_kw(trimmed, "requires") || fmt_starts_with_clause_kw(trimmed, "ensures") || fmt_starts_with_clause_kw(trimmed, "fails")
 }
 
 fn fmt_scan_line(line: str, mut st: FmtState) {
@@ -119,7 +217,9 @@ fn fmt_scan_line(line: str, mut st: FmtState) {
     let mut i: i64 = 0
     while i < n {
         if st.in_triple_string {
-            if chars[i] == '"' && i + 2 < n && chars[i + 1] == '"' && chars[i + 2] == '"' {
+            if chars[i] == '\\' && i + 1 < n {
+                i += 2
+            } else if chars[i] == '"' && i + 2 < n && chars[i + 1] == '"' && chars[i + 2] == '"' {
                 st.in_triple_string = false
                 i += 3
             } else {
@@ -136,51 +236,10 @@ fn fmt_scan_line(line: str, mut st: FmtState) {
                 st.in_string = false
                 i += 1
             } else if sc == '$' && i + 1 < n && chars[i + 1] == '{' {
+                st.interp_brace_stack.push(1)
+                st.in_string = false
+                st.depth += 1
                 i += 2
-                let mut bdepth: i64 = 1
-                while i < n && bdepth > 0 {
-                    let ic = chars[i]
-                    if ic == '"' {
-                        if i + 2 < n && chars[i + 1] == '"' && chars[i + 2] == '"' {
-                            i += 3
-                            while i < n {
-                                if chars[i] == '"' && i + 2 < n && chars[i + 1] == '"' && chars[i + 2] == '"' {
-                                    i += 3
-                                    break
-                                }
-                                i += 1
-                            }
-                        } else {
-                            i += 1
-                            while i < n {
-                                if chars[i] == '\\' && i + 1 < n {
-                                    i += 2
-                                } else if chars[i] == '"' {
-                                    i += 1
-                                    break
-                                } else {
-                                    i += 1
-                                }
-                            }
-                        }
-                    } else if ic == '\'' {
-                        if i + 1 < n && chars[i + 1] == '\\' && i + 3 < n && chars[i + 3] == '\'' {
-                            i += 4
-                        } else if i + 2 < n && chars[i + 2] == '\'' {
-                            i += 3
-                        } else {
-                            i += 1
-                        }
-                    } else if ic == '{' {
-                        bdepth += 1
-                        i += 1
-                    } else if ic == '}' {
-                        bdepth -= 1
-                        i += 1
-                    } else {
-                        i += 1
-                    }
-                }
             } else {
                 i += 1
             }
@@ -226,23 +285,43 @@ fn fmt_scan_line(line: str, mut st: FmtState) {
             continue
         }
 
-        // Char literal (`'x'` or `'\x'`)
+        // Char literal (`'x'`, `'\x'`, `'\xNN'`, `'\u{...}'`)
         if c == '\'' {
-            if i + 1 < n && chars[i + 1] == '\\' && i + 3 < n && chars[i + 3] == '\'' {
-                i += 4
-            } else if i + 2 < n && chars[i + 2] == '\'' {
-                i += 3
-            } else {
-                i += 1
-            }
+            i = fmt_skip_char_lit(chars, i)
             continue
         }
 
         if c == '{' {
+            let slen = st.interp_brace_stack.len().to_i64()
+            if slen > 0 {
+                st.interp_brace_stack[slen - 1] = st.interp_brace_stack[slen - 1] + 1
+            }
             st.depth += 1
         } else if c == '}' {
+            let slen = st.interp_brace_stack.len().to_i64()
+            if slen > 0 {
+                let top = st.interp_brace_stack[slen - 1] - 1
+                if top == 0 {
+                    let _ = st.interp_brace_stack.pop()
+                    st.in_string = true
+                } else {
+                    st.interp_brace_stack[slen - 1] = top
+                }
+            }
             if st.depth > 0 {
                 st.depth -= 1
+            }
+        } else if c == '(' {
+            st.paren_depth += 1
+        } else if c == ')' {
+            if st.paren_depth > 0 {
+                st.paren_depth -= 1
+            }
+        } else if c == '[' {
+            st.bracket_depth += 1
+        } else if c == ']' {
+            if st.bracket_depth > 0 {
+                st.bracket_depth -= 1
             }
         }
         i += 1
@@ -257,45 +336,78 @@ pub fn format_stone_source(src: str) -> str {
     let raw_lines = fmt_split_lines(src)
     let num_lines: i64 = raw_lines.len().to_i64()
     let mut out_lines: Vec<str> = Vec.new()
+    let mut out_eols: Vec<str> = Vec.new()
+    let mut out_in_str: Vec<i64> = Vec.new()
     let mut st = FmtState {
         depth: 0,
+        paren_depth: 0,
+        bracket_depth: 0,
         block_comment_depth: 0,
         in_string: false,
         in_triple_string: false,
+        interp_brace_stack: Vec.new(),
     }
     let mut seen_nonblank = false
     let mut blank_run: i64 = 0
 
     let mut idx: i64 = 0
     while idx < num_lines {
-        // Inside a multi-line string literal, preserve content completely verbatim
-        if st.in_triple_string || st.in_string {
+        let raw_text = raw_lines[idx].text
+        let raw_eol = raw_lines[idx].eol
+        let starts_in_str = st.in_triple_string || st.in_string
+
+        // Compute post-line lexer state to know whether the line ends inside a raw string
+        let mut next_st = fmt_state_clone(st)
+        fmt_scan_line(raw_text, mut next_st)
+        let ends_in_str = next_st.in_triple_string || next_st.in_string
+
+        // Preserve original EOL inside multi-line strings; normalize outside strings
+        let line_eol = if ends_in_str {
+            if raw_eol.is_empty() { "\n" } else { raw_eol.clone() }
+        } else {
+            "\n"
+        }
+
+        // Never trim trailing horizontal whitespace when the line ends inside a string literal
+        let rtrimmed = if ends_in_str {
+            raw_text.clone()
+        } else {
+            fmt_trim_end_horiz(raw_text)
+        }
+
+        // Inside a multi-line string literal, preserve leading whitespace & content verbatim
+        if starts_in_str {
             seen_nonblank = true
             blank_run = 0
-            out_lines.push(raw_lines[idx].clone())
-            fmt_scan_line(raw_lines[idx], mut st)
+            out_lines.push(rtrimmed)
+            out_eols.push(line_eol)
+            out_in_str.push(if ends_in_str { 1 } else { 0 })
+            st = next_st
             idx += 1
             continue
         }
 
-        let rtrimmed = fmt_trim_end_horiz(raw_lines[idx])
-
-        // If already inside a multi-line block comment, preserve content untouched
+        // If already inside a multi-line block comment, preserve indentation untouched
         if st.block_comment_depth > 0 {
             seen_nonblank = true
             blank_run = 0
-            out_lines.push(rtrimmed.clone())
-            fmt_scan_line(rtrimmed, mut st)
+            out_lines.push(rtrimmed)
+            out_eols.push(line_eol)
+            out_in_str.push(0)
+            st = next_st
             idx += 1
             continue
         }
 
         let trimmed = fmt_trim_start_horiz(rtrimmed)
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && !ends_in_str {
             if seen_nonblank && blank_run == 0 {
                 out_lines.push("")
+                out_eols.push("\n")
+                out_in_str.push(0)
                 blank_run = 1
             }
+            st = next_st
             idx += 1
             continue
         }
@@ -303,24 +415,30 @@ pub fn format_stone_source(src: str) -> str {
         seen_nonblank = true
         blank_run = 0
 
-        let leading_close = fmt_count_leading_close_braces(trimmed)
-        let mut line_depth = st.depth - leading_close
+        let mut line_depth = fmt_line_depth_after_leading_closes(trimmed, st.depth, st.paren_depth, st.bracket_depth)
+        if st.paren_depth == 0 && st.bracket_depth == 0 && fmt_is_clause_line(trimmed) {
+            line_depth += 1
+        }
         if line_depth < 0 {
             line_depth = 0
         }
 
         let formatted_line = fmt_indent_str(line_depth) + trimmed
         out_lines.push(formatted_line)
+        out_eols.push(line_eol)
+        out_in_str.push(if ends_in_str { 1 } else { 0 })
 
-        fmt_scan_line(trimmed, mut st)
+        st = next_st
         idx += 1
     }
 
-    // Remove trailing blank lines
+    // Remove trailing blank lines outside string literals
     while !out_lines.is_empty() {
         let last_idx = out_lines.len().to_i64() - 1
-        if out_lines[last_idx].is_empty() {
+        if out_lines[last_idx].is_empty() && out_in_str[last_idx] == 0 {
             let _ = out_lines.pop()
+            let _ = out_eols.pop()
+            let _ = out_in_str.pop()
         } else {
             break
         }
@@ -335,7 +453,7 @@ pub fn format_stone_source(src: str) -> str {
     let mut j: i64 = 0
     while j < out_len {
         out.push_str(out_lines[j])
-        out.push_str("\n")
+        out.push_str(out_eols[j])
         j += 1
     }
     out
@@ -468,6 +586,135 @@ test "fmt ignores braces inside string literals, escaped quotes, interpolations,
     expected.push_str("    let e = '\\''\n")
     expected.push_str("    let msg = \"val=$" + "{a}\"\n")
     expected.push_str("    msg\n")
+    expected.push_str("}\n")
+
+    let got = format_stone_source(src)
+    assert got == expected
+    assert format_stone_source(got) == got
+}
+
+test "fmt preserves trailing spaces, CRLF, escapes, char literals, and multiline interpolation in strings" {
+    // 1. Trailing horizontal whitespace inside double-quoted and triple-quoted strings
+    let mut s1 = "pub fn f() -> str {\n"
+    s1.push_str("  let a = \"hello   \nworld\"\n")
+    s1.push_str("  let b = \"\"\"   \nhello\"\"\"\n")
+    s1.push_str("  a + b\n")
+    s1.push_str("}\n")
+    let mut e1 = "pub fn f() -> str {\n"
+    e1.push_str("    let a = \"hello   \nworld\"\n")
+    e1.push_str("    let b = \"\"\"   \nhello\"\"\"\n")
+    e1.push_str("    a + b\n")
+    e1.push_str("}\n")
+    let g1 = format_stone_source(s1)
+    assert g1 == e1
+    assert format_stone_source(g1) == g1
+
+    // 2. Backslash escapes inside triple-quoted strings (\""" and \""""")
+    let mut s2 = "pub fn triple() -> str {\n"
+    s2.push_str("  let a = \"\"\"\n")
+    s2.push_str("\\\"\"\" {\n")
+    s2.push_str("still inside\n")
+    s2.push_str("\"\"\"\n")
+    s2.push_str("  let b = \"\"\"end \\\"\"\"\"\n")
+    s2.push_str("  a + b\n")
+    s2.push_str("}\n")
+    let mut e2 = "pub fn triple() -> str {\n"
+    e2.push_str("    let a = \"\"\"\n")
+    e2.push_str("\\\"\"\" {\n")
+    e2.push_str("still inside\n")
+    e2.push_str("\"\"\"\n")
+    e2.push_str("    let b = \"\"\"end \\\"\"\"\"\n")
+    e2.push_str("    a + b\n")
+    e2.push_str("}\n")
+    let g2 = format_stone_source(s2)
+    assert g2 == e2
+    assert format_stone_source(g2) == g2
+
+    // 3. \xNN and \u{...} char literals do not desync quotes or braces
+    let mut s3 = "pub fn chars() -> i64 {\n"
+    s3.push_str("  let p = ('\\x00', '\"')\n")
+    s3.push_str("  let q = ('\\u{1F600}', '{')\n")
+    s3.push_str("  0\n")
+    s3.push_str("}\n")
+    let mut e3 = "pub fn chars() -> i64 {\n"
+    e3.push_str("    let p = ('\\x00', '\"')\n")
+    e3.push_str("    let q = ('\\u{1F600}', '{')\n")
+    e3.push_str("    0\n")
+    e3.push_str("}\n")
+    let g3 = format_stone_source(s3)
+    assert g3 == e3
+    assert format_stone_source(g3) == g3
+
+    // 4. Multi-line interpolation persists brace stack across lines
+    let mut s4 = "pub fn interp(x: str) -> str {\n"
+    s4.push_str("  let s = \"pre $" + "{\n")
+    s4.push_str("  if true {\n")
+    s4.push_str("  \"\\\"\" + x\n")
+    s4.push_str("  } else {\n")
+    s4.push_str("  \"none\"\n")
+    s4.push_str("  }\n")
+    s4.push_str("  } post\"\n")
+    s4.push_str("  s\n")
+    s4.push_str("}\n")
+    let mut e4 = "pub fn interp(x: str) -> str {\n"
+    e4.push_str("    let s = \"pre $" + "{\n")
+    e4.push_str("        if true {\n")
+    e4.push_str("            \"\\\"\" + x\n")
+    e4.push_str("        } else {\n")
+    e4.push_str("            \"none\"\n")
+    e4.push_str("        }\n")
+    e4.push_str("    } post\"\n")
+    e4.push_str("    s\n")
+    e4.push_str("}\n")
+    let g4 = format_stone_source(s4)
+    assert g4 == e4
+    assert format_stone_source(g4) == g4
+
+    // 5. Literal CRLF preserved inside multi-line string literals, normalized outside
+    let mut s5 = "pub fn crlf() -> str {\r\n"
+    s5.push_str("  let m = \"line1\r\nline2\"\r\n")
+    s5.push_str("  m\r\n")
+    s5.push_str("}\r\n")
+    let mut e5 = "pub fn crlf() -> str {\n"
+    e5.push_str("    let m = \"line1\r\nline2\"\n")
+    e5.push_str("    m\n")
+    e5.push_str("}\n")
+    let g5 = format_stone_source(s5)
+    assert g5 == e5
+    assert format_stone_source(g5) == g5
+}
+
+test "fmt preserves clause indentation and paren/bracket continuation depth" {
+    let mut src = "pub fn safe_div(\n"
+    src.push_str("a: i64,\n")
+    src.push_str("b: i64,\n")
+    src.push_str(") -> i64\n")
+    src.push_str("requires { b > 0 }\n")
+    src.push_str("ensures { r => r >= 0 }\n")
+    src.push_str("needs { Stdio }\n")
+    src.push_str("fails { IoError }\n")
+    src.push_str("{\n")
+    src.push_str("let xs = [\n")
+    src.push_str("a,\n")
+    src.push_str("b,\n")
+    src.push_str("]\n")
+    src.push_str("xs[0] / xs[1]\n")
+    src.push_str("}\n")
+
+    let mut expected = "pub fn safe_div(\n"
+    expected.push_str("    a: i64,\n")
+    expected.push_str("    b: i64,\n")
+    expected.push_str(") -> i64\n")
+    expected.push_str("    requires { b > 0 }\n")
+    expected.push_str("    ensures { r => r >= 0 }\n")
+    expected.push_str("    needs { Stdio }\n")
+    expected.push_str("    fails { IoError }\n")
+    expected.push_str("{\n")
+    expected.push_str("    let xs = [\n")
+    expected.push_str("        a,\n")
+    expected.push_str("        b,\n")
+    expected.push_str("    ]\n")
+    expected.push_str("    xs[0] / xs[1]\n")
     expected.push_str("}\n")
 
     let got = format_stone_source(src)

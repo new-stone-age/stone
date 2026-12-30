@@ -3,7 +3,7 @@
 /// Architecture:
 ///   - Zero-copy `Fs.read_bytes` (mmap) + `madvise(MADV_SEQUENTIAL)` & parallel per-subblock
 ///     `madvise(MADV_DONTNEED)` via direct `extern "C"` FFI (slashes Linux exit PTE teardown
-///     from ~670 ms to ~2 ms and cuts Peak RSS by 7.7x!)
+///     from ~670 ms to ~2 ms and cuts Peak RSS by 4.4x vs non-madvise mmap!)
 ///   - 16-thread parallel newline-aligned chunk partitioning via `Parallel.chunk_collect`
 ///   - 2-way dual-cursor pipelined ILP hot loop (`posA` & `posB`) hiding load & L2 hash latency
 ///   - Portable 32-byte SIMD semicolon scanning (`Bytes.simd_eq_mask_32` -> AVX2 `vpcmpeqb`+`vpmovmskb` + `tzcnt`)
@@ -86,7 +86,9 @@ fn bytes_slice_to_str(data: Bytes, off: i64, klen: i64) -> str {
         return ""
     }
     let buf = Bytes.zeros(klen + 1)
-    memcpy(buf.as_ptr(), data.as_ptr() + off, klen)
+    entrust { Unsafe } {
+        memcpy(buf.as_ptr(), data.as_ptr() + off, klen)
+    }
 }
 
 // Exact 1BRC rounding: floor((sum / cnt) + 0.5) toward +infinity on tenths.
@@ -414,7 +416,7 @@ fn process_subblock(data: Bytes, chunk_start: i64, chunk_end: i64, mut out: Vec<
 
             // Drain any remaining lines in cursor A's half [posA, mid)
             if posA < mid {
-                out = drain_scalar_range(data, posA, mid, out)
+                out = drain_scalar_range(data, posA, mid, mut out)
             }
             pos = posB
         }
@@ -422,7 +424,7 @@ fn process_subblock(data: Bytes, chunk_start: i64, chunk_end: i64, mut out: Vec<
 
     // Drain any remainder [pos, chunk_end), EOF tail, or overflowed lines (>3071 unique stations) cleanly into `out`
     if pos < chunk_end {
-        out = drain_scalar_range(data, pos, chunk_end, out)
+        out = drain_scalar_range(data, pos, chunk_end, mut out)
     }
 
     // Unpack populated 16-byte slots into 6-tuples [koff, klen, min_t, max_t, sum_t, cnt]
@@ -466,13 +468,15 @@ pub fn process_chunk(data: Bytes, chunk_start: i64, chunk_end: i64, release_page
             let nl: i64 = find_next_line_start(data, cur + max_sub, chunk_end)
             if nl > chunk_end { chunk_end } else { nl }
         }
-        out = process_subblock(data, cur, sub_end, out)
+        out = process_subblock(data, cur, sub_end, mut out)
         if release_pages {
             let pa_start: i64 = (cur + 4095) & (0 - 4096)
             let pa_end: i64 = sub_end & (0 - 4096)
             if pa_end > pa_start {
                 // MADV_DONTNEED = 4 on Linux: parallel PTE teardown under mmap_lock read lock
-                let _ = madvise(data.as_ptr() + pa_start, pa_end - pa_start, 4)
+                entrust { Unsafe } {
+                    let _ = madvise(data.as_ptr() + pa_start, pa_end - pa_start, 4)
+                }
             }
         }
         cur = sub_end
@@ -658,7 +662,9 @@ pub fn run_file(path: str, req_threads: i64) -> str
     let is_mmap_file: bool = Fs.is_file(path) && flen >= 65536 && (data.as_ptr() & 4095) == 0
     if is_mmap_file {
         // MADV_SEQUENTIAL = 2 on Linux
-        let _ = madvise(data.as_ptr(), flen, 2)
+        entrust { Unsafe } {
+            let _ = madvise(data.as_ptr(), flen, 2)
+        }
     }
     aggregate_bytes_ex(data, req_threads, is_mmap_file)
 }

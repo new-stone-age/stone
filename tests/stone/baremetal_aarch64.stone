@@ -1,0 +1,200 @@
+// Bare-Metal AArch64 (`aarch64-unknown-none-elf`, Apple A8 `t7000` / `-mcpu=cyclone`)
+// End-to-End Verification & Host Regression Suite.
+//
+// Exercises all 6 bare-metal deliverables:
+//   1. Volatile naturally-aligned MMIO intrinsics (`Ptr.mmio_read_u8/16/32/64`, `Ptr.mmio_write_u8/16/32/64`, `Ptr.write_u32`)
+//   2. Inline assembly (`Ptr.asm0`, `Ptr.asm_in1`, `Ptr.asm_in2`, `Ptr.asm_out1`, `Ptr.asm_io1`) & memory fences / atomic_xchg
+//   3. Aligned static buffers (`Ptr.global_slot_aligned`), `@section(".text.entry")`, `Ptr.rodata_bytes`, `@embed_bytes` / `Ptr.embed_bytes`
+//   4. True freestanding bare-metal target (`Ptr.target_os() == 3`, `Ptr.is_baremetal()`), zero-relocation flat PIE, zero `@stone_ll_*`
+//   5. `@repr(C)`, `@packed`, `@align(N)` structs + fixed arrays `[T; N]` + `Ptr.size_of<T>()`, `Ptr.align_of<T>()`, `Ptr.offset_of<T>("f")`, `Ptr.field_ptr<T>(base, "f")`
+//   6. Compiles cleanly both as a zero-relocation flat PIE AArch64 binary AND via host `stone test`
+
+@repr(C)
+struct DmaRingHdr {
+    flags: u8,
+    ring_id: u16,
+    head: u32,
+    tail: u32,
+    base_addr: u64,
+    scratch: [u8; 16],
+}
+
+@packed
+struct WireMsgHdr {
+    tag: u8,
+    len: u16,
+    seq: u32,
+    payload: [u8; 5],
+}
+
+@repr(C)
+@align(64)
+struct CacheLineDesc {
+    ctrl: u32,
+    words: [u32; 4],
+}
+
+@embed_bytes("fixtures/baremetal_blob.bin")
+const FW_BLOB: ptr
+
+const FW_BLOB_LEN: i64 = @embed_bytes_len("fixtures/baremetal_blob.bin")
+const DMA_HDR_SIZE: i64 = Ptr.size_of<DmaRingHdr>()
+const WIRE_HDR_SIZE: i64 = Ptr.size_of<WireMsgHdr>()
+const CACHE_DESC_SIZE: i64 = Ptr.size_of<CacheLineDesc>()
+const AES_SBOX_PREFIX: ptr = Ptr.rodata_bytes("aes_sbox_head", "63 7c 77 7b f2 6b 6f c5")
+const BOOT_BANNER: ptr = Ptr.cstr("TYPHOON-STONE")
+
+@export
+@section(".text.entry")
+fn stone_entry(mmio_base: ptr, dma_addr: i64) -> i64 {
+    entrust { Unsafe } {
+        // 1. Volatile naturally-aligned MMIO accesses (u8, u16, u32, u64)
+        let st8 = Ptr.mmio_read_u8(mmio_base, 0)
+        let st16 = Ptr.mmio_read_u16(mmio_base, 2)
+        let st32 = Ptr.mmio_read_u32(mmio_base, 4)
+        let st64 = Ptr.mmio_read_u64(mmio_base, 8)
+        Ptr.mmio_write_u8(mmio_base, 0, st8 ^ 1)
+        Ptr.mmio_write_u16(mmio_base, 2, st16 + 1)
+        Ptr.mmio_write_u32(mmio_base, 4, st32 | 0x80000000)
+        Ptr.mmio_write_u64(mmio_base, 8, st64 + 1)
+
+        // 2. Page-aligned 4 KiB DMA page table & 64 B cache-aligned descriptor
+        let dart_pt = Ptr.global_slot_aligned("dart_pt", 4096, 4096)
+        let desc_p = Ptr.global_slot_aligned("cache_desc", CACHE_DESC_SIZE, 64)
+        Ptr.write_u32(dart_pt, 0, 0xCAFEBABE)
+        let words_p = Ptr.field_ptr<CacheLineDesc>(desc_p, "words")
+        Ptr.write_u32(words_p, 0, 0x12345678)
+
+        // 3. Zero-relocation .rodata blobs (`rodata_bytes`, `@embed_bytes`, `Ptr.cstr`)
+        let b0 = Ptr.read_u8(AES_SBOX_PREFIX, 0)
+        let f0 = Ptr.read_u8(FW_BLOB, 0)
+        let c0 = Ptr.read_u8(BOOT_BANNER, 0)
+
+        // 4. Memory fence + AArch64 hardware control inline asm (compile-time pruned on non-ARM64)
+        Ptr.fence_seq_cst()
+        let mut ticks: i64 = 0
+        if Ptr.target_arch() == 1 {
+            Ptr.asm0("dsb sy")
+            Ptr.asm_in1("dc civac, $0", dma_addr)
+            ticks = Ptr.asm_out1("mrs $0, cntpct_el0")
+            Ptr.asm0("isb")
+        }
+
+        ticks + st32 + b0 + f0 + c0 + FW_BLOB_LEN + DMA_HDR_SIZE + WIRE_HDR_SIZE + Ptr.offset_of<DmaRingHdr>("base_addr")
+    }
+}
+
+test "volatile MMIO intrinsics and write_u32 alias" {
+    entrust { Unsafe } {
+        let buf = Ptr.stack_buf(32)
+        Ptr.memset(buf, 0, 32)
+        Ptr.mmio_write_u8(buf, 0, 0x5A)
+        Ptr.mmio_write_u16(buf, 2, 0xBEEF)
+        Ptr.mmio_write_u32(buf, 4, 0xDEADBEEF)
+        Ptr.mmio_write_u64(buf, 8, 0x0123456789ABCDEF)
+        Ptr.write_u32(buf, 16, 0xCAFEBABE)
+
+        assert Ptr.mmio_read_u8(buf, 0) == 0x5A
+        assert Ptr.mmio_read_u16(buf, 2) == 0xBEEF
+        assert Ptr.mmio_read_u32(buf, 4) == 0xDEADBEEF
+        assert Ptr.mmio_read_u64(buf, 8) == 0x0123456789ABCDEF
+        assert Ptr.read_u32(buf, 16) == 0xCAFEBABE
+    }
+}
+
+test "global_slot_aligned, rodata_bytes, @embed_bytes, fences, and atomic_xchg" {
+    entrust { Unsafe } {
+        let dart_pt = Ptr.global_slot_aligned("dart_pt", 4096, 4096)
+        let addr = Ptr.to_i64(dart_pt)
+        assert (addr & 4095) == 0
+        Ptr.write_i64(dart_pt, 0, 111)
+        assert Ptr.atomic_xchg_i64(dart_pt, 222) == 111
+        assert Ptr.atomic_load_i64(dart_pt) == 222
+        Ptr.write_u32(dart_pt, 16, 7)
+        assert Ptr.atomic_xchg_i32(Ptr.add(dart_pt, 16), 99) == 7
+        assert Ptr.atomic_load_i32(Ptr.add(dart_pt, 16)) == 99
+
+        // Deliverable 10: atomic_and, atomic_or, relaxed & seq_cst load/store
+        Ptr.atomic_store_relaxed_i64(dart_pt, 0xF0)
+        assert Ptr.atomic_load_relaxed_i64(dart_pt) == 0xF0
+        assert Ptr.atomic_or_i64(dart_pt, 0x0F) == 0xF0
+        assert Ptr.atomic_and_i64(dart_pt, 0x55) == 0xFF
+        assert Ptr.atomic_load_seq_cst_i64(dart_pt) == 0x55
+        Ptr.atomic_store_seq_cst_i64(dart_pt, 0x1234)
+        assert Ptr.atomic_load_seq_cst_i64(dart_pt) == 0x1234
+
+        let a32 = Ptr.add(dart_pt, 24)
+        Ptr.atomic_store_relaxed_i32(a32, 0x0A)
+        assert Ptr.atomic_load_relaxed_i32(a32) == 0x0A
+        assert Ptr.atomic_or_i32(a32, 0x05) == 0x0A
+        assert Ptr.atomic_and_i32(a32, 0x03) == 0x0F
+        assert Ptr.atomic_load_seq_cst_i32(a32) == 0x03
+        Ptr.atomic_store_seq_cst_i32(a32, 42)
+        assert Ptr.atomic_load_seq_cst_i32(a32) == 42
+
+        Ptr.fence_acquire()
+        Ptr.fence_release()
+        Ptr.fence_acq_rel()
+        Ptr.fence_seq_cst()
+
+        // rodata_bytes hex decoding
+        assert Ptr.read_u8(AES_SBOX_PREFIX, 0) == 0x63
+        assert Ptr.read_u8(AES_SBOX_PREFIX, 1) == 0x7C
+        assert Ptr.read_u8(AES_SBOX_PREFIX, 7) == 0xC5
+
+        // @embed_bytes + @embed_bytes_len + Ptr.embed_bytes
+        assert FW_BLOB_LEN == 16
+        assert Ptr.embed_bytes_len("fixtures/baremetal_blob.bin") == 16
+        assert Ptr.read_u8(FW_BLOB, 0) == 0x54 // 'T'
+        assert Ptr.read_u8(FW_BLOB, 6) == 0x4E // 'N'
+        assert Ptr.read_u8(FW_BLOB, 7) == 0x00
+        assert Ptr.read_u8(FW_BLOB, 8) == 0xDE
+        assert Ptr.read_u8(FW_BLOB, 11) == 0xEF
+        assert Ptr.read_u8(FW_BLOB, 15) == 0x04
+        let direct_blob = Ptr.embed_bytes("fixtures/baremetal_blob.bin")
+        assert Ptr.to_i64(direct_blob) == Ptr.to_i64(FW_BLOB)
+    }
+}
+
+test "@repr(C), @packed, @align(N), fixed arrays, size_of, align_of, offset_of, field_ptr" {
+    // DmaRingHdr: flags(0,1) pad(1) ring_id(2,2) head(4,4) tail(8,4) pad(4) base_addr(16,8) scratch(24,16) -> 40, align 8
+    assert Ptr.align_of<DmaRingHdr>() == 8
+    assert Ptr.size_of<DmaRingHdr>() == 40
+    assert DMA_HDR_SIZE == 40
+    assert Ptr.offset_of<DmaRingHdr>("flags") == 0
+    assert Ptr.offset_of<DmaRingHdr>("ring_id") == 2
+    assert Ptr.offset_of<DmaRingHdr>("head") == 4
+    assert Ptr.offset_of<DmaRingHdr>("tail") == 8
+    assert Ptr.offset_of<DmaRingHdr>("base_addr") == 16
+    assert Ptr.offset_of<DmaRingHdr>("scratch") == 24
+
+    // WireMsgHdr (@packed): tag(0,1) len(1,2) seq(3,4) payload(7,5) -> 12, align 1
+    assert Ptr.align_of<WireMsgHdr>() == 1
+    assert Ptr.size_of<WireMsgHdr>() == 12
+    assert WIRE_HDR_SIZE == 12
+    assert Ptr.offset_of<WireMsgHdr>("tag") == 0
+    assert Ptr.offset_of<WireMsgHdr>("len") == 1
+    assert Ptr.offset_of<WireMsgHdr>("seq") == 3
+    assert Ptr.offset_of<WireMsgHdr>("payload") == 7
+
+    // CacheLineDesc (@repr(C) @align(64)): ctrl(0,4) words(4,16) -> padded to 64, align 64
+    assert Ptr.align_of<CacheLineDesc>() == 64
+    assert Ptr.size_of<CacheLineDesc>() == 64
+    assert CACHE_DESC_SIZE == 64
+    assert Ptr.offset_of<CacheLineDesc>("ctrl") == 0
+    assert Ptr.offset_of<CacheLineDesc>("words") == 4
+
+    // Fixed array standalone size/align
+    assert Ptr.size_of<[u32; 8]>() == 32
+    assert Ptr.align_of<[u32; 8]>() == 4
+    assert Ptr.size_of<[u8; 64]>() == 64
+
+    // field_ptr round-trip
+    entrust { Unsafe } {
+        let hdr = Ptr.stack_buf(Ptr.size_of<DmaRingHdr>())
+        Ptr.memset(hdr, 0, Ptr.size_of<DmaRingHdr>())
+        Ptr.write_i64(Ptr.field_ptr<DmaRingHdr>(hdr, "base_addr"), 0, 0x80001000)
+        assert Ptr.read_i64(hdr, 16) == 0x80001000
+    }
+    assert !Ptr.is_baremetal()
+}

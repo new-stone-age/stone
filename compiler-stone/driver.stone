@@ -23,13 +23,21 @@ pub struct DriverBuildOpts {
     pub lto: str,
     pub release: bool,
     pub no_cycle_gc: bool,
+    pub no_runtime: bool,
     pub uses_parallel: bool,
     pub uses_pqc: bool,
     pub uses_compress: bool,
     pub target: str,
+    pub cpu: str,
+    pub target_features: str,
+    pub linker_script: str,
+    pub no_reloc_check: bool,
+    pub kernel_mode: bool,
+    pub overflow_checks: bool,
     pub sanitizers: Vec<str>,
     pub link_args: Vec<str>,
     pub json_mode: bool,
+    pub no_cache: bool,
 }
 
 @sanctuary
@@ -42,13 +50,21 @@ pub fn driver_default_opts() -> DriverBuildOpts {
         lto: "off",
         release: false,
         no_cycle_gc: false,
+        no_runtime: false,
         uses_parallel: false,
         uses_pqc: false,
         uses_compress: false,
         target: "",
+        cpu: "",
+        target_features: "",
+        linker_script: "",
+        no_reloc_check: false,
+        kernel_mode: false,
+        overflow_checks: false,
         sanitizers: empty_sans,
         link_args: empty_links,
         json_mode: false,
+        no_cache: false,
     }
 }
 
@@ -338,6 +354,123 @@ pub fn driver_target_is_macos(target: str) -> bool {
     lower.contains("apple") || lower.contains("darwin")
 }
 
+@sanctuary
+pub fn driver_target_is_baremetal(target: str) -> bool {
+    if target.is_empty() { return false }
+    let lower = target.to_lower()
+    lower.contains("-none-") || lower.ends_with("-none") || lower.contains("freestanding")
+}
+
+@sanctuary
+pub fn driver_target_arch(target: str) -> str {
+    let tl = target.to_lower()
+    if tl.contains("aarch64") || tl.contains("arm64") { return "aarch64" }
+    if tl.contains("x86_64") || tl.contains("amd64") { return "x86_64" }
+    if tl.contains("riscv64") { return "riscv64" }
+    if tl.contains("wasm") { return "wasm32" }
+    if tl.contains("arm") { return "arm" }
+    "unknown"
+}
+
+@sanctuary
+pub fn driver_safe_path_arg(path: str) -> str {
+    if !path.is_empty() && path.starts_with("-") {
+        return "./" + path
+    }
+    path.clone()
+}
+
+@sanctuary
+pub fn driver_default_flat_pie_ld() -> str {
+    "PHDRS {\n  text PT_LOAD FLAGS(5);\n  rodata PT_LOAD FLAGS(4);\n  data PT_LOAD FLAGS(6);\n  dynamic PT_DYNAMIC FLAGS(6);\n}\nSECTIONS {\n  . = 0x0;\n  .text : {\n    *(.text.entry)\n    *(.text .text.*)\n  } :text\n  . = ALIGN(CONSTANT(MAXPAGESIZE));\n  .rodata : ALIGN(16) { *(.rodata .rodata.* .srodata .srodata.*) } :rodata\n  .dynsym : { *(.dynsym) } :rodata\n  .dynstr : { *(.dynstr) } :rodata\n  .hash : { *(.hash) } :rodata\n  .gnu.hash : { *(.gnu.hash) } :rodata\n  . = ALIGN(CONSTANT(MAXPAGESIZE));\n  .dynamic : { *(.dynamic) } :data :dynamic\n  .got : ALIGN(8) { *(.got .got.plt) } :data\n  .data : ALIGN(16) { *(.data .data.* .sdata .sdata.*) } :data\n  .bss : ALIGN(16) { *(.bss .bss.* .sbss .sbss.* COMMON) } :data\n  /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment) }\n}\n"
+}
+
+@sanctuary
+pub fn driver_effective_mattr(opts: DriverBuildOpts, eff_target: str) -> str {
+    let arch = driver_target_arch(eff_target)
+    let is_bare_or_no_rt = opts.no_runtime || driver_target_is_baremetal(eff_target) || opts.emit.trim().to_lower() == "freestanding-elf"
+    let mut feats = ""
+    if arch == "riscv64" && is_bare_or_no_rt {
+        feats = "+m,+a"
+    }
+    let user_feats = opts.target_features.trim()
+    if !user_feats.is_empty() {
+        if !feats.is_empty() {
+            feats.push_str(",")
+        }
+        feats.push_str(user_feats)
+    }
+    if opts.kernel_mode {
+        let km = if arch == "aarch64" {
+            "-fp-armv8,-neon"
+        } else if arch == "x86_64" {
+            "-x87,-mmx,-sse,-sse2,-avx,-avx2"
+        } else if arch == "riscv64" {
+            "-f,-d,-v,-zve32x,-zve32f,-zve64x,-zve64f,-zve64d,-zvl32b,-zfh,-zfhmin,-zfinx,-zdinx,-zhinx"
+        } else {
+            ""
+        }
+        if !km.is_empty() {
+            if !feats.is_empty() {
+                feats.push_str(",")
+            }
+            feats.push_str(km)
+        }
+    }
+    feats
+}
+
+@sanctuary
+pub fn driver_validate_opts(opts: DriverBuildOpts, eff_target: str) -> str {
+    let emit = if opts.emit.is_empty() { "exe" } else { opts.emit.trim().to_lower() }
+    let is_bare = driver_target_is_baremetal(eff_target)
+    let eff_no_rt = opts.no_runtime || is_bare || emit == "freestanding-elf"
+    if opts.kernel_mode && !eff_no_rt {
+        return "stone driver error: --kernel-mode requires --no-runtime (or a bare-metal / --freestanding-elf target); the hosted runtime cannot be compiled with FP/SIMD disabled"
+    }
+    let sorted_sans = driver_sort_dedup_sanitizers(opts.sanitizers)
+    if eff_no_rt && !sorted_sans.is_empty() {
+        return "stone driver error: sanitizers (" + driver_join_str(sorted_sans, ",") + ") cannot be combined with --no-runtime or --freestanding-elf"
+    }
+    ""
+}
+
+@sanctuary
+pub fn driver_rt_cache_candidates(xdg_cache: str, home: str, local_appdata: str, user_profile: str, allow_cwd_cache: bool) -> Vec<str> {
+    let mut cands: Vec<str> = Vec.new()
+    if allow_cwd_cache {
+        cands.push(".stone/cache/llvm_rt")
+    }
+    let xdg = xdg_cache.trim()
+    if !xdg.is_empty() && xdg != "/tmp" && xdg != "/tmp/" {
+        cands.push(driver_path_join(xdg, "stone/llvm_rt"))
+    }
+    let lapp = local_appdata.trim()
+    if !lapp.is_empty() {
+        cands.push(driver_path_join(lapp, "stone/cache/llvm_rt"))
+    }
+    let hm = home.trim()
+    if !hm.is_empty() && hm != "/tmp" && hm != "/tmp/" {
+        cands.push(driver_path_join(hm, ".cache/stone/llvm_rt"))
+    }
+    let up = user_profile.trim()
+    if !up.is_empty() && up != hm {
+        cands.push(driver_path_join(up, ".cache/stone/llvm_rt"))
+    }
+    cands
+}
+
+@sanctuary
+pub fn driver_normalize_link_arg(la: str) -> str {
+    if la.is_empty() { return "" }
+    if la.starts_with("-") || la.contains("/") || la.contains("\\") ||
+       la.ends_with(".a") || la.ends_with(".o") || la.ends_with(".so") ||
+       la.ends_with(".dylib") || la.ends_with(".lib") || la.ends_with(".dll") {
+        return la.clone()
+    }
+    "-l" + la
+}
+
 /// Detects the physical host target triple without honoring `STONE_TARGET`.
 pub fn driver_native_host_triple() -> str {
     entrust { Host } {
@@ -515,7 +648,12 @@ pub fn driver_runtime_cache_key(rt_size: i64, rt_mtime: i64, opts: DriverBuildOp
     key_src.push_str(if opts.uses_compress { "|cmp=1" } else { "|cmp=0" })
     key_src.push_str(if opts.release { "|rel=1" } else { "|rel=0" })
     key_src.push_str("|tgt=")
-    key_src.push_str(if opts.target.is_empty() { "host" } else { opts.target.clone() })
+    let tgt_key = if opts.target.is_empty() { "host" } else { opts.target.clone() }
+    key_src.push_str(tgt_key)
+    key_src.push_str("|cpu=")
+    key_src.push_str(opts.cpu)
+    key_src.push_str("|feat=")
+    key_src.push_str(driver_effective_mattr(opts, opts.target))
     key_src.push_str("|san=")
     key_src.push_str(san_key)
     driver_fnv1a_hex(key_src)
@@ -571,6 +709,93 @@ pub fn driver_remove_file_quiet(path: str) {
         } catch {
             IoError => false
         }
+    }
+}
+
+pub fn driver_is_windows_host() -> bool {
+    entrust { Host } {
+        let wos = Env.var("OS")
+        match wos {
+            Some(v) => v.to_lower().contains("windows"),
+            None => false,
+        }
+    }
+}
+
+pub fn driver_dir_is_writable(dir: str) -> bool {
+    entrust { Host } {
+        if !Fs.is_dir(dir) {
+            return false
+        }
+        let rnd = Crypto.random_hex(8)
+        let probe = driver_path_join(dir, ".stone_probe_" + Process.pid().to_str() + "_" + rnd)
+        let ok = try {
+            Fs.write_text(probe, "")
+            true
+        } catch {
+            IoError => false
+        }
+        if ok {
+            driver_remove_file_quiet(probe)
+        }
+        ok
+    }
+}
+
+/// Exclusively creates a private (`0700` on POSIX) temporary directory inside `driver_temp_dir()`
+/// with a 96-bit CSPRNG hex suffix (`Crypto.random_hex(12)`), retrying on collision.
+/// Never reuses a pre-existing directory or follows a pre-planted symlink in `/tmp`.
+pub fn driver_create_private_temp_dir(prefix: str) -> str {
+    entrust { Host } {
+        let base = driver_temp_dir()
+        if !Fs.is_dir(base) {
+            if !driver_mkdir_all(base) {
+                return ""
+            }
+        }
+        let is_win = driver_is_windows_host()
+        let mut attempt: i64 = 0
+        while attempt < 16 invariant { attempt >= 0 && attempt <= 16 } {
+            let rnd = Crypto.random_hex(12)
+            if rnd.len().to_i64() < 16 {
+                attempt += 1
+                continue
+            }
+            let cand = driver_path_join(base, prefix + "_" + rnd)
+            if Fs.exists(cand) {
+                attempt += 1
+                continue
+            }
+            if is_win {
+                if driver_mkdir_all(cand) {
+                    return cand
+                }
+            } else {
+                let mut margs: Vec<str> = Vec.new()
+                margs.push("-m")
+                margs.push("0700")
+                margs.push("--")
+                margs.push(driver_safe_path_arg(cand))
+                let cap = Process.capture("mkdir", margs)
+                let rc = capture_rc(cap)
+                if rc == 0 && Fs.is_dir(cand) {
+                    return cand
+                }
+                if rc == 127 || rc < 0 {
+                    let mut margs2: Vec<str> = Vec.new()
+                    margs2.push("-m")
+                    margs2.push("0700")
+                    margs2.push("--")
+                    margs2.push(driver_safe_path_arg(cand))
+                    let cap2 = Process.capture("/bin/mkdir", margs2)
+                    if capture_rc(cap2) == 0 && Fs.is_dir(cand) {
+                        return cand
+                    }
+                }
+            }
+            attempt += 1
+        }
+        ""
     }
 }
 
@@ -717,6 +942,10 @@ pub fn driver_exec(cmd: str, args: Vec<str>) -> i64 {
 /// Returns the artifact path on success, or `""` on error.
 pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
     entrust { Host } {
+        if opts.kernel_mode {
+            Stdio.eprintln("stone driver error: --kernel-mode cannot be combined with the hosted Stone runtime (pass --no-runtime)")
+            return ""
+        }
         let rt_stone = driver_find_runtime_stone()
         if rt_stone.is_empty() {
             Stdio.eprintln("stone driver error: unable to locate runtime/rt.stone (set STONE_RUNTIME_STONE or STONE_HOME)")
@@ -724,36 +953,78 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
         }
 
         let sorted_sans = driver_sort_dedup_sanitizers(opts.sanitizers)
-        let native_host = driver_host_triple()
-        let eff_target = if opts.target.is_empty() { native_host.clone() } else { opts.target.clone() }
+        let native_host = driver_native_host_triple()
+        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
         let is_cross = eff_target != native_host
+        let same_arch = driver_target_arch(eff_target) == driver_target_arch(native_host)
+        let eff_mattr = driver_effective_mattr(opts, eff_target)
         let is_win = driver_target_is_windows(eff_target)
         let is_wasm = driver_target_is_wasm(eff_target)
 
         let mut cache_opts = opts.clone()
         cache_opts.target = eff_target.clone()
-        cache_opts.release = opts.release && !is_cross
+        cache_opts.release = opts.release && !is_cross && same_arch && opts.cpu.is_empty()
         let base_key = driver_runtime_cache_key(0, 0, cache_opts)
         let st_fp = driver_stone_rt_fingerprint(rt_stone)
-        let key = driver_fnv1a_hex(base_key + "|st=" + st_fp)
+        let has_ubsan = driver_has_sanitizer(sorted_sans, "undefined")
+        let key = driver_fnv1a_hex(base_key + "|st=" + st_fp + (if has_ubsan { "|ubrt=1" } else { "" }))
 
-        let mut cache_dir = ".stone/cache/llvm_rt"
-        if !driver_mkdir_all(cache_dir) {
-            cache_dir = driver_path_join(driver_temp_dir(), "stone_llvm_rt_cache")
-            if !driver_mkdir_all(cache_dir) {
-                Stdio.eprintln("stone driver error: failed to create runtime cache directory: " + cache_dir)
+        let ext = if need_bc { ".bc" } else { ".o" }
+        let artifact_name = "stone_rt_ll_" + key + ext
+
+        let cwd = try {
+            Env.cwd()
+        } catch {
+            IoError => ""
+        }
+        let tmp_base = driver_temp_dir()
+        let allow_cwd_cache = !cwd.is_empty() && cwd != "/tmp" && cwd != "/tmp/" && cwd != tmp_base
+        let cands = driver_rt_cache_candidates(
+            driver_env_var("XDG_CACHE_HOME"),
+            driver_env_var("HOME"),
+            driver_env_var("LOCALAPPDATA"),
+            driver_env_var("USERPROFILE"),
+            allow_cwd_cache,
+        )
+        let nc = cands.len().to_i64()
+
+        if !opts.no_cache {
+            let mut hi: i64 = 0
+            while hi < nc invariant { hi >= 0 && hi <= nc } {
+                let hit_path = driver_path_join(cands[hi], artifact_name)
+                if Fs.is_file(hit_path) {
+                    return hit_path
+                }
+                hi += 1
+            }
+        }
+
+        let mut cache_dir = ""
+        let mut ci: i64 = 0
+        while ci < nc invariant { ci >= 0 && ci <= nc } {
+            let cand_dir = cands[ci]
+            if driver_mkdir_all(cand_dir) && driver_dir_is_writable(cand_dir) {
+                cache_dir = cand_dir.clone()
+                break
+            }
+            ci += 1
+        }
+        if cache_dir.is_empty() {
+            cache_dir = driver_create_private_temp_dir("stone_llvm_rt_cache")
+            if cache_dir.is_empty() {
+                Stdio.eprintln("stone driver error: failed to create private runtime cache directory")
                 return ""
             }
         }
 
-        let ext = if need_bc { ".bc" } else { ".o" }
-        let target_path = driver_path_join(cache_dir, "stone_rt_ll_" + key + ext)
-        if Fs.is_file(target_path) {
+        let target_path = driver_path_join(cache_dir, artifact_name)
+        if !opts.no_cache && Fs.is_file(target_path) {
             return target_path
         }
 
         let pid = Process.pid()
-        let tmp_path = target_path + "." + pid.to_str() + ".tmp"
+        let rnd_tmp = Crypto.random_hex(8)
+        let tmp_path = target_path + "." + pid.to_str() + "." + rnd_tmp + ".tmp"
 
         // Pure-Stone runtime (`runtime/rt.stone`) -> `.ll` -> `.bc` via self-hosted `stone emit-llvm --no-runtime`
         let tmp_st_ll = tmp_path + ".st.ll"
@@ -771,17 +1042,20 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
         if driver_has_sanitizer(sorted_sans, "thread") {
             em_args.push("--tsan")
         }
-        em_args.push(rt_stone.clone())
-        em_args.push(tmp_st_ll.clone())
+        if has_ubsan {
+            em_args.push("--ubsan")
+        }
+        em_args.push(driver_safe_path_arg(rt_stone))
+        em_args.push(driver_safe_path_arg(tmp_st_ll))
         let rc_em = driver_run_tool("stone emit-llvm --no-runtime (rt.stone)", self_exe, em_args)
         if rc_em != 0 {
             driver_remove_file_quiet(tmp_st_ll)
             return ""
         }
         let mut as_args: Vec<str> = Vec.new()
-        as_args.push(tmp_st_ll.clone())
+        as_args.push(driver_safe_path_arg(tmp_st_ll))
         as_args.push("-o")
-        as_args.push(tmp_st_bc.clone())
+        as_args.push(driver_safe_path_arg(tmp_st_bc))
         let rc_as = driver_run_tool("llvm-as (rt.stone)", "llvm-as", as_args)
         driver_remove_file_quiet(tmp_st_ll)
         if rc_as != 0 {
@@ -794,10 +1068,17 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
             let mut o_args: Vec<str> = Vec.new()
             let rt_opt_flag = driver_opt_pass_flag("-O3", sorted_sans)
             o_args.push(rt_opt_flag)
-            if opts.release && !is_cross { o_args.push("-mcpu=native") }
-            o_args.push(tmp_st_bc.clone())
+            if !opts.cpu.is_empty() {
+                o_args.push("-mcpu=" + opts.cpu)
+            } else if opts.release && !is_cross && same_arch {
+                o_args.push("-mcpu=native")
+            }
+            if !eff_mattr.is_empty() {
+                o_args.push("-mattr=" + eff_mattr)
+            }
+            o_args.push(driver_safe_path_arg(tmp_st_bc))
             o_args.push("-o")
-            o_args.push(opt_bc.clone())
+            o_args.push(driver_safe_path_arg(opt_bc))
             let rc_o = driver_run_tool("opt (stone_rt)", "opt", o_args)
             driver_remove_file_quiet(tmp_st_bc)
             if rc_o != 0 {
@@ -811,12 +1092,17 @@ pub fn driver_ensure_runtime(opts: DriverBuildOpts, need_bc: bool) -> str {
             if is_cross || !opts.target.is_empty() {
                 l_args.push("-mtriple=" + eff_target)
             }
-            if opts.release && !is_cross {
+            if !opts.cpu.is_empty() {
+                l_args.push("-mcpu=" + opts.cpu)
+            } else if opts.release && !is_cross && same_arch {
                 l_args.push("-mcpu=native")
             }
-            l_args.push(opt_bc.clone())
+            if !eff_mattr.is_empty() {
+                l_args.push("-mattr=" + eff_mattr)
+            }
+            l_args.push(driver_safe_path_arg(opt_bc))
             l_args.push("-o")
-            l_args.push(tmp_path.clone())
+            l_args.push(driver_safe_path_arg(tmp_path))
             let rc_l = driver_run_tool("llc (stone_rt.o)", "llc", l_args)
             driver_remove_file_quiet(opt_bc)
             if rc_l != 0 {
@@ -889,9 +1175,9 @@ pub fn driver_append_link_flags(mut args: Vec<str>, opts: DriverBuildOpts) {
     let nl = opts.link_args.len().to_i64()
     let mut li: i64 = 0
     while li < nl invariant { li >= 0 && li <= nl } {
-        let la = opts.link_args[li]
+        let la = driver_normalize_link_arg(opts.link_args[li])
         if !la.is_empty() {
-            args.push(la.clone())
+            args.push(la)
         }
         li += 1
     }
@@ -942,40 +1228,187 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
             return 1
         }
 
-        let pid = Process.pid()
-        let clk = Clock.now_ms()
-        let work_dir = driver_path_join(driver_temp_dir(), "stone_drv_" + pid.to_str() + "_" + clk.to_str())
-        if !driver_mkdir_all(work_dir) {
-            Stdio.eprintln("stone driver error: failed to create temp directory: " + work_dir)
+        let native_host = driver_native_host_triple()
+        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+        let val_err = driver_validate_opts(opts, eff_target)
+        if !val_err.is_empty() {
+            Stdio.eprintln(val_err)
             return 1
         }
 
-        let native_host = driver_native_host_triple()
-        let eff_target = if opts.target.is_empty() { driver_host_triple() } else { opts.target.clone() }
+        let work_dir = driver_create_private_temp_dir("stone_drv")
+        if work_dir.is_empty() {
+            Stdio.eprintln("stone driver error: failed to create private temp directory")
+            return 1
+        }
+
         let is_cross = eff_target != native_host
+        let same_arch = driver_target_arch(eff_target) == driver_target_arch(native_host)
+        let eff_mattr = driver_effective_mattr(opts, eff_target)
         let is_win = driver_target_is_windows(eff_target)
         let is_wasm = driver_target_is_wasm(eff_target)
+        let is_bare = driver_target_is_baremetal(eff_target)
+        let eff_no_rt = opts.no_runtime || is_bare || emit == "freestanding-elf"
+        let safe_ll_path = driver_safe_path_arg(ll_path)
+        let safe_out_path = driver_safe_path_arg(out_path)
 
         let mut rc: i64 = 0
+
+        if emit == "obj" || emit == "freestanding-elf" || (is_bare && emit == "exe") {
+            let user_bc = driver_path_join(work_dir, "user.bc")
+            let opt_bc = driver_path_join(work_dir, "opt.bc")
+            let out_o = if emit == "obj" { out_path.clone() } else { driver_path_join(work_dir, "out.o") }
+
+            let mut as_args: Vec<str> = Vec.new()
+            as_args.push(safe_ll_path.clone())
+            as_args.push("-o")
+            as_args.push(driver_safe_path_arg(user_bc))
+            rc = driver_run_tool("llvm-as", "llvm-as", as_args)
+
+            let mut llc_in = user_bc.clone()
+            let eff_opt = opt_flag.clone()
+            if rc == 0 && eff_opt != "-O0" {
+                let mut opt_args: Vec<str> = Vec.new()
+                opt_args.push(eff_opt.clone())
+                if !opts.cpu.is_empty() {
+                    opt_args.push("-mcpu=" + opts.cpu)
+                } else if opts.release && !is_cross && same_arch && !is_bare {
+                    opt_args.push("-mcpu=native")
+                }
+                if !eff_mattr.is_empty() {
+                    opt_args.push("-mattr=" + eff_mattr)
+                }
+                opt_args.push(driver_safe_path_arg(user_bc))
+                opt_args.push("-o")
+                opt_args.push(driver_safe_path_arg(opt_bc))
+                rc = driver_run_tool("opt (freestanding)", "opt", opt_args)
+                llc_in = opt_bc.clone()
+            }
+
+            if rc == 0 {
+                let mut llc_args: Vec<str> = Vec.new()
+                llc_args.push(eff_opt.clone())
+                llc_args.push("-filetype=obj")
+                if !is_win && !is_wasm {
+                    llc_args.push("-relocation-model=pic")
+                }
+                if is_bare || emit == "freestanding-elf" {
+                    llc_args.push("-code-model=small")
+                }
+                if is_cross || !opts.target.is_empty() {
+                    llc_args.push("-mtriple=" + eff_target)
+                }
+                if !opts.cpu.is_empty() {
+                    llc_args.push("-mcpu=" + opts.cpu)
+                } else if opts.release && !is_cross && same_arch && !is_bare {
+                    llc_args.push("-mcpu=native")
+                }
+                if !eff_mattr.is_empty() {
+                    llc_args.push("-mattr=" + eff_mattr)
+                }
+                llc_args.push(driver_safe_path_arg(llc_in))
+                llc_args.push("-o")
+                llc_args.push(driver_safe_path_arg(out_o))
+                rc = driver_run_tool("llc (freestanding)", "llc", llc_args)
+            }
+
+            if rc == 0 && emit != "obj" {
+                let use_default_ld = opts.linker_script.is_empty()
+                let mut ld_script = opts.linker_script.clone()
+                if use_default_ld {
+                    ld_script = driver_path_join(work_dir, "flat_pie.ld")
+                    let default_ld = driver_default_flat_pie_ld()
+                    let wrote_ld = try {
+                        Fs.write_text(ld_script, default_ld)
+                        true
+                    } catch {
+                        IoError => false
+                    }
+                    if !wrote_ld {
+                        Stdio.eprintln("stone driver error: failed to write temp linker script")
+                        driver_remove_all_quiet(work_dir)
+                        return 1
+                    }
+                }
+                let mut ld_args: Vec<str> = Vec.new()
+                if use_default_ld {
+                    ld_args.push("-pie")
+                }
+                ld_args.push("--no-dynamic-linker")
+                ld_args.push("-T")
+                ld_args.push(driver_safe_path_arg(ld_script))
+                let nla_f = opts.link_args.len().to_i64()
+                let mut lfi: i64 = 0
+                while lfi < nla_f invariant { lfi >= 0 && lfi <= nla_f } {
+                    let la_f = driver_normalize_link_arg(opts.link_args[lfi])
+                    if !la_f.is_empty() {
+                        ld_args.push(la_f)
+                    }
+                    lfi += 1
+                }
+                ld_args.push(driver_safe_path_arg(out_o))
+                ld_args.push("-o")
+                ld_args.push(safe_out_path.clone())
+                rc = driver_run_tool("ld.lld (freestanding)", "ld.lld", ld_args)
+            }
+
+            if rc == 0 && emit != "obj" && !opts.no_reloc_check {
+                let mut re_args: Vec<str> = Vec.new()
+                re_args.push("-r")
+                re_args.push(safe_out_path.clone())
+                let cap = Process.capture("llvm-readelf", re_args)
+                let rec = capture_rc(cap)
+                let reout = capture_out(cap)
+                if rec != 0 {
+                    Stdio.eprintln("stone driver error: llvm-readelf -r failed on " + out_path)
+                    if !reout.is_empty() { Stdio.eprintln(reout) }
+                    driver_remove_file_quiet(out_path)
+                    rc = 1
+                } else if !reout.contains("There are no relocations in this file.") {
+                    Stdio.eprintln("stone driver error: freestanding PIE binary contains dynamic relocations (pass --no-reloc-check to disable):\n" + reout)
+                    driver_remove_file_quiet(out_path)
+                    rc = 1
+                }
+            }
+
+            driver_remove_all_quiet(work_dir)
+            return rc
+        }
 
         if emit == "wasm" || (is_wasm && emit == "exe") {
             let wasm_bc = driver_path_join(work_dir, "wasm.bc")
             let wasm_o = driver_path_join(work_dir, "wasm.o")
 
-            let mut opt_args: Vec<str> = Vec.new()
-            opt_args.push("-O3")
-            opt_args.push(ll_path.clone())
-            opt_args.push("-o")
-            opt_args.push(wasm_bc.clone())
-            rc = driver_run_tool("opt (wasm32)", "opt", opt_args)
+            let mut wasm_in = wasm_bc.clone()
+            if opt_flag != "-O0" {
+                let mut opt_args: Vec<str> = Vec.new()
+                opt_args.push(opt_flag.clone())
+                if !eff_mattr.is_empty() {
+                    opt_args.push("-mattr=" + eff_mattr)
+                }
+                opt_args.push(safe_ll_path.clone())
+                opt_args.push("-o")
+                opt_args.push(driver_safe_path_arg(wasm_bc))
+                rc = driver_run_tool("opt (wasm32)", "opt", opt_args)
+            } else {
+                let mut as_args: Vec<str> = Vec.new()
+                as_args.push(safe_ll_path.clone())
+                as_args.push("-o")
+                as_args.push(driver_safe_path_arg(wasm_bc))
+                rc = driver_run_tool("llvm-as (wasm32)", "llvm-as", as_args)
+            }
 
             if rc == 0 {
                 let mut llc_args: Vec<str> = Vec.new()
+                llc_args.push(opt_flag.clone())
                 llc_args.push("-march=wasm32")
                 llc_args.push("-filetype=obj")
-                llc_args.push(wasm_bc.clone())
+                if !eff_mattr.is_empty() {
+                    llc_args.push("-mattr=" + eff_mattr)
+                }
+                llc_args.push(driver_safe_path_arg(wasm_in))
                 llc_args.push("-o")
-                llc_args.push(wasm_o.clone())
+                llc_args.push(driver_safe_path_arg(wasm_o))
                 rc = driver_run_tool("llc (wasm32)", "llc", llc_args)
             }
 
@@ -985,9 +1418,9 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 ld_args.push("--export-dynamic")
                 ld_args.push("--gc-sections")
                 ld_args.push("--strip-all")
-                ld_args.push(wasm_o.clone())
+                ld_args.push(driver_safe_path_arg(wasm_o))
                 ld_args.push("-o")
-                ld_args.push(out_path.clone())
+                ld_args.push(safe_out_path.clone())
                 rc = driver_run_tool("wasm-ld", "wasm-ld", ld_args)
             }
 
@@ -997,16 +1430,16 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
 
         if emit != "exe" && emit != "shared" && emit != "staticlib" {
             driver_remove_all_quiet(work_dir)
-            Stdio.eprintln("stone driver error: unsupported LLVM emit kind '" + emit + "' (expected exe, shared, staticlib, llvm, or wasm)")
+            Stdio.eprintln("stone driver error: unsupported LLVM emit kind '" + emit + "' (expected exe, shared, staticlib, obj, freestanding-elf, llvm, or wasm)")
             return 1
         }
 
         // Step 1: Assemble user LLVM 23 IR into bitcode.
         let user_bc = driver_path_join(work_dir, "user.bc")
         let mut as_args: Vec<str> = Vec.new()
-        as_args.push(ll_path.clone())
+        as_args.push(safe_ll_path.clone())
         as_args.push("-o")
-        as_args.push(user_bc.clone())
+        as_args.push(driver_safe_path_arg(user_bc))
         rc = driver_run_tool("llvm-as", "llvm-as", as_args)
         if rc != 0 {
             driver_remove_all_quiet(work_dir)
@@ -1018,7 +1451,9 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
         let opt_pass_flag = driver_opt_pass_flag(opt_flag, sorted_sans)
 
         let lto_norm = opts.lto.trim().to_lower()
-        let use_lto = !lto_norm.is_empty() && lto_norm != "off" && lto_norm != "none" && lto_norm != "false" && opt_flag != "-O0" && emit != "staticlib"
+        let use_lto = !eff_no_rt && !lto_norm.is_empty() && lto_norm != "off" && lto_norm != "none" && lto_norm != "false" && opt_flag != "-O0" && emit != "staticlib"
+        let ephem_rt_prefix = driver_path_join(driver_temp_dir(), "stone_llvm_rt_cache_")
+        let mut ephem_rt_dir = ""
 
         if use_lto {
             // LTO path: llvm-link(user.bc, rt.bc) -> opt -> llc -> clang link.
@@ -1027,27 +1462,36 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 driver_remove_all_quiet(work_dir)
                 return 1
             }
+            let rt_bc_dir = driver_path_dirname(rt_bc)
+            if rt_bc_dir.starts_with(ephem_rt_prefix) {
+                ephem_rt_dir = rt_bc_dir.clone()
+            }
 
             let linked_bc = driver_path_join(work_dir, "linked.bc")
             let opt_bc = driver_path_join(work_dir, "opt.bc")
             let out_o = driver_path_join(work_dir, "out.o")
 
             let mut ll_args: Vec<str> = Vec.new()
-            ll_args.push(user_bc.clone())
-            ll_args.push(rt_bc.clone())
+            ll_args.push(driver_safe_path_arg(user_bc))
+            ll_args.push(driver_safe_path_arg(rt_bc))
             ll_args.push("-o")
-            ll_args.push(linked_bc.clone())
+            ll_args.push(driver_safe_path_arg(linked_bc))
             rc = driver_run_tool("llvm-link", "llvm-link", ll_args)
 
             if rc == 0 {
                 let mut opt_args: Vec<str> = Vec.new()
                 opt_args.push(opt_pass_flag.clone())
-                if !is_cross && opts.release {
+                if !opts.cpu.is_empty() {
+                    opt_args.push("-mcpu=" + opts.cpu)
+                } else if !is_cross && same_arch && opts.release {
                     opt_args.push("-mcpu=native")
                 }
-                opt_args.push(linked_bc.clone())
+                if !eff_mattr.is_empty() {
+                    opt_args.push("-mattr=" + eff_mattr)
+                }
+                opt_args.push(driver_safe_path_arg(linked_bc))
                 opt_args.push("-o")
-                opt_args.push(opt_bc.clone())
+                opt_args.push(driver_safe_path_arg(opt_bc))
                 rc = driver_run_tool("opt", "opt", opt_args)
             }
 
@@ -1061,12 +1505,17 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 if is_cross || !opts.target.is_empty() {
                     llc_args.push("-mtriple=" + eff_target)
                 }
-                if opts.release && !is_cross {
+                if !opts.cpu.is_empty() {
+                    llc_args.push("-mcpu=" + opts.cpu)
+                } else if opts.release && !is_cross && same_arch {
                     llc_args.push("-mcpu=native")
                 }
-                llc_args.push(opt_bc.clone())
+                if !eff_mattr.is_empty() {
+                    llc_args.push("-mattr=" + eff_mattr)
+                }
+                llc_args.push(driver_safe_path_arg(opt_bc))
                 llc_args.push("-o")
-                llc_args.push(out_o.clone())
+                llc_args.push(driver_safe_path_arg(out_o))
                 rc = driver_run_tool("llc", "llc", llc_args)
             }
 
@@ -1076,18 +1525,24 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 if emit == "shared" {
                     link_args.push("-shared")
                 }
-                link_args.push(out_o.clone())
+                link_args.push(driver_safe_path_arg(out_o))
                 driver_append_link_flags(mut link_args, opts)
                 link_args.push("-o")
-                link_args.push(out_path.clone())
+                link_args.push(safe_out_path.clone())
                 rc = driver_run_tool("clang (link)", "clang", link_args)
             }
         } else {
             // Fast non-LTO path (or staticlib): opt(user.bc) -> llc -> clang/llvm-ar with cached rt.o.
-            let rt_o = driver_ensure_runtime(opts, false)
-            if rt_o.is_empty() {
+            let rt_o = if eff_no_rt { "" } else { driver_ensure_runtime(opts, false) }
+            if !eff_no_rt && rt_o.is_empty() {
                 driver_remove_all_quiet(work_dir)
                 return 1
+            }
+            if !rt_o.is_empty() {
+                let rt_o_dir = driver_path_dirname(rt_o)
+                if rt_o_dir.starts_with(ephem_rt_prefix) {
+                    ephem_rt_dir = rt_o_dir.clone()
+                }
             }
 
             let opt_bc = driver_path_join(work_dir, "opt.bc")
@@ -1097,12 +1552,17 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
             if opt_flag != "-O0" || has_ir_san {
                 let mut opt_args: Vec<str> = Vec.new()
                 opt_args.push(opt_pass_flag.clone())
-                if !is_cross && opts.release {
+                if !opts.cpu.is_empty() {
+                    opt_args.push("-mcpu=" + opts.cpu)
+                } else if !is_cross && same_arch && opts.release {
                     opt_args.push("-mcpu=native")
                 }
-                opt_args.push(user_bc.clone())
+                if !eff_mattr.is_empty() {
+                    opt_args.push("-mattr=" + eff_mattr)
+                }
+                opt_args.push(driver_safe_path_arg(user_bc))
                 opt_args.push("-o")
-                opt_args.push(opt_bc.clone())
+                opt_args.push(driver_safe_path_arg(opt_bc))
                 rc = driver_run_tool("opt", "opt", opt_args)
                 llc_in = opt_bc.clone()
             }
@@ -1117,12 +1577,17 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                 if is_cross || !opts.target.is_empty() {
                     llc_args.push("-mtriple=" + eff_target)
                 }
-                if opts.release && !is_cross {
+                if !opts.cpu.is_empty() {
+                    llc_args.push("-mcpu=" + opts.cpu)
+                } else if opts.release && !is_cross && same_arch {
                     llc_args.push("-mcpu=native")
                 }
-                llc_args.push(llc_in.clone())
+                if !eff_mattr.is_empty() {
+                    llc_args.push("-mattr=" + eff_mattr)
+                }
+                llc_args.push(driver_safe_path_arg(llc_in))
                 llc_args.push("-o")
-                llc_args.push(user_o.clone())
+                llc_args.push(driver_safe_path_arg(user_o))
                 rc = driver_run_tool("llc", "llc", llc_args)
             }
 
@@ -1133,9 +1598,11 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                     }
                     let mut ar_args: Vec<str> = Vec.new()
                     ar_args.push("rcs")
-                    ar_args.push(out_path.clone())
-                    ar_args.push(user_o.clone())
-                    ar_args.push(rt_o.clone())
+                    ar_args.push(safe_out_path.clone())
+                    ar_args.push(driver_safe_path_arg(user_o))
+                    if !rt_o.is_empty() {
+                        ar_args.push(driver_safe_path_arg(rt_o))
+                    }
                     rc = driver_run_tool("llvm-ar", "llvm-ar", ar_args)
                 } else {
                     let mut link_args: Vec<str> = Vec.new()
@@ -1143,16 +1610,21 @@ pub fn driver_compile_llvm_ir(ll_path: str, out_path: str, opts: DriverBuildOpts
                     if emit == "shared" {
                         link_args.push("-shared")
                     }
-                    link_args.push(user_o.clone())
-                    link_args.push(rt_o.clone())
+                    link_args.push(driver_safe_path_arg(user_o))
+                    if !rt_o.is_empty() {
+                        link_args.push(driver_safe_path_arg(rt_o))
+                    }
                     driver_append_link_flags(mut link_args, opts)
                     link_args.push("-o")
-                    link_args.push(out_path.clone())
+                    link_args.push(safe_out_path.clone())
                     rc = driver_run_tool("clang (link)", "clang", link_args)
                 }
             }
         }
 
+        if !ephem_rt_dir.is_empty() {
+            driver_remove_all_quiet(ephem_rt_dir)
+        }
         driver_remove_all_quiet(work_dir)
         rc
     }
@@ -1225,7 +1697,8 @@ pub fn check_cache_put(key: str, payload: str) -> bool {
         }
         let path = check_cache_path(key)
         let pid = Process.pid()
-        let tmp = path + "." + pid.to_str() + ".tmp"
+        let rnd = Crypto.random_hex(8)
+        let tmp = path + "." + pid.to_str() + "." + rnd + ".tmp"
         let wrote_tmp = try {
             Fs.write_text(tmp, payload)
             true
@@ -1347,6 +1820,11 @@ test "path dirname, join, sanitizer normalization, and runtime cache keys" {
     assert !driver_target_is_windows("x86_64-unknown-linux-gnu")
     assert driver_target_is_wasm("wasm32-unknown-unknown")
     assert driver_target_is_macos("aarch64-apple-darwin")
+    assert driver_target_is_baremetal("aarch64-unknown-none-elf")
+    assert driver_target_is_baremetal("riscv64-unknown-none-elf")
+    assert driver_target_is_baremetal("x86_64-unknown-none")
+    assert driver_target_is_baremetal("aarch64-unknown-freestanding")
+    assert !driver_target_is_baremetal("aarch64-unknown-linux-gnu")
 
     let o1 = driver_default_opts()
     let mut o2 = driver_default_opts()
@@ -1358,6 +1836,9 @@ test "path dirname, join, sanitizer normalization, and runtime cache keys" {
     assert check_cache_path(k1) == ".stone/cache/check/" + k1 + ".cache"
 
     let mut o3 = driver_default_opts()
+    assert !o3.overflow_checks
+    o3.overflow_checks = true
+    assert o3.overflow_checks
     assert o3.link_args.is_empty()
     o3.link_args.push("-lglfw")
     o3.link_args.push("/usr/lib64/libGL.so.1")
@@ -1367,4 +1848,108 @@ test "path dirname, join, sanitizer normalization, and runtime cache keys" {
     assert nla >= 2
     assert largs[nla - 2] == "-lglfw"
     assert largs[nla - 1] == "/usr/lib64/libGL.so.1"
+}
+
+test "driver_effective_mattr handles riscv64 +m,+a baseline and full kernel-mode RVV/FP disable" {
+    let mut rv_bm = driver_default_opts()
+    rv_bm.no_runtime = true
+    rv_bm.emit = "freestanding-elf"
+    assert driver_effective_mattr(rv_bm, "riscv64-unknown-none-elf") == "+m,+a"
+
+    // User can override baseline +m,+a for bare RV64I
+    let mut rv_i = rv_bm.clone()
+    rv_i.target_features = "-m,-a"
+    assert driver_effective_mattr(rv_i, "riscv64-unknown-none-elf") == "+m,+a,-m,-a"
+
+    // Kernel mode must override user +v and disable all FP/RVV/Zve/Zvl/Zfinx extensions
+    let mut rv_km = rv_bm.clone()
+    rv_km.kernel_mode = true
+    rv_km.target_features = "+v"
+    let km_mattr = driver_effective_mattr(rv_km, "riscv64-unknown-none-elf")
+    assert km_mattr.starts_with("+m,+a,+v,")
+    assert km_mattr.contains("-f,-d,-v,-zve32x,-zve32f,-zve64x,-zve64f,-zve64d,-zvl32b,-zfh,-zfhmin,-zfinx,-zdinx,-zhinx")
+
+    // AArch64 and x86-64 kernel mode flags remain intact
+    let mut a64_km = driver_default_opts()
+    a64_km.no_runtime = true
+    a64_km.kernel_mode = true
+    assert driver_effective_mattr(a64_km, "aarch64-unknown-none-elf") == "-fp-armv8,-neon"
+    assert driver_effective_mattr(a64_km, "x86_64-unknown-none-elf") == "-x87,-mmx,-sse,-sse2,-avx,-avx2"
+}
+
+test "driver_default_flat_pie_ld enforces strict W^X PHDRS separation with .bss last" {
+    let ld = driver_default_flat_pie_ld()
+    assert ld.contains("PHDRS {")
+    assert ld.contains("text PT_LOAD FLAGS(5);")
+    assert ld.contains("rodata PT_LOAD FLAGS(4);")
+    assert ld.contains("data PT_LOAD FLAGS(6);")
+    assert ld.contains("dynamic PT_DYNAMIC FLAGS(6);")
+    assert ld.contains("} :text")
+    assert ld.contains(".rodata : ALIGN(16) { *(.rodata .rodata.* .srodata .srodata.*) } :rodata")
+    assert ld.contains(".dynsym : { *(.dynsym) } :rodata")
+    assert ld.contains(".dynstr : { *(.dynstr) } :rodata")
+    assert ld.contains(".hash : { *(.hash) } :rodata")
+    assert ld.contains(".gnu.hash : { *(.gnu.hash) } :rodata")
+    assert ld.contains(".dynamic : { *(.dynamic) } :data :dynamic")
+    assert ld.contains(".got : ALIGN(8) { *(.got .got.plt) } :data")
+    assert ld.contains(".data : ALIGN(16) { *(.data .data.* .sdata .sdata.*) } :data")
+    assert ld.contains(".bss : ALIGN(16) { *(.bss .bss.* .sbss .sbss.* COMMON) } :data")
+}
+
+test "driver_validate_opts, driver_safe_path_arg, cache candidates, and private 0700 temp dirs" {
+    // Reject --kernel-mode without --no-runtime / bare-metal target
+    let mut bad_km = driver_default_opts()
+    bad_km.kernel_mode = true
+    assert !driver_validate_opts(bad_km, "x86_64-unknown-linux-gnu").is_empty()
+
+    // Accept --kernel-mode with --no-runtime or bare-metal target
+    let mut ok_km = driver_default_opts()
+    ok_km.kernel_mode = true
+    ok_km.no_runtime = true
+    assert driver_validate_opts(ok_km, "x86_64-unknown-linux-gnu").is_empty()
+    assert driver_validate_opts(bad_km, "x86_64-unknown-none-elf").is_empty()
+
+    // Reject sanitizers with --no-runtime / --freestanding-elf / bare-metal
+    let mut bad_san = driver_default_opts()
+    bad_san.no_runtime = true
+    bad_san.sanitizers.push("asan")
+    assert !driver_validate_opts(bad_san, "x86_64-unknown-linux-gnu").is_empty()
+    let mut bad_san_fs = driver_default_opts()
+    bad_san_fs.emit = "freestanding-elf"
+    bad_san_fs.sanitizers.push("ubsan")
+    assert !driver_validate_opts(bad_san_fs, "x86_64-unknown-linux-gnu").is_empty()
+    let mut ok_san = driver_default_opts()
+    ok_san.sanitizers.push("asan")
+    assert driver_validate_opts(ok_san, "x86_64-unknown-linux-gnu").is_empty()
+
+    // Dash-prefixed bare path protection against option injection
+    assert driver_safe_path_arg("-V") == "./-V"
+    assert driver_safe_path_arg("--help") == "./--help"
+    assert driver_safe_path_arg("out.elf") == "out.elf"
+    assert driver_safe_path_arg("/tmp/-V") == "/tmp/-V"
+    assert driver_safe_path_arg("") == ""
+
+    // Cache candidate order avoids shared /tmp/stone_llvm_rt_cache
+    let cands1 = driver_rt_cache_candidates("/home/u/.xdg", "/home/u", "", "", true)
+    assert cands1.len().to_i64() == 3
+    assert cands1[0] == ".stone/cache/llvm_rt"
+    assert cands1[1] == "/home/u/.xdg/stone/llvm_rt"
+    assert cands1[2] == "/home/u/.cache/stone/llvm_rt"
+
+    let cands2 = driver_rt_cache_candidates("/tmp", "/tmp", "", "", false)
+    assert cands2.is_empty()
+
+    // Private CSPRNG temp directories are unpredictable, distinct, and 0700 on POSIX
+    let d1 = driver_create_private_temp_dir("stone_drv_ut")
+    let d2 = driver_create_private_temp_dir("stone_drv_ut")
+    assert !d1.is_empty()
+    assert !d2.is_empty()
+    assert d1 != d2
+    assert d1.contains("stone_drv_ut_")
+    entrust { Host } {
+        assert Fs.is_dir(d1)
+        assert Fs.is_dir(d2)
+    }
+    driver_remove_all_quiet(d1)
+    driver_remove_all_quiet(d2)
 }

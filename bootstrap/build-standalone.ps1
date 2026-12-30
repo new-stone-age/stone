@@ -1,7 +1,7 @@
 ﻿# Stone 100% Pure Self-Hosted Zero-Rust, Zero-C Bootstrap for Windows 11 (PowerShell + LLVM)
 #
 # Rebuilds the pure-Stone `stone.exe` compiler AND pure-Stone runtime (`runtime\rt.stone`)
-# from the auditable LLVM 23 IR seeds (`bootstrap\stonec_seed.ll.gz` + `bootstrap\stone_rt_seed.ll.gz`)
+# from the auditable LLVM 23 IR seeds (`bootstrap\stonec_seed.ll.gz` + `bootstrap\stone_rt_seed_windows.ll.gz`)
 # with ZERO Rust and ZERO `.c` files in compiler or runtime, proving double bit-for-bit identity:
 #   stage2.ll    == stage3.ll
 #   stage2_rt.ll == stage3_rt.ll
@@ -46,7 +46,7 @@ function Invoke-LlvmLinkExe([string]$LlFile, [string]$RtLl, [string]$OutExe, [st
     & llvm-as.exe $LlFile -o "$stem.bc"; if ($LASTEXITCODE -ne 0) { throw "llvm-as compiler failed" }
     & llvm-as.exe $RtLl -o "$stem.rt.bc"; if ($LASTEXITCODE -ne 0) { throw "llvm-as runtime failed" }
     & llvm-link.exe "$stem.bc" "$stem.rt.bc" -o "$stem.linked.bc"; if ($LASTEXITCODE -ne 0) { throw "llvm-link failed" }
-    & opt.exe -O3 "$stem.linked.bc" -o "$stem.opt.bc"; if ($LASTEXITCODE -ne 0) { throw "opt failed" }
+    & opt.exe -O3 "-mtriple=$TargetTriple" "$stem.linked.bc" -o "$stem.opt.bc"; if ($LASTEXITCODE -ne 0) { throw "opt failed" }
     & llc.exe -O3 "-mtriple=$TargetTriple" -filetype=obj "$stem.opt.bc" -o "$stem.obj"; if ($LASTEXITCODE -ne 0) { throw "llc failed" }
     & clang.exe -O3 "$stem.obj" "-Wl,/STACK:16777216" -lws2_32 -ladvapi32 -lcrypt32 -o $OutExe; if ($LASTEXITCODE -ne 0) { throw "clang link failed (exit=$LASTEXITCODE)" }
 }
@@ -75,6 +75,10 @@ try {
         New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     }
     Invoke-LlvmLinkExe $Stage2Ll $Stage2RtLl $OutBin $TmpDir
+    if (([System.IO.Path]::GetFileName($OutBin)).ToLowerInvariant() -eq "stone.exe") {
+        $StonecBin = if ([string]::IsNullOrWhiteSpace($OutDir)) { "stonec.exe" } else { Join-Path $OutDir "stonec.exe" }
+        Copy-Item -LiteralPath $OutBin -Destination $StonecBin -Force
+    }
     & $OutBin version; if ($LASTEXITCODE -ne 0) { throw "stage2 version failed" }
 
     $Stage3RtLl = Join-Path $TmpDir "stage3_rt.ll"

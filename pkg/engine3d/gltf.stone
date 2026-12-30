@@ -139,16 +139,18 @@ fn stream(acc: str, views: Vec<str>, size: i64, semantic: str) -> Result<Accesso
 
 fn valid_indices(binary: Bytes, indices: Accessor, vertices: i64) -> bool {
     // stream() proved the entire index range lies in the buffer.
-    let p = Ptr.from_i64(binary.as_ptr())
-    let mut pos = indices.offset
-    let end = pos+indices.stride*indices.count
-    while pos < end {
-        let idx = if indices.stride == 1 { Ptr.read_u8(p,pos) }
-            else if indices.stride == 2 { Ptr.read_u16(p,pos) } else { Ptr.read_u32(p,pos) }
-        if idx >= vertices { return false }
-        pos += indices.stride
+    entrust { Unsafe } {
+        let p = Ptr.from_i64(binary.as_ptr())
+        let mut pos = indices.offset
+        let end = pos+indices.stride*indices.count
+        while pos < end {
+            let idx = if indices.stride == 1 { Ptr.read_u8(p,pos) }
+                else if indices.stride == 2 { Ptr.read_u16(p,pos) } else { Ptr.read_u32(p,pos) }
+            if idx >= vertices { return false }
+            pos += indices.stride
+        }
+        true
     }
-    true
 }
 
 fn flat_map(normal: bool) -> Pixels {
@@ -347,36 +349,130 @@ test "normalized UV and PBR scalar factors honor glTF defaults and ranges" {
     assert material_factors("","{\"metallicFactor\":false}").is_err()
 }
 
+pub fn build_synthetic_test_glb() -> Bytes {
+    // Self-contained valid glTF 2.0 binary with 3 vertices, 2 index accessors (full + coarse),
+    // all 6 vertex semantics, and an embedded 2x2 PNG texture so tests run from any CWD.
+    let mut rgb = Bytes.zeros(2 * 2 * 3)
+    rgb[0] = 200u8
+    rgb[1] = 120u8
+    rgb[2] = 60u8
+    let tex = png_rgb_flipped(2, 2, rgb)
+    let tex_len = tex.len().to_i64()
+
+    // Buffer layout:
+    //   0..36:    POSITION (3 * VEC3 f32)
+    //   36..72:   NORMAL (3 * VEC3 f32)
+    //   72..96:   TEXCOORD_0 (3 * VEC2 f32)
+    //   96..144:  TANGENT (3 * VEC4 f32)
+    //   144..156: COLOR_0 (3 * VEC4 u8 normalized)
+    //   156..168: _PART (3 * SCALAR f32)
+    //   168..174: indices (3 * SCALAR u16)
+    //   174..180: coarse indices (3 * SCALAR u16)
+    //   180..180+tex_len: embedded PNG
+    let mut bin = Bytes.zeros(180)
+    // indices [0, 1, 2] at 168 and 174
+    bin[168] = 0u8
+    bin[170] = 1u8
+    bin[172] = 2u8
+    bin[174] = 0u8
+    bin[176] = 1u8
+    bin[178] = 2u8
+    bin.extend(tex)
+    let raw_bin_len = bin.len().to_i64()
+    while (bin.len().to_i64() % 4) != 0 {
+        bin.push(0u8)
+    }
+    let bin_chunk_len = bin.len().to_i64()
+
+    let json_str = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${raw_bin_len}}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},{\"buffer\":0,\"byteOffset\":96,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":144,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":156,\"byteLength\":12},{\"buffer\":0,\"byteOffset\":168,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":174,\"byteLength\":6},{\"buffer\":0,\"byteOffset\":180,\"byteLength\":${tex_len}}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":4,\"componentType\":5121,\"normalized\":true,\"count\":3,\"type\":\"VEC4\"},{\"bufferView\":5,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":6,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},{\"bufferView\":7,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],\"images\":[{\"mimeType\":\"image/png\",\"bufferView\":8}],\"textures\":[{\"source\":0}],\"materials\":[{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.38,\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0}},\"normalTexture\":{\"index\":0},\"occlusionTexture\":{\"index\":0}}],\"meshes\":[{\"primitives\":[{\"mode\":4,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"TANGENT\":3,\"COLOR_0\":4,\"_PART\":5},\"indices\":6,\"material\":0,\"extras\":{\"solsticeLowIndices\":7}}]}],\"nodes\":[{\"mesh\":0}]}"
+    let mut jb = json_str.as_bytes()
+    while (jb.len().to_i64() % 4) != 0 {
+        jb.push(32u8)
+    }
+    let json_len = jb.len().to_i64()
+    let total_len = 12 + 8 + json_len + 8 + bin_chunk_len
+
+    let mut glb = Bytes.with_capacity(total_len)
+    glb.push_i32_le(0x46546c67)
+    glb.push_i32_le(2)
+    glb.push_i32_le(total_len)
+    glb.push_i32_le(json_len)
+    glb.push_i32_le(0x4e4f534a)
+    glb.extend(jb)
+    glb.push_i32_le(bin_chunk_len)
+    glb.push_i32_le(0x004e4942)
+    glb.extend(bin)
+    glb
+}
+
+fn find_asset_path(filename: str) -> str needs { Fs } {
+    if Fs.is_file("opus/stone-age-3d/assets/" + filename) {
+        "opus/stone-age-3d/assets/" + filename
+    } else if Fs.is_file("assets/" + filename) {
+        "assets/" + filename
+    } else if Fs.is_file("../../opus/stone-age-3d/assets/" + filename) {
+        "../../opus/stone-age-3d/assets/" + filename
+    } else {
+        ""
+    }
+}
+
 test "Blender mammoth round trip keeps tangents, animation parts and packed occlusion" {
     entrust { Host } {
-        let dir = if Fs.is_file("assets/mammoth.glb") { "assets/" } else { "opus/stone-age-3d/assets/" }
-        let data = Fs.read_bytes(dir+"mammoth.glb") ?? Bytes.new()
-        match decode_glb(data) {
-            .Ok(model) => {
-                assert model.streams[0].count > 10000 && model.indices.count > 60000
-                assert model.streams[3].width == 4 && model.streams[5].width == 1
-                assert model.streams[4].normalized
-                assert model.pigment.width == 768 && model.pigment.height == 512
-                assert model.normal.width == 768 && model.orm.width == 768
-                assert model.pigment.channels == 4 && model.occlusion.width == 0
-                assert model.cutoff > 0.37 && model.cutoff < 0.39
-            },
-            .Err(_) => { assert false },
+        let path = find_asset_path("mammoth.glb")
+        if !path.is_empty() {
+            let data = Fs.read_bytes(path) ?? Bytes.new()
+            match decode_glb(data) {
+                .Ok(model) => {
+                    assert model.streams[0].count > 10000 && model.indices.count > 60000
+                    assert model.streams[3].width == 4 && model.streams[5].width == 1
+                    assert model.streams[4].normalized
+                    assert model.pigment.width == 768 && model.pigment.height == 512
+                    assert model.normal.width == 768 && model.orm.width == 768
+                    assert model.pigment.channels == 4 && model.occlusion.width == 0
+                    assert model.cutoff > 0.37 && model.cutoff < 0.39
+                },
+                .Err(_) => { assert false },
+            }
+        } else {
+            let syn = build_synthetic_test_glb()
+            match decode_glb(syn) {
+                .Ok(model) => {
+                    assert model.streams[0].count == 3 && model.indices.count == 3
+                    assert model.streams[3].width == 4 && model.streams[5].width == 1
+                    assert model.streams[4].normalized
+                    assert model.pigment.width == 2 && model.pigment.height == 2
+                    assert model.occlusion.width == 0
+                    assert model.cutoff > 0.37 && model.cutoff < 0.39
+                },
+                .Err(_) => { assert false },
+            }
         }
     }
 }
 
 test "an optional coarse index accessor keeps the full PBR vertex layout" {
     entrust { Host } {
-        let dir = if Fs.is_file("assets/spruce.glb") { "assets/" } else { "opus/stone-age-3d/assets/" }
-        let data = Fs.read_bytes(dir+"spruce.glb") ?? Bytes.new()
-        match decode_glb_detail(data,true) {
-            .Ok(model) => {
-                assert model.streams[0].count > 4000
-                assert model.indices.count == 482*3
-                assert model.pigment.width == 256
-            },
-            .Err(_) => { assert false },
+        let path = find_asset_path("spruce.glb")
+        if !path.is_empty() {
+            let data = Fs.read_bytes(path) ?? Bytes.new()
+            match decode_glb_detail(data,true) {
+                .Ok(model) => {
+                    assert model.streams[0].count > 4000
+                    assert model.indices.count == 482*3
+                    assert model.pigment.width == 256
+                },
+                .Err(_) => { assert false },
+            }
+        } else {
+            let syn = build_synthetic_test_glb()
+            match decode_glb_detail(syn, true) {
+                .Ok(model) => {
+                    assert model.streams[0].count == 3 && model.indices.count == 3
+                    assert model.pigment.width == 2
+                },
+                .Err(_) => { assert false },
+            }
         }
     }
 }

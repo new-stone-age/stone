@@ -1,6 +1,6 @@
 # Stone Brand Guidelines
 
-Visual identity, color tokens, typography, emblem standards, and editorial voice for **Stone** (`github.com/ModularDevLabs/stone`, ModularDevLabs).
+Visual identity, color tokens, typography, emblem standards, and editorial voice for **Stone** (`github.com/new-stone-age/stone`, ModularDevLabs).
 
 ## Brand Identity
 

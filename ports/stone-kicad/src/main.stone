@@ -344,6 +344,196 @@ fn sibling_dru_path(pcb_path: str) -> str {
     }
 }
 
+@sanctuary
+fn sibling_pro_path(pcb_path: str) -> str {
+    if pcb_path.ends_with(".kicad_pcb") {
+        let n: i64 = pcb_path.len().to_i64()
+        pcb_path.slice_bytes(0, n - 10) + ".kicad_pro"
+    } else {
+        pcb_path + ".kicad_pro"
+    }
+}
+
+@sanctuary
+fn norm_rel_path(path: str) -> str {
+    let n: i64 = path.len().to_i64()
+    let is_abs: bool = n > 0 && path.byte(0) == 47u8
+    let mut parts: Vec<str> = Vec.new()
+    let mut i: i64 = 0
+    while i < n {
+        while i < n && path.byte(i) == 47u8 { i += 1 }
+        let s: i64 = i
+        while i < n && path.byte(i) != 47u8 { i += 1 }
+        if i > s {
+            let seg = path.slice_bytes(s, i)
+            if seg == "." {
+                // ignore
+            } else if seg == ".." {
+                let plen: i64 = parts.len().to_i64()
+                if plen > 0 && parts[plen - 1] != ".." {
+                    let mut shrunk: Vec<str> = Vec.with_capacity(plen - 1)
+                    let mut k: i64 = 0
+                    while k < plen - 1 {
+                        shrunk.push(parts[k].clone())
+                        k += 1
+                    }
+                    parts = shrunk
+                } else if !is_abs {
+                    parts.push(seg)
+                }
+            } else {
+                parts.push(seg)
+            }
+        }
+    }
+    let mut out = if is_abs { "/" } else { "" }
+    let plen: i64 = parts.len().to_i64()
+    let mut k: i64 = 0
+    while k < plen {
+        if k > 0 { out.push_str("/") }
+        out.push_str(parts[k].clone())
+        k += 1
+    }
+    if out.is_empty() { "." } else { out }
+}
+
+@sanctuary
+fn sheetfile_is_unsafe_raw(sfile: str) -> bool {
+    let n: i64 = sfile.len().to_i64()
+    if n == 0 { return false }
+    let b0 = sfile.byte(0)
+    if b0 == 47u8 || b0 == 92u8 {
+        return true
+    }
+    if n >= 2 && sfile.byte(1) == 58u8 {
+        let is_alpha = (b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)
+        if is_alpha { return true }
+    }
+    let mut i: i64 = 0
+    while i < n {
+        let c = sfile.byte(i)
+        if c == 0u8 || c == 92u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+fn rel_path_escapes_root(norm_rel: str) -> bool {
+    norm_rel == ".."
+        || norm_rel.starts_with("../")
+        || norm_rel.starts_with("/")
+        || norm_rel.contains("/../")
+        || norm_rel.ends_with("/..")
+}
+
+@sanctuary
+fn parent_rel_dir_of(norm_rel: str) -> str {
+    let n: i64 = norm_rel.len().to_i64()
+    let mut last_slash: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if norm_rel.byte(i) == 47u8 { last_slash = i }
+        i += 1
+    }
+    if last_slash <= 0 { "" } else { norm_rel.slice_bytes(0, last_slash) }
+}
+
+fn load_sch_hierarchy_dfs(
+    cur_dir: str,
+    rel_dir: str,
+    inst_idx: i64,
+    parent_uuid_path: str,
+    ancestry: Vec<str>,
+    mut next_sheet_box: Vec<i64>,
+    mut doc: SchDoc,
+) -> Result<(), str> needs { Fs } {
+    if inst_idx < 0 || inst_idx >= doc.sheet_instances.len().to_i64() {
+        return Result.Ok(())
+    }
+    let sfile = doc.sheet_instances[inst_idx].sheet_file.clone()
+    let suuid = doc.sheet_instances[inst_idx].sheet_uuid.clone()
+    if sfile.is_empty() {
+        return Result.Ok(())
+    }
+    if sheetfile_is_unsafe_raw(sfile.clone()) {
+        return Result.Err("rejected unsafe or absolute Sheetfile path: " + sfile)
+    }
+    let rel_combined = if rel_dir.is_empty() { sfile.clone() } else { rel_dir + "/" + sfile.clone() }
+    let norm_rel = norm_rel_path(rel_combined)
+    if rel_path_escapes_root(norm_rel.clone()) {
+        return Result.Err("rejected Sheetfile path escaping root schematic directory: " + sfile)
+    }
+    let spath = join_dir_file(cur_dir, sfile.clone())
+    let norm_p = norm_rel_path(spath.clone())
+    let n_anc: i64 = ancestry.len().to_i64()
+    let mut ai: i64 = 0
+    while ai < n_anc {
+        if ancestry[ai] == norm_p {
+            return Result.Err("cyclic hierarchical sheet reference: " + spath)
+        }
+        ai += 1
+    }
+    let child_sh: i64 = next_sheet_box[0]
+    if child_sh >= 4096 {
+        return Result.Err("hierarchical sheet count limit (4095) exceeded at: " + spath)
+    }
+    let sub_src = match read_file_safe(spath.clone()) {
+        Result.Ok(s) => s,
+        Result.Err(msg) => {
+            return Result.Err("missing hierarchical child sheet '" + sfile + "': " + msg)
+        }
+    }
+    next_sheet_box.set(0, child_sh + 1)
+    let seg_uid = if !suuid.is_empty() { suuid } else { "sheet_" + inst_idx.to_str() }
+    let child_uuid_path = parent_uuid_path + "/" + seg_uid
+    let nested_inst_idxs = match parse_kicad_sch_append_subsheet_with_path(
+        sub_src,
+        child_sh,
+        child_uuid_path.clone(),
+        mut doc,
+    ) {
+        Result.Ok(idxs) => idxs,
+        Result.Err(msg) => {
+            return Result.Err("parse error in child sheet '" + spath + "': " + msg)
+        }
+    }
+    sch_bind_sheet_instance(mut doc, inst_idx, child_sh)
+
+    let mut child_ancestry: Vec<str> = Vec.with_capacity(n_anc + 1)
+    ai = 0
+    while ai < n_anc {
+        child_ancestry.push(ancestry[ai].clone())
+        ai += 1
+    }
+    child_ancestry.push(norm_p)
+
+    let sub_dir = parent_dir_of(spath)
+    let child_rel_dir = parent_rel_dir_of(norm_rel)
+    let nn: i64 = nested_inst_idxs.len().to_i64()
+    let mut ni: i64 = 0
+    while ni < nn {
+        match load_sch_hierarchy_dfs(
+            sub_dir.clone(),
+            child_rel_dir.clone(),
+            nested_inst_idxs[ni],
+            child_uuid_path.clone(),
+            child_ancestry,
+            mut next_sheet_box,
+            mut doc,
+        ) {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                return Result.Err(e)
+            }
+        }
+        ni += 1
+    }
+    Result.Ok(())
+}
+
 fn print_usage() -> () needs { Stdio } {
     Stdio.println("stone-kicad 0.2.0 — Stone-Powered Drop-In KiCad 10 CLI Engine")
     Stdio.println("")
@@ -454,11 +644,22 @@ fn cmd_pcb_drc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
         }
     }
 
-    let board = match parse_kicad_pcb(src) {
+    let mut board = match parse_kicad_pcb_threads(src, threads) {
         Result.Ok(b) => b,
         Result.Err(msg) => {
             Stdio.eprintln("stone-kicad pcb drc: parse error: " + msg)
             return 1u8
+        }
+    }
+
+    // Load sibling `.kicad_pro` board design settings if present
+    let sib_pro = sibling_pro_path(input_path.clone())
+    if Fs.is_file(sib_pro.clone()) {
+        match read_file_safe(sib_pro) {
+            Result.Ok(pro_src) => {
+                apply_kicad_pro(pro_src, mut board)
+            }
+            Result.Err(_) => {}
         }
     }
 
@@ -607,44 +808,34 @@ fn cmd_sch_erc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
         }
     }
 
-    // Iteratively load relative hierarchical child `.kicad_sch` sheets (with cycle guard)
-    let n_root_sheets: i64 = doc.sheet_files.len().to_i64()
-    if n_root_sheets > 0 {
+    // Recursively load hierarchical child `.kicad_sch` sheets by sheet instance UUID path
+    // (supports repeated child sheets, detects cycles via ancestry stack, fails cleanly on missing/malformed child)
+    let n_root_insts: i64 = doc.sheet_instances.len().to_i64()
+    if n_root_insts > 0 {
         let root_dir = parent_dir_of(input_path.clone())
-        let mut loaded_paths: Set<str> = Set.new()
-        let _ = loaded_paths.insert(input_path.clone())
-        let mut queue_paths: Vec<str> = Vec.with_capacity(n_root_sheets)
-        let mut qi: i64 = 0
-        while qi < n_root_sheets {
-            queue_paths.push(join_dir_file(root_dir.clone(), doc.sheet_files[qi].clone()))
-            qi += 1
-        }
-        let mut next_sheet_idx: i64 = 1
-        let mut qhead: i64 = 0
-        while qhead < queue_paths.len().to_i64() && next_sheet_idx < 4096 {
-            let spath = queue_paths[qhead].clone()
-            qhead += 1
-            if !loaded_paths.contains(spath.clone()) {
-                let _ = loaded_paths.insert(spath.clone())
-                match read_file_safe(spath.clone()) {
-                    Result.Ok(sub_src) => {
-                        match parse_kicad_sch_append_subsheet(sub_src, next_sheet_idx, mut doc) {
-                            Result.Ok(nested_files) => {
-                                let sub_dir = parent_dir_of(spath)
-                                let nn: i64 = nested_files.len().to_i64()
-                                let mut ni: i64 = 0
-                                while ni < nn {
-                                    queue_paths.push(join_dir_file(sub_dir.clone(), nested_files[ni].clone()))
-                                    ni += 1
-                                }
-                                next_sheet_idx += 1
-                            }
-                            Result.Err(_) => {}
-                        }
-                    }
-                    Result.Err(_) => {}
+        let root_uuid_path = if !doc.root_uuid.is_empty() { "/" + doc.root_uuid.clone() } else { "" }
+        let mut ancestry: Vec<str> = Vec.new()
+        ancestry.push(norm_rel_path(input_path.clone()))
+        let mut next_sheet_box: Vec<i64> = Vec.new()
+        next_sheet_box.push(1)
+        let mut ri: i64 = 0
+        while ri < n_root_insts {
+            match load_sch_hierarchy_dfs(
+                root_dir.clone(),
+                "",
+                ri,
+                root_uuid_path.clone(),
+                ancestry,
+                mut next_sheet_box,
+                mut doc,
+            ) {
+                Result.Ok(_) => {}
+                Result.Err(msg) => {
+                    Stdio.eprintln("stone-kicad sch erc: " + msg)
+                    return 1u8
                 }
             }
+            ri += 1
         }
     }
 
@@ -913,37 +1104,91 @@ fn cmd_pcb_export(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
             Stdio.eprintln("stone-kicad pcb export gerbers: unable to create output dir: " + out_dir)
             return 1u8
         }
-        let f_path = join_dir_file(out_dir.clone(), "F_Cu.gbr")
-        let b_path = join_dir_file(out_dir, "B_Cu.gbr")
-        let g_pair = if board.tracks.len().to_i64() >= 1024 {
-            export_gerbers_fb_parallel(board)
+
+        let mut target_masks: Vec<u64> = Vec.new()
+        let mut target_names: Vec<str> = Vec.new()
+        if !layers_arg.is_empty() {
+            let ln: i64 = layers_arg.len().to_i64()
+            let mut li: i64 = 0
+            while li < ln {
+                let s = li
+                while li < ln && layers_arg.byte(li) != 44u8 { li += 1 }
+                let tok = layers_arg.slice_bytes(s, li).trim()
+                if !tok.is_empty() {
+                    let lm: u64 = layer_name_to_mask(tok.clone())
+                    if lm == 0u64 {
+                        Stdio.eprintln("stone-kicad pcb export gerbers: unknown layer '" + tok + "'")
+                        return 2u8
+                    }
+                    target_masks.push(lm)
+                    target_names.push(tok)
+                }
+                li += 1
+            }
         } else {
-            let mut v: Vec<str> = Vec.with_capacity(2)
-            v.push(export_gerber_layer(board, LAYER_F_CU, "F.Cu"))
-            v.push(export_gerber_layer(board, LAYER_B_CU, "B.Cu"))
-            v
+            let cu_mask: u64 = board_copper_layers_mask(board)
+            let mut bit: i64 = 0
+            while bit <= 31 {
+                let b: u64 = 1u64 << bit.to_u64()
+                if (cu_mask & b) != 0u64 {
+                    target_masks.push(b)
+                    target_names.push(layer_mask_to_name(b))
+                }
+                bit += 1
+            }
+            if target_masks.is_empty() {
+                target_masks.push(LAYER_F_CU)
+                target_names.push("F.Cu")
+                target_masks.push(LAYER_B_CU)
+                target_names.push("B.Cu")
+            }
         }
-        let g_f = g_pair[0].clone()
-        let g_b = g_pair[1].clone()
-        if !write_file_safe(f_path.clone(), g_f.clone()) {
-            Stdio.eprintln("stone-kicad pcb export gerbers: failed to write " + f_path)
-            return 1u8
+
+        let n_targets: i64 = target_masks.len().to_i64()
+        let mut rendered_layers: Vec<str> = Vec.with_capacity(n_targets)
+        if n_targets == 2
+            && target_masks[0] == LAYER_F_CU
+            && target_masks[1] == LAYER_B_CU
+            && board.tracks.len().to_i64() >= 1024
+        {
+            rendered_layers = export_gerbers_fb_parallel(board)
+        } else {
+            let mut ti: i64 = 0
+            while ti < n_targets {
+                rendered_layers.push(export_gerber_layer(board, target_masks[ti], target_names[ti].clone()))
+                ti += 1
+            }
         }
-        if !write_file_safe(b_path.clone(), g_b.clone()) {
-            Stdio.eprintln("stone-kicad pcb export gerbers: failed to write " + b_path)
-            return 1u8
+
+        let mut summary = "Exported Gerbers: "
+        let mut ti: i64 = 0
+        while ti < n_targets {
+            let lm: u64 = target_masks[ti]
+            let lname = target_names[ti].clone()
+            let unfilled: i64 = count_unfilled_copper_zones(board, lm)
+            if unfilled > 0 {
+                Stdio.eprintln(
+                    "stone-kicad pcb export gerbers: warning: skipped "
+                        + unfilled.to_str()
+                        + " unfilled copper zone(s) on "
+                        + lname
+                        + " (refill zones before Gerber export)"
+                )
+            }
+            let g_path = join_dir_file(out_dir.clone(), gerber_layer_filename(lname))
+            let g_txt = rendered_layers[ti].clone()
+            if !write_file_safe(g_path.clone(), g_txt.clone()) {
+                Stdio.eprintln("stone-kicad pcb export gerbers: failed to write " + g_path)
+                return 1u8
+            }
+            if ti > 0 { summary.push_str(", ") }
+            summary.push_str(g_path)
+            summary.push_str(" (")
+            summary.push_str(g_txt.len().to_i64().to_str())
+            summary.push_str(" B)")
+            ti += 1
         }
-        Stdio.println(
-            "Exported Gerbers: "
-                + f_path
-                + " ("
-                + g_f.len().to_i64().to_str()
-                + " B), "
-                + b_path
-                + " ("
-                + g_b.len().to_i64().to_str()
-                + " B)"
-        )
+        Stdio.println(summary)
         return 0u8
     }
 
@@ -1218,7 +1463,7 @@ fn cmd_bench_warm(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs, Clock
     let src_bytes: i64 = src.len().to_i64()
 
     // Warmup run (untimed)
-    match parse_kicad_pcb(src.clone()) {
+    match parse_kicad_pcb_threads(src.clone(), threads) {
         Result.Ok(wb) => {
             let _wr = if threads <= 1 {
                 run_pcb_drc(wb)
@@ -1242,7 +1487,7 @@ fn cmd_bench_warm(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs, Clock
     let mut it: i64 = 0
     while it < iters {
         let t0: i64 = Clock.monotonic_ns()
-        let board = match parse_kicad_pcb(src.clone()) {
+        let board = match parse_kicad_pcb_threads(src.clone(), threads) {
             Result.Ok(b) => b,
             Result.Err(msg) => {
                 Stdio.eprintln("stone-kicad bench-warm: parse error: " + msg)
@@ -1313,25 +1558,43 @@ fn cmd_bench_warm(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs, Clock
 
 fn cmd_ipc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
     let argc: i64 = args.len().to_i64()
-    if start_idx + 1 >= argc {
-        Stdio.eprintln("usage: stone-kicad ipc <board.kicad_pcb> <method> [arg_id] [dx] [dy]")
+    let mut req_id = "1"
+    let mut pos: Vec<str> = Vec.new()
+    let mut i: i64 = start_idx
+    while i < argc {
+        let a = args[i].clone()
+        if a == "--id" && i + 1 < argc {
+            req_id = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--id=") {
+            req_id = a.slice_bytes(5, a.len().to_i64())
+            i += 1
+        } else {
+            pos.push(a)
+            i += 1
+        }
+    }
+
+    let plen: i64 = pos.len().to_i64()
+    if plen < 2 {
+        Stdio.eprintln("usage: stone-kicad ipc [--id ID] <board.kicad_pcb> <method> [arg_id] [dx] [dy]")
         return 2u8
     }
 
-    let input_path = args[start_idx].clone()
-    let method = args[start_idx + 1].clone()
-    let arg_id: i64 = if start_idx + 2 < argc {
-        parse_i64_fast(args[start_idx + 2].clone(), 0)
+    let input_path = pos[0].clone()
+    let method = pos[1].clone()
+    let arg_id: i64 = if plen >= 3 {
+        parse_i64_fast(pos[2].clone(), 0)
     } else {
         0
     }
-    let dx: f64 = if start_idx + 3 < argc {
-        parse_f64_fast(args[start_idx + 3].clone(), 0.0)
+    let dx: f64 = if plen >= 4 {
+        parse_f64_fast(pos[3].clone(), 0.0)
     } else {
         0.0
     }
-    let dy: f64 = if start_idx + 4 < argc {
-        parse_f64_fast(args[start_idx + 4].clone(), 0.0)
+    let dy: f64 = if plen >= 5 {
+        parse_f64_fast(pos[4].clone(), 0.0)
     } else {
         0.0
     }
@@ -1352,7 +1615,7 @@ fn cmd_ipc(args: Vec<str>, start_idx: i64) -> u8 needs { Stdio, Fs } {
         }
     }
 
-    let resp = handle_ipc_request(board, method, arg_id, dx, dy)
+    let resp = handle_ipc_request_with_id(board, req_id, method, arg_id, dx, dy)
     Stdio.print(resp)
     0u8
 }

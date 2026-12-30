@@ -70,8 +70,75 @@ pub struct MdDocument {
 }
 
 // ============================================================================
-// String, Escaping & Slug Helpers (@sanctuary)
+// String, Escaping, URL Sanitization & Slug Helpers (@sanctuary)
 // ============================================================================
+
+pub const MD_MAX_DEPTH: i64 = 64
+
+/// Sanitizes link/image URLs to prevent XSS (`javascript:`, `vbscript:`, `data:` and
+/// obfuscated control-character scheme variants). Allows relative URLs and safe schemes
+/// (`http:`, `https:`, `mailto:`, `ftp:`, `tel:`). Returns `""` for unsafe URLs.
+@sanctuary
+pub fn sanitize_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    let chars = trimmed.chars()
+    let n = chars.len().to_i64()
+    if n == 0 {
+        return ""
+    }
+    // Strip ASCII control characters (<= 0x1F, 0x7F) and whitespace for scheme inspection
+    let mut probe = ""
+    let mut clean = ""
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let code = chars[i].to_i64()
+        if code > 32 && code != 127 {
+            let lower = if code >= 65 && code <= 90 { (code + 32).to_char() } else { chars[i] }
+            probe.push_str(lower.to_str())
+        }
+        if code >= 32 && code != 127 {
+            clean.push_str(chars[i].to_str())
+        }
+        i += 1
+    }
+    // Determine if a scheme prefix exists before '/', '?', or '#'
+    let pchars = probe.chars()
+    let pn = pchars.len().to_i64()
+    if pn == 0 {
+        return ""
+    }
+    // Reject protocol-relative URLs (e.g. //evil.com, \/evil.com, \\evil.com)
+    if pn >= 2 && (pchars[0] == '/' || pchars[0] == '\\') && (pchars[1] == '/' || pchars[1] == '\\') {
+        return ""
+    }
+    let mut colon_pos = -1
+    let mut k = 0
+    while k < pn invariant { k >= 0 && k <= pn } {
+        let pc = pchars[k]
+        if pc == '&' {
+            // Reject HTML entities before scheme/path delimiters (e.g. java&#x09;script:, &#106;avascript:)
+            return ""
+        }
+        if pc == ':' {
+            colon_pos = k
+            break
+        }
+        if pc == '/' || pc == '?' || pc == '#' {
+            break
+        }
+        k += 1
+    }
+    if colon_pos < 0 {
+        // Relative URL (no scheme)
+        return clean
+    }
+    let scheme = chars_slice(pchars, 0, colon_pos)
+    if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "ftp" || scheme == "tel" {
+        clean
+    } else {
+        ""
+    }
+}
 
 @sanctuary
 pub fn escape_html(s: str) -> str {
@@ -89,6 +156,8 @@ pub fn escape_html(s: str) -> str {
             out.push_str("&gt;")
         } else if c == '"' {
             out.push_str("&quot;")
+        } else if c == '\'' {
+            out.push_str("&#39;")
         } else {
             out.push_str(c.to_str())
         }
@@ -227,18 +296,36 @@ fn split_table_row(line: str) -> Vec<str> {
     let chars = t.chars()
     let n = chars.len().to_i64()
     let start = if n > 0 && chars[0] == '|' { 1 } else { 0 }
-    let end = if n > start && chars[n - 1] == '|' { n - 1 } else { n }
+    // Only strip a trailing '|' if it is NOT backslash-escaped
+    let mut trailing_bs = 0
+    let mut bi = n - 2
+    while bi >= start && chars[bi] == '\\' invariant { bi >= start - 1 && trailing_bs >= 0 } {
+        trailing_bs += 1
+        bi -= 1
+    }
+    let end = if n > start && chars[n - 1] == '|' && (trailing_bs % 2) == 0 { n - 1 } else { n }
     let mut cells: Vec<str> = Vec.new()
     let mut cur = ""
+    let mut in_code = false
     let mut i = start + 0
     while i < end invariant { i >= start && i <= end } {
-        if chars[i] == '|' {
+        let ch = chars[i]
+        if ch == '`' {
+            in_code = !in_code
+            cur.push_str("`")
+            i += 1
+        } else if !in_code && ch == '\\' && i + 1 < end && chars[i + 1] == '|' {
+            // Escaped pipe inside a GFM table cell becomes a literal '|'
+            cur.push_str("|")
+            i += 2
+        } else if !in_code && ch == '|' {
             cells.push(cur.trim())
             cur = ""
+            i += 1
         } else {
-            cur.push_str(chars[i].to_str())
+            cur.push_str(ch.to_str())
+            i += 1
         }
-        i += 1
     }
     cells.push(cur.trim())
     cells
@@ -247,7 +334,10 @@ fn split_table_row(line: str) -> Vec<str> {
 @sanctuary
 fn is_table_separator(line: str) -> bool {
     let t = line.trim()
-    if !t.contains("|") && !t.contains("-") {
+    if !t.contains("-") {
+        return false
+    }
+    if !t.contains("|") && is_thematic_break(t) {
         return false
     }
     let cells = split_table_row(t)
@@ -257,26 +347,43 @@ fn is_table_separator(line: str) -> bool {
     }
     let mut i = 0
     while i < cn invariant { i >= 0 && i <= cn } {
-        let c = cells[i]
+        let c = cells[i].trim()
         let cc = c.chars()
         let clen = cc.len().to_i64()
-        let mut dashes = 0
-        let mut j = 0
-        while j < clen invariant { j >= 0 && j <= clen } {
-            let ch = cc[j]
-            if ch == '-' {
-                dashes += 1
-            } else if ch != ':' && ch != ' ' {
+        if clen == 0 {
+            return false
+        }
+        let mut lo = 0
+        let mut hi = clen
+        if cc[lo] == ':' {
+            lo += 1
+        }
+        if hi > lo && cc[hi - 1] == ':' {
+            hi -= 1
+        }
+        if hi <= lo {
+            return false
+        }
+        let mut j = lo
+        while j < hi invariant { j >= lo && j <= hi } {
+            if cc[j] != '-' {
                 return false
             }
             j += 1
         }
-        if dashes < 1 {
-            return false
-        }
         i += 1
     }
     true
+}
+
+@sanctuary
+fn is_table_header_and_sep(header_line: str, sep_line: str) -> bool {
+    if !header_line.contains("|") || !is_table_separator(sep_line) {
+        return false
+    }
+    let hcells = split_table_row(header_line)
+    let scells = split_table_row(sep_line)
+    hcells.len().to_i64() > 0 && hcells.len().to_i64() == scells.len().to_i64()
 }
 
 // ============================================================================
@@ -307,6 +414,22 @@ impl MdDocument {
 
     /// Parses inline Markdown syntax into arena `MdInline` node IDs.
     fn parse_inlines(mut self, src: str) -> Vec<i64> {
+        self.parse_inlines_depth(src, 0)
+    }
+
+    fn parse_inlines_depth(mut self, src: str, depth: i64) -> Vec<i64> {
+        if depth >= MD_MAX_DEPTH {
+            let mut fallback: Vec<i64> = Vec.new()
+            if !src.is_empty() {
+                fallback.push(self.push_inline(MdInline {
+                    kind: InlineKind.Text,
+                    text: src,
+                    url: "",
+                    children: Vec.new(),
+                }))
+            }
+            return fallback
+        }
         let chars = src.chars()
         let n = chars.len().to_i64()
         let mut out: Vec<i64> = Vec.new()
@@ -356,24 +479,44 @@ impl MdDocument {
                 }
             }
 
-            // Image: ![alt](url)
+            // Image: ![alt](url) with balanced parentheses in URL
             if c == '!' && i + 1 < n && chars[i + 1] == '[' {
                 let mut rb = i + 2
+                let mut bdepth = 0
                 let mut close_b = -1
                 while rb < n invariant { rb >= i } {
-                    if chars[rb] == ']' {
-                        close_b = rb
-                        break
+                    if chars[rb] == '\\' && rb + 1 < n {
+                        rb += 2
+                        continue
+                    }
+                    if chars[rb] == '[' {
+                        bdepth += 1
+                    } else if chars[rb] == ']' {
+                        if bdepth == 0 {
+                            close_b = rb
+                            break
+                        }
+                        bdepth -= 1
                     }
                     rb += 1
                 }
                 if close_b > 0 && close_b + 1 < n && chars[close_b + 1] == '(' {
                     let mut rp = close_b + 2
+                    let mut pdepth = 0
                     let mut close_p = -1
                     while rp < n invariant { rp >= close_b } {
-                        if chars[rp] == ')' {
-                            close_p = rp
-                            break
+                        if chars[rp] == '\\' && rp + 1 < n {
+                            rp += 2
+                            continue
+                        }
+                        if chars[rp] == '(' {
+                            pdepth += 1
+                        } else if chars[rp] == ')' {
+                            if pdepth == 0 {
+                                close_p = rp
+                                break
+                            }
+                            pdepth -= 1
                         }
                         rp += 1
                     }
@@ -388,7 +531,8 @@ impl MdDocument {
                             plain = ""
                         }
                         let alt = chars_slice(chars.clone(), i + 2, close_b)
-                        let url = chars_slice(chars.clone(), close_b + 2, close_p)
+                        let raw_url = chars_slice(chars.clone(), close_b + 2, close_p)
+                        let url = sanitize_url(raw_url)
                         out.push(self.push_inline(MdInline {
                             kind: InlineKind.Image,
                             text: alt,
@@ -401,24 +545,44 @@ impl MdDocument {
                 }
             }
 
-            // Link: [label](url)
+            // Link: [label](url) with nested brackets in label and balanced parentheses in URL
             if c == '[' {
                 let mut rb = i + 1
+                let mut bdepth = 0
                 let mut close_b = -1
                 while rb < n invariant { rb >= i } {
-                    if chars[rb] == ']' {
-                        close_b = rb
-                        break
+                    if chars[rb] == '\\' && rb + 1 < n {
+                        rb += 2
+                        continue
+                    }
+                    if chars[rb] == '[' {
+                        bdepth += 1
+                    } else if chars[rb] == ']' {
+                        if bdepth == 0 {
+                            close_b = rb
+                            break
+                        }
+                        bdepth -= 1
                     }
                     rb += 1
                 }
                 if close_b > i && close_b + 1 < n && chars[close_b + 1] == '(' {
                     let mut rp = close_b + 2
+                    let mut pdepth = 0
                     let mut close_p = -1
                     while rp < n invariant { rp >= close_b } {
-                        if chars[rp] == ')' {
-                            close_p = rp
-                            break
+                        if chars[rp] == '\\' && rp + 1 < n {
+                            rp += 2
+                            continue
+                        }
+                        if chars[rp] == '(' {
+                            pdepth += 1
+                        } else if chars[rp] == ')' {
+                            if pdepth == 0 {
+                                close_p = rp
+                                break
+                            }
+                            pdepth -= 1
                         }
                         rp += 1
                     }
@@ -433,8 +597,9 @@ impl MdDocument {
                             plain = ""
                         }
                         let label_src = chars_slice(chars.clone(), i + 1, close_b)
-                        let url = chars_slice(chars.clone(), close_b + 2, close_p)
-                        let kids = self.parse_inlines(label_src)
+                        let raw_url = chars_slice(chars.clone(), close_b + 2, close_p)
+                        let url = sanitize_url(raw_url)
+                        let kids = self.parse_inlines_depth(label_src, depth + 1)
                         out.push(self.push_inline(MdInline {
                             kind: InlineKind.Link,
                             text: "",
@@ -469,7 +634,7 @@ impl MdDocument {
                         plain = ""
                     }
                     let inner = chars_slice(chars.clone(), i + 2, found)
-                    let kids = self.parse_inlines(inner)
+                    let kids = self.parse_inlines_depth(inner, depth + 1)
                     out.push(self.push_inline(MdInline {
                         kind: InlineKind.Strong,
                         text: "",
@@ -503,7 +668,7 @@ impl MdDocument {
                         plain = ""
                     }
                     let inner = chars_slice(chars.clone(), i + 1, found)
-                    let kids = self.parse_inlines(inner)
+                    let kids = self.parse_inlines_depth(inner, depth + 1)
                     out.push(self.push_inline(MdInline {
                         kind: InlineKind.Emphasis,
                         text: "",
@@ -532,11 +697,16 @@ impl MdDocument {
 
     /// Parses a vector of Markdown lines into arena block IDs.
     fn parse_block_lines(mut self, lines: Vec<str>) -> Vec<i64> {
+        self.parse_block_lines_depth(lines, 0)
+    }
+
+    fn parse_block_lines_depth(mut self, lines: Vec<str>, depth: i64) -> Vec<i64> {
         let n = lines.len().to_i64()
         let mut block_ids: Vec<i64> = Vec.new()
         let mut i = 0
 
         while i < n invariant { i >= 0 && i <= n } {
+            let prev_i = i + 0
             let raw_line = lines[i]
             let trimmed = raw_line.trim()
 
@@ -623,7 +793,7 @@ impl MdDocument {
             }
 
             // BlockQuote: > ...
-            if trimmed.starts_with(">") {
+            if trimmed.starts_with(">") && depth < MD_MAX_DEPTH {
                 let mut q_lines: Vec<str> = Vec.new()
                 while i < n invariant { i >= 0 && i <= n } {
                     let lt = lines[i].trim()
@@ -642,7 +812,7 @@ impl MdDocument {
                     q_lines.push(stripped)
                     i += 1
                 }
-                let q_kids = self.parse_block_lines(q_lines)
+                let q_kids = self.parse_block_lines_depth(q_lines, depth + 1)
                 block_ids.push(self.push_block(MdBlock {
                     kind: BlockKind.BlockQuote,
                     level: 0,
@@ -659,7 +829,7 @@ impl MdDocument {
             }
 
             // GFM Pipe Table
-            if trimmed.contains("|") && i + 1 < n && is_table_separator(lines[i + 1]) {
+            if i + 1 < n && is_table_header_and_sep(trimmed, lines[i + 1]) {
                 let headers = split_table_row(trimmed)
                 let cols = headers.len().to_i64()
                 let mut cells: Vec<str> = Vec.new()
@@ -786,7 +956,7 @@ impl MdDocument {
                 let lt = lines[i].trim()
                 if lt.is_empty()
                     || lt.starts_with("```")
-                    || lt.starts_with(">")
+                    || (lt.starts_with(">") && depth < MD_MAX_DEPTH)
                     || parse_heading_level(lt) > 0
                     || is_thematic_break(lt)
                     || is_unordered_item(lt)
@@ -794,13 +964,17 @@ impl MdDocument {
                 {
                     break
                 }
-                if lt.contains("|") && i + 1 < n && is_table_separator(lines[i + 1]) {
+                if i + 1 < n && is_table_header_and_sep(lt, lines[i + 1]) {
                     break
                 }
                 if !para_text.is_empty() {
                     para_text.push_str(" ")
                 }
                 para_text.push_str(lt)
+                i += 1
+            }
+            if i == prev_i {
+                para_text.push_str(lines[i].trim())
                 i += 1
             }
             let inl = self.parse_inlines(para_text)
@@ -859,10 +1033,12 @@ impl MdDocument {
                 }
                 InlineKind.Link => {
                     let inner = self.render_inlines_html(node.children)
-                    out.push_str("<a href=\"${escape_html(node.url)}\">${inner}</a>")
+                    let safe_url = sanitize_url(node.url)
+                    out.push_str("<a href=\"${escape_html(safe_url)}\">${inner}</a>")
                 }
                 InlineKind.Image => {
-                    out.push_str("<img src=\"${escape_html(node.url)}\" alt=\"${escape_html(node.text)}\" />")
+                    let safe_url = sanitize_url(node.url)
+                    out.push_str("<img src=\"${escape_html(safe_url)}\" alt=\"${escape_html(node.text)}\" />")
                 }
             }
             i += 1
@@ -936,12 +1112,9 @@ impl MdDocument {
                     let hc = blk.table_headers.len().to_i64()
                     let mut hi = 0
                     while hi < hc invariant { hi >= 0 && hi <= hc } {
-                        let cell_doc = MdDocument.parse(blk.table_headers[hi])
-                        let cell_html = if cell_doc.root_blocks.len().to_i64() > 0 {
-                            cell_doc.render_inlines_html(cell_doc.blocks[cell_doc.root_blocks[0]].inlines)
-                        } else {
-                            escape_html(blk.table_headers[hi])
-                        }
+                        let mut cell_doc = MdDocument.new()
+                        let cell_inlines = cell_doc.parse_inlines(blk.table_headers[hi])
+                        let cell_html = cell_doc.render_inlines_html(cell_inlines)
                         out.push_str("<th>${cell_html}</th>")
                         hi += 1
                     }
@@ -953,12 +1126,9 @@ impl MdDocument {
                         if ci % cols == 0 {
                             out.push_str("<tr>")
                         }
-                        let cell_doc = MdDocument.parse(blk.table_cells[ci])
-                        let cell_html = if cell_doc.root_blocks.len().to_i64() > 0 {
-                            cell_doc.render_inlines_html(cell_doc.blocks[cell_doc.root_blocks[0]].inlines)
-                        } else {
-                            escape_html(blk.table_cells[ci])
-                        }
+                        let mut cell_doc = MdDocument.new()
+                        let cell_inlines = cell_doc.parse_inlines(blk.table_cells[ci])
+                        let cell_html = cell_doc.render_inlines_html(cell_inlines)
                         out.push_str("<td>${cell_html}</td>")
                         if (ci + 1) % cols == 0 {
                             out.push_str("</tr>\n")
@@ -1135,4 +1305,33 @@ test "md TOC extractor generates nested levels and URL-safe slugs" {
     assert toc[1].level == 2 && toc[1].slug == "core-memory-safety"
     assert toc[2].level == 3 && toc[2].slug == "linear-types-views"
     assert toc[3].level == 2 && toc[3].slug == "verification-engine"
+}
+
+test "md blocks XSS URLs, preserves balanced-paren URLs, and parses tricky GFM table cells" {
+    // 1. XSS URL sanitization for javascript:, vbscript:, data:, mixed case & control chars
+    let xss = "[click](javascript:alert(1)) [vb](VbScRiPt:msgbox(1)) [data](data:text/html,<script>alert(1)</script>) ![img](java\tscript:alert(2)) [ok](https://stone.dev)"
+    let xhtml = to_html(xss)
+    assert !xhtml.contains("javascript:")
+    assert !xhtml.contains("VbScRiPt:")
+    assert !xhtml.contains("vbscript:")
+    assert !xhtml.contains("data:text/html")
+    assert xhtml.contains("<a href=\"\">click</a>")
+    assert xhtml.contains("<img src=\"\" alt=\"img\" />")
+    assert xhtml.contains("<a href=\"https://stone.dev\">ok</a>")
+
+    // 2. Balanced parentheses inside link and image URLs
+    let wiki = "[Stone](https://en.wikipedia.org/wiki/Stone_(disambiguation)) and ![Diagram](img/fig_(1).png)"
+    let whtml = to_html(wiki)
+    assert whtml.contains("<a href=\"https://en.wikipedia.org/wiki/Stone_(disambiguation)\">Stone</a>")
+    assert whtml.contains("<img src=\"img/fig_(1).png\" alt=\"Diagram\" />")
+
+    // 3. GFM table cells with block-like prefixes (-, >, ---), escaped pipes \|, and code pipes
+    let tbl = "| Expr | Notes |\n| --- | --- |\n| a \\| b | > 0 |\n| `x | y` | --- |\n| - item | # not heading |\n"
+    let thtml = to_html(tbl)
+    assert thtml.contains("<td>a | b</td>")
+    assert thtml.contains("<td>&gt; 0</td>")
+    assert thtml.contains("<td><code>x | y</code></td>")
+    assert thtml.contains("<td>---</td>")
+    assert thtml.contains("<td>- item</td>")
+    assert thtml.contains("<td># not heading</td>")
 }

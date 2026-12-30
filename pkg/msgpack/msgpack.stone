@@ -224,11 +224,14 @@ fn push_bytes(mut out: Bytes, src: Bytes) {
     }
 }
 
+pub const MSGPACK_MAX_DEPTH: i64 = 64
+
 @sanctuary
 fn read_u16_be(data: Bytes, pos: i64) -> Result<i64, str>
     requires { pos >= 0 }
 {
-    if pos + 2 > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if pos > total || total - pos < 2 {
         return .Err("msgpack: truncated u16")
     }
     .Ok(data[pos].to_i64() * 256 + data[pos + 1].to_i64())
@@ -238,7 +241,8 @@ fn read_u16_be(data: Bytes, pos: i64) -> Result<i64, str>
 fn read_u32_be(data: Bytes, pos: i64) -> Result<i64, str>
     requires { pos >= 0 }
 {
-    if pos + 4 > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if pos > total || total - pos < 4 {
         return .Err("msgpack: truncated u32")
     }
     let b0 = data[pos].to_i64()
@@ -252,7 +256,8 @@ fn read_u32_be(data: Bytes, pos: i64) -> Result<i64, str>
 fn read_i64_be(data: Bytes, pos: i64, signed: bool) -> Result<i64, str>
     requires { pos >= 0 }
 {
-    if pos + 8 > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if pos > total || total - pos < 8 {
         return .Err("msgpack: truncated 64-bit int")
     }
     let b0 = data[pos].to_i64()
@@ -272,7 +277,8 @@ fn read_i64_be(data: Bytes, pos: i64, signed: bool) -> Result<i64, str>
 fn slice_bytes(data: Bytes, start: i64, len: i64) -> Result<Bytes, str>
     requires { start >= 0, len >= 0 }
 {
-    if start + len > data.len().to_i64() {
+    let total = data.len().to_i64()
+    if len < 0 || start < 0 || start > total || len > total - start {
         return .Err("msgpack: truncated binary payload")
     }
     let mut out = Bytes.new()
@@ -289,33 +295,41 @@ fn decode_utf8_slice(data: Bytes, start: i64, len: i64) -> Result<str, str>
     requires { start >= 0, len >= 0 }
 {
     let total = data.len().to_i64()
-    if start + len > total {
+    if len < 0 || start < 0 || start > total || len > total - start {
         return .Err("msgpack: truncated UTF-8 string")
     }
     let end = start + len
     let mut out = ""
     let mut i = start
     while i < end invariant { i >= start && i <= end } {
-        let b0 = data[i].to_i64()
+        let b0 = data[i].to_i64() & 0xFF
         if b0 < 128 {
             out.push_str(b0.to_char().to_str())
             i += 1
-        } else if b0 >= 194 && b0 <= 223 && i + 1 < end {
-            let b1 = data[i + 1].to_i64()
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= end { return .Err("msgpack: truncated 2-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            if (b1 & 192) != 128 { return .Err("msgpack: invalid UTF-8 continuation") }
             let cp = (b0 - 192) * 64 + (b1 - 128)
             out.push_str(cp.to_char().to_str())
             i += 2
-        } else if b0 >= 224 && b0 <= 239 && i + 2 < end {
-            let b1 = data[i + 1].to_i64()
-            let b2 = data[i + 2].to_i64()
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= end { return .Err("msgpack: truncated 3-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 { return .Err("msgpack: invalid UTF-8 continuation") }
             let cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            if cp < 2048 || (cp >= 55296 && cp <= 57343) { return .Err("msgpack: overlong or surrogate UTF-8") }
             out.push_str(cp.to_char().to_str())
             i += 3
-        } else if b0 >= 240 && b0 <= 244 && i + 3 < end {
-            let b1 = data[i + 1].to_i64()
-            let b2 = data[i + 2].to_i64()
-            let b3 = data[i + 3].to_i64()
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= end { return .Err("msgpack: truncated 4-byte UTF-8") }
+            let b1 = data[i + 1].to_i64() & 0xFF
+            let b2 = data[i + 2].to_i64() & 0xFF
+            let b3 = data[i + 3].to_i64() & 0xFF
+            if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 { return .Err("msgpack: invalid UTF-8 continuation") }
             let cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            if cp < 65536 || cp > 1114111 { return .Err("msgpack: overlong or out-of-range UTF-8") }
             out.push_str(cp.to_char().to_str())
             i += 4
         } else {
@@ -472,9 +486,16 @@ pub fn encode_msgpack(doc: MpDoc, root: i64) -> Bytes
 // MessagePack Decoder
 // ============================================================================
 
-fn decode_array_items(mut doc: MpDoc, data: Bytes, start: i64, count: i64) -> Result<DecodeStep, str>
-    requires { start >= 0, count >= 0 }
+fn decode_array_items(mut doc: MpDoc, data: Bytes, start: i64, count: i64, depth: i64) -> Result<DecodeStep, str>
+    requires { start >= 0, count >= 0, depth >= 0 }
 {
+    if depth >= MSGPACK_MAX_DEPTH {
+        return .Err("msgpack: maximum nesting depth exceeded")
+    }
+    let total = data.len().to_i64()
+    if start > total || count > total - start {
+        return .Err("msgpack: truncated array")
+    }
     let mut cur = start
     let mut items: Vec<i64> = Vec.new()
     let mut i = 0
@@ -482,7 +503,7 @@ fn decode_array_items(mut doc: MpDoc, data: Bytes, start: i64, count: i64) -> Re
         if cur < 0 {
             return .Err("msgpack: invalid array cursor")
         }
-        let step = match decode_node(mut doc, data, cur) {
+        let step = match decode_node(mut doc, data, cur, depth + 1) {
             .Ok(s) => s,
             .Err(e) => { return .Err(e) }
         }
@@ -494,9 +515,16 @@ fn decode_array_items(mut doc: MpDoc, data: Bytes, start: i64, count: i64) -> Re
     .Ok(DecodeStep { node_id: id, next_pos: cur })
 }
 
-fn decode_map_pairs(mut doc: MpDoc, data: Bytes, start: i64, pairs: i64) -> Result<DecodeStep, str>
-    requires { start >= 0, pairs >= 0 }
+fn decode_map_pairs(mut doc: MpDoc, data: Bytes, start: i64, pairs: i64, depth: i64) -> Result<DecodeStep, str>
+    requires { start >= 0, pairs >= 0, depth >= 0 }
 {
+    if depth >= MSGPACK_MAX_DEPTH {
+        return .Err("msgpack: maximum nesting depth exceeded")
+    }
+    let total = data.len().to_i64()
+    if start > total || pairs > (total - start) / 2 {
+        return .Err("msgpack: truncated map")
+    }
     let mut cur = start
     let mut keys: Vec<i64> = Vec.new()
     let mut vals: Vec<i64> = Vec.new()
@@ -505,7 +533,7 @@ fn decode_map_pairs(mut doc: MpDoc, data: Bytes, start: i64, pairs: i64) -> Resu
         if cur < 0 {
             return .Err("msgpack: invalid map cursor")
         }
-        let ks = match decode_node(mut doc, data, cur) {
+        let ks = match decode_node(mut doc, data, cur, depth + 1) {
             .Ok(s) => s,
             .Err(e) => { return .Err(e) }
         }
@@ -513,7 +541,7 @@ fn decode_map_pairs(mut doc: MpDoc, data: Bytes, start: i64, pairs: i64) -> Resu
         if cur < 0 {
             return .Err("msgpack: invalid map value cursor")
         }
-        let vs = match decode_node(mut doc, data, cur) {
+        let vs = match decode_node(mut doc, data, cur, depth + 1) {
             .Ok(s) => s,
             .Err(e) => { return .Err(e) }
         }
@@ -526,9 +554,12 @@ fn decode_map_pairs(mut doc: MpDoc, data: Bytes, start: i64, pairs: i64) -> Resu
     .Ok(DecodeStep { node_id: id, next_pos: cur })
 }
 
-fn decode_node(mut doc: MpDoc, data: Bytes, pos: i64) -> Result<DecodeStep, str>
-    requires { pos >= 0 }
+fn decode_node(mut doc: MpDoc, data: Bytes, pos: i64, depth: i64) -> Result<DecodeStep, str>
+    requires { pos >= 0, depth >= 0 }
 {
+    if depth > MSGPACK_MAX_DEPTH {
+        return .Err("msgpack: maximum nesting depth exceeded")
+    }
     let total = data.len().to_i64()
     if pos >= total {
         return .Err("msgpack: unexpected EOF")
@@ -541,11 +572,11 @@ fn decode_node(mut doc: MpDoc, data: Bytes, pos: i64) -> Result<DecodeStep, str>
     }
     // Fixmap 0x80..0x8f
     if b >= 128 && b <= 143 {
-        return decode_map_pairs(mut doc, data, pos + 1, b - 128)
+        return decode_map_pairs(mut doc, data, pos + 1, b - 128, depth)
     }
     // Fixarray 0x90..0x9f
     if b >= 144 && b <= 159 {
-        return decode_array_items(mut doc, data, pos + 1, b - 144)
+        return decode_array_items(mut doc, data, pos + 1, b - 144, depth)
     }
     // Fixstr 0xa0..0xbf
     if b >= 160 && b <= 191 {
@@ -656,24 +687,24 @@ fn decode_node(mut doc: MpDoc, data: Bytes, pos: i64) -> Result<DecodeStep, str>
     if b == 220 {
         let n = match read_u16_be(data, pos + 1) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
         if n < 0 { return .Err("msgpack: negative array16 len") }
-        return decode_array_items(mut doc, data, pos + 3, n)
+        return decode_array_items(mut doc, data, pos + 3, n, depth)
     }
     if b == 221 {
         let n = match read_u32_be(data, pos + 1) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
         if n < 0 { return .Err("msgpack: negative array32 len") }
-        return decode_array_items(mut doc, data, pos + 5, n)
+        return decode_array_items(mut doc, data, pos + 5, n, depth)
     }
 
     // Map16 / Map32
     if b == 222 {
         let n = match read_u16_be(data, pos + 1) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
         if n < 0 { return .Err("msgpack: negative map16 len") }
-        return decode_map_pairs(mut doc, data, pos + 3, n)
+        return decode_map_pairs(mut doc, data, pos + 3, n, depth)
     }
     if b == 223 {
         let n = match read_u32_be(data, pos + 1) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
         if n < 0 { return .Err("msgpack: negative map32 len") }
-        return decode_map_pairs(mut doc, data, pos + 5, n)
+        return decode_map_pairs(mut doc, data, pos + 5, n, depth)
     }
 
     .Err("msgpack: unsupported format tag ${b}")
@@ -682,7 +713,7 @@ fn decode_node(mut doc: MpDoc, data: Bytes, pos: i64) -> Result<DecodeStep, str>
 /// Decodes a complete MessagePack binary value, rejecting trailing bytes.
 pub fn decode_msgpack(data: Bytes) -> Result<MpDecoded, str> {
     let mut doc = MpDoc.new()
-    let step = match decode_node(mut doc, data, 0) {
+    let step = match decode_node(mut doc, data, 0, 0) {
         .Ok(s) => s,
         .Err(e) => { return .Err(e) }
     }
@@ -788,6 +819,16 @@ test "MessagePack str8/str16, bin8/bin16, array16, map16, and error rejection" {
     let ws40 = encode_msgpack(d, rs40)
     assert ws40[0].to_i64() == 217 && ws40[1].to_i64() == 40
     assert msgpack_equal(d, rs40, decode_msgpack(ws40).unwrap().doc, 0)
+
+    // Deep nesting bomb (> 64 levels) rejected without stack overflow
+    let mut deep = Bytes.new()
+    let mut dp = 0
+    while dp < 70 {
+        deep.push(0x91u8) // fixarray(1)
+        dp += 1
+    }
+    deep.push(0x00u8)
+    assert decode_msgpack(deep).is_err()
 
     // 260-byte bin -> bin16 (0xc5)
     let mut b260 = Bytes.new()

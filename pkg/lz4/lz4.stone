@@ -21,6 +21,7 @@ const LZ4_MFLIMIT: i64 = 12
 const LZ4_LASTLITERALS: i64 = 5
 const LZ4_MAX_OFFSET: i64 = 65535
 const LZ4_HASH_SIZE: i64 = 512
+pub const LZ4_MAX_DECOMPRESSED_SIZE: i64 = 16777216 // 16 MiB default bomb cap
 
 const XXH_PRIME1: i64 = 0x9E3779B1
 const XXH_PRIME2: i64 = 0x85EBCA77
@@ -342,12 +343,15 @@ pub fn lz4_compress_block(data: Bytes) -> Bytes {
     out
 }
 
-/// Decompresses a standard raw LZ4 block up to `max_output_len` bytes.
-/// Handles arbitrary extended lengths and overlapping byte-wise match copies.
+/// Decompresses a standard raw LZ4 block up to `max_output_len` bytes (capped at `LZ4_MAX_DECOMPRESSED_SIZE`).
+/// Handles arbitrary extended lengths and overlapping byte-wise match copies while preventing decompression bombs.
 @sanctuary
 pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes, str>
     requires { max_output_len >= 0 }
 {
+    if max_output_len > LZ4_MAX_DECOMPRESSED_SIZE {
+        return Result.Err("lz4: max_output_len exceeds safety cap")
+    }
     let n = encoded.len().to_i64()
     let mut out = Bytes.new()
     if n == 0 {
@@ -359,7 +363,10 @@ pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes
         let token = encoded[pos].to_i64() & 0xFF
         pos += 1
 
-        // 1. Decode literal length
+        // 1. Decode literal length (bounded against remaining input & output cap)
+        let cur_out_pre = out.len().to_i64()
+        let rem_in_pre = n - pos
+        let rem_out_pre = max_output_len - cur_out_pre
         let mut lit_len = (token >> 4) & 0x0F
         if lit_len == 15 {
             let mut reading = true
@@ -369,6 +376,9 @@ pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes
                 }
                 let ext = encoded[pos].to_i64() & 0xFF
                 pos += 1
+                if ext > rem_out_pre - lit_len || ext > rem_in_pre - lit_len {
+                    return Result.Err("lz4: literal length exceeds input or max output limit")
+                }
                 lit_len += ext
                 if ext != 255 {
                     reading = false
@@ -377,10 +387,10 @@ pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes
         }
 
         // 2. Copy literals
-        if pos + lit_len > n {
+        if lit_len < 0 || pos > n || lit_len > n - pos {
             return Result.Err("lz4: truncated literal payload")
         }
-        if out.len().to_i64() + lit_len > max_output_len {
+        if lit_len > max_output_len - cur_out_pre {
             return Result.Err("lz4: literal output exceeds declared max length")
         }
         let mut li = 0
@@ -396,7 +406,7 @@ pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes
         }
 
         // 3. Read 16-bit LE match offset
-        if pos + 2 > n {
+        if n - pos < 2 {
             return Result.Err("lz4: truncated match offset")
         }
         let off_lo = encoded[pos].to_i64() & 0xFF
@@ -409,8 +419,12 @@ pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes
             return Result.Err("lz4: invalid match offset")
         }
 
-        // 4. Decode match length
+        // 4. Decode match length (bounded against remaining output cap to block bombs)
+        let rem_out_m = max_output_len - cur_out
         let mut match_len = (token & 0x0F) + LZ4_MIN_MATCH
+        if match_len > rem_out_m {
+            return Result.Err("lz4: match output exceeds declared max length")
+        }
         if (token & 0x0F) == 15 {
             let mut reading_m = true
             while reading_m invariant { pos >= 0 } {
@@ -419,15 +433,14 @@ pub fn lz4_decompress_block(encoded: Bytes, max_output_len: i64) -> Result<Bytes
                 }
                 let ext = encoded[pos].to_i64() & 0xFF
                 pos += 1
+                if ext > rem_out_m - match_len {
+                    return Result.Err("lz4: match output exceeds declared max length")
+                }
                 match_len += ext
                 if ext != 255 {
                     reading_m = false
                 }
             }
-        }
-
-        if cur_out + match_len > max_output_len {
-            return Result.Err("lz4: match output exceeds declared max length")
         }
 
         // 5. Byte-by-byte overlapping copy (handles RLE/overlapping matches!)
@@ -490,10 +503,13 @@ pub fn lz4_compress_frame(data: Bytes) -> Bytes {
     frame
 }
 
-/// Decodes and verifies a standard LZ4 Frame, checking magic, header checksum,
-/// block integrity, declared content size, and XXH32 content checksum.
+/// Decodes and verifies a standard LZ4 Frame with an explicit `max_output_size` limit
+/// (bounded by `LZ4_MAX_DECOMPRESSED_SIZE`), rejecting decompression bombs before allocation.
 @sanctuary
-pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
+pub fn lz4_decompress_frame_with_limit(frame: Bytes, max_output_size: i64) -> Result<Bytes, str>
+    requires { max_output_size >= 0 }
+{
+    let cap = if max_output_size > LZ4_MAX_DECOMPRESSED_SIZE { LZ4_MAX_DECOMPRESSED_SIZE } else { max_output_size }
     let n = frame.len().to_i64()
     if n < 11 {
         return Result.Err("lz4-frame: truncated frame")
@@ -520,10 +536,17 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
     let mut pos = 6
     let mut declared_size: i64 = -1
     if has_content_size {
-        if pos + 8 >= n {
+        if n - pos <= 8 {
             return Result.Err("lz4-frame: truncated content size field")
         }
+        // Reject bit 63 set (unrepresentable > i64::MAX content size)
+        if (frame[pos + 7].to_i64() & 0x80) != 0 {
+            return Result.Err("lz4-frame: declared content size exceeds safety cap")
+        }
         declared_size = read_u64_le_nonneg(frame.clone(), pos)
+        if declared_size < 0 || declared_size > cap {
+            return Result.Err("lz4-frame: declared content size exceeds safety cap")
+        }
         pos += 8
     }
 
@@ -549,12 +572,12 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
         return Result.Err("lz4-frame: invalid BD block max size code")
     }
 
-    let max_out = if declared_size >= 0 { declared_size } else { 16777216 }
+    let max_out = if declared_size >= 0 && declared_size < cap { declared_size } else { cap }
     let mut out = Bytes.new()
     let mut done = false
 
     while !done invariant { pos >= 7 } {
-        if pos + 4 > n {
+        if pos > n || n - pos < 4 {
             return Result.Err("lz4-frame: truncated block size header")
         }
         let raw_blk_size = read_u32_le(frame.clone(), pos)
@@ -565,7 +588,7 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
         }
         let is_uncompressed = (raw_blk_size & 0x80000000) != 0
         let blk_size = raw_blk_size & 0x7FFFFFFF
-        if pos + blk_size > n {
+        if blk_size < 0 || pos > n || blk_size > n - pos {
             return Result.Err("lz4-frame: truncated block payload")
         }
 
@@ -578,7 +601,7 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
         pos += blk_size
 
         if has_block_chk {
-            if pos + 4 > n {
+            if pos > n || n - pos < 4 {
                 return Result.Err("lz4-frame: truncated block checksum")
             }
             let bchk = read_u32_le(frame.clone(), pos)
@@ -588,13 +611,16 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
             pos += 4
         }
 
+        let rem_cap = max_out - out.len().to_i64()
+        if rem_cap < 0 {
+            return Result.Err("lz4-frame: output exceeded max size cap")
+        }
         if is_uncompressed {
+            if blk_size > rem_cap {
+                return Result.Err("lz4-frame: uncompressed block exceeds max size cap")
+            }
             out.extend(blk_bytes)
         } else {
-            let rem_cap = max_out - out.len().to_i64()
-            if rem_cap < 0 {
-                return Result.Err("lz4-frame: output exceeded declared size")
-            }
             match lz4_decompress_block(blk_bytes, rem_cap) {
                 Result.Ok(decoded) => { out.extend(decoded) }
                 Result.Err(e) => { return Result.Err(e) }
@@ -607,7 +633,7 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
     }
 
     if has_content_chk {
-        if pos + 4 > n {
+        if pos > n || n - pos < 4 {
             return Result.Err("lz4-frame: missing content checksum")
         }
         let expected_cchk = read_u32_le(frame, pos)
@@ -618,6 +644,14 @@ pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
     }
 
     Result.Ok(out)
+}
+
+/// Decodes and verifies a standard LZ4 Frame, checking magic, header checksum,
+/// block integrity, declared content size (capped at `LZ4_MAX_DECOMPRESSED_SIZE`),
+/// and XXH32 content checksum.
+@sanctuary
+pub fn lz4_decompress_frame(frame: Bytes) -> Result<Bytes, str> {
+    lz4_decompress_frame_with_limit(frame, LZ4_MAX_DECOMPRESSED_SIZE)
 }
 
 // ============================================================================
@@ -741,6 +775,29 @@ test "lz4 frame 0x184D2204 magic ratio > 2x and tamper detection" {
         k += 1
     }
     assert lz4_decompress_frame(bad).is_err()
+
+    // Decompression bomb: frame declaring 1 GiB content size rejected immediately
+    let mut bomb_frame = Bytes.new()
+    bomb_frame.extend(u32_le_bytes(LZ4_FRAME_MAGIC))
+    let mut bomb_desc = Bytes.new()
+    bomb_desc.push(0x6Cu8)
+    bomb_desc.push(0x70u8)
+    bomb_desc.extend(u64_le_bytes(1073741824)) // 1 GiB
+    let bhc = (xxh32(bomb_desc.clone(), 0) >> 8) & 0xFF
+    bomb_frame.extend(bomb_desc)
+    bomb_frame.push(bhc.to_u8())
+    bomb_frame.extend(u32_le_bytes(0))
+    bomb_frame.extend(u32_le_bytes(0))
+    assert lz4_decompress_frame(bomb_frame).is_err()
+
+    // Raw block bomb with oversized max_output_len or 0xFF match expansion rejected
+    assert lz4_decompress_block(Bytes.from_str("A"), LZ4_MAX_DECOMPRESSED_SIZE + 1).is_err()
+    let mut blk_bomb = Bytes.new()
+    blk_bomb.push(0x1Fu8) // 1 literal, 19+ match
+    blk_bomb.push(0x41u8) // 'A'
+    blk_bomb.push(0x01u8); blk_bomb.push(0x00u8) // offset 1
+    blk_bomb.push(0xFFu8); blk_bomb.push(0xFFu8); blk_bomb.push(0x00u8)
+    assert lz4_decompress_block(blk_bomb, 64).is_err()
 }
 
 test "prop: lz4 block and frame lossless roundtrip" (seed: u64, mut rng: Tape) {

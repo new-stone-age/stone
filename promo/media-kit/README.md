@@ -1,6 +1,6 @@
 # Stone 0.2.0 Media Kit
 
-Press assets, verified engineering measurements, brand guidelines, and launch materials for **Stone 0.2.0** (`github.com/ModularDevLabs/stone`), a 100% pure self-hosted, zero-GC systems programming language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) from ModularDevLabs.
+Press assets, verified engineering measurements, brand guidelines, and launch materials for **Stone 0.2.0** (`github.com/new-stone-age/stone`), a 100% pure self-hosted, zero-GC systems programming language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) from ModularDevLabs.
 
 Tagline: **Welcome to the New Stone Age.** / **Systems software built to last. Carved in Stone.**
 
@@ -77,7 +77,7 @@ Keep these three scope boundaries intact whenever quoting Stone 0.2.0:
 ## Reproduce Locally (Zero Rust, Zero C/H Runtime)
 
 ```sh
-git clone https://github.com/ModularDevLabs/stone && cd stone
+git clone https://github.com/new-stone-age/stone && cd stone
 
 # 1. Double 3-way pure LLVM 23 fixed-point bootstrap (compiler + runtime, 0 B diff)
 sh bootstrap/build-standalone.sh
@@ -108,12 +108,12 @@ env -i ./bootstrap/bin/stone emit-arm64-macho compiler-stone/examples/native_hel
 
 ## Usage License and Attribution
 
-All documentation, renders, video files, and brand assets in `promo/` and `assets/` are released under the **MIT License** (`LICENSE`). Journalists, writers, educators, and creators may crop, quote, redistribute, and embed these materials with attribution to **ModularDevLabs / Stone (`github.com/ModularDevLabs/stone`)**.
+All documentation, renders, video files, and brand assets in `promo/` and `assets/` are released under the **MIT License** (`LICENSE`). Journalists, writers, educators, and creators may crop, quote, redistribute, and embed these materials with attribution to **ModularDevLabs / Stone (`github.com/new-stone-age/stone`)**.
 
 When using `assets/icon.svg`, keep the keystone proportions and clear-space rules in [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md).
 
 ## Press Contact
 
-- Repository & Issues: `https://github.com/ModularDevLabs/stone`
+- Repository & Issues: `https://github.com/new-stone-age/stone`
 - Organization: ModularDevLabs
-- Inquiries: Open an issue or discussion labeled `press` on `github.com/ModularDevLabs/stone`
+- Inquiries: Open an issue or discussion labeled `press` on `github.com/new-stone-age/stone`

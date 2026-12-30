@@ -32,6 +32,7 @@ pub const SHORT_WORD: i64 = 3
 pub const SHORT_NON_WORD: i64 = 4
 pub const SHORT_SPACE: i64 = 5
 pub const SHORT_NON_SPACE: i64 = 6
+pub const REGEX_MAX_DEPTH: i64 = 64
 
 @derive(Clone, Eq, Show)
 pub struct CharClass {
@@ -77,6 +78,7 @@ pub struct Parser {
     pub chars: Vec<char>,
     pub len: i64,
     pub pos: i64,
+    pub depth: i64,
     pub states: Vec<NfaState>,
     pub classes: Vec<CharClass>,
     pub error: str,
@@ -182,6 +184,7 @@ impl Parser {
             chars: chars,
             len: len,
             pos: 0,
+            depth: 0,
             states: Vec.new(),
             classes: Vec.new(),
             error: "",
@@ -341,8 +344,14 @@ impl Parser {
         }
         let ch = self.chars[self.pos]
         if ch == '(' {
+            if self.depth >= REGEX_MAX_DEPTH {
+                self.error = "regex group nesting exceeds max depth"
+                return self.make_empty_frag()
+            }
             self.pos += 1
+            self.depth += 1
             let inner = self.parse_alt()
+            self.depth -= 1
             if self.has_error() {
                 return inner
             }
@@ -698,7 +707,8 @@ impl Regex {
         false
     }
 
-    /// Leftmost-longest Thompson NFA search starting at `search_from`, in O(n * m) time.
+    /// Leftmost-first PikeVM Thompson NFA search starting at `search_from`, in O(n * m) time.
+    /// Honors greedy (`*`, `+`, `?`) and lazy (`*?`, `+?`, `??`) quantifier priorities.
     /// Anchors `^` and `$` always test against the full `chars` boundaries `0` and `chars.len()`.
     @sanctuary
     pub fn find_first_from_chars(self, chars: Vec<char>, search_from: i64) -> Option<Match>
@@ -712,6 +722,9 @@ impl Regex {
             return Option.None
         }
         let n_states = self.states.len().to_i64()
+        if search_from > 0 && self.start < n_states && self.states[self.start].kind == STATE_ANCHOR_START {
+            return Option.None
+        }
 
         let mut visited: Vec<i64> = Vec.new()
         let mut init_i = 0
@@ -720,7 +733,7 @@ impl Regex {
             init_i += 1
         }
 
-        // Parallel arrays maintained in non-decreasing order of start_pos
+        // Parallel arrays maintained in strict PikeVM priority order
         let mut cur_states: Vec<i64> = Vec.new()
         let mut cur_starts: Vec<i64> = Vec.new()
         let mut stack: Vec<i64> = Vec.new()
@@ -738,52 +751,50 @@ impl Regex {
 
             let mut active_states: Vec<i64> = Vec.new()
             let mut active_starts: Vec<i64> = Vec.new()
+            let mut matched_here = false
 
             let cur_len = cur_states.len().to_i64()
             let mut ci = 0
-            while ci < cur_len invariant { ci >= 0 && ci <= cur_len } {
+            while ci < cur_len && !matched_here invariant { ci >= 0 && ci <= cur_len } {
                 let s0: i64 = cur_states[ci]
                 let st_pos: i64 = cur_starts[ci] + 0
                 if found_start >= 0 && st_pos > found_start {
-                    ci += 1
-                    continue
+                    break
                 }
                 if s0 >= 0 && s0 < n_states && visited[s0] != gen {
-                    visited.set(s0, gen)
                     stack.push(s0)
                     while !stack.is_empty() {
                         let s = stack.pop().unwrap_or(-1)
-                        if s < 0 || s >= n_states {
+                        if s < 0 || s >= n_states || visited[s] == gen {
                             continue
                         }
+                        visited.set(s, gen)
                         let st = self.states[s]
                         if st.kind == STATE_MATCH {
-                            if found_start < 0 || st_pos < found_start || (st_pos == found_start && pos > found_end) {
-                                found_start = st_pos
-                                found_end = pos
-                            }
+                            // First match reached in priority order wins over all lower-priority threads
+                            found_start = st_pos
+                            found_end = pos
+                            matched_here = true
+                            stack = Vec.new()
+                            break
                         } else if st.kind == STATE_EPSILON {
                             if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
-                                visited.set(st.out1, gen)
                                 stack.push(st.out1)
                             }
                         } else if st.kind == STATE_SPLIT {
+                            // Push out2 first so out1 (higher priority) is popped first
                             if st.out2 >= 0 && st.out2 < n_states && visited[st.out2] != gen {
-                                visited.set(st.out2, gen)
                                 stack.push(st.out2)
                             }
                             if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
-                                visited.set(st.out1, gen)
                                 stack.push(st.out1)
                             }
                         } else if st.kind == STATE_ANCHOR_START {
                             if pos == 0 && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
-                                visited.set(st.out1, gen)
                                 stack.push(st.out1)
                             }
                         } else if st.kind == STATE_ANCHOR_END {
                             if pos == text_len && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
-                                visited.set(st.out1, gen)
                                 stack.push(st.out1)
                             }
                         } else {
@@ -798,6 +809,9 @@ impl Regex {
             if pos == text_len {
                 break
             }
+            if found_start >= 0 && active_states.is_empty() {
+                break
+            }
 
             let code = chars[pos].to_i64()
             gen += 1
@@ -809,8 +823,7 @@ impl Regex {
                 let s = active_states[ai]
                 let st_pos = active_starts[ai]
                 if found_start >= 0 && st_pos > found_start {
-                    ai += 1
-                    continue
+                    break
                 }
                 let st = self.states[s]
                 if state_consumes_char(st, self.classes, code) {
@@ -854,26 +867,162 @@ impl Regex {
     @sanctuary
     pub fn find_all(self, text: str) -> Vec<Match> {
         let mut out: Vec<Match> = Vec.new()
-        if !self.valid {
+        if !self.valid || self.start < 0 {
             return out
         }
         let chars = text.chars()
         let text_len = chars.len().to_i64()
-        let mut offset = 0
-        while offset <= text_len invariant { offset >= 0 } {
-            let opt = self.find_first_from_chars(chars, offset)
-            match opt {
-                Option.Some(m) => {
-                    let next_off = if m.end > m.start { m.end + 0 } else { m.end + 1 }
-                    out.push(m)
-                    if next_off <= offset {
+        let n_states = self.states.len().to_i64()
+        let start_anchored = self.start < n_states && self.states[self.start].kind == STATE_ANCHOR_START
+
+        // Allocate `visited` once across all matches to avoid O(matches * m) reallocation.
+        let mut visited: Vec<i64> = Vec.new()
+        let mut init_i = 0
+        while init_i < n_states invariant { init_i >= 0 && init_i <= n_states } {
+            visited.push(0)
+            init_i += 1
+        }
+        let mut gen: i64 = 1
+        let mut offset: i64 = 0
+
+        while offset <= text_len invariant { offset >= 0 && gen >= 1 } {
+            if offset > 0 && start_anchored {
+                break
+            }
+            // Refresh visited table only if gen approaches i64 overflow
+            if gen > 9000000000000000000 {
+                let mut zi = 0
+                while zi < n_states invariant { zi >= 0 && zi <= n_states } {
+                    visited.set(zi, 0)
+                    zi += 1
+                }
+                gen = 1
+            }
+
+            let mut cur_states: Vec<i64> = Vec.new()
+            let mut cur_starts: Vec<i64> = Vec.new()
+            let mut stack: Vec<i64> = Vec.new()
+            let mut found_start = -1
+            let mut found_end = -1
+            let mut pos = offset
+
+            while pos <= text_len invariant { pos >= offset && pos <= text_len + 1 && gen >= 1 } {
+                if found_start < 0 {
+                    cur_states.push(self.start)
+                    cur_starts.push(pos)
+                }
+
+                let mut active_states: Vec<i64> = Vec.new()
+                let mut active_starts: Vec<i64> = Vec.new()
+                let mut matched_here = false
+
+                let cur_len = cur_states.len().to_i64()
+                let mut ci = 0
+                while ci < cur_len && !matched_here invariant { ci >= 0 && ci <= cur_len } {
+                    let s0: i64 = cur_states[ci]
+                    let st_pos: i64 = cur_starts[ci] + 0
+                    if found_start >= 0 && st_pos > found_start {
                         break
                     }
-                    offset = next_off
-                },
-                Option.None => {
+                    if s0 >= 0 && s0 < n_states && visited[s0] != gen {
+                        stack.push(s0)
+                        while !stack.is_empty() {
+                            let s = stack.pop().unwrap_or(-1)
+                            if s < 0 || s >= n_states || visited[s] == gen {
+                                continue
+                            }
+                            visited.set(s, gen)
+                            let st = self.states[s]
+                            if st.kind == STATE_MATCH {
+                                found_start = st_pos
+                                found_end = pos
+                                matched_here = true
+                                stack = Vec.new()
+                                break
+                            } else if st.kind == STATE_EPSILON {
+                                if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                    stack.push(st.out1)
+                                }
+                            } else if st.kind == STATE_SPLIT {
+                                if st.out2 >= 0 && st.out2 < n_states && visited[st.out2] != gen {
+                                    stack.push(st.out2)
+                                }
+                                if st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                    stack.push(st.out1)
+                                }
+                            } else if st.kind == STATE_ANCHOR_START {
+                                if pos == 0 && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                    stack.push(st.out1)
+                                }
+                            } else if st.kind == STATE_ANCHOR_END {
+                                if pos == text_len && st.out1 >= 0 && st.out1 < n_states && visited[st.out1] != gen {
+                                    stack.push(st.out1)
+                                }
+                            } else {
+                                active_states.push(s)
+                                active_starts.push(st_pos)
+                            }
+                        }
+                    }
+                    ci += 1
+                }
+
+                if pos == text_len {
+                    gen += 1
                     break
-                },
+                }
+                if found_start >= 0 && active_states.is_empty() {
+                    gen += 1
+                    break
+                }
+
+                let code = chars[pos].to_i64()
+                gen += 1
+                let mut next_states: Vec<i64> = Vec.new()
+                let mut next_starts: Vec<i64> = Vec.new()
+                let act_len = active_states.len().to_i64()
+                let mut ai = 0
+                while ai < act_len invariant { ai >= 0 && ai <= act_len } {
+                    let s = active_states[ai]
+                    let st_pos = active_starts[ai]
+                    if found_start >= 0 && st_pos > found_start {
+                        break
+                    }
+                    let st = self.states[s]
+                    if state_consumes_char(st, self.classes, code) {
+                        let nxt = st.out1
+                        if nxt >= 0 && nxt < n_states && visited[nxt] != gen {
+                            visited.set(nxt, gen)
+                            next_states.push(nxt)
+                            next_starts.push(st_pos)
+                        }
+                    }
+                    ai += 1
+                }
+
+                gen += 1
+                if found_start >= 0 && next_states.is_empty() {
+                    break
+                }
+                cur_states = next_states
+                cur_starts = next_starts
+                pos += 1
+            }
+
+            if found_start >= 0 && found_end >= found_start {
+                let matched = slice_chars(chars, found_start, found_end)
+                out.push(Match {
+                    start: found_start,
+                    end: found_end,
+                    text: matched,
+                })
+                let next_off = if found_end > found_start { found_end + 0 } else { found_end + 1 }
+                if next_off <= offset {
+                    break
+                }
+                offset = next_off
+            } else {
+                break
             }
         }
         out
@@ -1102,6 +1251,63 @@ test "lazy quantifiers preserve minimum repetition bounds" {
     assert !Regex.compile("a++").is_valid()
     assert !Regex.compile("a**").is_valid()
     assert !Regex.compile("a+??").is_valid()
+
+    // Non-greedy shortest-match semantics for *?, +?, ??
+    let lazy_tags = find_all("<.*?>", "<a><b><c>")
+    assert lazy_tags.len().to_i64() == 3
+    assert lazy_tags[0].text == "<a>"
+    assert lazy_tags[1].text == "<b>"
+    assert lazy_tags[2].text == "<c>"
+
+    let greedy_tag = find_first("<.*>", "<a><b><c>")
+    let mut greedy_ok = false
+    match greedy_tag {
+        Option.Some(m) => { greedy_ok = m.text == "<a><b><c>" },
+        Option.None => {},
+    }
+    assert greedy_ok
+
+    let lazy_plus = find_first("a+?", "aaaa")
+    let mut lp_ok = false
+    match lazy_plus {
+        Option.Some(m) => { lp_ok = m.text == "a" && m.start == 0 && m.end == 1 },
+        Option.None => {},
+    }
+    assert lp_ok
+
+    let lazy_opt = find_first("a??", "a")
+    let mut lo_ok = false
+    match lazy_opt {
+        Option.Some(m) => { lo_ok = m.text == "" && m.start == 0 && m.end == 0 },
+        Option.None => {},
+    }
+    assert lo_ok
+}
+
+test "deeply nested regex groups fail closed and find_all scales linearly" {
+    let mut deep = ""
+    let mut i = 0
+    while i < 80 invariant { i >= 0 && i <= 80 } {
+        deep.push_str("(")
+        i += 1
+    }
+    deep.push_str("a")
+    let mut j = 0
+    while j < 80 invariant { j >= 0 && j <= 80 } {
+        deep.push_str(")")
+        j += 1
+    }
+    assert !Regex.compile(deep).is_valid()
+
+    // Linear find_all over 1000 matches (no O(N^2) rescanning)
+    let mut text = ""
+    let mut k = 0
+    while k < 1000 invariant { k >= 0 && k <= 1000 } {
+        text.push_str("a")
+        k += 1
+    }
+    let all_a = find_all("a|a+b", text)
+    assert all_a.len().to_i64() == 1000
 }
 
 test "invalid regex patterns return invalid Regex cleanly" {

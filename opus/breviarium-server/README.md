@@ -1,7 +1,7 @@
 # Breviarium & Scriptorium (`opus/breviarium-server`)
 
 > *"Super hanc petram aedificabo Ecclesiam meam."* — Matthew 16:18
-> **A single-binary, self-hosted Catholic web application written 100% in Stone — zero GC sweeps, OpenSSL AES-256-GCM + TLS 1.3, SHA-256 Merkle WAL, and byte-exact `%PDF-1.4` devotional booklet generation.**
+> **A single-binary, self-hosted Catholic web application written 100% in Stone — zero GC sweeps, pure-Stone AES-256-GCM + PQ-TLS 1.3, SHA-256 Merkle WAL, and byte-exact `%PDF-1.4` devotional booklet generation.**
 
 ## Features
 
@@ -12,10 +12,10 @@
 3. **Catholic Classics & Church Fathers Codex Search (`GET /api/search?q=<term>`)**:
    - Pure `@sanctuary` full-text, multi-term, and `*` wildcard search across **16 bundled public-domain Catholic texts**: Psalms 23, 51, 91, 118; St. Augustine (*Confessions*); St. Thomas Aquinas (*Summa Theologiae* & *Adoro Te Devote*); Rule of St. Benedict; Nicene-Constantinopolitan Creed; *Magnificat*; *Benedictus*; *Nunc Dimittis*; *Salve Regina*; *The Angelus*; *Te Deum Laudamus*; and *Veni Creator Spiritus*.
 4. **Encrypted Private Notes & Parish Stewardship Vault (`GET /api/notes`, `POST /api/notes`, `GET /api/audit`)**:
-   - Every note is encrypted at rest with **OpenSSL AES-256-GCM** (`Crypto.aes256_gcm_encrypt` / `decrypt`) using a fresh 96-bit CSPRNG nonce (`Crypto.random_hex(12)`) and bound AAD.
+   - Every note is encrypted at rest with **pure-Stone AES-256-GCM** (`Crypto.aes256_gcm_encrypt` / `decrypt`, zero OpenSSL dependency; independent third-party cryptographic audit pending — see [`SECURITY.md`](../../SECURITY.md)) using a fresh 96-bit CSPRNG nonce (`Crypto.random_hex(12)`), bound AAD, and a 256-bit master key loaded from `BREVIARIUM_MASTER_KEY` (or `--ephemeral-key` for local development).
    - Authenticated **Write-Ahead Log (WAL)** persistence (`Fs.append_text` / `Fs.read_text`) written before in-memory commit, with crash-safe recovery that validates every record's GCM tag & leaf hash and discards torn trailing writes.
    - Domain-separated **SHA-256 Binary Merkle Tree** commitment verified in constant time (`Crypto.ct_eq`).
-   - `GET /api/audit` runs live decryption across all records, Merkle root `Crypto.ct_eq` verification, an active ciphertext tamper-rejection probe, WAL inspection, and a live **OpenSSL TLS 1.3 loopback handshake** (`Tls.loopback_handshake`).
+   - `GET /api/audit` runs live decryption across all records, Merkle root `Crypto.ct_eq` verification, an active ciphertext tamper-rejection probe, WAL inspection, and a live **pure-Stone PQ-TLS 1.3 loopback handshake** (`Tls.loopback_handshake`).
 5. **One-Click `%PDF-1.4` Devotional & Liturgical Booklet (`GET /api/export/pdf?year=2026`)**:
    - Dynamically generates and serves a genuine 3-page binary `Content-Type: application/pdf` **`%PDF-1.4`** booklet with exact 20-byte `xref` offsets containing all 12 movable feasts, all 7 Canonical Hours, selected Psalms/Canticles, and the vault's SHA-256 Merkle audit seal, independently checked by `verify_pdf_xref`.
 6. **Observability (`GET /api/health`, `GET /metrics`)**:
@@ -25,22 +25,22 @@
 
 ```bash
 # 1. Static type, ownership, effect & Demonstratio proof check
-./target/release/stone check --prove opus/breviarium-server/main.stone
+./bootstrap/bin/stone check --prove opus/breviarium-server/main.stone
 
-# 2. Run all 10 unit & property-based tests
-./target/release/stone test opus/breviarium-server/main.stone
+# 2. Run all unit & property-based tests
+./bootstrap/bin/stone test opus/breviarium-server/main.stone
 
 # 3. Run both exhaustive BFS finite-state model checks
-./target/release/stone verify opus/breviarium-server/main.stone
+./bootstrap/bin/stone verify opus/breviarium-server/main.stone
 
 # 4. Compile native -O3 release binary
-./target/release/stone build --release opus/breviarium-server/main.stone -o /tmp/breviarium_server
+./bootstrap/bin/stone build --release opus/breviarium-server/main.stone -o /tmp/breviarium_server
 
 # 5. Automated end-to-end self-check (with memory stats proving gc_sweeps=0)
 STONE_MEM_STATS=1 /tmp/breviarium_server --self-check
 
-# 6. Run live self-hosted server on http://127.0.0.1:8080
-/tmp/breviarium_server --port 8080 --wal ./breviarium_vault.wal
+# 6. Run live self-hosted server on http://127.0.0.1:8080 (with 256-bit hex master key)
+BREVIARIUM_MASTER_KEY=$(openssl rand -hex 32) /tmp/breviarium_server --port 8080 --wal ./breviarium_vault.wal
 ```
 
 ### CLI Options
@@ -48,6 +48,7 @@ STONE_MEM_STATS=1 /tmp/breviarium_server --self-check
 - `--host <addr>`: Bind address (default `127.0.0.1`)
 - `--max-requests <N>`: Stop cleanly after serving `N` requests (`0` = run continuously)
 - `--wal <path>`: Persistent encrypted WAL file path (default `/tmp/breviarium_vault.wal`)
+- `--ephemeral-key`: Generate a fresh random 256-bit key in memory for disposable local testing when `BREVIARIUM_MASTER_KEY` is unset
 - `--self-check`: Run end-to-end verification across all 7 subsystems and exit
 
 ## Verification Results

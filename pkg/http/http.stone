@@ -10,6 +10,9 @@
 ///   catch-alls, automatic `405 Method Not Allowed` (`Allow` header) & `404`
 /// - **Client, Server & `LoopbackNet` Harness**: `http_serve_conn`,
 ///   `http_client_send`, `loopback_exchange`
+/// - **Streaming HTTPS Client (`office Tls`)**: `https_request`, `https_get`
+///   routing over Stone's swappable `Tls` office (`PqTls`, `OpenSslTls`, `AwsLcTls`)
+///   and parsing wire responses through `parse_response` (strict CRLF, chunked, smuggling guards)
 
 // ============================================================================
 // Status Codes & Pure String Helpers (Pure @sanctuary)
@@ -75,7 +78,7 @@ fn bytes_find_sub(hay: Bytes, needle: Bytes, start: i64) -> i64
     if nn == 0 {
         return start
     }
-    if start + nn > hn {
+    if start > hn || nn > hn - start {
         return -1
     }
     let limit = hn - nn
@@ -220,13 +223,66 @@ fn has_http_ctl(s: str) -> bool {
     let n = raw.len().to_i64()
     let mut i = 0
     while i < n invariant { i >= 0 && i <= n } {
-        let b = raw[i].to_i64()
+        let b = raw[i].to_i64() & 0xFF
         if b == 0 || b == 10 || b == 13 {
             return true
         }
         i += 1
     }
     false
+}
+
+@sanctuary
+fn has_http_header_ctl(s: str) -> bool {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64() & 0xFF
+        if (b < 32 && b != 9) || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@sanctuary
+fn trim_http_ows(s: str) -> str {
+    let chars = s.chars()
+    let n = chars.len().to_i64()
+    let mut start = 0
+    while start < n invariant { start >= 0 && start <= n } {
+        let c = chars[start].to_i64()
+        if c == 32 || c == 9 {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let mut end = n
+    while end > start invariant { end >= start && end <= n } {
+        let c = chars[end - 1].to_i64()
+        if c == 32 || c == 9 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        ""
+    } else {
+        s.slice(start, end).clone()
+    }
+}
+
+@sanctuary
+fn is_http_tchar(b: i64) -> bool {
+    (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42
+        || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
 }
 
 @sanctuary
@@ -238,13 +294,142 @@ fn is_valid_http_header_name(name: str) -> bool {
     }
     let mut i = 0
     while i < n invariant { i >= 0 && i <= n } {
-        let b = raw[i].to_i64()
-        if b <= 32 || b >= 127 || b == 58 {
+        let b = raw[i].to_i64() & 0xFF
+        if !is_http_tchar(b) {
             return false
         }
         i += 1
     }
     true
+}
+
+@sanctuary
+fn split_http_head_lines(raw_bytes: Bytes, head_end: i64) -> Result<Vec<str>, str>
+    requires { head_end >= 0 }
+{
+    let n = raw_bytes.len().to_i64()
+    if head_end > n {
+        return .Err("HTTP header section out of bounds")
+    }
+    let mut lines: Vec<str> = Vec.new()
+    let mut line_start: i64 = 0
+    let mut i: i64 = 0
+    while i < head_end invariant { i >= 0 && i <= head_end && line_start >= 0 && line_start <= i } {
+        let b = raw_bytes[i].to_i64() & 0xFF
+        if b == 0 {
+            return .Err("HTTP header contains NUL byte")
+        }
+        if b == 10 {
+            return .Err("HTTP header contains bare LF (strict CRLF required)")
+        }
+        if b == 13 {
+            if i + 1 >= head_end || (raw_bytes[i + 1].to_i64() & 0xFF) != 10 {
+                return .Err("HTTP header contains bare CR (strict CRLF required)")
+            }
+            let line = match decode_utf8_bytes_slice(raw_bytes, line_start, i) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+            lines.push(line)
+            i += 2
+            line_start = i
+        } else {
+            i += 1
+        }
+    }
+    let last_line = match decode_utf8_bytes_slice(raw_bytes, line_start, head_end) {
+        .Ok(s) => s,
+        .Err(e) => { return .Err(e) }
+    }
+    lines.push(last_line)
+    .Ok(lines)
+}
+
+@sanctuary
+fn decode_chunked_body(raw_bytes: Bytes, body_start: i64) -> Result<str, str>
+    requires { body_start >= 0 }
+{
+    let total = raw_bytes.len().to_i64()
+    if body_start > total {
+        return .Err("chunked body start out of bounds")
+    }
+    let mut pos = body_start + 0
+    let mut out_bytes = Bytes.new()
+    let mut finished = false
+    while pos < total invariant { pos >= body_start && pos <= total } {
+        // Parse chunk-size hex line terminated strictly by CRLF
+        let crlf = bytes_find_sub(raw_bytes, "\r\n".as_bytes(), pos)
+        if crlf < 0 {
+            return .Err("malformed chunked encoding: missing CRLF after chunk size")
+        }
+        let mut ci = pos + 0
+        let mut chunk_size: i64 = 0
+        let mut digits = 0
+        while ci < crlf invariant { ci >= pos && ci <= crlf && chunk_size >= 0 } {
+            let b = raw_bytes[ci].to_i64() & 0xFF
+            if b == 10 || b == 13 || b == 0 {
+                return .Err("malformed chunked encoding: control byte in chunk size")
+            }
+            let hv = hex_byte_val(b)
+            if hv < 0 {
+                return .Err("malformed chunked encoding: invalid hex digit in chunk size")
+            }
+            if chunk_size > 576460752303423487 {
+                return .Err("malformed chunked encoding: chunk size overflow")
+            }
+            chunk_size = chunk_size * 16 + hv
+            digits += 1
+            ci += 1
+        }
+        if digits == 0 {
+            return .Err("malformed chunked encoding: empty chunk size")
+        }
+        pos = crlf + 2
+        if chunk_size == 0 {
+            // Require terminating CRLF after 0-length chunk (no trailers supported)
+            if total - pos < 2 || raw_bytes[pos] != 13u8 || raw_bytes[pos + 1] != 10u8 {
+                return .Err("malformed chunked encoding: missing terminating CRLF")
+            }
+            pos += 2
+            if pos != total {
+                return .Err("malformed chunked encoding: unexpected trailing bytes after final chunk")
+            }
+            finished = true
+            break
+        }
+        if chunk_size > total - pos || (total - pos) - chunk_size < 2 {
+            return .Err("truncated chunked body")
+        }
+        let mut k = 0
+        while k < chunk_size invariant { k >= 0 && k <= chunk_size } {
+            out_bytes.push(raw_bytes[pos + k])
+            k += 1
+        }
+        pos += chunk_size
+        if raw_bytes[pos] != 13u8 || raw_bytes[pos + 1] != 10u8 {
+            return .Err("malformed chunked encoding: missing CRLF after chunk payload")
+        }
+        pos += 2
+    }
+    if !finished {
+        return .Err("truncated chunked encoding: missing 0-length terminating chunk")
+    }
+    decode_utf8_bytes_slice(out_bytes, 0, out_bytes.len().to_i64())
+}
+
+@sanctuary
+fn has_http_host_forbidden(s: str) -> bool {
+    let raw = s.as_bytes()
+    let n = raw.len().to_i64()
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = raw[i].to_i64() & 0xFF
+        if b <= 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
 }
 
 @sanctuary
@@ -256,8 +441,8 @@ fn is_valid_http_target(target: str) -> bool {
     }
     let mut i = 0
     while i < n invariant { i >= 0 && i <= n } {
-        let b = raw[i].to_i64()
-        if b == 0 || b == 9 || b == 10 || b == 13 || b == 32 {
+        let b = raw[i].to_i64() & 0xFF
+        if b <= 32 || b == 127 {
             return false
         }
         i += 1
@@ -285,7 +470,7 @@ fn is_valid_http_token(tok: str) -> bool {
 
 @sanctuary
 fn parse_positive_int(s: str) -> Result<i64, str> {
-    let trimmed = s.trim()
+    let trimmed = trim_http_ows(s)
     let chars = trimmed.chars()
     let n = chars.len().to_i64()
     if n == 0 {
@@ -298,7 +483,11 @@ fn parse_positive_int(s: str) -> Result<i64, str> {
         if code < 48 || code > 57 {
             return .Err("invalid digit")
         }
-        acc = acc * 10 + (code - 48)
+        let digit = code - 48
+        if acc > 922337203685477580 || (acc == 922337203685477580 && digit > 7) {
+            return .Err("integer overflow")
+        }
+        acc = acc * 10 + digit
         i += 1
     }
     .Ok(acc)
@@ -464,6 +653,17 @@ pub fn is_valid_method(m: str) -> bool {
 // HttpRequest & HttpResponse Types
 // ============================================================================
 
+@derive(Clone, Eq, Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct HttpError {
+    pub message: str,
+}
+
 @derive(Clone, Show)
 pub struct HttpRequest {
     pub method: str,
@@ -614,41 +814,30 @@ pub fn parse_request(raw: str) -> Result<HttpRequest, str> {
     }
     let raw_bytes = raw.as_bytes()
     let total_bytes: i64 = raw_bytes.len().to_i64()
-    let mut head = raw.clone()
-    let mut body_start: i64 = total_bytes
     let sep_crlf = bytes_find_sub(raw_bytes, "\r\n\r\n".as_bytes(), 0)
-    if sep_crlf >= 0 {
-        head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_crlf) {
-            .Ok(s) => s,
-            .Err(e) => { return .Err(e) }
-        }
-        body_start = sep_crlf + 4
-    } else {
-        let sep_lf = bytes_find_sub(raw_bytes, "\n\n".as_bytes(), 0)
-        if sep_lf >= 0 {
-            head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_lf) {
-                .Ok(s) => s,
-                .Err(e) => { return .Err(e) }
-            }
-            body_start = sep_lf + 2
-        }
+    if sep_crlf < 0 {
+        return .Err("HTTP request missing strict CRLFCRLF header terminator")
     }
+    let body_start: i64 = sep_crlf + 4
 
-    let lines = head.lines()
+    let lines = match split_http_head_lines(raw_bytes, sep_crlf) {
+        .Ok(ls) => ls,
+        .Err(e) => { return .Err(e) }
+    }
     if lines.is_empty() {
         return .Err("missing request line")
     }
-    let req_line = lines[0].trim()
-    if has_http_ctl(req_line) {
+    let req_line = lines[0]
+    if req_line.is_empty() || has_http_ctl(req_line) || has_http_header_ctl(req_line) {
         return .Err("HTTP request line contains forbidden control character")
     }
     let parts = req_line.split(" ")
     if parts.len().to_i64() != 3 {
         return .Err("malformed HTTP request line")
     }
-    let method = parts[0].trim().to_upper()
-    let target = parts[1].trim()
-    let version = parts[2].trim()
+    let method = parts[0]
+    let target = parts[1]
+    let version = parts[2]
 
     if !is_valid_method(method) {
         return .Err("unsupported HTTP method: " + method)
@@ -656,59 +845,108 @@ pub fn parse_request(raw: str) -> Result<HttpRequest, str> {
     if !target.starts_with("/") || !is_valid_http_target(target) {
         return .Err("invalid HTTP request target")
     }
-    if !version.starts_with("HTTP/1.") || !is_valid_http_token(version) {
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
         return .Err("unsupported HTTP version: " + version)
     }
 
     let mut headers: Map<str, str> = Map.new()
+    let mut seen_cl = false
+    let mut seen_te = false
+    let mut host_count: i64 = 0
     let nlines = lines.len().to_i64()
     let mut i = 1
     while i < nlines invariant { i >= 1 && i <= nlines } {
         let raw_line = lines[i]
-        let line = raw_line.trim()
-        if !line.is_empty() {
-            if has_http_ctl(line) {
-                return .Err("HTTP header contains forbidden CR/LF/NUL character")
-            }
-            let colon = str_find_or(line, ":", -1)
-            if colon <= 0 {
-                return .Err("malformed header line: " + line)
-            }
-            let llen = str_char_len(line)
-            let hname = line.slice(0, colon).trim().to_lower()
-            let hval = line.slice(colon + 1, llen).trim()
-            if !is_valid_http_header_name(hname) {
-                return .Err("invalid HTTP header name")
-            }
-            if has_http_ctl(hval) {
-                return .Err("invalid HTTP header value")
-            }
-            let _ = headers.insert(hname, hval)
+        if raw_line.is_empty() {
+            return .Err("unexpected empty line inside HTTP request headers")
         }
+        if has_http_ctl(raw_line) {
+            return .Err("HTTP header contains forbidden CR/LF/NUL character")
+        }
+        let colon = str_find_or(raw_line, ":", -1)
+        if colon <= 0 {
+            return .Err("malformed header line: " + raw_line)
+        }
+        let llen = str_char_len(raw_line)
+        // RFC 9112 §5.1: NEVER trim whitespace before ':' (rejects SP/HTAB before colon & obs-fold)
+        let raw_name = raw_line.slice(0, colon)
+        if !is_valid_http_header_name(raw_name) {
+            return .Err("invalid HTTP header name (RFC 9112 §5.1)")
+        }
+        let hname = raw_name.to_lower()
+        let hval = trim_http_ows(raw_line.slice(colon + 1, llen))
+        if has_http_header_ctl(hval) {
+            return .Err("invalid HTTP header value")
+        }
+        if hname == "host" {
+            host_count += 1
+            if host_count > 1 {
+                return .Err("duplicate Host header rejected (RFC 9112 §3.2)")
+            }
+        } else if hname == "content-length" {
+            if seen_cl {
+                return .Err("duplicate Content-Length header rejected (RFC 9112 §6.3)")
+            }
+            if seen_te {
+                return .Err("conflicting Transfer-Encoding and Content-Length headers rejected")
+            }
+            seen_cl = true
+        } else if hname == "transfer-encoding" {
+            if seen_te {
+                return .Err("duplicate Transfer-Encoding header rejected")
+            }
+            if seen_cl {
+                return .Err("conflicting Content-Length and Transfer-Encoding headers rejected")
+            }
+            if hval.to_lower() != "chunked" {
+                return .Err("unsupported or obfuscated Transfer-Encoding header rejected")
+            }
+            seen_te = true
+        }
+        let _ = headers.insert(hname, hval)
         i += 1
     }
 
-    let mut body_end = total_bytes
-    match headers.get("content-length") {
-        .Some(cl_str) => {
-            let cl = match parse_positive_int(cl_str) {
-                .Ok(v) => v,
-                .Err(_) => { return .Err("invalid Content-Length header") }
-            }
-            if body_start + cl > total_bytes {
-                return .Err("truncated HTTP request body")
-            }
-            body_end = body_start + cl
-        }
-        .None => {}
+    if version == "HTTP/1.1" && host_count != 1 {
+        return .Err("HTTP/1.1 request requires exactly one Host header (RFC 9112 §3.2)")
+    }
+    if seen_cl && seen_te {
+        return .Err("conflicting Transfer-Encoding and Content-Length headers rejected")
     }
 
-    let body = if body_start < body_end {
-        match decode_utf8_bytes_slice(raw_bytes, body_start, body_end) {
+    let body = if seen_te {
+        match decode_chunked_body(raw_bytes, body_start) {
             .Ok(s) => s,
             .Err(e) => { return .Err(e) }
         }
+    } else if seen_cl {
+        let cl_str = match headers.get("content-length") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let cl = match parse_positive_int(cl_str) {
+            .Ok(v) => v,
+            .Err(_) => { return .Err("invalid Content-Length header") }
+        }
+        if cl < 0 || body_start > total_bytes || cl > total_bytes - body_start {
+            return .Err("truncated HTTP request body")
+        }
+        let body_end = body_start + cl
+        if body_end != total_bytes {
+            return .Err("unexpected trailing bytes after HTTP request body")
+        }
+        if body_start < body_end {
+            match decode_utf8_bytes_slice(raw_bytes, body_start, body_end) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+        } else {
+            ""
+        }
     } else {
+        if body_start < total_bytes {
+            return .Err("HTTP request body without Content-Length or Transfer-Encoding")
+        }
         ""
     }
 
@@ -737,22 +975,21 @@ pub fn try_encode_request(req: HttpRequest) -> Result<str, str> {
     if !is_valid_http_token(req.method) || has_http_ctl(req.method) {
         return .Err("invalid HTTP method: forbidden control or whitespace character")
     }
-    if !is_valid_http_target(req.target) {
+    if !is_valid_http_target(req.target) || has_http_header_ctl(req.target) {
         return .Err("invalid HTTP request target: forbidden control or whitespace character")
     }
-    if !is_valid_http_token(req.version) || has_http_ctl(req.version) {
+    if req.version != "HTTP/1.0" && req.version != "HTTP/1.1" {
         return .Err("invalid HTTP version")
-    }
-    let mut out = req.method + " " + req.target + " " + req.version + "\r\n"
-    let has_host = req.headers.contains_key("host")
-    if !has_host {
-        out.push_str("host: localhost\r\n")
     }
     let keys = req.headers.keys()
     let n = keys.len().to_i64()
-    let mut i = 0
-    while i < n invariant { i >= 0 && i <= n } {
-        let k = keys[i]
+    let blen = req.body.as_bytes().len().to_i64()
+    let mut seen_host = false
+    let mut seen_cl = false
+    let mut seen_te = false
+    let mut si = 0
+    while si < n invariant { si >= 0 && si <= n } {
+        let k = keys[si]
         if !is_valid_http_header_name(k) {
             return .Err("invalid HTTP header name")
         }
@@ -760,16 +997,53 @@ pub fn try_encode_request(req: HttpRequest) -> Result<str, str> {
             .Some(val) => val,
             .None => "",
         }
-        if has_http_ctl(v) {
-            return .Err("invalid HTTP header value: contains CR/LF/NUL")
+        if has_http_ctl(v) || has_http_header_ctl(v) {
+            return .Err("invalid HTTP header value: contains forbidden control character")
         }
-        if k != "content-length" {
-            out.push_str(k + ": " + v + "\r\n")
+        let lk = k.to_lower()
+        if lk == "host" {
+            if seen_host {
+                return .Err("duplicate Host header rejected")
+            }
+            seen_host = true
+        } else if lk == "content-length" {
+            if seen_cl {
+                return .Err("duplicate Content-Length header rejected")
+            }
+            seen_cl = true
+        } else if lk == "transfer-encoding" {
+            if seen_te {
+                return .Err("duplicate Transfer-Encoding header rejected")
+            }
+            if trim_http_ows(v).to_lower() != "chunked" {
+                return .Err("unsupported Transfer-Encoding header rejected")
+            }
+            seen_te = true
+        }
+        si += 1
+    }
+    if seen_te && (seen_cl || blen > 0) {
+        return .Err("conflicting Transfer-Encoding and Content-Length headers rejected")
+    }
+
+    let mut out = req.method + " " + req.target + " " + req.version + "\r\n"
+    if !seen_host {
+        out.push_str("host: localhost\r\n")
+    }
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        let k = keys[i]
+        let lk = k.to_lower()
+        let v = match req.headers.get(k.clone()) {
+            .Some(val) => val,
+            .None => "",
+        }
+        if lk != "content-length" {
+            out.push_str(lk + ": " + v + "\r\n")
         }
         i += 1
     }
-    let blen = req.body.as_bytes().len().to_i64()
-    if blen > 0 {
+    if blen > 0 && !seen_te {
         out.push_str("content-length: " + blen.to_str() + "\r\n")
     }
     out.push_str("\r\n")
@@ -787,11 +1061,12 @@ pub fn encode_request(req: HttpRequest) -> str {
 }
 
 /// Validated serialization of an `HttpResponse` to HTTP/1.1 wire format.
-/// Rejects `\r`, `\n`, `\0` in reason phrase, header names, and header values.
+/// Rejects control chars (`has_http_header_ctl`) in reason phrase and header values,
+/// and rejects Transfer-Encoding conflicts with Content-Length framing.
 @sanctuary
 pub fn try_encode_response(resp: HttpResponse) -> Result<str, str> {
     let reason = if resp.reason.is_empty() { status_reason(resp.status) } else { resp.reason.clone() }
-    if has_http_ctl(reason) {
+    if has_http_ctl(reason) || has_http_header_ctl(reason) {
         return .Err("invalid HTTP response reason phrase")
     }
     let mut out = "HTTP/1.1 " + resp.status.to_str() + " " + reason + "\r\n"
@@ -807,11 +1082,15 @@ pub fn try_encode_response(resp: HttpResponse) -> Result<str, str> {
             .Some(val) => val,
             .None => "",
         }
-        if has_http_ctl(v) {
-            return .Err("invalid HTTP response header value: contains CR/LF/NUL")
+        if has_http_ctl(v) || has_http_header_ctl(v) {
+            return .Err("invalid HTTP response header value: contains forbidden control character")
         }
-        if k != "content-length" && k != "connection" {
-            out.push_str(k + ": " + v + "\r\n")
+        let lk = k.to_lower()
+        if lk == "transfer-encoding" {
+            return .Err("conflicting Transfer-Encoding and Content-Length headers rejected")
+        }
+        if lk != "content-length" && lk != "connection" {
+            out.push_str(lk + ": " + v + "\r\n")
         }
         i += 1
     }
@@ -840,32 +1119,21 @@ pub fn parse_response(raw: str) -> Result<HttpResponse, str> {
     }
     let raw_bytes = raw.as_bytes()
     let total_bytes: i64 = raw_bytes.len().to_i64()
-    let mut head = raw.clone()
-    let mut body_start: i64 = total_bytes
     let sep_crlf = bytes_find_sub(raw_bytes, "\r\n\r\n".as_bytes(), 0)
-    if sep_crlf >= 0 {
-        head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_crlf) {
-            .Ok(s) => s,
-            .Err(e) => { return .Err(e) }
-        }
-        body_start = sep_crlf + 4
-    } else {
-        let sep_lf = bytes_find_sub(raw_bytes, "\n\n".as_bytes(), 0)
-        if sep_lf >= 0 {
-            head = match decode_utf8_bytes_slice(raw_bytes, 0, sep_lf) {
-                .Ok(s) => s,
-                .Err(e) => { return .Err(e) }
-            }
-            body_start = sep_lf + 2
-        }
+    if sep_crlf < 0 {
+        return .Err("HTTP response missing strict CRLFCRLF header terminator")
     }
+    let body_start: i64 = sep_crlf + 4
 
-    let lines = head.lines()
+    let lines = match split_http_head_lines(raw_bytes, sep_crlf) {
+        .Ok(ls) => ls,
+        .Err(e) => { return .Err(e) }
+    }
     if lines.is_empty() {
         return .Err("missing status line")
     }
-    let status_line = lines[0].trim()
-    if has_http_ctl(status_line) {
+    let status_line = lines[0]
+    if status_line.is_empty() || has_http_ctl(status_line) || has_http_header_ctl(status_line) {
         return .Err("HTTP status line contains forbidden control character")
     }
     let sp1 = str_find_or(status_line, " ", -1)
@@ -873,16 +1141,19 @@ pub fn parse_response(raw: str) -> Result<HttpResponse, str> {
         return .Err("malformed HTTP status line")
     }
     let slen = str_char_len(status_line)
-    let version = status_line.slice(0, sp1).trim()
-    if !version.starts_with("HTTP/1.") || !is_valid_http_token(version) {
+    let version = status_line.slice(0, sp1)
+    if version != "HTTP/1.0" && version != "HTTP/1.1" {
         return .Err("unsupported HTTP response version")
     }
-    let rest = status_line.slice(sp1 + 1, slen).trim()
+    let rest = status_line.slice(sp1 + 1, slen)
     let rlen = str_char_len(rest)
     let sp2 = str_find_or(rest, " ", -1)
-    let code_str = if sp2 >= 0 { rest.slice(0, sp2).trim() } else { rest.clone() }
-    let reason = if sp2 >= 0 { rest.slice(sp2 + 1, rlen).trim() } else { "" }
+    let code_str = if sp2 >= 0 { rest.slice(0, sp2) } else { rest.clone() }
+    let reason = if sp2 >= 0 { rest.slice(sp2 + 1, rlen) } else { "" }
 
+    if str_char_len(code_str) != 3 {
+        return .Err("HTTP status code must be 3 ASCII digits")
+    }
     let status = match parse_positive_int(code_str) {
         .Ok(c) => c,
         .Err(_) => { return .Err("invalid HTTP status code") }
@@ -892,54 +1163,98 @@ pub fn parse_response(raw: str) -> Result<HttpResponse, str> {
     }
 
     let mut headers: Map<str, str> = Map.new()
+    let mut seen_cl = false
+    let mut seen_te = false
     let nlines = lines.len().to_i64()
     let mut i = 1
     while i < nlines invariant { i >= 1 && i <= nlines } {
-        let line = lines[i].trim()
-        if !line.is_empty() {
-            if has_http_ctl(line) {
-                return .Err("HTTP response header contains forbidden CR/LF/NUL character")
-            }
-            let colon = str_find_or(line, ":", -1)
-            if colon <= 0 {
-                return .Err("malformed response header line")
-            }
-            let llen = str_char_len(line)
-            let hname = line.slice(0, colon).trim().to_lower()
-            let hval = line.slice(colon + 1, llen).trim()
-            if !is_valid_http_header_name(hname) {
-                return .Err("invalid HTTP response header name")
-            }
-            if has_http_ctl(hval) {
-                return .Err("invalid HTTP response header value")
-            }
-            let _ = headers.insert(hname, hval)
+        let raw_line = lines[i]
+        if raw_line.is_empty() {
+            return .Err("unexpected empty line inside HTTP response headers")
         }
+        if has_http_ctl(raw_line) {
+            return .Err("HTTP response header contains forbidden CR/LF/NUL character")
+        }
+        let colon = str_find_or(raw_line, ":", -1)
+        if colon <= 0 {
+            return .Err("malformed response header line")
+        }
+        let llen = str_char_len(raw_line)
+        let raw_name = raw_line.slice(0, colon)
+        if !is_valid_http_header_name(raw_name) {
+            return .Err("invalid HTTP response header name (RFC 9112 §5.1)")
+        }
+        let hname = raw_name.to_lower()
+        let hval = trim_http_ows(raw_line.slice(colon + 1, llen))
+        if has_http_header_ctl(hval) {
+            return .Err("invalid HTTP response header value")
+        }
+        if hname == "content-length" {
+            if seen_cl {
+                return .Err("duplicate response Content-Length header rejected")
+            }
+            if seen_te {
+                return .Err("conflicting response Transfer-Encoding and Content-Length headers rejected")
+            }
+            seen_cl = true
+        } else if hname == "transfer-encoding" {
+            if seen_te {
+                return .Err("duplicate response Transfer-Encoding header rejected")
+            }
+            if seen_cl {
+                return .Err("conflicting response Content-Length and Transfer-Encoding headers rejected")
+            }
+            if hval.to_lower() != "chunked" {
+                return .Err("unsupported or obfuscated response Transfer-Encoding header rejected")
+            }
+            seen_te = true
+        }
+        let _ = headers.insert(hname, hval)
         i += 1
     }
 
-    let mut body_end = total_bytes
-    match headers.get("content-length") {
-        .Some(cl_str) => {
-            let cl = match parse_positive_int(cl_str) {
-                .Ok(v) => v,
-                .Err(_) => { return .Err("invalid response Content-Length header") }
-            }
-            if body_start + cl > total_bytes {
-                return .Err("truncated HTTP response body")
-            }
-            body_end = body_start + cl
-        }
-        .None => {}
+    if seen_cl && seen_te {
+        return .Err("conflicting response Transfer-Encoding and Content-Length headers rejected")
     }
 
-    let body = if body_start < body_end {
-        match decode_utf8_bytes_slice(raw_bytes, body_start, body_end) {
+    let body = if seen_te {
+        match decode_chunked_body(raw_bytes, body_start) {
             .Ok(s) => s,
             .Err(e) => { return .Err(e) }
         }
+    } else if seen_cl {
+        let cl_str = match headers.get("content-length") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let cl = match parse_positive_int(cl_str) {
+            .Ok(v) => v,
+            .Err(_) => { return .Err("invalid response Content-Length header") }
+        }
+        if cl < 0 || body_start > total_bytes || cl > total_bytes - body_start {
+            return .Err("truncated HTTP response body")
+        }
+        let body_end = body_start + cl
+        if body_end != total_bytes {
+            return .Err("unexpected trailing bytes after HTTP response body")
+        }
+        if body_start < body_end {
+            match decode_utf8_bytes_slice(raw_bytes, body_start, body_end) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+        } else {
+            ""
+        }
     } else {
-        ""
+        if body_start < total_bytes {
+            match decode_utf8_bytes_slice(raw_bytes, body_start, total_bytes) {
+                .Ok(s) => s,
+                .Err(e) => { return .Err(e) }
+            }
+        } else {
+            ""
+        }
     }
 
     let final_reason = if reason.is_empty() { status_reason(status) } else { reason }
@@ -1155,6 +1470,138 @@ pub fn loopback_exchange(router: Router, host: str, port: i64, req: HttpRequest)
     Net.tcp_close(cfd)
     Net.tcp_close(lfd)
     parse_response(wire_resp)
+}
+
+// ============================================================================
+// Streaming HTTPS/1.1 Client over Swappable `Tls` Office
+// ============================================================================
+
+/// Sends an HTTP/1.1 request over the active `Tls` office (`PqTls`, `OpenSslTls`,
+/// `AwsLcTls`, or custom steward) using streaming `Tls.{connect, send, recv, close}`
+/// and parses the wire response with hardened `parse_response` (strict CRLF,
+/// chunked decoding, and CL/TE smuggling guards).
+pub fn https_request(
+    host: str,
+    port: i64,
+    method: str,
+    path: str,
+    headers: Vec<HttpHeader>,
+    body: str,
+) -> HttpResponse fails { HttpError, TlsError } needs { Tls } {
+    if host.is_empty() || has_http_host_forbidden(host) {
+        fail HttpError { message: "https_request: invalid host" }
+    }
+    if port <= 0 || port > 65535 {
+        fail HttpError { message: "https_request: port out of range 1..65535" }
+    }
+    let up_method = method.to_upper()
+    if !is_valid_method(up_method) {
+        fail HttpError { message: "https_request: unsupported HTTP method: " + method }
+    }
+    if !path.starts_with("/") || !is_valid_http_target(path) {
+        fail HttpError { message: "https_request: invalid request target" }
+    }
+
+    let host_for_hdr = if host.starts_with("[") {
+        let hlen = host.len().to_i64()
+        if !host.ends_with("]") || hlen <= 2 || !host.contains(":") {
+            fail HttpError { message: "https_request: malformed bracketed IPv6 host" }
+        }
+        let inner = host.slice(1, hlen - 1)
+        if inner.contains("[") || inner.contains("]") {
+            fail HttpError { message: "https_request: malformed bracketed IPv6 host" }
+        }
+        host.clone()
+    } else if host.contains("[") || host.contains("]") {
+        fail HttpError { message: "https_request: invalid bracket in host" }
+    } else if host.contains(":") {
+        "[" + host + "]"
+    } else {
+        host.clone()
+    }
+
+    let host_hdr = if port == 443 { host_for_hdr } else { host_for_hdr + ":" + port.to_str() }
+    let mut req = HttpRequest.new(up_method, path)
+        .with_header("Host", host_hdr)
+        .with_header("Connection", "close")
+        .with_header("User-Agent", "Stone-HTTP/0.2")
+        .with_header("Accept", "*/*")
+
+    let nh = headers.len().to_i64()
+    let mut hi = 0
+    while hi < nh invariant { hi >= 0 && hi <= nh } {
+        let lname = headers[hi].name.to_lower()
+        if lname == "host" || lname == "connection" || lname == "transfer-encoding" {
+            fail HttpError { message: "https_request: caller cannot override '" + headers[hi].name + "' header" }
+        }
+        req = req.with_header(headers[hi].name, headers[hi].value)
+        hi += 1
+    }
+    if !body.is_empty() {
+        req = req.with_body(body)
+    }
+
+    let wire_req = match try_encode_request(req) {
+        .Ok(w) => w,
+        .Err(e) => { fail HttpError { message: "https_request: " + e } }
+    }
+
+    let h = Tls.connect(host, port)
+    let mut raw_bytes = Bytes.new()
+    let mut tls_err = ""
+    let mut http_err = ""
+    let ok = try {
+        let req_bytes = Bytes.from_str(wire_req)
+        let req_len = req_bytes.len().to_i64()
+        let sent = Tls.send(h, req_bytes)
+        if sent != req_len {
+            http_err = "https_request: short TLS write"
+            false
+        } else {
+            let mut done = false
+            while !done {
+                let chunk = Tls.recv(h, 16384)
+                let clen = chunk.len().to_i64()
+                if clen == 0 {
+                    done = true
+                } else if raw_bytes.len().to_i64() + clen > 4194304 {
+                    http_err = "https_request: response exceeded 4 MiB limit"
+                    done = true
+                } else {
+                    raw_bytes.extend(chunk)
+                }
+            }
+            http_err.is_empty()
+        }
+    } catch {
+        TlsError { message } => {
+            tls_err = message
+            false
+        }
+    }
+    Tls.close(h)
+
+    if !tls_err.is_empty() {
+        fail TlsError { message: tls_err }
+    }
+    if !http_err.is_empty() || !ok {
+        fail HttpError { message: http_err }
+    }
+
+    let raw_str = match raw_bytes.to_utf8() {
+        .Ok(s) => s,
+        .Err(_) => { fail HttpError { message: "https_request: response is not valid UTF-8" } }
+    }
+    match parse_response(raw_str) {
+        .Ok(resp) => resp,
+        .Err(e) => { fail HttpError { message: e } }
+    }
+}
+
+/// Performs an HTTP/1.1 GET over the active `Tls` office (`https_request` wrapper).
+pub fn https_get(host: str, port: i64, path: str) -> HttpResponse fails { HttpError, TlsError } needs { Tls } {
+    let hdrs: Vec<HttpHeader> = Vec.new()
+    https_request(host, port, "GET", path, hdrs, "")
 }
 
 // ============================================================================
@@ -1382,4 +1829,251 @@ test "UTF-8 roundtrip, percent UTF-8/path separation, query encoding, and CRLF r
     let bad_resp = HttpResponse.ok("ok").with_header("X-Foo", "bar\r\nSet-Cookie: evil=1")
     assert try_encode_response(bad_resp.clone()).is_err()
     assert encode_response(bad_resp) == ""
+}
+
+test "HTTP/1.1 request smuggling hardening (CL.CL, TE.CL, CL.TE, bare LF, OWS before colon, overflow)" {
+    // 1. Duplicate Content-Length (both identical and conflicting) rejected
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello12345").is_err()
+    assert parse_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok").is_err()
+
+    // 2. Transfer-Encoding + Content-Length (CL.TE and TE.CL) rejected
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n").is_err()
+    assert parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n").is_err()
+
+    // 3. Obfuscated / unsupported / duplicate Transfer-Encoding rejected; valid chunked decoded cleanly
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").is_err()
+    let chunked_ok = match parse_request("POST /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n") {
+        .Ok(r) => r.body == "hello world",
+        .Err(_) => false,
+    }
+    assert chunked_ok
+    // Trailing smuggled bytes after 0\r\n\r\n rejected
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /admin HTTP/1.1\r\n\r\n").is_err()
+
+    // 4. Strict CRLF line endings (bare LF, bare CR, and CRLF+LF header smuggling rejected)
+    assert parse_request("GET / HTTP/1.1\nHost: a\n\n").is_err()
+    assert parse_request("GET / HTTP/1.1\r\nHost: a\r\n\nContent-Length: 5\r\n\r\nhello").is_err()
+    assert parse_request("GET / HTTP/1.1\r\nHost: a\rX-Evil: 1\r\n\r\n").is_err()
+    assert parse_response("HTTP/1.1 200 OK\nContent-Length: 2\n\nok").is_err()
+
+    // 5. Whitespace before ':' and obs-fold rejected (RFC 9112 §5.1)
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nhello").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding\t: chunked\r\n\r\n0\r\n\r\n").is_err()
+    assert parse_request("GET / HTTP/1.1\r\nHost: a\r\n X-Fold: bad\r\n\r\n").is_err()
+
+    // 6. Content-Length & status code overflow / negative / non-digit rejected
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775808\r\n\r\nhi").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n\r\nhi").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -5\r\n\r\nhi").is_err()
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775807\r\n\r\nhi").is_err()
+    assert parse_positive_int("9223372036854775808").is_err()
+    assert parse_positive_int("9223372036854775807") == .Ok(9223372036854775807)
+    assert parse_response("HTTP/1.1 99999999999999999999 OK\r\n\r\n").is_err()
+}
+
+steward MockHttpTls for Tls {
+    fn connect(host: str, port: i64) -> i64 fails { TlsError } {
+        if host == "fail.tls.local" {
+            fail TlsError { message: "MockHttpTls: simulated TLS handshake failure" }
+        }
+        let mode = if host == "chunked.local" { 1 } else if host == "smuggle.local" { 2 } else { 0 }
+        entrust { Unsafe } {
+            let step_slot = Ptr.global_slot("mock_http_tls_step", 8)
+            Ptr.atomic_store_i64(step_slot, 0)
+            let mode_slot = Ptr.global_slot("mock_http_tls_mode", 8)
+            Ptr.atomic_store_i64(mode_slot, mode)
+        }
+        1
+    }
+
+    fn send(hdl: i64, data: Bytes) -> i64 fails { TlsError } {
+        let req_str = data.to_utf8().unwrap_or("")
+        if !req_str.contains("\r\n\r\n") {
+            fail TlsError { message: "MockHttpTls: malformed HTTP request wire" }
+        }
+        data.len().to_i64()
+    }
+
+    fn recv(hdl: i64, max_bytes: i64) -> Bytes fails { TlsError } {
+        let step = entrust { Unsafe } {
+            let step_slot = Ptr.global_slot("mock_http_tls_step", 8)
+            Ptr.atomic_add_i64(step_slot, 1)
+        }
+        let mode = entrust { Unsafe } {
+            let mode_slot = Ptr.global_slot("mock_http_tls_mode", 8)
+            Ptr.atomic_load_i64(mode_slot)
+        }
+        if mode == 1 {
+            if step == 0 {
+                return Bytes.from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n")
+            }
+            if step == 1 {
+                return Bytes.from_str("6\r\n World\r\n0\r\n\r\n")
+            }
+            return Bytes.new()
+        }
+        if mode == 2 {
+            if step == 0 {
+                return Bytes.from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+            }
+            return Bytes.new()
+        }
+        if step == 0 {
+            return Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Mock: yes\r\nContent-Length: 7\r\n\r\nstone!!")
+        }
+        Bytes.new()
+    }
+
+    fn close(hdl: i64) {
+        entrust { Unsafe } {
+            let close_slot = Ptr.global_slot("mock_http_tls_closes", 8)
+            let _ = Ptr.atomic_add_i64(close_slot, 1)
+        }
+    }
+}
+
+test "streaming https_get & https_request over swappable Tls office (chunked, smuggling guard, close cleanup)" {
+    let close_slot = entrust { Unsafe } {
+        let s = Ptr.global_slot("mock_http_tls_closes", 8)
+        Ptr.atomic_store_i64(s, 0)
+        s
+    }
+
+    entrust { MockHttpTls, Unsafe } {
+        // 1. Standard Content-Length HTTPS GET
+        let r1 = https_get("ok.local", 443, "/hello")
+        assert r1.status == 200
+        assert r1.body == "stone!!"
+        assert r1.header("x-mock") == .Some("yes")
+        assert Ptr.atomic_load_i64(close_slot) == 1
+
+        // 2. Multi-chunk streaming Transfer-Encoding: chunked HTTPS POST
+        let mut hdrs: Vec<HttpHeader> = Vec.new()
+        hdrs.push(HttpHeader { name: "X-Trace", value: "t-1" })
+        let r2 = https_request("chunked.local", 8443, "POST", "/stream", hdrs, "body")
+        assert r2.status == 200
+        assert r2.body == "Hello World"
+        assert Ptr.atomic_load_i64(close_slot) == 2
+
+        // 3. Smuggled CL+TE response rejected cleanly with HttpError (and TLS closed!)
+        let smuggle_rejected = try {
+            let _ = https_get("smuggle.local", 443, "/")
+            false
+        } catch {
+            HttpError { message } => message.contains("conflicting"),
+            TlsError { .. } => false,
+        }
+        assert smuggle_rejected
+        assert Ptr.atomic_load_i64(close_slot) == 3
+
+        // 4. TLS handshake failure propagates as TlsError
+        let tls_failed = try {
+            let _ = https_get("fail.tls.local", 443, "/")
+            false
+        } catch {
+            TlsError { message } => message.contains("MockHttpTls"),
+            HttpError { .. } => false,
+        }
+        assert tls_failed
+
+        // 5. CRLF injection in host rejected before TLS connect
+        let crlf_rejected = try {
+            let _ = https_get("evil.com\r\nX-Bad: 1", 443, "/")
+            false
+        } catch {
+            HttpError { .. } => true,
+            TlsError { .. } => false,
+        }
+        assert crlf_rejected
+
+        // 6. Space in host rejected & caller override of Host/Connection/Transfer-Encoding forbidden
+        let space_host_rejected = try {
+            let _ = https_get("evil.com bad", 443, "/")
+            false
+        } catch {
+            HttpError { .. } => true,
+            TlsError { .. } => false,
+        }
+        assert space_host_rejected
+
+        let override_host = try {
+            let mut oh: Vec<HttpHeader> = Vec.new()
+            oh.push(HttpHeader { name: "Host", value: "spoof.evil" })
+            let _ = https_request("ok.local", 443, "GET", "/", oh, "")
+            false
+        } catch {
+            HttpError { .. } => true,
+            TlsError { .. } => false,
+        }
+        assert override_host
+
+        let override_te = try {
+            let mut oh: Vec<HttpHeader> = Vec.new()
+            oh.push(HttpHeader { name: "Transfer-Encoding", value: "chunked" })
+            let _ = https_request("ok.local", 443, "POST", "/", oh, "hi")
+            false
+        } catch {
+            HttpError { .. } => true,
+            TlsError { .. } => false,
+        }
+        assert override_te
+    }
+}
+
+test "HTTP/1.1 encoder & parser hardening: case-insensitive CL/TE, C0 controls, trailing bytes, version & Host" {
+    // 1. Encoder rejects CL+TE conflict & strips mixed-case Content-Length/Connection
+    let te_with_body = HttpRequest.new("POST", "/").with_header("Transfer-Encoding", "chunked").with_body("hello")
+    assert try_encode_request(te_with_body).is_err()
+
+    let te_and_cl = HttpRequest.new("GET", "/").with_header("Transfer-Encoding", "chunked").with_header("Content-Length", "0")
+    assert try_encode_request(te_and_cl).is_err()
+
+    let mut raw_hdrs: Map<str, str> = Map.new()
+    let _ = raw_hdrs.insert("Host", "api.example.com")
+    let _ = raw_hdrs.insert("Content-Length", "999")
+    let cap_req = HttpRequest {
+        method: "POST",
+        target: "/v1",
+        path: "/v1",
+        query: Map.new(),
+        params: Map.new(),
+        version: "HTTP/1.1",
+        headers: raw_hdrs,
+        body: "hi",
+    }
+    let cap_wire = try_encode_request(cap_req).unwrap()
+    assert cap_wire.contains("host: api.example.com\r\n")
+    assert !cap_wire.contains("host: localhost\r\n")
+    assert cap_wire.contains("content-length: 2\r\n")
+    assert !cap_wire.contains("999")
+    assert parse_request(cap_wire).is_ok()
+
+    let resp_te = HttpResponse.ok("hi").with_header("Transfer-Encoding", "chunked")
+    assert try_encode_response(resp_te).is_err()
+
+    // 2. Encoder rejects C0 controls (\x07, \x0b) in target, reason, and header values
+    assert try_encode_request(HttpRequest.new("GET", "/a\x07b")).is_err()
+    assert try_encode_request(HttpRequest.new("GET", "/a\x0bb")).is_err()
+    assert try_encode_request(HttpRequest.new("GET", "/").with_header("X-Test", "a\x07b")).is_err()
+    assert try_encode_request(HttpRequest.new("GET", "/").with_header("X-Test", "a\x0bb")).is_err()
+    let mut bad_reason = HttpResponse.ok("ok")
+    bad_reason.reason = "OK\x07"
+    assert try_encode_response(bad_reason).is_err()
+    assert try_encode_response(HttpResponse.ok("ok").with_header("X-Test", "v\x0b")).is_err()
+
+    // 3. Trailing smuggled bytes past Content-Length rejected in BOTH parse_request and parse_response
+    assert parse_request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiGET /admin HTTP/1.1\r\nHost: a\r\n\r\n").is_err()
+    assert parse_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA").is_err()
+
+    // 4. Exact HTTP/1.0 or HTTP/1.1 version enforcement & HTTP/1.1 exactly-one Host header
+    assert parse_request("GET / HTTP/1.9\r\nHost: a\r\n\r\n").is_err()
+    assert parse_request("GET / HTTP/1.foo\r\nHost: a\r\n\r\n").is_err()
+    assert parse_request("GET / HTTP/1.1\r\n\r\n").is_err()
+    assert parse_request("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err()
+    assert parse_request("GET / HTTP/1.0\r\n\r\n").is_ok()
+    assert parse_response("HTTP/1.9 200 OK\r\n\r\n").is_err()
 }

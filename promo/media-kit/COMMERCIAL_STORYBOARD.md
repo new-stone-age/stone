@@ -90,7 +90,7 @@ Palette follows [BRAND_GUIDELINES.md](BRAND_GUIDELINES.md): Obsidian Slate (`#0B
 - **Visual:** Clean fade to the faceted limestone keystone mark (`assets/icon.svg` / `promo/stone_launch_hero.png`) centered over Obsidian Slate (`#0B0E1D`). Gold blueprint hairlines settle around the mark as the repository URL and zero-Rust bootstrap command resolve below.
 - **On-Screen Text:**
   - Primary lockup: `STONE 0.2.0 — Systems software built to last.`
-  - Repository URL: `github.com/ModularDevLabs/stone`
+  - Repository URL: `github.com/new-stone-age/stone`
   - Bootstrap command: `sh bootstrap/build-standalone.sh`
   - Footer: `MIT License · Zero Rust · ModularDevLabs`
 - **Motion:** Subtle horizontal light sweep across the keystone facets (`0:38.0–0:40.0`), then hold steady for five seconds so viewers can read the URL and command without pausing.

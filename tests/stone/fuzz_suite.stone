@@ -1,0 +1,1488 @@
+/// Pure-Stone Continuous Coverage & Mutation Fuzzing Harness (`tests/stone/fuzz_suite.stone`)
+///
+/// 100% pure Stone (`0` `.c`, `0` `.h`, `0` `.rs`), deterministic & reproducible under
+/// `--asan` (ASan + LSan `detect_leaks=1`) and `--ubsan`.
+///
+/// Environment knobs (optional):
+/// - `STONE_FUZZ_ITERS` — iterations per target (default: `200`, CI deep mode: `1500+`)
+/// - `STONE_FUZZ_SEED`  — 64-bit decimal or `0x...` hex seed (default: `0x5704E02020261230`)
+///
+/// Covers 16 security-critical runtime & `pkg/` parser/decoder suites:
+///   1. Runtime `Json.parse` / `Json.encode` & strict RFC 3629 `str.from_utf8`
+///   2. Runtime `Zstd.decompress_hex` (RFC 8878 + STZ2 frames & malformed hex)
+///   3. `pkg/http` (`parse_request`, `parse_response`, `parse_query`, `percent_decode`)
+///   4. `pkg/tls` (`decode_client_hello`, `decode_server_hello`, `decode_record_at`, key-share extensions)
+///   5. `pkg/pg` (`decode_startup_at`, `decode_frontend_at`, `decode_backend_at`, `decode_backend_stream`)
+///   6. `pkg/redis` (`decode_resp`, `decode_resp_stream`)
+///   7. `pkg/jwt` (`jwt_verify_hs256_at`, `base64url_decode`)
+///   8. `pkg/tar` (`TarArchive.parse` with checksum-aware mutator, `parse_octal_field`, path/link validators)
+///   9. `pkg/git` (`parse_git_object`, `parse_tree`, `parse_commit`, tree-name & ref-path validators)
+///  10. `pkg/toml` (`parse_toml`)
+///  11. `pkg/yaml` (`parse_yaml`)
+///  12. `pkg/md` (`MdDocument.parse`, `to_html`, `to_plaintext`, `sanitize_url`)
+///  13. `pkg/xml` (`parse_xml`)
+///  14. `pkg/quic` (`decode_long_header`, `decode_short_header`, `decode_frame_at`)
+///  15. `pkg/cbor` & `pkg/msgpack` (`decode_cbor`, `decode_msgpack`)
+///  16. `pkg/grpc` & `pkg/compress` (`decode_grpc_frame_at`, `decode_grpc_stream`, `decode_rpc_request`,
+///      `decode_rpc_response`, `zlib_stored_decompress`, `zlib_lzss_decompress`, `lzss_decompress`, `rle_decompress`)
+
+use http.{parse_request, parse_response, parse_query, percent_decode, percent_decode_path, match_route_pattern}
+use tls.{
+    TLS_VERSION_1_2, TLS_VERSION_1_3, TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384,
+    CT_HANDSHAKE, GROUP_X25519, X25519_MLKEM768, ClientHello, ServerHello, TlsRecord, KeyShareEntry,
+    encode_record, decode_record_at, encode_client_hello, decode_client_hello,
+    encode_server_hello, decode_server_hello, decode_server_hello_key_share,
+    encode_client_key_share_ext, decode_client_key_share_ext,
+    encode_server_key_share_ext, decode_server_key_share_ext
+}
+use pg.{
+    TX_IDLE, OID_INT4, OID_TEXT, ParseMessage, BindParam, BindMessage, FieldDesc,
+    DataColumn, ErrorField, encode_startup, pg_encode_query, encode_parse, encode_bind,
+    encode_execute, encode_sync, encode_terminate, encode_auth_ok, encode_row_description,
+    encode_data_row, encode_command_complete, encode_ready_for_query, encode_error_response,
+    decode_startup_at, decode_frontend_at, decode_backend_at, decode_backend_stream
+}
+use redis.{decode_resp, decode_resp_stream, cmd_ping, cmd_set, cmd_hset}
+use jwt.{base64url_encode, base64url_decode, jwt_sign_raw_hs256, jwt_verify_hs256_at}
+use tar.{
+    TarWriter, TarArchive, tar_header_checksum, format_octal, parse_octal_field,
+    validate_tar_path, validate_tar_link_target
+}
+use git.{
+    TreeEntry, GitCommit, frame_git_object, parse_git_object, encode_tree, parse_tree,
+    encode_commit, parse_commit, validate_tree_entry_name, validate_ref_path
+}
+use toml.{parse_toml, emit_toml}
+use yaml.{parse_yaml, emit_yaml}
+use md.{MdDocument, to_html, to_plaintext, sanitize_url}
+use xml.{parse_xml}
+use quic.{
+    QUIC_VERSION_1, LONG_INITIAL, LONG_RETRY, QuicLongHeader, QuicFrame,
+    CryptoFrame, StreamFrame, ConnectionCloseFrame, encode_long_header, decode_long_header,
+    decode_short_header, encode_frame, decode_frame_at
+}
+use cbor.{CborDoc, encode_cbor, decode_cbor}
+use msgpack.{MpDoc, encode_msgpack, decode_msgpack}
+use grpc.{
+    GrpcRequest, GrpcResponse, encode_rpc_request, decode_rpc_request,
+    encode_rpc_response, decode_rpc_response, decode_grpc_frame_at, decode_grpc_stream
+}
+use compress.{
+    zlib_stored_compress, zlib_stored_decompress, zlib_lzss_compress, zlib_lzss_decompress,
+    lzss_decompress, rle_decompress
+}
+
+const DEFAULT_FUZZ_ITERS: i64 = 200
+const DEFAULT_FUZZ_SEED: u64 = 0x5704E02020261230u64
+
+// ============================================================================
+// Deterministic Seeded PRNG: SplitMix64 Seeder + Xoshiro256** Engine
+// ============================================================================
+
+@sanctuary
+fn fuzz_rotl64(x: u64, k: u64) -> u64 {
+    (x << k) | (x >> (64u64 - k))
+}
+
+@sanctuary
+fn splitmix64_mix(z0: u64) -> u64 {
+    let mut z = z0
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+@derive(Clone)
+struct FuzzRng {
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    s3: u64,
+}
+
+impl FuzzRng {
+    @sanctuary
+    fn from_seed(seed: u64) -> FuzzRng {
+        let mut sm = seed
+        sm = sm + 0x9E3779B97F4A7C15u64
+        let a0 = splitmix64_mix(sm)
+        sm = sm + 0x9E3779B97F4A7C15u64
+        let a1 = splitmix64_mix(sm)
+        sm = sm + 0x9E3779B97F4A7C15u64
+        let a2 = splitmix64_mix(sm)
+        sm = sm + 0x9E3779B97F4A7C15u64
+        let a3 = splitmix64_mix(sm)
+        let f0 = if a0 == 0u64 && a1 == 0u64 && a2 == 0u64 && a3 == 0u64 { 1u64 } else { a0 }
+        FuzzRng { s0: f0, s1: a1, s2: a2, s3: a3 }
+    }
+
+    @sanctuary
+    fn next_u64(mut self) -> u64 {
+        let res = fuzz_rotl64(self.s1 * 5u64, 7u64) * 9u64
+        let t = self.s1 << 17u64
+        self.s2 = self.s2 ^ self.s0
+        self.s3 = self.s3 ^ self.s1
+        self.s1 = self.s1 ^ self.s2
+        self.s0 = self.s0 ^ self.s3
+        self.s2 = self.s2 ^ t
+        self.s3 = fuzz_rotl64(self.s3, 45u64)
+        res
+    }
+
+    @sanctuary
+    fn next_range(mut self, bound: i64) -> i64 {
+        if bound <= 1 { return 0 }
+        let u = self.next_u64() % (bound as u64)
+        u as i64
+    }
+
+    @sanctuary
+    fn next_u8(mut self) -> u8 {
+        ((self.next_u64() & 255u64) as i64).to_u8()
+    }
+}
+
+// ============================================================================
+// Environment Configuration Helpers
+// ============================================================================
+
+@sanctuary
+fn parse_u64_env(raw: str, fallback: u64) -> u64 {
+    let b = Bytes.from_str(raw)
+    let n = b.len().to_i64()
+    if n == 0 { return fallback }
+    let mut i: i64 = 0
+    while i < n && (b[i].to_i64() == 32 || b[i].to_i64() == 9) { i += 1 }
+    if i >= n { return fallback }
+    let mut is_hex = false
+    if i + 2 <= n && b[i].to_i64() == 48 && (b[i + 1].to_i64() == 120 || b[i + 1].to_i64() == 88) {
+        is_hex = true
+        i += 2
+    }
+    if i >= n { return fallback }
+    let mut acc: u64 = 0u64
+    let mut digits: i64 = 0
+    while i < n {
+        let c = b[i].to_i64() & 255
+        if c == 95 { i += 1; continue }
+        if is_hex {
+            let d = if c >= 48 && c <= 57 { c - 48 }
+                else if c >= 97 && c <= 102 { c - 87 }
+                else if c >= 65 && c <= 70 { c - 55 }
+                else { break }
+            acc = (acc << 4u64) | (d as u64)
+            digits += 1
+        } else {
+            if c < 48 || c > 57 { break }
+            acc = acc * 10u64 + ((c - 48) as u64)
+            digits += 1
+        }
+        i += 1
+    }
+    if digits == 0 { fallback } else { acc }
+}
+
+fn fuzz_config_iters() -> i64 {
+    let mut out = DEFAULT_FUZZ_ITERS
+    entrust { LiveEnv } {
+        let raw = Env.var("STONE_FUZZ_ITERS").unwrap_or("")
+        if !raw.is_empty() {
+            let parsed = parse_u64_env(raw, DEFAULT_FUZZ_ITERS as u64)
+            let as_i = parsed as i64
+            if as_i >= 1 && as_i <= 1000000 {
+                out = as_i
+            }
+        }
+    }
+    out
+}
+
+fn fuzz_config_seed() -> u64 {
+    let mut out = DEFAULT_FUZZ_SEED
+    entrust { LiveEnv } {
+        let raw = Env.var("STONE_FUZZ_SEED").unwrap_or("")
+        if !raw.is_empty() {
+            out = parse_u64_env(raw, DEFAULT_FUZZ_SEED)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Stone Structure-Aware + Byte-Level Mutation Engine
+// ============================================================================
+
+@sanctuary
+fn interesting_byte(idx: i64) -> u8 {
+    let k = idx % 23
+    if k == 0 { return 0x00u8 }
+    if k == 1 { return 0x01u8 }
+    if k == 2 { return 0x0Au8 }
+    if k == 3 { return 0x0Du8 }
+    if k == 4 { return 0x20u8 }
+    if k == 5 { return 0x22u8 }
+    if k == 6 { return 0x27u8 }
+    if k == 7 { return 0x28u8 }
+    if k == 8 { return 0x29u8 }
+    if k == 9 { return 0x2Fu8 }
+    if k == 10 { return 0x3Au8 }
+    if k == 11 { return 0x5Bu8 }
+    if k == 12 { return 0x5Cu8 }
+    if k == 13 { return 0x5Du8 }
+    if k == 14 { return 0x7Bu8 }
+    if k == 15 { return 0x7Du8 }
+    if k == 16 { return 0x7Fu8 }
+    if k == 17 { return 0x80u8 }
+    if k == 18 { return 0xC0u8 }
+    if k == 19 { return 0xE0u8 }
+    if k == 20 { return 0xF0u8 }
+    if k == 21 { return 0xFEu8 }
+    0xFFu8
+}
+
+@sanctuary
+fn repeat_bytes(pat: str, count: i64) -> Bytes {
+    let p = Bytes.from_str(pat)
+    let mut out = Bytes.new()
+    let mut i: i64 = 0
+    while i < count {
+        out.extend(p.clone())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn interesting_token(idx: i64) -> Bytes {
+    let k = idx % 20
+    if k == 0 { return Bytes.from_str("99999999999999999999") }
+    if k == 1 { return Bytes.from_str("-9223372036854775808") }
+    if k == 2 { return Bytes.from_str("18446744073709551615") }
+    if k == 3 { return Bytes.from_str("18446744073709551616") }
+    if k == 4 { return repeat_bytes("(", 72) }
+    if k == 5 { return repeat_bytes("[", 72) }
+    if k == 6 { return repeat_bytes("{", 72) }
+    if k == 7 { return repeat_bytes(">", 72) }
+    if k == 8 { return repeat_bytes("*1\r\n", 48) }
+    if k == 9 { return repeat_bytes("<a>", 48) }
+    if k == 10 { return repeat_bytes("  - ", 40) }
+    if k == 11 { return Bytes.from_str("../../../../etc/passwd") }
+    if k == 12 { return Bytes.from_str("javascript:alert(1)") }
+    if k == 13 { return Bytes.from_str("\\uD800\\uDC00\\uD83D") }
+    if k == 14 { return Bytes.from_str("\r\nContent-Length: 99999999999\r\n\r\n") }
+    if k == 15 { return Bytes.from_str("Transfer-Encoding: chunked\r\n\r\nffff\r\n") }
+    if k == 16 { return Bytes.from_str("{\"alg\":\"none\",\"typ\":\"JWT\"}") }
+    if k == 17 { return Bytes.from_str("<!DOCTYPE x [<!ENTITY a \"bb\">]>") }
+    if k == 18 { return Bytes.from_str("%00%2e%2e%2f%ff%fe") }
+    let mut raw = Bytes.new()
+    raw.push(0x00u8)
+    raw.push(0x80u8)
+    raw.push(0xC0u8)
+    raw.push(0xE0u8)
+    raw.push(0xF0u8)
+    raw.push(0xFEu8)
+    raw.push(0xFFu8)
+    raw
+}
+
+@sanctuary
+fn bytes_slice_copy(src: Bytes, lo: i64, hi: i64) -> Bytes {
+    let n = src.len().to_i64()
+    let a = if lo < 0 { 0 } else if lo > n { n } else { lo }
+    let b = if hi < a { a } else if hi > n { n } else { hi }
+    let mut out = Bytes.new()
+    let mut i = a
+    while i < b {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn mutate_bytes_once(mut rng: FuzzRng, cur: Bytes, corpus: Vec<Bytes>, max_len: i64) -> Bytes {
+    let mut b = cur.clone()
+    let n = b.len().to_i64()
+    let op = rng.next_range(10)
+
+    if op == 0 && n > 0 {
+        let pos = rng.next_range(n)
+        let bit = rng.next_range(8)
+        let mask = 1 << bit
+        let nv = (b[pos].to_i64() ^ mask) & 255
+        b[pos] = nv.to_u8()
+        return b
+    }
+    if op == 1 && n > 0 {
+        let pos = rng.next_range(n)
+        let span = 1 + rng.next_range(8)
+        let mut k: i64 = 0
+        while k < span && pos + k < n {
+            let xv = (b[pos + k].to_i64() ^ (rng.next_u8().to_i64() | 1)) & 255
+            b[pos + k] = xv.to_u8()
+            k += 1
+        }
+        return b
+    }
+    if op == 2 && n > 0 {
+        let pos = rng.next_range(n)
+        b[pos] = interesting_byte(rng.next_range(23))
+        return b
+    }
+    if op == 3 && n >= 2 {
+        let pos = rng.next_range(n - 1)
+        let pick = rng.next_range(6)
+        let b0: u8 = if pick == 0 { 0x00u8 } else if pick == 1 { 0xFFu8 } else if pick == 2 { 0x7Fu8 } else if pick == 3 { 0x80u8 } else if pick == 4 { 0x00u8 } else { 0x01u8 }
+        let b1: u8 = if pick == 0 { 0x00u8 } else if pick == 1 { 0xFFu8 } else if pick == 2 { 0xFFu8 } else if pick == 3 { 0x00u8 } else if pick == 4 { 0x01u8 } else { 0x00u8 }
+        b[pos] = b0
+        b[pos + 1] = b1
+        if pos + 3 < n && rng.next_range(2) == 0 {
+            b[pos + 2] = b1
+            b[pos + 3] = b0
+        }
+        return b
+    }
+    if op == 4 && n < max_len {
+        let pos = rng.next_range(n + 1)
+        let add_n = 1 + rng.next_range(12)
+        let room = max_len - n
+        let take = if add_n > room { room } else { add_n }
+        let mut out = bytes_slice_copy(b.clone(), 0, pos)
+        let mut k: i64 = 0
+        while k < take {
+            let v = if rng.next_range(2) == 0 {
+                interesting_byte(rng.next_range(23))
+            } else {
+                rng.next_u8()
+            }
+            out.push(v)
+            k += 1
+        }
+        out.extend(bytes_slice_copy(b, pos, n))
+        return out
+    }
+    if op == 5 && n > 0 {
+        let lo = rng.next_range(n)
+        let del_max = n - lo
+        let del_n = 1 + rng.next_range(if del_max > 32 { 32 } else { del_max })
+        let mut out = bytes_slice_copy(b.clone(), 0, lo)
+        out.extend(bytes_slice_copy(b, lo + del_n, n))
+        return out
+    }
+    if op == 6 && n > 0 {
+        let new_len = rng.next_range(n)
+        return bytes_slice_copy(b, 0, new_len)
+    }
+    if op == 7 && n > 0 && n < max_len {
+        let lo = rng.next_range(n)
+        let avail = n - lo
+        let chunk_len = 1 + rng.next_range(if avail > 64 { 64 } else { avail })
+        let room = max_len - n
+        let take = if chunk_len > room { room } else { chunk_len }
+        let chunk = bytes_slice_copy(b.clone(), lo, lo + take)
+        let dst = rng.next_range(n + 1)
+        let mut out = bytes_slice_copy(b.clone(), 0, dst)
+        out.extend(chunk)
+        out.extend(bytes_slice_copy(b, dst, n))
+        return out
+    }
+    if op == 8 && !corpus.is_empty() {
+        let other = corpus[rng.next_range(corpus.len().to_i64())].clone()
+        let on = other.len().to_i64()
+        let cut1 = if n > 0 { rng.next_range(n + 1) } else { 0 }
+        let cut2 = if on > 0 { rng.next_range(on) } else { 0 }
+        let mut out = bytes_slice_copy(b, 0, cut1)
+        let room = max_len - out.len().to_i64()
+        if room > 0 && cut2 < on {
+            let take_end = if on - cut2 > room { cut2 + room } else { on }
+            out.extend(bytes_slice_copy(other, cut2, take_end))
+        }
+        return out
+    }
+    let tok = interesting_token(rng.next_range(20))
+    let pos = if n > 0 { rng.next_range(n + 1) } else { 0 }
+    let mut out = bytes_slice_copy(b.clone(), 0, pos)
+    let room = max_len - out.len().to_i64()
+    if room > 0 {
+        let tlen = tok.len().to_i64()
+        let ttake = if tlen > room { room } else { tlen }
+        out.extend(bytes_slice_copy(tok, 0, ttake))
+    }
+    let rem_room = max_len - out.len().to_i64()
+    if rem_room > 0 && pos < n {
+        let end_p = if n - pos > rem_room { pos + rem_room } else { n }
+        out.extend(bytes_slice_copy(b, pos, end_p))
+    }
+    out
+}
+
+@sanctuary
+fn mutate_bytes(mut rng: FuzzRng, corpus: Vec<Bytes>, max_len: i64) -> Bytes {
+    let mut cur = if corpus.is_empty() {
+        Bytes.new()
+    } else {
+        corpus[rng.next_range(corpus.len().to_i64())].clone()
+    }
+    let steps = 1 + rng.next_range(4)
+    let mut s: i64 = 0
+    while s < steps {
+        cur = mutate_bytes_once(mut rng, cur, corpus.clone(), max_len)
+        s += 1
+    }
+    cur
+}
+
+@sanctuary
+fn bytes_to_fuzz_str(b: Bytes) -> str {
+    match b.to_utf8() {
+        .Ok(s) => s,
+        .Err(_) => {
+            let n = b.len().to_i64()
+            let mut clean = Bytes.new()
+            let mut i: i64 = 0
+            while i < n {
+                let v = b[i].to_i64() & 255
+                if v < 128 {
+                    clean.push(v.to_u8())
+                } else {
+                    let sel = v % 5
+                    if sel == 0 {
+                        clean.push(0xC3u8)
+                        clean.push(0xA9u8)
+                    } else if sel == 1 {
+                        clean.push(0xE2u8)
+                        clean.push(0x82u8)
+                        clean.push(0xACu8)
+                    } else if sel == 2 {
+                        clean.push(0xF0u8)
+                        clean.push(0x9Fu8)
+                        clean.push(0xAAu8)
+                        clean.push(0xA8u8)
+                    } else if sel == 3 {
+                        clean.push(0xEFu8)
+                        clean.push(0xBBu8)
+                        clean.push(0xBFu8)
+                    } else {
+                        clean.push(interesting_byte(v % 17))
+                    }
+                }
+                i += 1
+            }
+            clean.to_utf8().unwrap_or("")
+        }
+    }
+}
+
+@sanctuary
+fn bytes_to_hex_lower(b: Bytes) -> str {
+    let n = b.len().to_i64()
+    let mut out = Bytes.new()
+    let mut i: i64 = 0
+    while i < n {
+        let v = b[i].to_i64() & 255
+        let hi = (v >> 4) & 15
+        let lo = v & 15
+        out.push((if hi < 10 { 48 + hi } else { 87 + hi }).to_u8())
+        out.push((if lo < 10 { 48 + lo } else { 87 + lo }).to_u8())
+        i += 1
+    }
+    out.to_utf8().unwrap_or("")
+}
+
+@sanctuary
+fn hex_to_bytes_lossy(hex: str) -> Bytes {
+    let raw = Bytes.from_str(hex)
+    let n = raw.len().to_i64() / 2
+    let mut out = Bytes.new()
+    let mut i: i64 = 0
+    while i < n {
+        let c0 = raw[i * 2].to_i64() & 255
+        let c1 = raw[i * 2 + 1].to_i64() & 255
+        let hi = if c0 >= 48 && c0 <= 57 { c0 - 48 } else if c0 >= 97 && c0 <= 102 { c0 - 87 } else if c0 >= 65 && c0 <= 70 { c0 - 55 } else { 0 }
+        let lo = if c1 >= 48 && c1 <= 57 { c1 - 48 } else if c1 >= 97 && c1 <= 102 { c1 - 87 } else if c1 >= 65 && c1 <= 70 { c1 - 55 } else { 0 }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 1
+    }
+    out
+}
+
+@sanctuary
+fn recompute_tar_header_checksum(mut buf: Bytes) -> Bytes {
+    if buf.len().to_i64() < 512 { return buf }
+    let csum = tar_header_checksum(buf.clone(), 0)
+    let oct = format_octal(csum, 6)
+    let mut i: i64 = 0
+    while i < 6 && i < oct.len().to_i64() {
+        buf[148 + i] = oct[i]
+        i += 1
+    }
+    buf[154] = 0u8
+    buf[155] = 32u8
+    buf
+}
+
+// ============================================================================
+// Target 01: Deterministic PRNG & Mutator Self-Tests
+// ============================================================================
+
+test "fuzz[01]: deterministic SplitMix64 + Xoshiro256** PRNG & mutator invariants" {
+    let seed = fuzz_config_seed()
+    let mut r1 = FuzzRng.from_seed(seed)
+    let mut r2 = FuzzRng.from_seed(seed)
+    let mut i: i64 = 0
+    let mut prev: u64 = 0u64
+    let mut distinct: i64 = 0
+    while i < 64 {
+        let a = r1.next_u64()
+        let b = r2.next_u64()
+        assert a == b
+        if a != prev { distinct += 1 }
+        prev = a
+        i += 1
+    }
+    assert distinct >= 60
+
+    let mut r3 = FuzzRng.from_seed(seed ^ 1u64)
+    let mut r4 = FuzzRng.from_seed(seed)
+    assert r3.next_u64() != r4.next_u64()
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(Bytes.from_str("{\"a\":1,\"b\":[true,null]}"))
+    corpus.push(Bytes.from_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n"))
+    let mut changed: i64 = 0
+    let mut m: i64 = 0
+    while m < 64 {
+        let out = mutate_bytes(mut r1, corpus.clone(), 256)
+        assert out.len().to_i64() <= 256
+        if out != corpus[0] && out != corpus[1] { changed += 1 }
+        m += 1
+    }
+    assert changed >= 50
+    assert parse_u64_env("0x5704E02020261230", 0u64) == DEFAULT_FUZZ_SEED
+    assert parse_u64_env("1500", 0u64) == 1500u64
+}
+
+// ============================================================================
+// Target 02: Runtime Json.parse / Json.encode & Strict UTF-8
+// ============================================================================
+
+test "fuzz[02]: runtime Json.parse / Json.encode & strict UTF-8 decoder" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA002u64)
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(Bytes.from_str("{\"k\":[1,-9223372036854775808,18446744073709551615,3.14e-5,true,false,null,\"\\uD83D\\uDE00\"]}"))
+    corpus.push(Bytes.from_str("[[[[1,2,3],{\"a\":\"b\\n\\t\\\"\\\\\"}]]]"))
+    corpus.push(Bytes.from_str("0"))
+    corpus.push(Bytes.from_str("\"hello stone 🪨 αβγ\""))
+
+    let mut fixed: Vec<str> = Vec.new()
+    fixed.push("")
+    fixed.push(" ")
+    fixed.push("{")
+    fixed.push("}")
+    fixed.push("[1,2,]")
+    fixed.push("{\"a\":1,\"a\":2}trailing")
+    fixed.push("999999999999999999999999999999")
+    fixed.push("-9223372036854775808")
+    fixed.push("18446744073709551615")
+    fixed.push("\"\\uD800\"")
+    fixed.push("\"\\uD83D\\u0041\"")
+    fixed.push("\"\\uD83D\\uDE00\"")
+    fixed.push(bytes_to_fuzz_str(repeat_bytes("[", 600)) + "1" + bytes_to_fuzz_str(repeat_bytes("]", 600)))
+    fixed.push(bytes_to_fuzz_str(repeat_bytes("{\"a\":", 600)) + "0" + bytes_to_fuzz_str(repeat_bytes("}", 600)))
+
+    let mut ok_cnt: i64 = 0
+    let mut err_cnt: i64 = 0
+    let mut fi: i64 = 0
+    while fi < fixed.len().to_i64() {
+        let s = fixed[fi]
+        let parsed_ok = try {
+            let v = Json.parse(s)
+            let _ = Json.encode(v)
+            true
+        } catch {
+            JsonError => false,
+            _ => false,
+        }
+        if parsed_ok { ok_cnt += 1 } else { err_cnt += 1 }
+        fi += 1
+    }
+
+    let mut utf8_ok: i64 = 0
+    let mut utf8_err: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let raw = mutate_bytes(mut rng, corpus.clone(), 1024)
+        match str.from_utf8(raw.clone()) {
+            .Ok(_) => { utf8_ok += 1 },
+            .Err(_) => { utf8_err += 1 },
+        }
+        let s = bytes_to_fuzz_str(raw)
+        let parsed_ok = try {
+            let v = Json.parse(s)
+            let _ = Json.encode(v)
+            true
+        } catch {
+            JsonError => false,
+            _ => false,
+        }
+        if parsed_ok { ok_cnt += 1 } else { err_cnt += 1 }
+        i += 1
+    }
+    assert ok_cnt + err_cnt == iters + fixed.len().to_i64()
+    assert utf8_ok + utf8_err == iters
+}
+
+// ============================================================================
+// Target 03: Runtime Zstd.decompress_hex (RFC 8878 + STZ2 + Malformed Hex)
+// ============================================================================
+
+test "fuzz[03]: runtime Zstd.decompress_hex (RFC 8878 + STZ2 + malformed hex)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA003u64)
+
+    entrust { StoneZstd } {
+        let mut corpus: Vec<Bytes> = Vec.new()
+        let mut long_text = ""
+        let mut li: i64 = 0
+        while li < 16 {
+            long_text.push_str("Super hanc petram aedificabo — RFC 8878 Zstd compressed block fuzz seed #0123456789! ")
+            li += 1
+        }
+        let h1 = Zstd.compress_hex(long_text, 3)
+        let h2 = Zstd.compress_hex("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 1)
+        let h3 = Zstd.compress_hex("", 3)
+        corpus.push(hex_to_bytes_lossy(h1))
+        corpus.push(hex_to_bytes_lossy(h2))
+        corpus.push(hex_to_bytes_lossy(h3))
+        corpus.push(hex_to_bytes_lossy("28b52ffd200401000041"))
+        corpus.push(hex_to_bytes_lossy("28b52ffd200481000041414141"))
+        corpus.push(hex_to_bytes_lossy("28b52ffd2004431f0041"))
+        corpus.push(hex_to_bytes_lossy("502a4d1804000000deadbeef"))
+        corpus.push(hex_to_bytes_lossy("53545a320000000400000000"))
+
+        let mut ok_cnt: i64 = 0
+        let mut err_cnt: i64 = 0
+        let mut i: i64 = 0
+        while i < iters {
+            let mut raw = mutate_bytes(mut rng, corpus.clone(), 1024)
+            if i % 2 == 0 && raw.len().to_i64() >= 4 {
+                raw[0] = 0x28u8
+                raw[1] = 0xB5u8
+                raw[2] = 0x2Fu8
+                raw[3] = 0xFDu8
+            }
+            let payload = if i % 5 == 0 {
+                bytes_to_fuzz_str(raw)
+            } else {
+                bytes_to_hex_lower(raw)
+            }
+            let decomp_ok = try {
+                let _ = Zstd.decompress_hex(payload)
+                true
+            } catch {
+                CompressionError { .. } => false,
+                _ => false,
+            }
+            if decomp_ok { ok_cnt += 1 } else { err_cnt += 1 }
+            i += 1
+        }
+        assert ok_cnt + err_cnt == iters
+        assert err_cnt > 0
+    }
+}
+
+// ============================================================================
+// Target 04: pkg/http (parse_request, parse_response, parse_query, percent_decode)
+// ============================================================================
+
+test "fuzz[04]: pkg/http (parse_request, parse_response, parse_query, percent_decode)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA004u64)
+
+    let mut req_corpus: Vec<Bytes> = Vec.new()
+    req_corpus.push(Bytes.from_str("GET /api/v1/items?a=1&b=%20hello%2Fworld HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n"))
+    req_corpus.push(Bytes.from_str("POST /submit HTTP/1.1\r\nHost: stone.dev\r\nContent-Length: 13\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}\r\n"))
+    req_corpus.push(Bytes.from_str("PUT /upload HTTP/1.1\r\nHost: stone.dev\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"))
+
+    let mut resp_corpus: Vec<Bytes> = Vec.new()
+    resp_corpus.push(Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"))
+    resp_corpus.push(Bytes.from_str("HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\nConnection: close\r\n\r\n"))
+    resp_corpus.push(Bytes.from_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let r1 = bytes_to_fuzz_str(mutate_bytes(mut rng, req_corpus.clone(), 1024))
+        match parse_request(r1.clone()) {
+            .Ok(req) => { let _ = req.method.len() },
+            .Err(_) => {},
+        }
+        let r2 = bytes_to_fuzz_str(mutate_bytes(mut rng, resp_corpus.clone(), 1024))
+        match parse_response(r2) {
+            .Ok(resp) => { let _ = resp.status },
+            .Err(_) => {},
+        }
+        let _ = parse_query(r1.clone())
+        let _ = percent_decode(r1.clone())
+        let _ = percent_decode_path(r1.clone())
+        let _ = match_route_pattern("/api/:ver/items/:id", r1)
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 05: pkg/tls (ClientHello, ServerHello, TlsRecord, KeyShare)
+// ============================================================================
+
+test "fuzz[05]: pkg/tls (ClientHello, ServerHello, TlsRecord, KeyShare extensions)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA005u64)
+
+    let mut suites: Vec<i64> = Vec.new()
+    suites.push(TLS_AES_256_GCM_SHA384)
+    suites.push(TLS_AES_128_GCM_SHA256)
+    let mut vers: Vec<i64> = Vec.new()
+    vers.push(TLS_VERSION_1_3)
+    let ch = ClientHello {
+        random: Bytes.zeros(32),
+        session_id: Bytes.zeros(32),
+        cipher_suites: suites,
+        sni_hostname: "example.com",
+        supported_versions: vers,
+    }
+    let ch_wire = match encode_client_hello(ch) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let sh = ServerHello {
+        random: Bytes.zeros(32),
+        session_id: Bytes.zeros(32),
+        cipher_suite: TLS_AES_256_GCM_SHA384,
+        selected_version: TLS_VERSION_1_3,
+    }
+    let sh_wire = match encode_server_hello(sh) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let rec_wire = match encode_record(TlsRecord {
+        content_type: CT_HANDSHAKE,
+        legacy_version: TLS_VERSION_1_2,
+        fragment: ch_wire.clone(),
+    }) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let ks_entry = KeyShareEntry { group: GROUP_X25519, key_exchange: Bytes.zeros(32) }
+    let pq_ks_entry = KeyShareEntry { group: X25519_MLKEM768, key_exchange: Bytes.zeros(1216) }
+    let mut ks_list: Vec<KeyShareEntry> = Vec.new()
+    ks_list.push(ks_entry.clone())
+    ks_list.push(pq_ks_entry)
+    let cks_wire = match encode_client_key_share_ext(ks_list) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let sks_wire = match encode_server_key_share_ext(ks_entry) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+
+    let mut ch_corpus: Vec<Bytes> = Vec.new()
+    ch_corpus.push(ch_wire)
+    ch_corpus.push(rec_wire)
+    let mut sh_corpus: Vec<Bytes> = Vec.new()
+    sh_corpus.push(sh_wire)
+    sh_corpus.push(cks_wire)
+    sh_corpus.push(sks_wire)
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let m1 = mutate_bytes(mut rng, ch_corpus.clone(), 1536)
+        match decode_client_hello(m1.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_record_at(m1, 0) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let m2 = mutate_bytes(mut rng, sh_corpus.clone(), 1536)
+        match decode_server_hello(m2.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_server_hello_key_share(m2.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_client_key_share_ext(m2.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_server_key_share_ext(m2) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 06: pkg/pg (Startup, Frontend, Backend, Backend Stream Wire Codec)
+// ============================================================================
+
+test "fuzz[06]: pkg/pg (startup, frontend, backend, backend stream wire codec)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA006u64)
+
+    let mut oids: Vec<i64> = Vec.new()
+    oids.push(OID_INT4)
+    let mut fmts: Vec<i64> = Vec.new()
+    fmts.push(0)
+    let mut bparams: Vec<BindParam> = Vec.new()
+    bparams.push(BindParam { is_null: false, data: Bytes.from_str("7") })
+    bparams.push(BindParam { is_null: true, data: Bytes.new() })
+
+    let mut fe_corpus: Vec<Bytes> = Vec.new()
+    fe_corpus.push(encode_startup("postgres", "stone_db"))
+    fe_corpus.push(pg_encode_query("SELECT 1, 'stone'"))
+    fe_corpus.push(encode_parse(ParseMessage { stmt_name: "s1", query: "SELECT $1", param_oids: oids }))
+    fe_corpus.push(encode_bind(BindMessage {
+        portal: "p1",
+        stmt_name: "s1",
+        param_formats: fmts.clone(),
+        params: bparams,
+        result_formats: fmts,
+    }))
+    fe_corpus.push(encode_execute("p1", 10))
+    fe_corpus.push(encode_sync())
+    fe_corpus.push(encode_terminate())
+
+    let mut fields: Vec<FieldDesc> = Vec.new()
+    fields.push(FieldDesc {
+        name: "id",
+        table_oid: 16384,
+        col_attr: 1,
+        type_oid: OID_INT4,
+        type_size: 4,
+        type_mod: -1,
+        format_code: 0,
+    })
+    fields.push(FieldDesc {
+        name: "label",
+        table_oid: 16384,
+        col_attr: 2,
+        type_oid: OID_TEXT,
+        type_size: -1,
+        type_mod: -1,
+        format_code: 0,
+    })
+    let mut cols: Vec<DataColumn> = Vec.new()
+    cols.push(DataColumn { is_null: false, data: Bytes.from_str("42") })
+    cols.push(DataColumn { is_null: true, data: Bytes.new() })
+    let mut efs: Vec<ErrorField> = Vec.new()
+    efs.push(ErrorField { code: 83, value: "ERROR" })
+    efs.push(ErrorField { code: 77, value: "syntax error" })
+
+    let mut be_stream = encode_auth_ok()
+    be_stream.extend(encode_row_description(fields.clone()))
+    be_stream.extend(encode_data_row(cols.clone()))
+    be_stream.extend(encode_command_complete("SELECT 1"))
+    be_stream.extend(encode_ready_for_query(TX_IDLE))
+
+    let mut be_corpus: Vec<Bytes> = Vec.new()
+    be_corpus.push(be_stream)
+    be_corpus.push(encode_row_description(fields))
+    be_corpus.push(encode_data_row(cols))
+    be_corpus.push(encode_error_response(efs))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let mf = mutate_bytes(mut rng, fe_corpus.clone(), 1024)
+        match decode_startup_at(mf.clone(), 0) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_frontend_at(mf, 0) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let mb = mutate_bytes(mut rng, be_corpus.clone(), 1024)
+        match decode_backend_at(mb.clone(), 0) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_backend_stream(mb) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 07: pkg/redis (RESP2/RESP3 Single & Pipelined Stream Decoder)
+// ============================================================================
+
+test "fuzz[07]: pkg/redis (RESP2/RESP3 single & pipelined stream decoder)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA007u64)
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(cmd_ping())
+    corpus.push(cmd_set("stone:key", "value-123"))
+    corpus.push(cmd_hset("hash", "f1", "v1"))
+    corpus.push(Bytes.from_str("+OK\r\n-ERR bad\r\n:-9223372036854775808\r\n$5\r\nhello\r\n$-1\r\n"))
+    corpus.push(Bytes.from_str("%2\r\n+a\r\n:1\r\n+b\r\n#t\r\n_\r\n,3.14\r\n"))
+    corpus.push(repeat_bytes("*1\r\n", 80))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let m = mutate_bytes(mut rng, corpus.clone(), 1024)
+        match decode_resp(m.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_resp_stream(m) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 08: pkg/jwt (HS256 Verification & Base64URL Decoder)
+// ============================================================================
+
+test "fuzz[08]: pkg/jwt (HS256 verification & Base64URL decoder)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA008u64)
+
+    entrust { PqCrypto } {
+        let secret = "stone-fuzz-hs256-secret-key-2026"
+        let valid_tok = jwt_sign_raw_hs256(
+            "{\"alg\":\"HS256\",\"typ\":\"JWT\"}",
+            "{\"sub\":\"user42\",\"iss\":\"stone\",\"aud\":\"api\",\"iat\":1700000000,\"exp\":1800000000,\"jti\":\"id-1\",\"role\":\"admin\"}",
+            secret
+        )
+        let valid_ok = match jwt_verify_hs256_at(valid_tok.clone(), secret, 1700000100) {
+            .Ok(c) => c.sub == "user42",
+            .Err(_) => false,
+        }
+        assert valid_ok
+
+        let mut corpus: Vec<Bytes> = Vec.new()
+        corpus.push(Bytes.from_str(valid_tok))
+        corpus.push(Bytes.from_str("eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiJ9."))
+        corpus.push(Bytes.from_str("a.b.c"))
+        corpus.push(Bytes.from_str("..."))
+
+        let mut json_corpus: Vec<Bytes> = Vec.new()
+        json_corpus.push(Bytes.from_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+        json_corpus.push(Bytes.from_str("{\"sub\":\"user42\",\"iat\":1700000000,\"exp\":1800000000}"))
+        json_corpus.push(Bytes.from_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"))
+
+        let mut handled: i64 = 0
+        let mut i: i64 = 0
+        while i < iters {
+            let s = if i % 2 == 0 {
+                // Structure-aware JWT mutation: preserve 3-part dot framing & valid Base64URL
+                // so mutated JSON headers/claims penetrate deep into JWT header/claims decoders
+                let hdr_b = mutate_bytes(mut rng, json_corpus.clone(), 256)
+                let pay_b = mutate_bytes(mut rng, json_corpus.clone(), 256)
+                let sig_b = mutate_bytes(mut rng, corpus.clone(), 64)
+                base64url_encode(hdr_b) + "." + base64url_encode(pay_b) + "." + base64url_encode(sig_b)
+            } else {
+                bytes_to_fuzz_str(mutate_bytes(mut rng, corpus.clone(), 1024))
+            }
+            match base64url_decode(s.clone()) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            match jwt_verify_hs256_at(s.clone(), "wrong-secret-never-valid", 1700000100) {
+                .Ok(_) => { assert false },
+                .Err(_) => {},
+            }
+            match jwt_verify_hs256_at(s, secret, 1700000100) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            handled += 1
+            i += 1
+        }
+        assert handled == iters
+    }
+}
+
+// ============================================================================
+// Target 09: pkg/tar (TarArchive.parse + Checksum-Aware Mutator + Validators)
+// ============================================================================
+
+test "fuzz[09]: pkg/tar (TarArchive.parse with checksum-aware mutator + path/link validators)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA009u64)
+
+    let mut tw = TarWriter.new()
+    let _ = tw.add_file_text("src/main.stone", "pub fn main() -> u8 { 0u8 }\n", 420, 1700000000)
+    let _ = tw.add_dir("src", 493, 1700000000)
+    let valid_tar = tw.finish()
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(valid_tar)
+    corpus.push(Bytes.zeros(1024))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let mut m = mutate_bytes(mut rng, corpus.clone(), 2048)
+        if m.len().to_i64() >= 512 && i % 4 == 0 {
+            // Structure-aware USTAR mutation: inject adversarial typeflag ('0','1','2','5','L','x')
+            // and traversal path bytes into header before recalculating the checksum
+            let tsel = rng.next_range(6)
+            let tf: u8 = if tsel == 0 { 48u8 } else if tsel == 1 { 49u8 } else if tsel == 2 { 50u8 } else if tsel == 3 { 53u8 } else if tsel == 4 { 76u8 } else { 120u8 }
+            m[156] = tf
+            if rng.next_range(2) == 0 {
+                let trav = Bytes.from_str("../../etc/passwd")
+                let base_off = if rng.next_range(2) == 0 { 0 } else { 157 }
+                let mut ti: i64 = 0
+                while ti < trav.len().to_i64() {
+                    m[base_off + ti] = trav[ti]
+                    ti += 1
+                }
+                m[base_off + trav.len().to_i64()] = 0u8
+            }
+        }
+        if i % 2 == 0 && m.len().to_i64() >= 512 {
+            m = recompute_tar_header_checksum(mut m)
+        }
+        match TarArchive.parse(m.clone()) {
+            .Ok(arc) => {
+                let mut ei: i64 = 0
+                while ei < arc.entries.len().to_i64() {
+                    let ename = arc.entries[ei].name
+                    assert !ename.starts_with("/")
+                    assert !ename.contains("/../")
+                    ei += 1
+                }
+            },
+            .Err(_) => {},
+        }
+        if m.len().to_i64() >= 12 {
+            let _ = parse_octal_field(m.clone(), 0, 12)
+        }
+        let ps = bytes_to_fuzz_str(bytes_slice_copy(m, 0, 96))
+        let _ = validate_tar_path(ps.clone(), false)
+        let _ = validate_tar_link_target("dir/link", ps, i % 2 == 0)
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 10: pkg/git (parse_git_object, parse_tree, parse_commit, Validators)
+// ============================================================================
+
+test "fuzz[10]: pkg/git (parse_git_object, parse_tree, parse_commit, ref/name validators)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA00Au64)
+
+    let blob_framed = frame_git_object("blob", Bytes.from_str("hello stone git\n"))
+    let mut entries: Vec<TreeEntry> = Vec.new()
+    entries.push(TreeEntry {
+        mode: "100644",
+        name: "README.md",
+        oid: "ce013625030ba8dba906f756967f9e9ca394464a",
+    })
+    let tree_raw = match encode_tree(entries) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let mut parents: Vec<str> = Vec.new()
+    parents.push("0123456789abcdef0123456789abcdef01234567")
+    let commit_raw = encode_commit(GitCommit {
+        tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        parents: parents,
+        author: "Stone <stone@example.com> 1700000000 +0000",
+        committer: "Stone <stone@example.com> 1700000000 +0000",
+        message: "Initial commit\n",
+    })
+
+    let mut obj_corpus: Vec<Bytes> = Vec.new()
+    obj_corpus.push(blob_framed)
+    obj_corpus.push(frame_git_object("tree", tree_raw.clone()))
+    obj_corpus.push(frame_git_object("commit", commit_raw.clone()))
+
+    let mut tree_corpus: Vec<Bytes> = Vec.new()
+    tree_corpus.push(tree_raw)
+
+    let mut commit_corpus: Vec<Bytes> = Vec.new()
+    commit_corpus.push(commit_raw)
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let m_obj = mutate_bytes(mut rng, obj_corpus.clone(), 1024)
+        match parse_git_object(m_obj) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let m_tree = mutate_bytes(mut rng, tree_corpus.clone(), 1024)
+        match parse_tree(m_tree) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let m_commit = mutate_bytes(mut rng, commit_corpus.clone(), 1024)
+        match parse_commit(m_commit.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let name_s = bytes_to_fuzz_str(bytes_slice_copy(m_commit, 0, 64))
+        let _ = validate_tree_entry_name(name_s.clone())
+        let _ = validate_ref_path(name_s)
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 11: pkg/toml (parse_toml)
+// ============================================================================
+
+test "fuzz[11]: pkg/toml (parse_toml sections, arrays, inline tables, escapes)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA00Bu64)
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(Bytes.from_str("title = \"Stone 0.2.0\"\ncount = 42\npi = 3.14159\nok = true\n[server]\nhost = \"127.0.0.1\"\nports = [80, 443, 8080]\nmeta = { a = 1, b = \"two\" }\n"))
+    corpus.push(Bytes.from_str("[[items]]\nname = 'lit\\nstr'\narr = [[1, 2], [3, 4]]\n"))
+    corpus.push(Bytes.from_str("a = " + bytes_to_fuzz_str(repeat_bytes("[", 80)) + "1" + bytes_to_fuzz_str(repeat_bytes("]", 80))))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let s = bytes_to_fuzz_str(mutate_bytes(mut rng, corpus.clone(), 1024))
+        match parse_toml(s) {
+            .Ok(doc) => { let _ = emit_toml(doc) },
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 12: pkg/yaml (parse_yaml)
+// ============================================================================
+
+test "fuzz[12]: pkg/yaml (parse_yaml mappings, sequences, flow collections, scalars)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA00Cu64)
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(Bytes.from_str("name: stone\nversion: 0.2\nactive: true\nnil_val: null\ntags:\n  - systems\n  - safe\nmeta:\n  depth: 3\n  nested: { k: [1, 2, 3], s: \"quoted\" }\n"))
+    corpus.push(Bytes.from_str("---\n- key: val\n  list: [true, false, null, -42, 3.5]\n...\n"))
+    corpus.push(Bytes.from_str(bytes_to_fuzz_str(repeat_bytes("[", 80)) + "1" + bytes_to_fuzz_str(repeat_bytes("]", 80))))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let s = bytes_to_fuzz_str(mutate_bytes(mut rng, corpus.clone(), 1024))
+        match parse_yaml(s) {
+            .Ok(doc) => { let _ = emit_yaml(doc) },
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 13: pkg/md (MdDocument.parse, to_html, to_plaintext, sanitize_url)
+// ============================================================================
+
+test "fuzz[13]: pkg/md (MdDocument.parse, to_html, to_plaintext, sanitize_url)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA00Du64)
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(Bytes.from_str("# Stone 0.2.0\n\n**Bold** *em* `code` [link](https://example.com) ![img](javascript:alert(1))\n\n> quote\n> > nested\n\n- a\n- b\n\n```stone\nfn f() -> i64 { 1 }\n```\n"))
+    corpus.push(Bytes.from_str("| a | b |\n|---|---|\n| 1 | <script>alert(1)</script> |\n"))
+    corpus.push(repeat_bytes("> ", 80))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let s = bytes_to_fuzz_str(mutate_bytes(mut rng, corpus.clone(), 1024))
+        let doc = MdDocument.parse(s.clone())
+        let _ = doc.render_html()
+        let _ = to_html(s.clone())
+        let _ = to_plaintext(s.clone())
+        let clean_url = sanitize_url(s)
+        let low = clean_url.to_lower()
+        assert !low.starts_with("javascript:")
+        assert !low.starts_with("vbscript:")
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 14: pkg/xml (parse_xml Tags, Attributes, CDATA, Comments, Entities)
+// ============================================================================
+
+test "fuzz[14]: pkg/xml (parse_xml tags, attributes, CDATA, comments, entities)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA00Eu64)
+
+    let mut corpus: Vec<Bytes> = Vec.new()
+    corpus.push(Bytes.from_str("<?xml version=\"1.0\"?><root attr=\"v&amp;1\"><!-- c --><child><![CDATA[<raw>]]></child><empty/></root>"))
+    corpus.push(Bytes.from_str("<a><b><c x='1' y=\"2\">text &lt;&gt;&quot;&apos;</c></b></a>"))
+    corpus.push(repeat_bytes("<a>", 80))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let s = bytes_to_fuzz_str(mutate_bytes(mut rng, corpus.clone(), 1024))
+        match parse_xml(s) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 15: pkg/quic (Long Header, Short Header, QUIC v1 Frame Decoder)
+// ============================================================================
+
+test "fuzz[15]: pkg/quic (long header, short header, QUIC v1 frame decoder)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA00Fu64)
+
+    let lh1 = match encode_long_header(QuicLongHeader {
+        packet_type: LONG_INITIAL,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("dcid1234"),
+        scid: Bytes.from_str("scid5678"),
+        token: Bytes.from_str("tok"),
+        packet_num: 1,
+        payload: Bytes.from_str("hello"),
+    }) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let lh2 = match encode_long_header(QuicLongHeader {
+        packet_type: LONG_RETRY,
+        version: QUIC_VERSION_1,
+        dcid: Bytes.from_str("dcid"),
+        scid: Bytes.from_str("scid"),
+        token: Bytes.from_str("retry-tok"),
+        packet_num: 0,
+        payload: Bytes.zeros(16),
+    }) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let fr1 = match encode_frame(QuicFrame.Stream(StreamFrame {
+        stream_id: 4,
+        offset: 128,
+        fin: true,
+        data: Bytes.from_str("stream-data"),
+    })) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let fr2 = match encode_frame(QuicFrame.Crypto(CryptoFrame {
+        offset: 0,
+        data: Bytes.from_str("crypto-ch"),
+    })) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+    let fr3 = match encode_frame(QuicFrame.ConnectionClose(ConnectionCloseFrame {
+        error_code: 0,
+        frame_type: 6,
+        reason: "done",
+    })) {
+        .Ok(b) => b,
+        .Err(_) => Bytes.new(),
+    }
+
+    let mut hdr_corpus: Vec<Bytes> = Vec.new()
+    hdr_corpus.push(lh1)
+    hdr_corpus.push(lh2)
+    let mut fr_corpus: Vec<Bytes> = Vec.new()
+    fr_corpus.push(fr1)
+    fr_corpus.push(fr2)
+    fr_corpus.push(fr3)
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let mh = mutate_bytes(mut rng, hdr_corpus.clone(), 1024)
+        match decode_long_header(mh.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        let dcid_len = rng.next_range(21)
+        match decode_short_header(mh, dcid_len) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let mf = mutate_bytes(mut rng, fr_corpus.clone(), 1024)
+        match decode_frame_at(mf, 0) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 16: pkg/cbor & pkg/msgpack (Binary Structured Decoders)
+// ============================================================================
+
+test "fuzz[16]: pkg/cbor & pkg/msgpack (binary structured decoders)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA010u64)
+
+    let mut cdoc = CborDoc.new()
+    let ci1 = cdoc.add_int(42)
+    let ci2 = cdoc.add_text("stone")
+    let ci3 = cdoc.add_bytes(Bytes.from_str("bin"))
+    let mut citems: Vec<i64> = Vec.new()
+    citems.push(ci1)
+    citems.push(ci2)
+    citems.push(ci3)
+    let croot = cdoc.add_array(citems)
+    let cbor_seed = encode_cbor(cdoc, croot)
+
+    let mut mdoc = MpDoc.new()
+    let mi1 = mdoc.add_int(-999)
+    let mi2 = mdoc.add_str("stone-mp")
+    let mi3 = mdoc.add_bool(true)
+    let mut mitems: Vec<i64> = Vec.new()
+    mitems.push(mi1)
+    mitems.push(mi2)
+    mitems.push(mi3)
+    let mroot = mdoc.add_array(mitems)
+    let mp_seed = encode_msgpack(mdoc, mroot)
+
+    let mut cbor_corpus: Vec<Bytes> = Vec.new()
+    cbor_corpus.push(cbor_seed)
+    cbor_corpus.push(hex_to_bytes_lossy("a26161016162820203"))
+
+    let mut mp_corpus: Vec<Bytes> = Vec.new()
+    mp_corpus.push(mp_seed)
+    mp_corpus.push(hex_to_bytes_lossy("82a7636f6d70616374c3a6736368656d6100"))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let mc = mutate_bytes(mut rng, cbor_corpus.clone(), 1024)
+        match decode_cbor(mc) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let mm = mutate_bytes(mut rng, mp_corpus.clone(), 1024)
+        match decode_msgpack(mm) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}
+
+// ============================================================================
+// Target 17: pkg/grpc & pkg/compress (gRPC Wire + Zlib Stored/LZSS + RLE)
+// ============================================================================
+
+test "fuzz[17]: pkg/grpc & pkg/compress (gRPC wire + Zlib stored/LZSS + RLE decoders)" {
+    let iters = fuzz_config_iters()
+    let mut rng = FuzzRng.from_seed(fuzz_config_seed() ^ 0xA011u64)
+
+    let req_seed = encode_rpc_request(GrpcRequest.unary("/stone.echo.Echo/Ping", Bytes.from_str("hello-grpc")))
+    let resp_seed = encode_rpc_response(GrpcResponse.ok_unary(Bytes.from_str("pong-grpc")))
+    let mut grpc_corpus: Vec<Bytes> = Vec.new()
+    grpc_corpus.push(req_seed)
+    grpc_corpus.push(resp_seed)
+
+    let sample = Bytes.from_str("Super hanc petram aedificabo! Super hanc petram aedificabo! 0123456789")
+    let mut comp_corpus: Vec<Bytes> = Vec.new()
+    comp_corpus.push(zlib_stored_compress(sample.clone()))
+    comp_corpus.push(zlib_lzss_compress(sample))
+
+    let mut handled: i64 = 0
+    let mut i: i64 = 0
+    while i < iters {
+        let mg = mutate_bytes(mut rng, grpc_corpus.clone(), 1024)
+        match decode_rpc_request(mg.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_rpc_response(mg.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_grpc_frame_at(mg.clone(), 0) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match decode_grpc_stream(mg) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+
+        let mc = mutate_bytes(mut rng, comp_corpus.clone(), 1024)
+        match zlib_stored_decompress(mc.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match zlib_lzss_decompress(mc.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match lzss_decompress(mc.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match rle_decompress(mc) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        handled += 1
+        i += 1
+    }
+    assert handled == iters
+}

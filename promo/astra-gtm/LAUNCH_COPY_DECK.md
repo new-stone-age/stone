@@ -1,12 +1,12 @@
 # Stone 0.2.0 · Launch copy
 
-**Destination:** [github.com/ModularDevLabs/stone](https://github.com/ModularDevLabs/stone). Stone 0.2.0 is 100% pure self-hosted in Stone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) and ships an [offline interactive explorer](index.html). Both `bootstrap/bin/stone` and `bootstrap/bin/stonec` identify as `stone 0.2.0 (self-hosted pure-Stone LLVM 23 compiler)`.
+**Destination:** [github.com/new-stone-age/stone](https://github.com/new-stone-age/stone). Stone 0.2.0 is 100% pure self-hosted in Stone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) and ships an [offline interactive explorer](index.html). Both `bootstrap/bin/stone` and `bootstrap/bin/stonec` identify as `stone 0.2.0 (self-hosted pure-Stone LLVM 23 compiler)`.
 
 **Editorial use:** Keep the security disclosure beside any cryptography excerpt. Each channel brief below poses one specific engineering question and stands on its own.
 
 ## Show HN
 
-[HN asks authors to write their own submissions and comments](https://news.ycombinator.com/newsguidelines.html). Use the title and comment below as a technical brief and write the final phrasing in your own voice, linking directly to the [runnable repository](https://github.com/ModularDevLabs/stone).
+[HN asks authors to write their own submissions and comments](https://news.ycombinator.com/newsguidelines.html). Use the title and comment below as a technical brief and write the final phrasing in your own voice, linking directly to the [runnable repository](https://github.com/new-stone-age/stone).
 
 ### Title
 
@@ -105,14 +105,14 @@ Attach the [launch hero](assets/astra_hero_1600x900.png) to post 1 and the [engi
 ```
 
 ```text
-8/8 Open promo/astra-gtm/index.html offline or bootstrap with sh bootstrap/build-standalone.sh. Ownership without lifetimes, multi-shot effects, offices, extern "C", Demonstratio. https://github.com/ModularDevLabs/stone
+8/8 Open promo/astra-gtm/index.html offline or bootstrap with sh bootstrap/build-standalone.sh. Ownership without lifetimes, multi-shot effects, offices, extern "C", Demonstratio. https://github.com/new-stone-age/stone
 ```
 
 ## r/ProgrammingLanguages
 
 ### Splitting division-by-zero from signed overflow inside a self-hosted compiler
 
-I work on [Stone](https://github.com/ModularDevLabs/stone), a 100% pure self-hosted LLVM 23 systems language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `5.7 MB` stripped compiler), compile-time ownership without lifetime syntax, resumable 0-shot/single-shot/multi-shot algebraic effect handlers, capability offices/stewards, first-class `extern "C"` FFI, an interval contract pass (`Demonstratio`), and an exhaustive BFS `verify` model checker.
+I work on [Stone](https://github.com/new-stone-age/stone), a 100% pure self-hosted LLVM 23 systems language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `5.7 MB` stripped compiler), compile-time ownership without lifetime syntax, resumable 0-shot/single-shot/multi-shot algebraic effect handlers, capability offices/stewards, first-class `extern "C"` FFI, an interval contract pass (`Demonstratio`), and an exhaustive BFS `verify` model checker.
 
 We moved our interactive division proof example onto the pure-Stone 0.2.0 x86-64 direct backend (`compiler-stone/main.stone`) and inspected how each precondition changes the emitted bytes:
 
@@ -145,7 +145,7 @@ Do you prefer `pub fn` entry checks to remain unconditionally at exported bounda
 
 ### 1.01s 1BRC #1, 325.5 ms OpenGL 3.3 KiCad GUI, and five live zero-LLVM binaries from a 5.7 MB 100% pure-Stone compiler & runtime
 
-We just cut Stone 0.2.0 ([github.com/ModularDevLabs/stone](https://github.com/ModularDevLabs/stone), MIT). Both the Rust bootstrap toolchain and the C runtime are completely gone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Running `sh bootstrap/build-standalone.sh` verifies a **double 3-way bit-for-bit pure LLVM 23 IR fixed point** (`0 B` diff): compiler `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B` raw, `861` fns, SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`) and Linux freestanding runtime `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw, `928` fns, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`), plus cross-OS runtime seeds for macOS ARM64 (`598 KB`), macOS x64 (`603 KB`), and Windows 11 (`608 KB`) verified to Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
+We just cut Stone 0.2.0 ([github.com/new-stone-age/stone](https://github.com/new-stone-age/stone), MIT). Both the Rust bootstrap toolchain and the C runtime are completely gone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Running `sh bootstrap/build-standalone.sh` verifies a **double 3-way bit-for-bit pure LLVM 23 IR fixed point** (`0 B` diff): compiler `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B` raw, `861` fns, SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`) and Linux freestanding runtime `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw, `928` fns, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`), plus cross-OS runtime seeds for macOS ARM64 (`598 KB`), macOS x64 (`603 KB`), and Windows 11 (`608 KB`) verified to Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 
 Three concrete systems artifacts you can inspect locally:
 
