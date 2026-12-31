@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-30  
 **Host:** AMD Ryzen 7 2700X (16 logical CPUs, 62 GiB RAM), Linux `x86_64`, `Homebrew clang/LLVM 23.1.8`  
-**Stone Compiler & Runtime:** **100% Pure Self-Hosted Stone `0.2.0`** ([`compiler-stone/`](../compiler-stone/README.md) `16` pure-Stone modules + [`runtime/`](../runtime/rt.stone) `14` freestanding modules, `1,072` Stone fns, **`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` Rust on disk or `PATH`**, **`6.54 MiB`** / `6,859,104 B` stripped compiler binary, DOUBLE 3-way bit-for-bit LLVM 23 IR fixed point `seed.ll == stage2.ll == stage3.ll` at SHA-256 `b777213772a50dfcb60eaeb55e393756d0036683be825a38fb9115763040e0f3` AND `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` at SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`, plus verified Linux ARM64, macOS ARM64, macOS x86-64, and Windows 11 runtime seeds).  
+**Stone Compiler & Runtime:** **100% Pure Self-Hosted Stone `0.2.0`** ([`compiler-stone/`](../compiler-stone/README.md) `16` pure-Stone modules + [`runtime/`](../runtime/rt.stone) `14` freestanding modules, `1,072` Stone fns, **`0` `.rs`, `0` `.c`, `0` `.h`, `0` `Cargo.toml`, `0` Rust on disk or `PATH`**, **`6.55 MiB`** / `6,863,632 B` stripped compiler binary, DOUBLE 3-way bit-for-bit LLVM 23 IR fixed point `seed.ll == stage2.ll == stage3.ll` at SHA-256 `c352b3bcebcad9feb3cfc20d228a2280eb4b3d0a20d712a9b98b3d05576b9ccb` AND `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` at SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`, plus verified Linux ARM64, macOS ARM64, macOS x86-64, and Windows 11 runtime seeds).  
 **Stone-KiCad Implementation:** **`16` pure-Stone modules** under [`ports/stone-kicad/src/`](../ports/stone-kicad/src/main.stone) (14 headless CLI/FFI engine modules + 2 Native OpenGL 3.3 Desktop GUI modules `gl.stone` and `gui.stone`).  
 **Corpus:** Deterministic KiCad 10 generator ([`generate_corpus.py`](../ports/stone-kicad/bench/generate_corpus.py))  
 - **T1 (`t1_small.kicad_pcb`):** 83.6 KB, 500 tracks, 24 vias, 48 pads, 12 footprints, 2 zones, 7 planted core DRC violations  
@@ -42,7 +42,7 @@
 | **T3 Warm Combined (Parse + 16T DRC)** | **62.99 ms** (`21.53 ms` DRC) | 131.85 ms | — | — |
 | **T3 Peak Memory RSS (16T)** | **46.68 MB** (`46.92 MB` `--all-rules`) | 141.99 MB (`3.04×`) | 286.26 MB (`6.13×`) | 784.64 MB (`16.8×`) |
 | **Live Stripped CLI / FFI `.so`** | **2.03 MiB CLI (`2,123,656 B`) / 765.3 KiB `.so` (`783,696 B`)** | 263.3 KiB CLI (`5` `ldd` libs) | 28.66 MiB CLI (`30.05 MB`) / 42.80 MiB `.so` | Flatpak bundle |
-| **Live Stripped Compiler Binary** | **6.54 MiB (`6,859,104 B`)** (`0` `.rs`, `0` `.c`, `0` `.h`) | Clang/LLVM | 42.9 MiB (`45.0 MB`, `6.6×` larger) | — |
+| **Live Stripped Compiler Binary** | **6.55 MiB (`6,863,632 B`)** (`0` `.rs`, `0` `.c`, `0` `.h`) | Clang/LLVM | 42.9 MiB (`45.0 MB`, `6.6×` larger) | — |
 
 ---
 
@@ -57,7 +57,7 @@
 | **Static Proofs & Formal Model Checking** | **Built-in Demonstratio prover (div-by-zero & `requires`/`ensures` check elision + deterministic runtime `ensures` traps + debug checked signed overflow + `must_use` on `Result`/`Option`) + built-in exhaustive BFS `verify` model checker (`4/4` `stone-kicad` models = 872 states)** | External tools only |
 | **Built-In Post-Quantum Crypto, Swappable DI & Zstd** | **100% pure-Stone `runtime/crypto.stone` + `runtime/zstd.stone` (ML-KEM-768, WOTS+/XMSS, inline LLVM 23 x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ at `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec, live PQ-TLS 1.3, `55/55` RFC 8878 Zstd interop — unaudited, see `SECURITY.md`) PLUS zero-C lexical DI swap to audited `pkg/openssl` (OpenSSL 3.5+) or `pkg/awslc` (AWS-LC)** | Stdlib / external bindings |
 | **Full Native Toolchain** | `build` (incl. `--no-cycle-gc` wired natively into `@main` via `stone_ll_set_no_cycle_gc(true)`), `run`, `test` (unit + `Tape` property tests + `--asan`/`--ubsan`/`--tsan`), `check` (`~2.2 ms` cached), `verify`, `fmt`, `lint`, `lsp` | `build`, `run`, `test`, `check`, `fmt`, `lint`, `lsp` |
-| **Oracle Parity & Scorecard** | **16/16 default Oracle Parity + T1/T2/T3 DRC `--all-rules` match upstream KiCad 10.0.9 (`65/351/451` across 12 rules) + T4 ERC `595` vs Blood (`633` upstream KiCad) + `12/12` `tests/stone/*.stone` regression & fuzz suites (`79/79` tests incl. `17`-suite fuzzer + `3/3` BFS `verify` models) + `16/16` compiler unit suites (`77/77`) + `68/68` `canon/`+`pkg/` + `8/8` bare-metal gate + `100.00 / 100.00` hillclimb + ASan/LSan/UBSan clean** | Production compiler |
+| **Oracle Parity & Scorecard** | **16/16 default Oracle Parity + T1/T2/T3 DRC `--all-rules` match upstream KiCad 10.0.9 (`65/351/451` across 12 rules) + T4 ERC `595` vs Blood (`633` upstream KiCad) + `12/12` `tests/stone/*.stone` regression & fuzz suites (`79/79` tests incl. `17`-suite fuzzer + `3/3` BFS `verify` models) + `16/16` compiler unit suites (`78/78`) + `68/68` `canon/`+`pkg/` + `8/8` bare-metal gate + `100.00 / 100.00` hillclimb + ASan/LSan/UBSan clean** | Production compiler |
 
 ---
 
