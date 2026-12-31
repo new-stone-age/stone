@@ -14,7 +14,7 @@ Show HN: Stone 0.2.0, 100% pure-Stone compiler & runtime (0 C/Rust), 1.01s 1BRC,
 
 ### Top comment
 
-I work on Stone. For 0.2.0 we deleted both the Rust bootstrap host and the C runtime completely (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) and verified everything through our pure-Stone compiler (`compiler-stone/`, 6 modules) and freestanding runtime (`runtime/`, 14 modules) compiling directly to LLVM 23 IR.
+I work on Stone. For 0.2.0 (`v0.2.1` prebuilt binaries on Linux/macOS/Windows) we deleted both the Rust bootstrap host and the C runtime completely (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap) and verified everything through our pure-Stone compiler (`compiler-stone/`, 16 modules, `75/75` unit tests) and freestanding runtime (`runtime/`, 14 modules) compiling directly to LLVM 23 IR.
 
 One small compiler detail you can disassemble yourself: take signed 64-bit division (`n / d`) inside a function `quotient(n, d)`. Signed division on x86-64 can fault in two separate ways, on `d == 0` and on `i64::MIN / -1`.
 
@@ -29,18 +29,18 @@ objdump -D -b binary -m i386:x86-64 -M intel --start-address=120 quotient.elf
 ```
 
 You can also open `promo/astra-gtm/index.html` offline to toggle the three contracts, step through five live zero-LLVM targets (`env -i`, Linux x86-64 & ARM64 ELF64, Windows 11 PE32+, Intel & Apple Silicon `codesign`-valid Mach-O), and inspect our live workloads:
-- **1BRC #1 overall (`bench/1brc/stone_1brc.stone`):** `1B` rows (`13.80 GB`, 413 UTF-8 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `361 KiB` stripped, 5/5 exact SHA-256 `4924cd96...`), beating AVX2 C++20 (`1.787 s` orig / `1.166 s` `MADV_DONTNEED` parity), AVX2 Rust (`1.799 s` orig / `1.526 s` parity), and DuckDB 2.0.1 (`12.789 s`).
+- **1BRC #1 overall (`bench/1brc/stone_1brc.stone`):** `1B` rows (`13.80 GB`, 413 UTF-8 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `420.1 KiB` stripped, 5/5 exact SHA-256 `4924cd96...`), beating AVX2 C++20 (`1.787 s` orig / `1.166 s` `MADV_DONTNEED` parity), AVX2 Rust (`1.799 s` orig / `1.526 s` parity), and DuckDB 2.0.1 (`12.789 s`).
 - **KiCad 10 CLI/FFI + Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/`):** headless `81.97 ms` T3 100k-track `--all-rules` DRC (`451/451`) vs `160.59 ms` C++20 `-O3` and `503.63 ms` Blood (`46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`), plus a `973 KB` stripped Native OpenGL 3.3 Desktop GUI (`src/{gl,gui}.stone`, zero C wrappers, zero wxWidgets) that opens the T3 PCB + runs 451 DRC rules + renders the first 1280×720 frame in `325.5 ms` (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster).
 
 For compiler authors reading the disassembly: how do you prefer to handle `requires` checks on `pub fn` boundaries versus internal callers where the caller already proved the precondition?
 
-Security note for the 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`, `runtime/zstd.stone`, and `pkg/pqc/`, zero OpenSSL/libzstd): inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ runs at `2,695.44 MiB/s` raw AES-256-GCM encrypt (`2.7×` faster than the retired C runtime) and `3,246.39 MiB/s` decrypt; we report passing NIST FIPS 202/203 and SP 800-38D KATs, live PQ-TLS 1.3 interop with `example.com` (HTTP 200) and `cloudflare.com` (HTTP 301), 55/55 bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. No independent external third-party human cryptographic audit has been performed (`SECURITY.md`).
+Security note for the 100% pure-Stone crypto/TLS stack (`runtime/crypto.stone`, `runtime/zstd.stone`, and `pkg/pqc/`, zero OpenSSL/libzstd): inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ runs at `2,695.44 MiB/s` raw AES-256-GCM encrypt (`2.7×` faster than the retired C runtime) and `3,246.39 MiB/s` decrypt; we report passing NIST FIPS 202/203 and SP 800-38D KATs, live PQ-TLS 1.3 interop with `example.com` (HTTP 200) and `cloudflare.com` (HTTP 301), 55/55 bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. No independent external third-party human cryptographic audit has been performed (`SECURITY.md`); production workloads needing externally audited or FIPS-validated crypto can swap via zero-C lexical DI to `pkg/openssl` or `pkg/awslc`.
 
 ## Lobsters engineering note
 
 ### Splitting signed division hazards across `requires` contracts in a self-hosted x86-64 emitter
 
-In Stone 0.2.0 (`compiler-stone/main.stone`), signed 64-bit division (`n / d`) tracks zero-divisor safety and `i64::MIN / -1` overflow safety separately during code generation.
+In Stone 0.2.0 (`compiler-stone/codegen_x64.stone`), signed 64-bit division (`n / d`) tracks zero-divisor safety and `i64::MIN / -1` overflow safety separately during code generation.
 
 ```stone
 @sanctuary
@@ -66,7 +66,7 @@ Here is what `env -i ./bootstrap/bin/stone emit-elf` writes at the division site
 339   48 f7 f9   idiv rcx
 ```
 
-Everything in this capture came from our 100% pure-Stone compiler and 14-module freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h`; `5.7 MB` stripped compiler, `7.9×` smaller than `blood 0.0.20` at `45.0 MB`), verified through a double 3-way LLVM 23 IR fixed point (`0 B` diff): compiler `seed.ll == stage2.ll == stage3.ll` over `20,332,893 B` (`861` fns, SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`) and Linux runtime `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` over `4,255,298 B` (`928` fns, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`), plus cross-OS runtime seeds for macOS ARM64 (`598 KB`), macOS x64 (`603 KB`), and Windows 11 (`608 KB`).
+Everything in this capture came from our 100% pure-Stone compiler and 14-module freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h`; `6.58 MiB` stripped compiler, `6.5×` smaller than `blood 0.0.20` at `45.0 MB`), verified through a double 3-way LLVM 23 IR fixed point (`0 B` diff): compiler `seed.ll == stage2.ll == stage3.ll` over `27,051,839 B` (`1,173` fns, SHA-256 `bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e`) and Linux runtime `rt_seed.ll == stage2_rt.ll == stage3_rt.ll` over `4,822,242 B` (`964` fns, SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`), plus cross-OS runtime seeds for Linux ARM64 (`683 KiB`), macOS ARM64 (`682 KiB`), macOS x64 (`686 KiB`), and Windows 11 (`693 KiB`).
 
 For other compiler authors: when generating a `pub fn` with a `requires` clause, do you emit a single guarded entry point or split into checked external and unchecked internal entry symbols?
 
@@ -77,7 +77,7 @@ For other compiler authors: when generating a `pub fn` with a `requires` clause,
 Attach the [launch hero](assets/astra_hero_1600x900.png) to post 1 and the [engineering sheet](assets/astra_architecture_card_1600x900.png) to post 7.
 
 ```text
-1/8 Stone 0.2.0 is 100% pure-Stone: 0 .rs, 0 .c, 0 .h in compiler, runtime & bootstrap (5.7 MB stripped, 7.9x smaller than Blood). One bootstrap hits a double 3-way LLVM 23 IR fixed point (compiler + 3-OS freestanding runtime). Here is how to verify it.
+1/8 Stone 0.2.0 is 100% pure-Stone: 0 .rs, 0 .c, 0 .h in compiler, runtime & bootstrap (6.58 MiB stripped, 6.5x smaller than Blood). One bootstrap hits a double 3-way LLVM 23 IR fixed point (16-mod compiler + 5 OS/arch runtime seeds). Here is how to verify it.
 ```
 
 ```text
@@ -89,11 +89,11 @@ Attach the [launch hero](assets/astra_hero_1600x900.png) to post 1 and the [engi
 ```
 
 ```text
-4/8 Verification gates (0 Rust, 0 C/H): 9/9 tests/stone/*.stone suites (47/47 tests + 3/3 BFS verify), 66/66 canon/+pkg/ modules, 100.00/100 hillclimb scorecard, 1.9 ms cached check, 201 B wasm32, and 3-OS runtime seeds (Linux, macOS ARM64/x64, Win11).
+4/8 Verification gates (0 Rust, 0 C/H): 12/12 tests/stone/*.stone suites (79/79 ASan/UBSan tests + 17-suite fuzzer + 3/3 BFS verify), 8/8 bare-metal gate, 68/68 canon/+pkg/, 100.00/100 hillclimb, 2.6 ms cached check, 312 B wasm32, and 5 OS/arch seeds.
 ```
 
 ```text
-5/8 1BRC #1 overall (bench/1brc/stone_1brc.stone): 1B rows (13.80 GB) in 1.01 s median (1.00 s min, 13.66 GB/s, 990M rows/s, 361 KiB stripped, 5/5 exact SHA-256), beating AVX2 C++20 (1.787 s / 1.166 s parity), AVX2 Rust (1.799 s / 1.526 s), and DuckDB (12.789 s).
+5/8 1BRC #1 overall (bench/1brc/stone_1brc.stone): 1B rows (13.80 GB) in 1.01 s median (1.00 s min, 13.66 GB/s, 990M rows/s, 420.1 KiB stripped, 5/5 exact SHA-256), beating AVX2 C++20 (1.787 s / 1.166 s parity), AVX2 Rust (1.799 s / 1.526 s), and DuckDB (12.789 s).
 ```
 
 ```text
@@ -105,16 +105,16 @@ Attach the [launch hero](assets/astra_hero_1600x900.png) to post 1 and the [engi
 ```
 
 ```text
-8/8 Open promo/astra-gtm/index.html offline or bootstrap with sh bootstrap/build-standalone.sh. Ownership without lifetimes, multi-shot effects, offices, extern "C", Demonstratio. https://github.com/new-stone-age/stone
+8/8 Explore live demos at https://new-stone-age.github.io/stone/ or install prebuilt v0.2.1 binaries / bootstrap via sh bootstrap/build-standalone.sh. Ownership without lifetimes, Unsafe office, multi-shot effects, Demonstratio. https://github.com/new-stone-age/stone
 ```
 
 ## r/ProgrammingLanguages
 
 ### Splitting division-by-zero from signed overflow inside a self-hosted compiler
 
-I work on [Stone](https://github.com/new-stone-age/stone), a 100% pure self-hosted LLVM 23 systems language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `5.7 MB` stripped compiler), compile-time ownership without lifetime syntax, resumable 0-shot/single-shot/multi-shot algebraic effect handlers, capability offices/stewards, first-class `extern "C"` FFI, an interval contract pass (`Demonstratio`), and an exhaustive BFS `verify` model checker.
+I work on [Stone](https://github.com/new-stone-age/stone), a 100% pure self-hosted LLVM 23 systems language with a 100% pure-Stone freestanding runtime (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `6.58 MiB` stripped compiler), compile-time ownership without lifetime syntax, explicit `Unsafe` capability offices, resumable 0-shot/single-shot/multi-shot algebraic effect handlers, first-class `extern "C"` FFI, an interval contract pass (`Demonstratio`), and an exhaustive BFS `verify` model checker.
 
-We moved our interactive division proof example onto the pure-Stone 0.2.0 x86-64 direct backend (`compiler-stone/main.stone`) and inspected how each precondition changes the emitted bytes:
+We moved our interactive division proof example onto the pure-Stone 0.2.0 x86-64 direct backend (`compiler-stone/codegen_x64.stone`) and inspected how each precondition changes the emitted bytes:
 
 ```stone
 @sanctuary
@@ -143,14 +143,14 @@ Do you prefer `pub fn` entry checks to remain unconditionally at exported bounda
 
 ## r/systems
 
-### 1.01s 1BRC #1, 325.5 ms OpenGL 3.3 KiCad GUI, and five live zero-LLVM binaries from a 5.7 MB 100% pure-Stone compiler & runtime
+### 1.01s 1BRC #1, 325.5 ms OpenGL 3.3 KiCad GUI, and five live zero-LLVM binaries from a 6.58 MiB 100% pure-Stone compiler & runtime
 
-We just cut Stone 0.2.0 ([github.com/new-stone-age/stone](https://github.com/new-stone-age/stone), MIT). Both the Rust bootstrap toolchain and the C runtime are completely gone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Running `sh bootstrap/build-standalone.sh` verifies a **double 3-way bit-for-bit pure LLVM 23 IR fixed point** (`0 B` diff): compiler `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B` raw, `861` fns, SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`) and Linux freestanding runtime `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw, `928` fns, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`), plus cross-OS runtime seeds for macOS ARM64 (`598 KB`), macOS x64 (`603 KB`), and Windows 11 (`608 KB`) verified to Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
+We just cut Stone 0.2.0 / `v0.2.1` ([github.com/new-stone-age/stone](https://github.com/new-stone-age/stone), MIT). Both the Rust bootstrap toolchain and the C runtime are completely gone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Running `sh bootstrap/build-standalone.sh` verifies a **double 3-way bit-for-bit pure LLVM 23 IR fixed point** (`0 B` diff): compiler `bootstrap/stonec_seed.ll.gz` (`2.83 MiB` gz, `27,051,839 B` raw, `1,173` fns, SHA-256 `bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e`) and Linux freestanding runtime `bootstrap/stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B` raw, `964` fns, SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`), plus cross-OS runtime seeds for Linux ARM64 (`683 KiB`), macOS ARM64 (`682 KiB`), macOS x64 (`686 KiB`), and Windows 11 (`693 KiB`) verified to ELF / Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 
 Three concrete systems artifacts you can inspect locally:
 
 1. **One Billion Row Challenge (`bench/1brc/stone_1brc.stone`) — #1 Overall:**
-   - `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in **`1.01 s` median** (**`1.00 s` min**, **`13.66 GB/s`**, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` peak RSS, `361 KiB` stripped, 5/5 exact SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`).
+   - `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in **`1.01 s` median** (**`1.00 s` min**, **`13.66 GB/s`**, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` peak RSS, `420.1 KiB` stripped, 5/5 exact SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`).
    - Beats original AVX2 C++20 (`1.787 s`, `1.77×`), original AVX2 Rust (`1.799 s`, `1.78×`), strict `MADV_DONTNEED`-parity AVX2 C++20 (`1.166 s`, `1.15×`), strict-parity AVX2 Rust (`1.526 s`, `1.51×`), and DuckDB 2.0.1 (`12.789 s`, `12.7×`).
 
 2. **Five live-verified zero-LLVM targets under `env -i`** (zero `clang`, `gcc`, `ld`, `link.exe`, or Xcode; supports `f64`, structs, dynamic `Vec<i64>`, OOB trap `EXIT=101`):
@@ -191,9 +191,9 @@ The offline hex inspector is in `promo/astra-gtm/index.html`. Which ELF/PE/Mach-
 
 Until this release, Stone relied on both a host-language compiler and a C runtime support layer. Keeping external host code around hides compiler limitations behind escape hatches.
 
-In Stone 0.2.0, there is zero `.rs`, zero `.c`, and zero `.h` in the compiler, runtime, and bootstrap. `compiler-stone/` (6 modules: `main.stone`, `arm64.stone`, `driver.stone`, `fmt.stone`, `lint.stone`, `lsp.stone`) strips to `5.7 MB` (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`), and `runtime/` (14 pure-Stone freestanding modules: `rt.stone`, `ffi.stone`, `mem.stone`, `val.stone`, `obj.stone`, `str.stone`, `vec.stone`, `map.stone`, `offices.stone`, `parallel.stone`, `json.stone`, `net_media.stone`, `crypto.stone`, `zstd.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
+In Stone 0.2.0, there is zero `.rs`, zero `.c`, and zero `.h` in the compiler, runtime, and bootstrap. `compiler-stone/` (16 strictly acyclic modules: `ast`, `lexer`, `parser`, `typeck`, `ownership`, `verifier`, `codegen_c`, `codegen_wasm`, `codegen_llvm`, `codegen_x64`, `main`, `arm64`, `driver`, `fmt`, `lint`, `lsp`; `75/75` unit tests) strips to `6.58 MiB` (`6.5×` smaller than `blood 0.0.20` at `45.0 MB`), and `runtime/` (14 pure-Stone freestanding modules: `rt.stone`, `ffi.stone`, `mem.stone`, `val.stone`, `obj.stone`, `str.stone`, `vec.stone`, `map.stone`, `offices.stone`, `parallel.stone`, `json.stone`, `net_media.stone`, `crypto.stone`, `zstd.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
 
-Running `sh bootstrap/build-standalone.sh` verifies a **double 3-way bit-for-bit LLVM 23 IR fixed point** (`0 B` diff): compiler `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B` raw, `861` fns, `seed.ll == stage2.ll == stage3.ll`, SHA-256 `cb40d7b410c2c0ca03d295be033fdb814c440bdfc62c6c0743d1430abd0050b1`) and Linux runtime `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw, `928` fns, `rt_seed.ll == stage2_rt.ll == stage3_rt.ll`, SHA-256 `3b5393ef00e529d73880e6c80d566d21b6ac33b4a3c14fc42787a3f9ebff026e`), paired with cross-OS runtime seeds for macOS ARM64 (`598 KB`), macOS x64 (`603 KB`), and Windows 11 (`608 KB`) verified to Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
+Running `sh bootstrap/build-standalone.sh` verifies a **double 3-way bit-for-bit LLVM 23 IR fixed point** (`0 B` diff): compiler `bootstrap/stonec_seed.ll.gz` (`2.83 MiB` gz, `27,051,839 B` raw, `1,173` fns, `seed.ll == stage2.ll == stage3.ll`, SHA-256 `bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e`) and Linux runtime `bootstrap/stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B` raw, `964` fns, `rt_seed.ll == stage2_rt.ll == stage3_rt.ll`, SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`), paired with cross-OS runtime seeds for Linux ARM64 (`683 KiB`), macOS ARM64 (`682 KiB`), macOS x64 (`686 KiB`), and Windows 11 (`693 KiB`) verified to ELF / Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
 
 #### Splitting two faults at the division site
 
@@ -212,11 +212,11 @@ Adding `requires { d != 0 }` removes the 10-byte zero check at the division site
 
 #### Five live zero-LLVM targets, one compiler
 
-Direct machine-code emission now spans both x86-64 (`compiler-stone/main.stone`) and ARM64 (`compiler-stone/arm64.stone`). Under `env -i`, `./bootstrap/bin/stone` emits runnable binaries supporting IEEE-754 `f64`, structs, dynamic `Vec<i64>`, and deterministic out-of-bounds traps (`EXIT=101`): Linux x86-64 ELF64 (`1,598 B` / `2,081 B`), Linux ARM64 ELF64 (`2,448 B` / `2,920 B`, live via `qemu-aarch64-static`, `625` insns, `0` invalid opcodes), Windows 11 PE32+ (`2,560 B` / `3,072 B` w/ `VirtualAlloc`, live on Build 26300), macOS x86-64 Mach-O (`4,244 B`, live on macOS 26.7.4 `25G429`, Apple `codesign --verify --verbose=4` `valid on disk`), and Apple Silicon ARM64 Mach-O (`16,628 B`, 16 KB page alignment, `codesign --verify --verbose=4` `valid on disk`, `4/4` SHA-256 slots).
+Direct machine-code emission now spans both x86-64 (`compiler-stone/codegen_x64.stone`) and ARM64 (`compiler-stone/arm64.stone`). Under `env -i`, `./bootstrap/bin/stone` emits runnable binaries supporting IEEE-754 `f64`, structs, dynamic `Vec<i64>`, and deterministic out-of-bounds traps (`EXIT=101`): Linux x86-64 ELF64 (`1,598 B` / `2,081 B`), Linux ARM64 ELF64 (`2,448 B` / `2,920 B`, live via `qemu-aarch64-static`, `625` insns, `0` invalid opcodes), Windows 11 PE32+ (`2,560 B` / `3,072 B` w/ `VirtualAlloc`, live on Build 26300), macOS x86-64 Mach-O (`4,244 B`, live on macOS 26.7.4 `25G429`, Apple `codesign --verify --verbose=4` `valid on disk`), and Apple Silicon ARM64 Mach-O (`16,628 B`, 16 KB page alignment, `codesign --verify --verbose=4` `valid on disk`, `4/4` SHA-256 slots).
 
 #### Stress-testing pure-Stone on 1BRC and KiCad 10 (CLI/FFI + Native OpenGL 3.3 GUI)
 
-On the One Billion Row Challenge (`bench/1brc/stone_1brc.stone`), pure-Stone processes `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in **`1.01 s` median** (**`1.00 s` min**, **`13.66 GB/s`**, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` Peak RSS, `361 KiB` stripped, 5/5 exact SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`) — finishing #1 overall ahead of original AVX2 C++20 (`1.787 s`, `1.77×`), original AVX2 Rust (`1.799 s`, `1.78×`), strict `MADV_DONTNEED`-parity AVX2 C++20 (`1.166 s`, `1.15×`), strict-parity AVX2 Rust (`1.526 s`, `1.51×`), and DuckDB 2.0.1 (`12.789 s`, `12.7×`).
+On the One Billion Row Challenge (`bench/1brc/stone_1brc.stone`), pure-Stone processes `1,000,000,000` rows (`13.80 GB`, 413 UTF-8 stations) in **`1.01 s` median** (**`1.00 s` min**, **`13.66 GB/s`**, `990M rows/s`, `12.95 s` User CPU, `2.99 GB` Peak RSS, `420.1 KiB` stripped, 5/5 exact SHA-256 `4924cd9618c8f0bcb9373e24008e0fe7de0a5d5ec4800b5102974476e0c35b68`) — finishing #1 overall ahead of original AVX2 C++20 (`1.787 s`, `1.77×`), original AVX2 Rust (`1.799 s`, `1.78×`), strict `MADV_DONTNEED`-parity AVX2 C++20 (`1.166 s`, `1.15×`), strict-parity AVX2 Rust (`1.526 s`, `1.51×`), and DuckDB 2.0.1 (`12.789 s`, `12.7×`).
 
 On KiCad 10 (`ports/stone-kicad/`), Stone ships both a 14-module headless CLI/C-FFI engine (`16/16` default + `12/12` exact `--all-rules` parity: `451/451` T3 100k-seg DRC in `81.97 ms` vs C++20 `160.59 ms`, Blood `503.63 ms`, KiCad `6,194 ms`; `595/595` T4 ERC in `11.10 ms`; `46.68 MB` peak RSS; `965 KB` CLI / `378 KB` `.so`; STEP `17.84 ms`, VRML `17.89 ms`, Gerber `20.50 ms`, Drill `16.77 ms`, SVG `14.98 ms` / `17.33 ms`) and a **Native OpenGL 3.3 Desktop GUI** (`ports/stone-kicad/src/{gl,gui}.stone`, `973 KB` stripped, zero C wrappers, zero wxWidgets) that opens the 100k-track T3 PCB + runs 451 DRC rules + renders the first 1280×720 frame in **`325.5 ms`** (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster).
 
@@ -228,17 +228,17 @@ Stone implements LLVM 23 inline x86-64 AES-NI + 4-way Karatsuba PCLMULQDQ (`runt
 
 ### ModularDevLabs releases Stone 0.2.0: 100% pure-Stone compiler and freestanding runtime (0 Rust, 0 C), 1.01s 1BRC #1, and Native OpenGL 3.3 KiCad GUI
 
-ModularDevLabs released Stone 0.2.0 under the MIT License. Written 100% in Stone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `5.7 MB` stripped compiler), Stone reaches a double 3-way bit-for-bit LLVM 23 IR fixed point (compiler + freestanding runtime), finishes #1 overall on 1BRC (`1.01 s` median), runs pure-Stone AES-NI at `2,695.44 MiB/s` encrypt / `3,246.39 MiB/s` decrypt, writes five live-verified zero-LLVM targets under `env -i`, and ships both a headless KiCad 10 CLI/FFI engine (`81.97 ms` DRC) and a Native OpenGL 3.3 Desktop GUI (`325.5 ms` vs `pcbnew` `4.20 s`).
+ModularDevLabs released Stone 0.2.0 (`v0.2.1` prebuilt binaries) under the MIT License. Written 100% in Stone (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap; `6.58 MiB` stripped compiler), Stone reaches a double 3-way bit-for-bit LLVM 23 IR fixed point (compiler + freestanding runtime), finishes #1 overall on 1BRC (`1.01 s` median), runs pure-Stone AES-NI at `2,695.44 MiB/s` encrypt / `3,246.39 MiB/s` decrypt, writes five live-verified zero-LLVM targets under `env -i`, and ships both a headless KiCad 10 CLI/FFI engine (`81.97 ms` DRC) and a Native OpenGL 3.3 Desktop GUI (`325.5 ms` vs `pcbnew` `4.20 s`).
 
 | Fact-check area | Verified Stone 0.2.0 measurement |
 |---|---|
-| Pure-Stone compiler & runtime | `0` `.rs`, `0` `.c`, `0` `.h` in compiler (`compiler-stone/`, 6 mods), freestanding runtime (`runtime/`, 14 mods), and bootstrap; `5.7 MB` stripped compiler (`7.9×` smaller than `blood 0.0.20` at `45.0 MB`). |
-| Double 3-way LLVM 23 fixed point & 3-OS seeds | `sh bootstrap/build-standalone.sh` (`0 B` diff): compiler `stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B`, `861` fns, SHA-256 `cb40d7b4...`) + Linux runtime `stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B`, `928` fns, SHA-256 `3b5393ef...`) + macOS ARM64 (`598 KB`), macOS x64 (`603 KB`), Windows 11 (`608 KB`) seeds verified to Mach-O / COFF `.obj` (zero POSIX leaks on Windows). |
-| 1BRC #1 overall (`bench/1brc/stone_1brc.stone`) | `1B` rows (`13.80 GB`, 413 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `12.95 s` CPU, `2.99 GB` RSS, `361 KiB` stripped, 5/5 SHA-256 `4924cd96...`); beats AVX2 C++20 (`1.787 s` / `1.166 s`), AVX2 Rust (`1.799 s` / `1.526 s`), DuckDB 2.0.1 (`12.789 s`). |
+| Pure-Stone compiler & runtime | `0` `.rs`, `0` `.c`, `0` `.h` in compiler (`compiler-stone/`, 16 mods, `75/75` unit tests), freestanding runtime (`runtime/`, 14 mods), and bootstrap; `6.58 MiB` stripped compiler (`6.5×` smaller than `blood 0.0.20` at `45.0 MB`). |
+| Double 3-way LLVM 23 fixed point & 5 OS/arch seeds | `sh bootstrap/build-standalone.sh` (`0 B` diff): compiler `stonec_seed.ll.gz` (`2.83 MiB` gz, `27,051,839 B`, `1,173` fns, SHA-256 `bec65876...`) + Linux runtime `stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B`, `964` fns, SHA-256 `7dfbbc6e...`) + Linux ARM64 (`683 KiB`), macOS ARM64 (`682 KiB`), macOS x64 (`686 KiB`), Windows 11 (`693 KiB`) seeds verified to ELF / Mach-O / COFF `.obj` (zero POSIX leaks on Windows). |
+| 1BRC #1 overall (`bench/1brc/stone_1brc.stone`) | `1B` rows (`13.80 GB`, 413 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `12.95 s` CPU, `2.99 GB` RSS, `420.1 KiB` stripped, 5/5 SHA-256 `4924cd96...`); beats AVX2 C++20 (`1.787 s` / `1.166 s`), AVX2 Rust (`1.799 s` / `1.526 s`), DuckDB 2.0.1 (`12.789 s`). |
 | Zero-LLVM 5 targets (`env -i`) | Linux x64 ELF64 (`1,598 B` / `2,081 B`), Linux ARM64 ELF64 (`2,448 B` / `2,920 B`, `qemu-aarch64` live), Win11 PE32+ (`2,560 B` / `3,072 B`, Build 26300 live), macOS x64 (`4,244 B`) & Apple Silicon ARM64 (`16,628 B`, `codesign --verify --verbose=4` `valid on disk`). |
 | KiCad 10 CLI/FFI + OpenGL 3.3 GUI | `ports/stone-kicad/`: Headless `451/451` T3 DRC `81.97 ms`, `595/595` T4 ERC `11.10 ms`, `46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`; Native OpenGL 3.3 GUI (`src/{gl,gui}.stone`, `973 KB`, zero C wrappers, zero wxWidgets) `325.5 ms` T3 open+451 DRC+first 1280×720 frame (`256.9 MB` RSS) vs `pcbnew` `4.20 s` (`451.0 MB`, `12.9×` faster). |
-| Pure-Stone AES-NI & PQ crypto | `runtime/crypto.stone` (0 OpenSSL, 0 `libzstd`): `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec (`2.7×` faster than retired C runtime), ML-KEM-768, WOTS+/XMSS, SHA3-256, live PQ-TLS 1.3 (`example.com` 200, `cloudflare.com` 301), `55/55` `zstd` CLI interop. |
-| Verification gates & memory | `9/9` `tests/stone/*.stone` (`47/47` tests + `3/3` BFS `verify`), `66/66` `canon/`+`pkg/` modules (including `pkg/engine3d`), `100.00 / 100.00` `bench/hillclimb.py` (`201 B` `wasm32`, `1.9 ms` cached check), RC-1 `2.42 MB` RSS / `0` GC sweeps (200k churn). |
+| Pure-Stone AES-NI & PQ crypto | `runtime/crypto.stone` (0 OpenSSL, 0 `libzstd`): `2,695.44 MiB/s` enc / `3,246.39 MiB/s` dec (`2.7×` faster than retired C runtime), ML-KEM-768, WOTS+/XMSS, SHA3-256, live PQ-TLS 1.3 (`example.com` 200, `cloudflare.com` 301), `55/55` `zstd` CLI interop; swappable to `pkg/openssl` / `pkg/awslc` via zero-C lexical DI. |
+| Verification gates & memory | `12/12` `tests/stone/*.stone` (`79/79` ASan/UBSan tests + 17-suite mutation fuzzer + `3/3` BFS `verify`), `8/8` bare-metal multi-arch gate, `68/68` `canon/`+`pkg/` modules (including `pkg/engine3d`, `pkg/openssl`, `pkg/awslc`), `100.00 / 100.00` `bench/hillclimb.py` (`312 B` `wasm32`, `2.6 ms` cached check), Perceus-style RC elision & reuse. |
 
 **Security disclosure.** Stone reports passing NIST FIPS 202/203 and SP 800-38D known-answer tests, live `example.com` and `cloudflare.com` interoperability, `55/55` bidirectional `zstd` CLI interop, and clean ASan+LSan+UBSan runs. No independent external third-party human cryptographic audit has been performed. No FIPS certification is claimed.
 
@@ -246,7 +246,7 @@ ModularDevLabs released Stone 0.2.0 under the MIT License. Written 100% in Stone
 
 ### Is Rust or C still needed to build or test Stone 0.2.0?
 
-No. Stone has `0` `.rs`, `0` `.c`, and `0` `.h` files in its compiler, runtime, and bootstrap. Bootstrap with `sh bootstrap/build-standalone.sh` from `bootstrap/stonec_seed.ll.gz` (`2.1 MB` gz, `20,332,893 B` raw, `861` fns) and `bootstrap/stone_rt_seed.ll.gz` (`603 KB` gz, `4,255,298 B` raw, `928` fns) to verify the double 3-way pure LLVM 23 IR fixed point (`0 B` diff), alongside the 3-OS runtime seeds for macOS ARM64/x64 and Windows 11.
+No. Stone has `0` `.rs`, `0` `.c`, and `0` `.h` files in its compiler, runtime, and bootstrap. Bootstrap with `sh bootstrap/build-standalone.sh` from `bootstrap/stonec_seed.ll.gz` (`2.83 MiB` gz, `27,051,839 B` raw, `1,173` fns) and `bootstrap/stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B` raw, `964` fns) to verify the double 3-way pure LLVM 23 IR fixed point (`0 B` diff), alongside the 5 OS/arch runtime seeds for Linux x64/ARM64, macOS ARM64/x64, and Windows 11.
 
 ### Wait — is there any C code in Stone?
 
@@ -263,5 +263,5 @@ No. Stone's 100% pure-Stone crypto (`runtime/crypto.stone` at `2,695.44 MiB/s` e
 ## Image descriptions
 
 - **[Launch hero](assets/astra_hero_1600x900.png)** — Exploded limestone, gold, and slate architectural keystone mark paired with Petra native renders.
-- **[Social preview](assets/astra_og_1200x630.png)** — Faceted keystone rendered by Lithophone inside a gold frame for 1200x630 Open Graph previews.
+- **[Social preview](assets/astra_og_1200x630.png)** — Obsidian and International Klein Blue Stone 0.2.0 hero card (monolith, cobalt compass horizon, contour waves, and lockup) for 1200×630 Open Graph previews.
 - **[Engineering sheet](assets/astra_architecture_card_1600x900.png)** — Five Lithophone renders paired with Stone compiler, verification, and security disclosure notes. Keep the cryptographic disclosure alongside any cryptography citation.
