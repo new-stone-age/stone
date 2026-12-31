@@ -9,14 +9,14 @@ description: Write, check, test, formally verify, and compile programs in the St
 
 ## 1. Setup & Verification Commands
 
-Locate the compiler (`stone` on `PATH`, or `./bootstrap/bin/stone` in the Stone repo — `6.58 MiB` / `6,904,744 B` stripped):
+Locate the compiler (`stone` on `PATH`, or `./bootstrap/bin/stone` in the Stone repo — `6.54 MiB` / `6,859,104 B` stripped):
 
 ```sh
 # Bootstrap from pure LLVM 23 IR seeds (Linux / macOS — zero Rust, zero C)
 sh bootstrap/build-standalone.sh
 sh bootstrap/install.sh          # optional: install ~/.local/bin/stone
 
-# Core developer loop (always run check + test + verify before finishing)
+# Core developer loop (always run check + test + verify before finishing; also accepts package.stone or a package directory)
 stone check --prove file.stone   # type-check + Unsafe/must_use + Demonstratio static proof report
 stone run file.stone             # compile & execute (signed overflow checks ON at -O0)
 stone test file.stone            # run unit & property tests
@@ -273,7 +273,7 @@ fn stone_entry(mmio_base: ptr, dma_addr: i64) -> i64 {
 
 ## 4. Standard Canon (`canon/`) & 63 First-Party Packages (`pkg/`)
 
-All `68/68` modules are in-tree with zero external package managers (`68/68` pass `stone test`, alongside `12/12` `tests/stone/` regression & fuzz suites = `79/79` tests under `--asan`+LSan & `--ubsan`, including the `17`-suite continuous mutation fuzzer `fuzz_suite.stone` covering `44` parser/decoder entrypoints, + `3/3` BFS models, `16/16` compiler unit suites = `75/75` tests, and `8/8` multi-arch bare-metal gate). Runtime memory management uses Perceus-style non-atomic RC, lock-free `rc == 1` release, O(1) `tmp`-steal bind, `rc == 1` in-place string concat reuse, and immutable-local non-materialization:
+All `68/68` modules are in-tree with zero external package managers (`68/68` pass `stone test`, alongside `12/12` `tests/stone/` regression & fuzz suites = `79/79` tests under `--asan`+LSan & `--ubsan`, including the `17`-suite continuous mutation fuzzer `fuzz_suite.stone` covering `44` parser/decoder entrypoints, + `3/3` BFS models, `16/16` compiler unit suites = `77/77` tests, and `8/8` multi-arch bare-metal gate). Runtime memory management uses Perceus-style non-atomic RC, lock-free `rc == 1` release, O(1) `tmp`-steal bind, `rc == 1` in-place string concat reuse, and immutable-local non-materialization:
 - **Canon (5):** `canon/{collections, liturgy, math, text, verify}`
 - **PQ Crypto, Swappable DI & Net (14):** `pkg/{openssl, awslc, pqc, crypto, tls, quic, http, grpc, proto, jsonrpc, jwt, ratelimit, otel, metrics}`
 - **Databases & Data (11):** `pkg/{sql, kv, pg, redis, arrow, parquet, cache, bitmap, trie, sketch, graph}`

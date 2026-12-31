@@ -23,15 +23,15 @@ Note: Hacker News expects maintainers to write submissions and top comments in t
 `Show HN: Stone 0.2.0 – 100% pure-Stone compiler & runtime (0 C/Rust), 1.01s 1BRC, OpenGL KiCad`
 
 **Author Comment:**
-We just released **Stone 0.2.0** (`v0.2.1` prebuilt binaries on Linux/macOS/Windows at `github.com/new-stone-age/stone`, live web demos at `https://new-stone-age.github.io/stone/`, MIT license). Both the compiler (`compiler-stone/`, 16 modules, `75/75` unit tests) and freestanding runtime (`runtime/`, 14 modules) are now 100% pure Stone — `0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap.
+We just released **Stone 0.2.0** (`v0.2.2` prebuilt binaries on Linux/macOS/Windows at `github.com/new-stone-age/stone`, live web demos at `https://new-stone-age.github.io/stone/`, MIT OR Apache-2.0 license). Both the compiler (`compiler-stone/`, 16 modules, `77/77` unit tests) and freestanding runtime (`runtime/`, 14 modules) are now 100% pure Stone — `0` `.rs`, `0` `.c`, and `0` `.h` files in compiler, runtime, and bootstrap.
 
 Here is what is live and reproducible from a clean clone:
 
 1. **Double 3-way LLVM 23 IR fixed point + 5 OS/arch freestanding runtime seeds:**
-   - Compiler (`compiler-stone/`: 16 strictly acyclic modules `ast`, `lexer`, `parser`, `typeck`, `ownership`, `verifier`, `codegen_c`, `codegen_wasm`, `codegen_llvm`, `codegen_x64`, `main`, `arm64`, `driver`, `fmt`, `lint`, `lsp`) strips to `6.58 MiB` (`6.5×` smaller than `blood 0.0.20` at `45.0 MB`).
+   - Compiler (`compiler-stone/`: 16 strictly acyclic modules `ast`, `lexer`, `parser`, `typeck`, `ownership`, `verifier`, `codegen_c`, `codegen_wasm`, `codegen_llvm`, `codegen_x64`, `main`, `arm64`, `driver`, `fmt`, `lint`, `lsp`) strips to `6.54 MiB` (`6.6×` smaller than `blood 0.0.20` at `45.0 MB`).
    - Freestanding runtime (`runtime/`: 14 modules `rt.stone`, `ffi.stone`, `mem.stone`, `val.stone`, `obj.stone`, `str.stone`, `vec.stone`, `map.stone`, `offices.stone`, `parallel.stone`, `json.stone`, `net_media.stone`, `crypto.stone`, `zstd.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — same architecture as Rust, Zig, Go, and Blood).
    - `sh bootstrap/build-standalone.sh` verifies `0 B` diff across two 3-way fixed points:
-     - Compiler seed `bootstrap/stonec_seed.ll.gz` (`2.83 MiB` gz, `27,051,839 B` raw, `1,173` fns): `seed.ll == stage2.ll == stage3.ll`, SHA-256 `bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e`.
+     - Compiler seed `bootstrap/stonec_seed.ll.gz` (`2.85 MiB` gz, `27,272,180 B` raw, `1,179` fns): `seed.ll == stage2.ll == stage3.ll`, SHA-256 `b777213772a50dfcb60eaeb55e393756d0036683be825a38fb9115763040e0f3`.
      - Runtime Linux seed `bootstrap/stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B` raw, `964` fns): `rt_seed.ll == stage2_rt.ll == stage3_rt.ll`, SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`.
      - Cross-OS runtime seeds: `stone_rt_seed_linux_arm64.ll.gz` (`683 KiB`), `stone_rt_seed_macos_arm64.ll.gz` (`682 KiB`), `stone_rt_seed_macos_x64.ll.gz` (`686 KiB`), `stone_rt_seed_windows.ll.gz` (`693 KiB`) — all cross-compiled & OS-import verified to native ELF / Mach-O / COFF `.obj` with zero POSIX leaks on Windows.
    - Verification gates: `12/12` `tests/stone/*.stone` suites (`79/79` ASan/UBSan tests + 17-suite continuous mutation fuzzer + `3/3` BFS `verify` models), `8/8` multi-arch bare-metal gate, `68/68` `canon/` (5) + `pkg/` (63, incl. `pkg/engine3d`, `pkg/openssl`, `pkg/awslc`) modules passing `stone test` (`0` failures), `100.00 / 100.00` `python3 bench/hillclimb.py` (`312 B` `wasm32`, `2.6 ms` cached check), 5 zero-LLVM `env -i` targets.
@@ -82,7 +82,7 @@ Happy to dig into the double LLVM 23 fixed point, 3-OS freestanding runtime prun
 **Post 1 (attach `promo/stone_commercial.mp4`):**
 Stone 0.2.0 is out (MIT). 100% pure-Stone compiler + freestanding runtime — 0 `.rs`, 0 `.c`, 0 `.h`.
 
-- Double 3-way LLVM 23 IR fixed point (`6.58 MiB` stripped, `6.5×` smaller than Blood)
+- Double 3-way LLVM 23 IR fixed point (`6.54 MiB` stripped, `6.6×` smaller than Blood)
 - #1 overall 1BRC: `1.01 s` median (`13.66 GB/s`)
 - `2,695.44 MiB/s` enc / `3,246.39` dec pure-Stone AES-NI
 - KiCad 10 CLI/FFI (`81.97 ms`) + Native OpenGL 3.3 GUI (`325.5 ms`)
@@ -91,7 +91,7 @@ Numbers & commands below.
 
 **Post 2 (Double 3-Way LLVM 23 Fixed Point & 5 OS/Arch Runtime Seeds):**
 `sh bootstrap/build-standalone.sh` verifies two 3-way bit-for-bit LLVM 23 IR fixed points (`0 B` diff):
-- Compiler (`stonec_seed.ll.gz`, `27.05 MB`, `1,173` fns): `bec658763420ce4b...`
+- Compiler (`stonec_seed.ll.gz`, `27.27 MB`, `1,179` fns): `b777213772a50dfc...`
 - Linux Runtime (`stone_rt_seed.ll.gz`, `4.82 MB`, `964` fns): `7dfbbc6e920952db...`
 - Plus Linux ARM64, macOS ARM64/x64 & Win11 `.ll.gz` seeds (ELF/Mach-O/COFF `.obj` verified, 0 POSIX leaks on Windows).
 
@@ -138,11 +138,11 @@ MIT License · https://github.com/new-stone-age/stone
 `Stone 0.2.0: 100% pure-Stone compiler & freestanding runtime (0 C/Rust), double LLVM 23 fixed point, multi-shot effects`
 
 **Body:**
-We just cut **Stone 0.2.0** (`v0.2.1` prebuilt binaries at `github.com/new-stone-age/stone`, MIT). Both the Rust bootstrap host and the C runtime have been deleted completely (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Stone's compiler (`compiler-stone/`, 16 modules, `75/75` unit tests) strips to `6.58 MiB` (`6.5×` smaller than `blood 0.0.20` at `45.0 MB`), and its 14-module freestanding runtime (`runtime/*.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
+We just cut **Stone 0.2.0** (`v0.2.2` prebuilt binaries at `github.com/new-stone-age/stone`, MIT OR Apache-2.0). Both the Rust bootstrap host and the C runtime have been deleted completely (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap). Stone's compiler (`compiler-stone/`, 16 modules, `77/77` unit tests) strips to `6.54 MiB` (`6.6×` smaller than `blood 0.0.20` at `45.0 MB`), and its 14-module freestanding runtime (`runtime/*.stone`) compiles directly to freestanding LLVM 23 IR via `stone emit-llvm --no-runtime` and calls host OS libraries directly via `extern "C"` with compile-time 3-OS branch pruning (Linux libc/libm/libpthread, macOS libSystem, Windows 11 UCRT/Kernel32/Advapi32/Winsock2 — the same architecture as Rust, Zig, Go, and Blood).
 
 Compiler and language details:
 
-- **Double 3-way pure LLVM 23 IR fixed point & 5 OS/arch runtime seeds:** `sh bootstrap/build-standalone.sh` verifies `0 B` diff on both `bootstrap/stonec_seed.ll.gz` (`2.83 MiB` gz, `27,051,839 B` raw, `1,173` fns, `seed.ll == stage2.ll == stage3.ll`, SHA-256 `bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e`) and `bootstrap/stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B` raw, `964` fns, `rt_seed.ll == stage2_rt.ll == stage3_rt.ll`, SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`), alongside cross-compiled Linux ARM64 (`683 KiB`), macOS ARM64 (`682 KiB`), macOS x64 (`686 KiB`), and Windows 11 (`693 KiB`) runtime seeds (ELF / Mach-O / COFF `.obj` verified, zero POSIX leaks on Windows).
+- **Double 3-way pure LLVM 23 IR fixed point & 5 OS/arch runtime seeds:** `sh bootstrap/build-standalone.sh` verifies `0 B` diff on both `bootstrap/stonec_seed.ll.gz` (`2.85 MiB` gz, `27,272,180 B` raw, `1,179` fns, `seed.ll == stage2.ll == stage3.ll`, SHA-256 `b777213772a50dfcb60eaeb55e393756d0036683be825a38fb9115763040e0f3`) and `bootstrap/stone_rt_seed.ll.gz` (`687 KiB` gz, `4,822,242 B` raw, `964` fns, `rt_seed.ll == stage2_rt.ll == stage3_rt.ll`, SHA-256 `7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c`), alongside cross-compiled Linux ARM64 (`683 KiB`), macOS ARM64 (`682 KiB`), macOS x64 (`686 KiB`), and Windows 11 (`693 KiB`) runtime seeds (ELF / Mach-O / COFF `.obj` verified, zero POSIX leaks on Windows).
 - **Algebraic effects and capability stewardship:** Stone pairs scoped capability offices/stewards (`office`, `steward`, `entrust`, `@sanctuary`, explicit `Unsafe` office for raw pointers & FFI, virtual-root `MemFs`, nested `FixedClock`) with resumable 0-shot, single-shot, and true multi-shot algebraic effect handlers (`effect`/`perform`/`handle ... with`).
 - **Ownership, `extern "C"` FFI, proofs, and model checking:** Compile-time ownership and linear types without lifetime annotations; first-class `extern "C" { fn ... }` FFI gated by `Unsafe` & checked against `@sanctuary` purity; `Demonstratio` static contract prover (splits division-by-zero from `i64::MIN / -1` overflow checks on x86-64); exhaustive BFS `verify` model checker; Perceus-style RC elision & in-place reuse.
 - **Five live-verified zero-LLVM direct backends (`env -i`):** Linux `x86_64` ELF64 (`1,598 B` / `2,081 B`), Linux `ARM64` ELF64 (`2,920 B`, `625` insns, live via `qemu-aarch64-static`), Windows 11 `x86_64` PE32+ (`2,560 B` / `3,072 B` w/ `VirtualAlloc`, live on Win11 Build 26300), macOS `x86_64` Mach-O (`4,244 B`, live + Apple `codesign --verify --verbose=4` `valid on disk`), and Apple Silicon `ARM64` Mach-O (`16,628 B`, `codesign --verify --verbose=4` `valid on disk`, `4/4` SHA-256 slots).
@@ -161,11 +161,11 @@ Curious how other compiler authors handle splitting `requires` entry enforcement
 
 *(Attach `promo/stone_commercial.mp4` or `promo/stone_kicad_benchmark_card.png` natively; keep the GitHub URL at the bottom.)*
 
-We released Stone 0.2.0 (`v0.2.1` prebuilt binaries) at ModularDevLabs under the MIT License. Both the compiler (`compiler-stone/`, 16 modules) and freestanding runtime (`runtime/`, 14 modules) are now 100% pure Stone — zero `.rs`, zero `.c`, and zero `.h` files in compiler, runtime, and bootstrap.
+We released Stone 0.2.0 (`v0.2.2` prebuilt binaries) at ModularDevLabs under the MIT License. Both the compiler (`compiler-stone/`, 16 modules) and freestanding runtime (`runtime/`, 14 modules) are now 100% pure Stone — zero `.rs`, zero `.c`, and zero `.h` files in compiler, runtime, and bootstrap.
 
 What is verified in 0.2.0:
 
-1. Double 3-way pure LLVM 23 IR fixed point & 5 OS/arch runtime seeds: `sh bootstrap/build-standalone.sh` verifies `0 B` diff across both `bootstrap/stonec_seed.ll.gz` (`27,051,839 B` raw, `1,173` fns) and `bootstrap/stone_rt_seed.ll.gz` (`4,822,242 B` raw, `964` fns), plus cross-compiled Linux ARM64, macOS ARM64/x64, and Windows 11 runtime seeds verified to ELF / Mach-O / COFF `.obj` with zero POSIX leaks on Windows. Stripped compiler binary: `6.58 MiB` (`6.5×` smaller than `blood 0.0.20`).
+1. Double 3-way pure LLVM 23 IR fixed point & 5 OS/arch runtime seeds: `sh bootstrap/build-standalone.sh` verifies `0 B` diff across both `bootstrap/stonec_seed.ll.gz` (`27,272,180 B` raw, `1,179` fns) and `bootstrap/stone_rt_seed.ll.gz` (`4,822,242 B` raw, `964` fns), plus cross-compiled Linux ARM64, macOS ARM64/x64, and Windows 11 runtime seeds verified to ELF / Mach-O / COFF `.obj` with zero POSIX leaks on Windows. Stripped compiler binary: `6.54 MiB` (`6.6×` smaller than `blood 0.0.20`).
 2. #1 overall on the One Billion Row Challenge (`bench/1brc/stone_1brc.stone`): `1B` rows (`13.80 GB`, 413 UTF-8 stations) in `1.01 s` median (`1.00 s` min, `13.66 GB/s`, `990M rows/s`, `420.1 KiB` stripped, 5/5 exact SHA-256), beating AVX2 C++20 (`1.787 s` orig / `1.166 s` parity), AVX2 Rust (`1.799 s` orig / `1.526 s` parity), and DuckDB 2.0.1 (`12.789 s`).
 3. KiCad 10 headless CLI/FFI + Native OpenGL 3.3 Desktop GUI (`ports/stone-kicad/`): `451/451` T3 100k-track DRC in `81.97 ms` vs C++20 `160.59 ms` / Blood `503.63 ms` / KiCad `6,194 ms` (`595/595` T4 ERC `11.10 ms`, `46.68 MB` RSS, `965 KB` CLI / `378 KB` `.so`), plus a `973 KB` pure-Stone OpenGL 3.3 Desktop GUI (zero C wrappers, zero wxWidgets) that opens the 100k-track PCB + runs 451 DRC rules + renders the first 1280×720 frame in `325.5 ms` (`256.9 MB` RSS) vs KiCad 10.0.9 `pcbnew` `4.20 s` (`451.0 MB` RSS, `12.9×` faster).
 4. Five live-verified zero-LLVM native targets under `env -i`: Linux x86-64 ELF64 (`1,598 B` / `2,081 B`), Linux ARM64 ELF64 (`2,920 B`), Windows 11 PE32+ (`2,560 B` / `3,072 B`), macOS x86-64 Mach-O (`4,244 B`, Apple `codesign` valid), and Apple Silicon ARM64 Mach-O (`16,628 B`, Apple `codesign` valid).
@@ -173,7 +173,7 @@ What is verified in 0.2.0:
 6. Verification gates: `12/12` `tests/stone/*.stone` suites (`79/79` ASan/UBSan tests + 17-suite fuzzer + `3/3` BFS `verify` models), `8/8` bare-metal multi-arch gate, `68/68` `canon/`+`pkg/` modules passing `stone test`, `100.00 / 100.00` `bench/hillclimb.py` (`312 B` `wasm32`, `2.6 ms` cached check).
 
 Live demos: https://new-stone-age.github.io/stone/
-Source, prebuilt `v0.2.1` binaries, and benchmark reports: https://github.com/new-stone-age/stone
+Source, prebuilt `v0.2.2` binaries, and benchmark reports: https://github.com/new-stone-age/stone
 
 ---
 
@@ -182,7 +182,7 @@ Source, prebuilt `v0.2.1` binaries, and benchmark reports: https://github.com/ne
 ### Short-Form Hooks (X / Reels / Shorts — First 3 Seconds)
 
 1. **Zero-Rust, Zero-C Bootstrap Hook:**
-   "Zero `.rs` files. Zero `.c` files. Zero `.h` files. One shell command compiles a 6.58 MiB pure-Stone compiler and 14-module freestanding runtime to a double 3-way LLVM 23 IR fixed point."
+   "Zero `.rs` files. Zero `.c` files. Zero `.h` files. One shell command compiles a 6.54 MiB pure-Stone compiler and 14-module freestanding runtime to a double 3-way LLVM 23 IR fixed point."
 2. **1BRC #1 Overall Hook:**
    "One billion weather rows, 13.80 GB on disk: DuckDB takes 12.8 seconds, AVX2 C++20 takes 1.17 to 1.79 seconds, pure-Stone finishes in 1.01 seconds median at 13.66 GB/s in a 420.1 KiB binary."
 3. **KiCad 10 CLI + OpenGL 3.3 GUI Hook:**
@@ -198,7 +198,7 @@ Source, prebuilt `v0.2.1` binaries, and benchmark reports: https://github.com/ne
   Website: https://new-stone-age.github.io/stone/
   Repository: https://github.com/new-stone-age/stone
 
-  100% pure self-hosted compiler (16 modules, 75/75 unit tests) + 100% pure-Stone freestanding runtime (14 modules): 0 .rs, 0 .c, 0 .h in compiler, runtime, and bootstrap; 6.58 MiB stripped binary (6.5x smaller than blood 0.0.20). Double 3-way LLVM 23 IR fixed point (compiler SHA-256 bec65876..., runtime SHA-256 7dfbbc6e...) + 5 OS/arch runtime seeds. 1BRC #1 overall (1.01s median / 1.00s min, 13.66 GB/s). 2,695.44 MiB/s enc / 3,246.39 MiB/s dec pure-Stone AES-NI. 12/12 tests/stone/*.stone suites (79/79 tests + 17-suite fuzzer), 8/8 bare-metal gate, 68/68 canon/+pkg/ modules, 100.00/100.00 hillclimb (312 B wasm32, 2.6 ms check).
+  100% pure self-hosted compiler (16 modules, 77/77 unit tests) + 100% pure-Stone freestanding runtime (14 modules): 0 .rs, 0 .c, 0 .h in compiler, runtime, and bootstrap; 6.54 MiB stripped binary (6.6x smaller than blood 0.0.20). Double 3-way LLVM 23 IR fixed point (compiler SHA-256 b7772137..., runtime SHA-256 7dfbbc6e...) + 5 OS/arch runtime seeds. 1BRC #1 overall (1.01s median / 1.00s min, 13.66 GB/s). 2,695.44 MiB/s enc / 3,246.39 MiB/s dec pure-Stone AES-NI. 12/12 tests/stone/*.stone suites (79/79 tests + 17-suite fuzzer), 8/8 bare-metal gate, 68/68 canon/+pkg/ modules, 100.00/100.00 hillclimb (312 B wasm32, 2.6 ms check).
 
   Timestamps:
   0:00 Stone 0.2.0 — 100% Pure-Stone Compiler & Freestanding Runtime (0 Rust, 0 C)

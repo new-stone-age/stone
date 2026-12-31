@@ -92,7 +92,6 @@ echo "DOUBLE 3-WAY PURE LLVM 23 FIXED-POINT VERIFIED (0 bytes diff)!"
 echo ""
 echo "=== [4/8] Stage 2 Pure-Stone Compiler & Core Regression Tests ==="
 for t in "$ROOT_DIR"/compiler-stone/*.stone; do
-    [[ "$(basename "$t")" == "package.stone" ]] && continue
     "$TMP_DIR/stone-stage2" test "$t"
 done
 for t in "$ROOT_DIR"/tests/stone/*.stone; do

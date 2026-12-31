@@ -314,8 +314,504 @@ pub fn cli_usage_text() -> str {
     s.push_str("  emit-pe <in.stone> <out.exe>\n")
     s.push_str("  emit-macho <in.stone> <out_bin>\n")
     s.push_str("  emit-arm64-elf <in.stone> <out_bin>\n")
-    s.push_str("  emit-arm64-macho <in.stone> <out_bin>")
+    s.push_str("  emit-arm64-macho <in.stone> <out_bin>\n")
+    s.push_str("  (source commands also accept a Package manifest or directory containing package.stone)")
     s
+}
+
+@derive(Clone, Eq, Show)
+pub struct PackageManifestInfo {
+    pub is_manifest: bool,
+    pub ok: bool,
+    pub pkg_name: str,
+    pub entry_rel: str,
+    pub error: str,
+}
+
+@derive(Clone, Eq, Show)
+pub struct CliEntryResolution {
+    pub ok: bool,
+    pub is_manifest: bool,
+    pub entry_path: str,
+    pub manifest_path: str,
+    pub pkg_name: str,
+    pub error: str,
+}
+
+@sanctuary
+pub fn cli_skip_ws_and_comments_bytes(src: str, start: i64) -> i64 {
+    let n = src.len().to_i64()
+    let mut i: i64 = if start < 0 { 0 } else if start > n { n } else { start }
+    while i < n invariant { i >= 0 && i <= n } {
+        let b = src.byte(i).to_i64() & 255
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        if i == 0 && i + 2 < n && b == 239 && (src.byte(1).to_i64() & 255) == 187 && (src.byte(2).to_i64() & 255) == 191 {
+            i += 3
+            continue
+        }
+        if b == 47 && i + 1 < n && (src.byte(i + 1).to_i64() & 255) == 47 {
+            i += 2
+            while i < n && (src.byte(i).to_i64() & 255) != 10 invariant { i >= 0 && i <= n } {
+                i += 1
+            }
+            continue
+        }
+        if b == 47 && i + 1 < n && (src.byte(i + 1).to_i64() & 255) == 42 {
+            i += 2
+            let mut depth: i64 = 1
+            while i < n && depth > 0 invariant { i >= 0 && i <= n && depth >= 0 } {
+                let c0 = src.byte(i).to_i64() & 255
+                if c0 == 47 && i + 1 < n && (src.byte(i + 1).to_i64() & 255) == 42 {
+                    depth += 1
+                    i += 2
+                } else if c0 == 42 && i + 1 < n && (src.byte(i + 1).to_i64() & 255) == 47 {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+@sanctuary
+pub fn starts_with_package_manifest(src: str) -> bool {
+    let n = src.len().to_i64()
+    let i = cli_skip_ws_and_comments_bytes(src, 0)
+    if i + 7 > n {
+        return false
+    }
+    if src.slice_bytes(i, i + 7) != "Package" {
+        return false
+    }
+    let after_kw = i + 7
+    if after_kw < n {
+        let nb = src.byte(after_kw).to_i64() & 255
+        let is_id = (nb >= 65 && nb <= 90) || (nb >= 97 && nb <= 122) || (nb >= 48 && nb <= 57) || nb == 95
+        if is_id {
+            return false
+        }
+    }
+    let brace_pos = cli_skip_ws_and_comments_bytes(src, after_kw)
+    brace_pos < n && (src.byte(brace_pos).to_i64() & 255) == 123
+}
+
+@sanctuary
+pub fn parse_package_manifest(src: str) -> PackageManifestInfo {
+    if !starts_with_package_manifest(src) {
+        return PackageManifestInfo {
+            is_manifest: false,
+            ok: true,
+            pkg_name: "",
+            entry_rel: "",
+            error: "",
+        }
+    }
+    let n_src = src.len().to_i64()
+    let lex_src = if n_src >= 3 && (src.byte(0).to_i64() & 255) == 239 && (src.byte(1).to_i64() & 255) == 187 && (src.byte(2).to_i64() & 255) == 191 {
+        src.slice_bytes(3, n_src)
+    } else {
+        src.clone()
+    }
+    let toks = lex(lex_src)
+    let nt = toks.len().to_i64()
+    let mut ei: i64 = 0
+    while ei < nt invariant { ei >= 0 && ei <= nt } {
+        if toks[ei].kind == TK_ERROR {
+            return PackageManifestInfo {
+                is_manifest: true,
+                ok: false,
+                pkg_name: "",
+                entry_rel: "",
+                error: "package manifest error (line " + toks[ei].line.to_str() + "): " + toks[ei].text,
+            }
+        }
+        ei += 1
+    }
+    if nt < 2 || toks[0].kind != TK_IDENT || toks[0].text != "Package" || toks[1].kind != TK_LBRACE {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: "",
+            entry_rel: "",
+            error: "package manifest error: expected 'Package { ... }'",
+        }
+    }
+
+    let mut pkg_name = ""
+    let mut entry_rel = ""
+    let mut has_entry = false
+    let mut closed = false
+    let mut i: i64 = 2
+    while i < nt && toks[i].kind != TK_EOF invariant { i >= 0 && i <= nt } {
+        let tk = toks[i].kind
+        if tk == TK_RBRACE {
+            closed = true
+            i += 1
+            break
+        }
+        if tk == TK_COMMA {
+            i += 1
+            continue
+        }
+        if tk != TK_IDENT {
+            return PackageManifestInfo {
+                is_manifest: true,
+                ok: false,
+                pkg_name: pkg_name,
+                entry_rel: "",
+                error: "package manifest error (line " + toks[i].line.to_str() + "): expected field name, found '" + toks[i].text + "'",
+            }
+        }
+        let field_name = toks[i].text
+        let field_line = toks[i].line
+        i += 1
+        if i >= nt || toks[i].kind != TK_COLON {
+            return PackageManifestInfo {
+                is_manifest: true,
+                ok: false,
+                pkg_name: pkg_name,
+                entry_rel: "",
+                error: "package manifest error (line " + field_line.to_str() + "): expected ':' after field '" + field_name + "'",
+            }
+        }
+        i += 1
+        if i >= nt || toks[i].kind == TK_EOF || toks[i].kind == TK_RBRACE || toks[i].kind == TK_COMMA {
+            return PackageManifestInfo {
+                is_manifest: true,
+                ok: false,
+                pkg_name: pkg_name,
+                entry_rel: "",
+                error: "package manifest error (line " + field_line.to_str() + "): missing value for field '" + field_name + "'",
+            }
+        }
+        if field_name == "entry" {
+            if toks[i].kind != TK_STR {
+                return PackageManifestInfo {
+                    is_manifest: true,
+                    ok: false,
+                    pkg_name: pkg_name,
+                    entry_rel: "",
+                    error: "package manifest error (line " + toks[i].line.to_str() + "): 'entry' must be a plain string literal",
+                }
+            }
+            entry_rel = toks[i].text
+            has_entry = true
+            i += 1
+        } else if field_name == "name" {
+            if toks[i].kind != TK_STR {
+                return PackageManifestInfo {
+                    is_manifest: true,
+                    ok: false,
+                    pkg_name: pkg_name,
+                    entry_rel: "",
+                    error: "package manifest error (line " + toks[i].line.to_str() + "): 'name' must be a plain string literal",
+                }
+            }
+            pkg_name = toks[i].text
+            i += 1
+        } else {
+            let mut nested_brace: i64 = 0
+            let mut nested_bracket: i64 = 0
+            let mut nested_paren: i64 = 0
+            while i < nt && toks[i].kind != TK_EOF invariant { i >= 0 && i <= nt } {
+                let vk = toks[i].kind
+                if nested_brace == 0 && nested_bracket == 0 && nested_paren == 0 {
+                    if vk == TK_COMMA || vk == TK_RBRACE {
+                        break
+                    }
+                }
+                if vk == TK_LBRACE {
+                    nested_brace += 1
+                } else if vk == TK_RBRACE {
+                    nested_brace -= 1
+                } else if vk == TK_LBRACKET {
+                    nested_bracket += 1
+                } else if vk == TK_RBRACKET {
+                    nested_bracket -= 1
+                } else if vk == TK_LPAREN {
+                    nested_paren += 1
+                } else if vk == TK_RPAREN {
+                    nested_paren -= 1
+                }
+                if nested_brace < 0 || nested_bracket < 0 || nested_paren < 0 {
+                    break
+                }
+                i += 1
+            }
+            if nested_brace != 0 || nested_bracket != 0 || nested_paren != 0 {
+                return PackageManifestInfo {
+                    is_manifest: true,
+                    ok: false,
+                    pkg_name: pkg_name,
+                    entry_rel: "",
+                    error: "package manifest error (line " + field_line.to_str() + "): unbalanced delimiters in value for field '" + field_name + "'",
+                }
+            }
+        }
+        if i < nt && toks[i].kind == TK_COMMA {
+            i += 1
+        } else if i < nt && toks[i].kind != TK_RBRACE && toks[i].kind != TK_EOF {
+            return PackageManifestInfo {
+                is_manifest: true,
+                ok: false,
+                pkg_name: pkg_name,
+                entry_rel: "",
+                error: "package manifest error (line " + toks[i].line.to_str() + "): expected ',' or '}' after field '" + field_name + "'",
+            }
+        }
+    }
+
+    if !closed {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error: unterminated 'Package { ... }' block",
+        }
+    }
+    if i < nt && toks[i].kind != TK_EOF {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error (line " + toks[i].line.to_str() + "): unexpected trailing token '" + toks[i].text + "' after Package block",
+        }
+    }
+    if !has_entry || entry_rel.trim().is_empty() {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error: missing non-empty 'entry' field",
+        }
+    }
+    let en = entry_rel.len().to_i64()
+    let mut ek: i64 = 0
+    while ek < en invariant { ek >= 0 && ek <= en } {
+        let eb = entry_rel.byte(ek).to_i64() & 255
+        if eb < 32 || eb == 127 {
+            return PackageManifestInfo {
+                is_manifest: true,
+                ok: false,
+                pkg_name: pkg_name,
+                entry_rel: "",
+                error: "package manifest error: invalid control character in 'entry' path",
+            }
+        }
+        ek += 1
+    }
+    if entry_rel.trim() != entry_rel {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error: 'entry' path cannot have leading or trailing whitespace",
+        }
+    }
+    if path_is_abs_str(entry_rel) || entry_rel.starts_with("/") || entry_rel.starts_with("\\") || entry_rel.contains(":") {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error: 'entry' must be a relative path within the package directory: " + entry_rel,
+        }
+    }
+    if path_contains_dotdot(entry_rel) {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error: 'entry' cannot contain '..' path traversal: " + entry_rel,
+        }
+    }
+    let mut clean_entry = entry_rel.replace("\\", "/")
+    while clean_entry.starts_with("./") {
+        clean_entry = clean_entry.slice_bytes(2, clean_entry.len().to_i64())
+    }
+    if clean_entry.is_empty() || clean_entry == "." || clean_entry.ends_with("/") {
+        return PackageManifestInfo {
+            is_manifest: true,
+            ok: false,
+            pkg_name: pkg_name,
+            entry_rel: "",
+            error: "package manifest error: invalid 'entry' file path: " + entry_rel,
+        }
+    }
+    PackageManifestInfo {
+        is_manifest: true,
+        ok: true,
+        pkg_name: pkg_name,
+        entry_rel: clean_entry,
+        error: "",
+    }
+}
+
+pub fn cli_resolve_entry_path(raw_path: str, sandbox_root: str, cli_cwd: str) -> CliEntryResolution
+    needs { Fs }
+{
+    if !Fs.exists(raw_path) {
+        return CliEntryResolution {
+            ok: false,
+            is_manifest: false,
+            entry_path: "",
+            manifest_path: "",
+            pkg_name: "",
+            error: "stone error: file not found: " + raw_path,
+        }
+    }
+
+    let dir_manifest = driver_path_join(raw_path, "package.stone")
+    let from_dir_manifest = Fs.exists(dir_manifest)
+    let target_path = if from_dir_manifest { dir_manifest } else { raw_path.clone() }
+
+    let has_sb = !sandbox_root.is_empty()
+    let norm_root = if has_sb { sandbox_canonical_norm(sandbox_root, cli_cwd) } else { "" }
+    if has_sb {
+        if norm_root.is_empty() || !sandbox_check_existing_within(target_path, norm_root, cli_cwd) {
+            return CliEntryResolution {
+                ok: false,
+                is_manifest: from_dir_manifest,
+                entry_path: "",
+                manifest_path: if from_dir_manifest { target_path } else { "" },
+                pkg_name: "",
+                error: "sandbox error: entry file '" + raw_path + "' escapes --sandbox-root '" + sandbox_root + "'",
+            }
+        }
+    }
+
+    let mut read_ok = true
+    let src = try {
+        Fs.read_text(target_path)
+    } catch {
+        IoError => {
+            read_ok = false
+            ""
+        }
+    }
+    if !read_ok {
+        return CliEntryResolution {
+            ok: false,
+            is_manifest: from_dir_manifest,
+            entry_path: "",
+            manifest_path: if from_dir_manifest { target_path.clone() } else { "" },
+            pkg_name: "",
+            error: "stone error: unable to read input path (expected a readable .stone file or package directory): " + target_path,
+        }
+    }
+
+    if !starts_with_package_manifest(src) {
+        if from_dir_manifest {
+            return CliEntryResolution {
+                ok: false,
+                is_manifest: true,
+                entry_path: "",
+                manifest_path: target_path.clone(),
+                pkg_name: "",
+                error: "stone error (" + target_path + "): invalid package manifest (expected 'Package { ... }')",
+            }
+        }
+        return CliEntryResolution {
+            ok: true,
+            is_manifest: false,
+            entry_path: raw_path.clone(),
+            manifest_path: "",
+            pkg_name: "",
+            error: "",
+        }
+    }
+
+    let info = parse_package_manifest(src)
+    if !info.ok {
+        return CliEntryResolution {
+            ok: false,
+            is_manifest: true,
+            entry_path: "",
+            manifest_path: target_path.clone(),
+            pkg_name: info.pkg_name,
+            error: "stone error (" + target_path + "): " + info.error,
+        }
+    }
+
+    let base_dir = path_dirname(target_path)
+    let resolved = if base_dir == "." || base_dir.is_empty() {
+        info.entry_rel.clone()
+    } else {
+        driver_path_join(base_dir, info.entry_rel)
+    }
+    if !Fs.exists(resolved) {
+        return CliEntryResolution {
+            ok: false,
+            is_manifest: true,
+            entry_path: "",
+            manifest_path: target_path.clone(),
+            pkg_name: info.pkg_name,
+            error: "stone error (" + target_path + "): package entry not found: " + resolved,
+        }
+    }
+    if has_sb {
+        if !sandbox_check_existing_within(resolved, norm_root, cli_cwd) {
+            return CliEntryResolution {
+                ok: false,
+                is_manifest: true,
+                entry_path: "",
+                manifest_path: target_path.clone(),
+                pkg_name: info.pkg_name,
+                error: "sandbox error: package entry '" + resolved + "' escapes --sandbox-root '" + sandbox_root + "'",
+            }
+        }
+    }
+    let mut entry_read_ok = true
+    let entry_src = try {
+        Fs.read_text(resolved)
+    } catch {
+        IoError => {
+            entry_read_ok = false
+            ""
+        }
+    }
+    if !entry_read_ok {
+        return CliEntryResolution {
+            ok: false,
+            is_manifest: true,
+            entry_path: "",
+            manifest_path: target_path.clone(),
+            pkg_name: info.pkg_name,
+            error: "stone error (" + target_path + "): package entry is not a readable file: " + resolved,
+        }
+    }
+    if starts_with_package_manifest(entry_src) {
+        return CliEntryResolution {
+            ok: false,
+            is_manifest: true,
+            entry_path: "",
+            manifest_path: target_path.clone(),
+            pkg_name: info.pkg_name,
+            error: "stone error (" + target_path + "): package entry '" + info.entry_rel + "' cannot point to another Package manifest",
+        }
+    }
+
+    CliEntryResolution {
+        ok: true,
+        is_manifest: true,
+        entry_path: resolved,
+        manifest_path: target_path,
+        pkg_name: info.pkg_name,
+        error: "",
+    }
 }
 
 @sanctuary
@@ -630,24 +1126,28 @@ pub fn main() -> u8 {
                 }
                 return 1
             }
-            if !Fs.exists(in_path) {
-                let msg = "stone error: file not found: " + in_path
+            let resolved_in = cli_resolve_entry_path(in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
                 if json_mode {
                     let mut errs: Vec<str> = Vec.new()
-                    errs.push(msg)
+                    errs.push(resolved_in.error)
                     Stdio.println(cli_format_check_json(false, false, 0, 0, errs))
                 } else {
-                    Stdio.eprintln(msg)
+                    Stdio.eprintln(resolved_in.error)
                 }
                 return 1
             }
+            in_path = resolved_in.entry_path
 
             if !sandbox_root.is_empty() {
                 no_cache = true
             }
             let mut ckey = ""
             if !no_cache {
-                let cpaths = cli_collect_check_paths(in_path)
+                let mut cpaths = cli_collect_check_paths(in_path)
+                if resolved_in.is_manifest && !resolved_in.manifest_path.is_empty() && !vec_contains_str(cpaths, resolved_in.manifest_path) {
+                    cpaths.push(resolved_in.manifest_path)
+                }
                 ckey = check_cache_key(cpaths, prove)
                 let cached_val = check_cache_get(ckey)
                 if !cached_val.is_empty() {
@@ -737,17 +1237,18 @@ pub fn main() -> u8 {
                 }
                 return 1
             }
-            if !Fs.exists(in_path) {
-                let msg = "stone error: file not found: " + in_path
+            let resolved_in = cli_resolve_entry_path(in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
                 if json_mode {
                     let mut errs: Vec<str> = Vec.new()
-                    errs.push(msg)
+                    errs.push(resolved_in.error)
                     Stdio.println("{\"ok\":false,\"passed\":false,\"verified\":0,\"violated\":0,\"inconclusive\":0,\"errors\":" + cli_errors_json_array(errs) + "}")
                 } else {
-                    Stdio.eprintln(msg)
+                    Stdio.eprintln(resolved_in.error)
                 }
                 return 1
             }
+            in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -943,17 +1444,18 @@ pub fn main() -> u8 {
                 }
                 return 1
             }
-            if !Fs.exists(in_path) {
-                let msg = "stone error: file not found: " + in_path
+            let resolved_in = cli_resolve_entry_path(in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
                 if json_mode {
                     let mut errs: Vec<str> = Vec.new()
-                    errs.push(msg)
+                    errs.push(resolved_in.error)
                     Stdio.println("{\"ok\":false,\"errors\":" + cli_errors_json_array(errs) + "}")
                 } else {
-                    Stdio.eprintln(msg)
+                    Stdio.eprintln(resolved_in.error)
                 }
                 return 1
             }
+            in_path = resolved_in.entry_path
 
             if opt_level.is_empty() {
                 opt_level = if release { "3" } else { "0" }
@@ -1269,10 +1771,12 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone run [--overflow-checks|--no-overflow-checks] <file.stone> [-- args...]")
                 return 1
             }
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            in_path = resolved_in.entry_path
             let np = passthrough_args.len().to_i64()
             let mut pi: i64 = 0
             while pi < np invariant { pi >= 0 && pi <= np } {
@@ -1420,17 +1924,18 @@ pub fn main() -> u8 {
                 }
                 return 1
             }
-            if !Fs.exists(in_path) {
-                let msg = "stone error: file not found: " + in_path
+            let resolved_in = cli_resolve_entry_path(in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
                 if json_mode {
                     let mut errs: Vec<str> = Vec.new()
-                    errs.push(msg)
+                    errs.push(resolved_in.error)
                     Stdio.println("{\"ok\":false,\"passed\":0,\"failed\":0,\"errors\":" + cli_errors_json_array(errs) + "}")
                 } else {
-                    Stdio.eprintln(msg)
+                    Stdio.eprintln(resolved_in.error)
                 }
                 return 1
             }
+            in_path = resolved_in.entry_path
 
             if opt_level.is_empty() {
                 opt_level = if release { "3" } else { "0" }
@@ -1549,12 +2054,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone emit-header <in.stone> <out.h>")
                 return 1
             }
-            let in_path = cli_args[1]
+            let raw_in_path = cli_args[1]
             let out_path = cli_args[2]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -1593,12 +2100,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone emit-c <in.stone> <out.c>")
                 return 1
             }
-            let in_path = cli_args[1]
+            let raw_in_path = cli_args[1]
             let out_path = cli_args[2]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -1685,12 +2194,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone emit-llvm <in.stone> <out.ll> [--wasm32 | --no-runtime | --no-cycle-gc | --asan | --tsan | --ubsan | --overflow-checks | --no-overflow-checks | --target <triple>]")
                 return 1
             }
-            let in_path = pos_args[0]
+            let raw_in_path = pos_args[0]
             let out_path = pos_args[1]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -1740,12 +2251,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone emit-elf <in.stone> <out_bin>")
                 return 1
             }
-            let in_path = cli_args[1]
+            let raw_in_path = cli_args[1]
             let out_path = cli_args[2]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -1781,12 +2294,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone emit-pe <in.stone> <out.exe>")
                 return 1
             }
-            let in_path = cli_args[1]
+            let raw_in_path = cli_args[1]
             let out_path = cli_args[2]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -1822,12 +2337,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone emit-macho <in.stone> <out_bin>")
                 return 1
             }
-            let in_path = cli_args[1]
+            let raw_in_path = cli_args[1]
             let out_path = cli_args[2]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -1863,12 +2380,14 @@ pub fn main() -> u8 {
                 Stdio.eprintln("usage: stone " + cmd + " <in.stone> <out_bin>")
                 return 1
             }
-            let in_path = cli_args[1]
+            let raw_in_path = cli_args[1]
             let out_path = cli_args[2]
-            if !Fs.exists(in_path) {
-                Stdio.eprintln("stone error: file not found: " + in_path)
+            let resolved_in = cli_resolve_entry_path(raw_in_path, sandbox_root, cli_cwd)
+            if !resolved_in.ok {
+                Stdio.eprintln(resolved_in.error)
                 return 1
             }
+            let in_path = resolved_in.entry_path
             let prog = load_program_with_imports_sandbox(in_path, sandbox_root, cli_cwd)
             let rep = check_program(prog)
             if !rep.ok {
@@ -2584,4 +3103,137 @@ test "cli_effective_overflow_checks defaults debug on, release/no-runtime off, f
     assert cli_effective_overflow_checks("3", false, 1)
     assert !cli_effective_overflow_checks("3", true, 1)
     assert !cli_effective_overflow_checks("0", false, -1)
+}
+
+test "Package manifest parser resolves valid manifests and rejects traversal or malformed syntax" {
+    // 1. Standard manifest with comments, nested arrays, and trailing comma
+    let m1 = "// compiler package\n/* nested /* block */ */\nPackage {\n    name: \"stonec\",\n    version: \"0.2.0\",\n    entry: \"./src/main.stone\",\n    deps: [\"core\", { name: \"extra\" }],\n    allow_ffi: false,\n}\n"
+    let r1 = parse_package_manifest(m1)
+    assert r1.is_manifest
+    assert r1.ok
+    assert r1.pkg_name == "stonec"
+    assert r1.entry_rel == "src/main.stone"
+
+    // 2. Minimal manifest without trailing comma and backslash path separator
+    let m2 = "Package { entry: \"games\\\\lapis\\\\main.stone\" }"
+    let r2 = parse_package_manifest(m2)
+    assert r2.is_manifest
+    assert r2.ok
+    assert r2.entry_rel == "games/lapis/main.stone"
+
+    // 3. Regular Stone source files must NOT trigger manifest mode
+    let s1 = "pub struct Package { pub x: i64 }\npub fn main() -> i64 { 0 }\n"
+    let rs1 = parse_package_manifest(s1)
+    assert !rs1.is_manifest
+    assert rs1.ok
+
+    let s2 = "// Package { entry: \"nope.stone\" }\npub fn ok() -> i64 { 1 }\n"
+    let rs2 = parse_package_manifest(s2)
+    assert !rs2.is_manifest
+    assert rs2.ok
+
+    // 4. Missing or empty entry rejected
+    let r_miss = parse_package_manifest("Package { name: \"empty\", version: \"0.1.0\" }")
+    assert r_miss.is_manifest && !r_miss.ok
+    assert r_miss.error.contains("missing non-empty 'entry'")
+
+    let r_empty = parse_package_manifest("Package { entry: \"   \" }")
+    assert r_empty.is_manifest && !r_empty.ok
+
+    // 5. Path traversal and absolute / drive paths rejected
+    let r_dotdot = parse_package_manifest("Package { entry: \"../escape.stone\" }")
+    assert r_dotdot.is_manifest && !r_dotdot.ok
+    assert r_dotdot.error.contains("path traversal")
+
+    let r_mid_dd = parse_package_manifest("Package { entry: \"src/../../escape.stone\" }")
+    assert r_mid_dd.is_manifest && !r_mid_dd.ok
+    assert r_mid_dd.error.contains("path traversal")
+
+    let r_abs = parse_package_manifest("Package { entry: \"/etc/passwd\" }")
+    assert r_abs.is_manifest && !r_abs.ok
+    assert r_abs.error.contains("relative path")
+
+    let r_win = parse_package_manifest("Package { entry: \"C:\\\\Windows\\\\win.ini\" }")
+    assert r_win.is_manifest && !r_win.ok
+    assert r_win.error.contains("relative path")
+
+    let r_drv = parse_package_manifest("Package { entry: \"C:foo.stone\" }")
+    assert r_drv.is_manifest && !r_drv.ok
+    assert r_drv.error.contains("relative path")
+
+    // 6. Malformed manifests rejected cleanly
+    let r_unterm = parse_package_manifest("Package { entry: \"main.stone\"")
+    assert r_unterm.is_manifest && !r_unterm.ok
+    assert r_unterm.error.contains("unterminated")
+
+    let r_trail = parse_package_manifest("Package { entry: \"main.stone\" } pub fn x() {}")
+    assert r_trail.is_manifest && !r_trail.ok
+    assert r_trail.error.contains("trailing token")
+
+    let r_badty = parse_package_manifest("Package { entry: 42 }")
+    assert r_badty.is_manifest && !r_badty.ok
+    assert r_badty.error.contains("plain string literal")
+}
+
+test "cli_resolve_entry_path handles manifest files, package dirs, traversal, loops, and sandbox" {
+    entrust { Host } {
+        let tmp = cli_make_private_tmp_dir("pkg_manifest_test")
+        let sub = driver_path_join(tmp, "my_pkg")
+        let src_dir = driver_path_join(sub, "src")
+        let other = driver_path_join(tmp, "outside")
+        Fs.create_dir_all(src_dir)
+        Fs.create_dir_all(other)
+
+        let entry_file = driver_path_join(src_dir, "main.stone")
+        Fs.write_text(entry_file, "pub fn answer() -> i64 { 42 }\n")
+        let manifest_file = driver_path_join(sub, "package.stone")
+        Fs.write_text(manifest_file, "Package {\n    name: \"demo\",\n    version: \"0.1.0\",\n    entry: \"src/main.stone\",\n}\n")
+
+        // 1. Direct package.stone path resolves to src/main.stone
+        let r_file = cli_resolve_entry_path(manifest_file, "", "")
+        assert r_file.ok
+        assert r_file.is_manifest
+        assert r_file.pkg_name == "demo"
+        assert r_file.entry_path == entry_file
+
+        // 2. Package directory path resolves via dir/package.stone
+        let r_dir = cli_resolve_entry_path(sub, "", "")
+        assert r_dir.ok
+        assert r_dir.is_manifest
+        assert r_dir.entry_path == entry_file
+
+        // 3. Regular .stone file passes through untouched
+        let r_reg = cli_resolve_entry_path(entry_file, "", "")
+        assert r_reg.ok
+        assert !r_reg.is_manifest
+        assert r_reg.entry_path == entry_file
+
+        // 4. Directory without package.stone fails cleanly
+        let r_nodir = cli_resolve_entry_path(other, "", "")
+        assert !r_nodir.ok
+        assert r_nodir.error.contains("unable to read input path")
+
+        // 5. Manifest pointing to missing entry fails cleanly
+        let bad_missing = driver_path_join(sub, "missing_pkg.stone")
+        Fs.write_text(bad_missing, "Package { name: \"bad\", entry: \"src/nope.stone\" }\n")
+        let r_miss = cli_resolve_entry_path(bad_missing, "", "")
+        assert !r_miss.ok
+        assert r_miss.error.contains("package entry not found")
+
+        // 6. Self-referential manifest loop rejected cleanly
+        let bad_loop = driver_path_join(sub, "loop_pkg.stone")
+        Fs.write_text(bad_loop, "Package { name: \"loop\", entry: \"loop_pkg.stone\" }\n")
+        let r_loop = cli_resolve_entry_path(bad_loop, "", "")
+        assert !r_loop.ok
+        assert r_loop.error.contains("cannot point to another Package manifest")
+
+        // 7. Sandbox enforcement: inside sandbox succeeds, outside sandbox rejected
+        let r_sb_ok = cli_resolve_entry_path(manifest_file, sub, "")
+        assert r_sb_ok.ok
+        let r_sb_bad = cli_resolve_entry_path(manifest_file, other, "")
+        assert !r_sb_bad.ok
+        assert r_sb_bad.error.contains("sandbox error")
+
+        cli_remove_tmp_dir_quiet(tmp)
+    }
 }

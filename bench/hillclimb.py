@@ -182,7 +182,7 @@ test "closure and interpolation" {
     # 1c. ALL compiler-stone/*.stone unit test suites (dynamically discovered, >= 16) — 4.0 pts
     compiler_modules = sorted(
         p for p in (ROOT / "compiler-stone").glob("*.stone")
-        if p.is_file() and p.name != "package.stone"
+        if p.is_file()
     )
     if len(compiler_modules) < 16:
         msg = f"compiler module count too low: found {len(compiler_modules)}, expected >= 16"

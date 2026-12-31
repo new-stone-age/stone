@@ -1,10 +1,10 @@
 # Stone 100% Pure Self-Hosted Zero-Rust, Zero-C Bootstrap (`bootstrap/`)
 
-Build, verify, and run Stone's **100% pure self-hosted compiler (`stone` v0.2.0, `16` modules in `compiler-stone/`, `6.58 MiB` / `6,904,744 B` stripped — `6.5×` smaller than `blood 0.0.20` at `42.9 MiB` / `45.0 MB`) AND 14-module 100% pure-Stone freestanding runtime (`runtime/*.stone`, `1,072` Stone fns)** across **Linux, macOS, and Windows 11** with **zero `.rs`, zero `.c`, zero `.h`, and zero Cargo files** in compiler, runtime, or bootstrap — bootstrapping directly from the auditable pure LLVM 23 IR seeds (`bootstrap/stonec_seed.ll.gz` + OS-specific runtime seeds).
+Build, verify, and run Stone's **100% pure self-hosted compiler (`stone` v0.2.0, `16` modules in `compiler-stone/`, `6.54 MiB` / `6,859,104 B` stripped — `6.6×` smaller than `blood 0.0.20` at `42.9 MiB` / `45.0 MB`) AND 14-module 100% pure-Stone freestanding runtime (`runtime/*.stone`, `1,072` Stone fns)** across **Linux, macOS, and Windows 11** with **zero `.rs`, zero `.c`, zero `.h`, and zero Cargo files** in compiler, runtime, or bootstrap — bootstrapping directly from the auditable pure LLVM 23 IR seeds (`bootstrap/stonec_seed.ll.gz` + OS-specific runtime seeds).
 
 ## Contents
 
-- [`stonec_seed.ll.gz`](stonec_seed.ll.gz) — Deterministic pure LLVM 23 IR compiler seed (`2.83 MiB` / `2,966,528 B` gzipped, `27,051,839 B` / `25.80 MiB` raw, `1,173` `define` functions, `283` `declare`s), emitted directly by `compiler-stone/main.stone` and bit-for-bit identical to Stage 2 & Stage 3 (`seed.ll == stage2.ll == stage3.ll`).
+- [`stonec_seed.ll.gz`](stonec_seed.ll.gz) — Deterministic pure LLVM 23 IR compiler seed (`2.85 MiB` / `2,991,346 B` gzipped, `27,272,180 B` / `26.01 MiB` raw, `1,179` `define` functions, `283` `declare`s), emitted directly by `compiler-stone/main.stone` and bit-for-bit identical to Stage 2 & Stage 3 (`seed.ll == stage2.ll == stage3.ll`).
 - [`stone_rt_seed.ll.gz`](stone_rt_seed.ll.gz) — Deterministic pure LLVM 23 IR Linux x86-64 runtime seed (`686.3 KiB` / `702,811 B` gzipped, `4,822,242 B` / `4.60 MiB` raw, `964` `define` functions, `68` `declare`s = `62` OS externs + `6` LLVM intrinsics), emitted directly from the 14 pure-Stone freestanding modules (`runtime/rt.stone`, `--no-runtime`) and bit-for-bit identical to Stage 2 & Stage 3 (`rt_seed.ll == stage2_rt.ll == stage3_rt.ll`).
 - [`stone_rt_seed_linux_arm64.ll.gz`](stone_rt_seed_linux_arm64.ll.gz) — Cross-compiled & OS-import verified Linux ARM64 runtime seed (`682.2 KiB` / `698,571 B` gzipped, `4,790,462 B` / `4.57 MiB` raw, `950` `define` functions, `65` `declare`s = `62` OS externs + `3` LLVM intrinsics, `aarch64-unknown-linux-gnu`, native ELF `.o` verified via `llvm-as`/`opt`/`llc`).
 - [`stone_rt_seed_macos_arm64.ll.gz`](stone_rt_seed_macos_arm64.ll.gz) — Cross-compiled & OS-import verified macOS Apple Silicon runtime seed (`681.8 KiB` / `698,132 B` gzipped, `4,788,316 B` / `4.57 MiB` raw, `950` `define` functions, `64` `declare`s = `61` clean `libSystem` imports + `3` LLVM intrinsics, `aarch64-apple-darwin`, variadic `@open`/`@fcntl`, native Mach-O `.o` verified via `llvm-as`/`opt`/`llc`).
@@ -23,9 +23,10 @@ Build, verify, and run Stone's **100% pure self-hosted compiler (`stone` v0.2.0,
 # Prove 100% Zero-Rust & Zero-C independence (no rustc/cargo on PATH; 0 .rs, 0 .c, 0 .h in compiler, runtime, or bootstrap):
 PATH="/usr/bin:/bin:/home/linuxbrew/.linuxbrew/bin" sh bootstrap/build-standalone.sh
 
-# Now use the pure-Stone compiler directly (6.58 MiB / 6,904,744 B stripped; --no-cycle-gc wires stone_ll_set_no_cycle_gc(true) into @main):
+# Now use the pure-Stone compiler directly (6.54 MiB / 6,859,104 B stripped; --no-cycle-gc wires stone_ll_set_no_cycle_gc(true) into @main):
 ./bootstrap/bin/stone version
 ./bootstrap/bin/stone check --prove compiler-stone/main.stone
+./bootstrap/bin/stone check compiler-stone/package.stone   # also accepts Package { ... } manifests or package dirs
 ./bootstrap/bin/stone test tests/stone/core_language.stone
 ./bootstrap/bin/stone build --release --no-cycle-gc ports/stone-kicad/src/main.stone -o stone-kicad
 ./bootstrap/bin/stone build --release --emit wasm compiler-stone/examples/wasm_math.stone -o wasm_math.wasm
@@ -49,9 +50,9 @@ Every bootstrap run verifies bit-for-bit LLVM 23 IR identity (`0 B` diff) for **
 
 ```text
 # Uncompressed LLVM 23 IR SHA-256 digests (0 B diff across all 3 stages)
-bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e  seed.ll                      (27,051,839 B, 1,173 fns)
-bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e  stage2.ll                    (27,051,839 B, 1,173 fns)
-bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e  stage3.ll                    (27,051,839 B, 1,173 fns)
+b777213772a50dfcb60eaeb55e393756d0036683be825a38fb9115763040e0f3  seed.ll                      (27,272,180 B, 1,179 fns)
+b777213772a50dfcb60eaeb55e393756d0036683be825a38fb9115763040e0f3  stage2.ll                    (27,272,180 B, 1,179 fns)
+b777213772a50dfcb60eaeb55e393756d0036683be825a38fb9115763040e0f3  stage3.ll                    (27,272,180 B, 1,179 fns)
 7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c  rt_seed.ll                   (4,822,242 B, 964 fns)
 7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c  stage2_rt.ll                 (4,822,242 B, 964 fns)
 7dfbbc6e920952db6ba428c35d1fe055f7fd4a47fb45e1cbe0c795dc9579958c  stage3_rt.ll                 (4,822,242 B, 964 fns)
@@ -61,7 +62,7 @@ bec658763420ce4b9805446524fda5b333b44d614949045b84d10f6c9dbf684e  stage3.ll     
 6046b320bf7b91226f0b4d50ee1da782b5c7d71527d37afdb8660b4d1021ae9f  rt_seed_windows.ll           (4,851,028 B, 964 fns)
 
 # Committed .ll.gz SHA-256 digests
-0f983fe030f53793613f962e524d00da2abfe252c9b3504a0c1c1c9a47ef6851  stonec_seed.ll.gz               (2,966,528 B)
+00665f12243c835abd4e15ba2bc6f3e18adea3b20eccaf05ec2ccfae159353f7  stonec_seed.ll.gz               (2,991,346 B)
 b809925ccd79e5f95b2f62989161156c87d23acfbfe120d375c58ee85a19fc17  stone_rt_seed.ll.gz             (702,811 B)
 6e17d2b06f238f8b4873d5dee6740b575c963546caee66df6ed794d1f02ac7d6  stone_rt_seed_linux_arm64.ll.gz (698,571 B)
 d0f4fab3332212ca16d78e67dde0cedcb668e0b2dd4a47167ed41f2574be1bc2  stone_rt_seed_macos_arm64.ll.gz (698,132 B)

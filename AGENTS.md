@@ -12,9 +12,9 @@
 
 ## Repository Layout
 
-- `compiler-stone/` — `16` pure-Stone compiler modules (`ast.stone`, `lexer.stone`, `parser.stone`, `typeck.stone`, `ownership.stone`, `verifier.stone`, `codegen_c.stone`, `codegen_wasm.stone`, `codegen_llvm.stone`, `codegen_x64.stone`, `main.stone`, `arm64.stone`, `driver.stone`, `fmt.stone`, `lint.stone`, `lsp.stone`; **`75/75` compiler unit tests**)
+- `compiler-stone/` — `16` pure-Stone compiler modules (`ast.stone`, `lexer.stone`, `parser.stone`, `typeck.stone`, `ownership.stone`, `verifier.stone`, `codegen_c.stone`, `codegen_wasm.stone`, `codegen_llvm.stone`, `codegen_x64.stone`, `main.stone`, `arm64.stone`, `driver.stone`, `fmt.stone`, `lint.stone`, `lsp.stone`; **`77/77` compiler unit tests**)
 - `runtime/` — `14` pure-Stone freestanding runtime modules (`1,072` Stone fns: `rt`, `ffi`, `mem`, `val`, `obj`, `str`, `vec`, `map`, `offices`, `parallel`, `json`, `net_media`, `crypto`, `zstd`) with compile-time 3-OS branch pruning (`Ptr.target_os()`/`Ptr.target_arch()`) and Perceus-style RC elision & in-place reuse (`rc == 1` release, O(1) `tmp`-steal bind, `rc == 1` string concat reuse)
-- `bootstrap/` — `build-standalone.sh` (Linux/macOS), `build-standalone.ps1` (Windows 11), `install.sh`, and 6 LLVM 23 IR seeds (`stonec_seed.ll.gz` + 5 OS runtime seeds; stripped `./bootstrap/bin/stone` is **`6.58 MiB`** / `6,904,744 B`)
+- `bootstrap/` — `build-standalone.sh` (Linux/macOS), `build-standalone.ps1` (Windows 11), `install.sh`, and 6 LLVM 23 IR seeds (`stonec_seed.ll.gz` + 5 OS runtime seeds; stripped `./bootstrap/bin/stone` is **`6.54 MiB`** / `6,859,104 B`)
 - `canon/` (`5` modules) & `pkg/` (`63` first-party packages, including `pkg/engine3d`, `pkg/openssl`, `pkg/awslc`) — all `68/68` pass `stone test`
 - `tests/stone/` — `12` pure-Stone regression & fuzz suites (`79/79` tests under `--asan`+LSan & `--ubsan`, including `17`-suite continuous mutation fuzzer `fuzz_suite.stone` covering `44` parser/decoder entrypoints, + `3/3` BFS `verify` models) plus `baremetal_verify.sh` (`8/8` multi-arch AArch64/x86-64/RISC-V 64 zero-relocation bare-metal gate)
 - `ports/stone-kicad/` — `16`-module KiCad 10 headless CLI/FFI engine + Native OpenGL 3.3 Desktop GUI (`src/{gl,gui}.stone`)
