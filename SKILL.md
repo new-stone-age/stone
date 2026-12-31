@@ -5,7 +5,7 @@ description: Write, check, test, formally verify, and compile programs in the St
 
 # Stone 0.2.0 — Agent Skill
 
-**Welcome to the New Stone Age.** Stone (`github.com/new-stone-age/stone`, MIT) is a memory-safe, statically verified, 100% pure self-hosted systems language (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap).
+**Welcome to the New Stone Age.** Stone (`github.com/new-stone-age/stone`, MIT OR Apache-2.0) is a memory-safe, statically verified, 100% pure self-hosted systems language (`0` `.rs`, `0` `.c`, `0` `.h` in compiler, runtime, and bootstrap).
 
 ## 1. Setup & Verification Commands
 

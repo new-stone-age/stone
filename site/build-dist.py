@@ -27,7 +27,7 @@ def main() -> None:
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
-    for d in ["site", "assets", "promo", "docs", "opus"]:
+    for d in ["site", "assets", "promo", "docs", "opus", "examples"]:
         shutil.copytree(
             ROOT / d,
             out / d,
@@ -41,7 +41,7 @@ def main() -> None:
         if src_sub.is_dir():
             shutil.copytree(src_sub, out / sub)
 
-    for f in ["SKILL.md", "AGENTS.md", "SECURITY.md", "README.md", "LICENSE"]:
+    for f in ["SKILL.md", "AGENTS.md", "SECURITY.md", "README.md", "LICENSE", "LICENSE-MIT", "LICENSE-APACHE"]:
         src = ROOT / f
         if src.is_file():
             shutil.copy2(src, out / f)
@@ -54,7 +54,7 @@ def main() -> None:
     else:
         base_url = DEFAULT_BASE
 
-    for html_name in ["index.html", "getting-started.html", "charter.html"]:
+    for html_name in ["index.html", "getting-started.html", "examples.html", "charter.html"]:
         src = ROOT / "site" / html_name
         if not src.is_file():
             continue

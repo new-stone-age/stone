@@ -178,4 +178,4 @@ All three renders below come directly from compiled native Stone `-O3` binaries 
 
 ## License
 
-MIT License — created by ModularDevLabs. See [`LICENSE`](LICENSE).
+Dual-licensed under **MIT OR Apache-2.0** — created by ModularDevLabs. See [`LICENSE`](LICENSE), [`LICENSE-MIT`](LICENSE-MIT), and [`LICENSE-APACHE`](LICENSE-APACHE).
